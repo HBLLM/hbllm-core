@@ -54,6 +54,7 @@ class EventBusAdminGrant:
     reason: str
     issued_at: float
     bus_id: int
+    expires_at: float | None = None
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -185,7 +186,7 @@ class KernelEventBus:
     def __init__(self, history_size: int = 1000) -> None:
         self._handlers: dict[str, list[KernelEventHandler]] = defaultdict(list)
         self._prefix_handlers: dict[str, list[KernelEventHandler]] = defaultdict(list)
-        self._handler_scopes: dict[tuple[str, int], tuple[str | None, str | None, bool]] = {}
+        self._handler_scopes: dict[tuple[str, int], tuple[str | None, str | None, str | None]] = {}
         self._history: deque[KernelEvent] = deque(maxlen=history_size)
         self._history_size = history_size
         self._event_count = 0
@@ -194,32 +195,73 @@ class KernelEventBus:
         self._tasks: set[asyncio.Task[Any]] = set()
 
     def issue_admin_grant(
-        self, *, principal_id: str = "system_kernel", reason: str = "internal"
+        self,
+        *,
+        principal_id: str = "system_kernel",
+        reason: str = "internal",
+        ttl_s: float | None = None,
     ) -> EventBusAdminGrant:
         """Issue an opaque, revocable admin grant bound to this bus instance (CU-R11)."""
+        now = time.time()
+        exp = (now + float(ttl_s)) if ttl_s is not None else None
         grant = EventBusAdminGrant(
             token=secrets.token_urlsafe(24),
             principal_id=principal_id,
             reason=reason,
-            issued_at=time.time(),
+            issued_at=now,
             bus_id=id(self),
+            expires_at=exp,
         )
         self._active_admin_grants[grant.token] = grant
         return grant
 
     def revoke_admin_grant(self, grant: EventBusAdminGrant | str) -> bool:
-        """Revoke a previously issued admin grant token (CU-R11)."""
+        """Revoke an admin grant AND immediately prune all bound subscriptions (CU-R11)."""
         tok = grant.token if isinstance(grant, EventBusAdminGrant) else str(grant)
-        return self._active_admin_grants.pop(tok, None) is not None
+        removed = self._active_admin_grants.pop(tok, None) is not None
+        # Prune any active subscriptions bound to the revoked grant token immediately.
+        stale_keys = [
+            key
+            for key, (_, _, gtok) in list(self._handler_scopes.items())
+            if gtok is not None and secrets.compare_digest(gtok, tok)
+        ]
+        if stale_keys:
+            prefix_dirty = False
+            for topic, hid in stale_keys:
+                self._handler_scopes.pop((topic, hid), None)
+                handlers = self._handlers.get(topic, [])
+                kept = [h for h in handlers if id(h) != hid]
+                if kept:
+                    self._handlers[topic] = kept
+                elif topic in self._handlers:
+                    del self._handlers[topic]
+                if topic.endswith(".*"):
+                    prefix_dirty = True
+            if prefix_dirty:
+                self._rebuild_prefix_cache()
+        return removed
+
+    def _validate_admin_grant_token(self, token: str | None) -> bool:
+        """Revalidate grant token liveness & expiry on EVERY dispatch (CU-R11)."""
+        if not token:
+            return False
+        stored = self._active_admin_grants.get(token)
+        if stored is None or stored.bus_id != id(self):
+            return False
+        if not secrets.compare_digest(stored.token, token):
+            return False
+        if stored.expires_at is not None and time.time() >= stored.expires_at:
+            self.revoke_admin_grant(token)
+            return False
+        return True
 
     def _validate_admin_grant(self, admin_grant: EventBusAdminGrant | None) -> bool:
-        """Return True only when *admin_grant* is an active token issued by this bus."""
+        """Return True only when *admin_grant* is an active, unexpired token issued by this bus."""
         if not isinstance(admin_grant, EventBusAdminGrant):
             return False
         if admin_grant.bus_id != id(self):
             return False
-        stored = self._active_admin_grants.get(admin_grant.token)
-        return stored is not None and secrets.compare_digest(stored.token, admin_grant.token)
+        return self._validate_admin_grant_token(admin_grant.token)
 
     @staticmethod
     def _scope_allows(
@@ -272,17 +314,17 @@ class KernelEventBus:
             "*"                     — all events (private principal events require
                                       matching scope or a valid bus-issued ``admin_grant``)
         """
-        eff_admin = False
+        grant_token: str | None = None
         if admin_grant is not None:
             if not self._validate_admin_grant(admin_grant):
                 raise PermissionError("Invalid or revoked EventBusAdminGrant")
-            eff_admin = True
+            grant_token = admin_grant.token
         elif admin_wildcard:
             raise PermissionError(
                 "Raw admin_wildcard=True forbidden without a valid bus-issued EventBusAdminGrant (CU-R11)"
             )
         self._handlers[topic].append(handler)
-        self._handler_scopes[(topic, id(handler))] = (tenant_id, principal_id, eff_admin)
+        self._handler_scopes[(topic, id(handler))] = (tenant_id, principal_id, grant_token)
         if topic.endswith(".*"):
             self._rebuild_prefix_cache()
 
@@ -311,13 +353,16 @@ class KernelEventBus:
         matched = set()
 
         # 1. Exact match
-        for handler in self._handlers.get(event.event_type, []):
+        for handler in list(self._handlers.get(event.event_type, [])):
             hid = id(handler)
             if hid in matched:
                 continue
-            sub_tenant, sub_principal, admin_wc = self._handler_scopes.get(
-                (event.event_type, hid), (None, None, False)
+            sub_tenant, sub_principal, grant_tok = self._handler_scopes.get(
+                (event.event_type, hid), (None, None, None)
             )
+            admin_wc = self._validate_admin_grant_token(grant_tok) if grant_tok else False
+            if grant_tok and not admin_wc:
+                continue
             if not self._scope_allows(
                 event,
                 sub_tenant=sub_tenant,
@@ -330,16 +375,19 @@ class KernelEventBus:
             self._safe_call(handler, event)
 
         # 2. Prefix match (e.g., "transaction.*") via pre-cached index
-        for prefix, handlers in self._prefix_handlers.items():
+        for prefix, handlers in list(self._prefix_handlers.items()):
             if event.event_type.startswith(prefix + "."):
                 full_topic = prefix + ".*"
-                for handler in handlers:
+                for handler in list(handlers):
                     hid = id(handler)
                     if hid in matched:
                         continue
-                    sub_tenant, sub_principal, admin_wc = self._handler_scopes.get(
-                        (full_topic, hid), (None, None, False)
+                    sub_tenant, sub_principal, grant_tok = self._handler_scopes.get(
+                        (full_topic, hid), (None, None, None)
                     )
+                    admin_wc = self._validate_admin_grant_token(grant_tok) if grant_tok else False
+                    if grant_tok and not admin_wc:
+                        continue
                     if not self._scope_allows(
                         event,
                         sub_tenant=sub_tenant,
@@ -352,13 +400,16 @@ class KernelEventBus:
                     self._safe_call(handler, event)
 
         # 3. Wildcard
-        for handler in self._handlers.get("*", []):
+        for handler in list(self._handlers.get("*", [])):
             hid = id(handler)
             if hid in matched:
                 continue
-            sub_tenant, sub_principal, admin_wc = self._handler_scopes.get(
-                ("*", hid), (None, None, False)
+            sub_tenant, sub_principal, grant_tok = self._handler_scopes.get(
+                ("*", hid), (None, None, None)
             )
+            admin_wc = self._validate_admin_grant_token(grant_tok) if grant_tok else False
+            if grant_tok and not admin_wc:
+                continue
             if not self._scope_allows(
                 event,
                 sub_tenant=sub_tenant,

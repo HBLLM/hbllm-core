@@ -320,7 +320,7 @@ def test_e07_calibration_provenance_bayes_separation_and_unmeasured() -> None:
 
     from hbllm.hcir.grounding.epistemics.calibration import CalibrationFitArtifact
 
-    eval_bytes = b'{"dataset":"calib_e07","split":"heldout","n":200,"ece":0.03}'
+    eval_bytes = b'{"dataset":"calib_e07","split":"heldout","n":200,"ece":0.03,"model_name":"e07_emp","slope":4.0,"intercept":-1.5,"prior_prob":0.2}'
     real_digest = _hashlib.sha256(eval_bytes).hexdigest()
     cal.register_verified_artifact(
         CalibrationFitArtifact(
@@ -329,6 +329,11 @@ def test_e07_calibration_provenance_bayes_separation_and_unmeasured() -> None:
             sample_size=200,
             eval_ece=0.03,
             artifact_digest=real_digest,
+            model_name="e07_emp",
+            fit_dataset="calib_e07",
+            slope=4.0,
+            intercept=-1.5,
+            prior_prob=0.2,
         ),
         eval_bytes,
     )

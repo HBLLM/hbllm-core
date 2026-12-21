@@ -350,7 +350,8 @@ class ObservationEnvelope:
             if eff_payload_hash and eff_payload_hash != content_digest:
                 raise ValueError("ObservationEnvelope payload_hash does not match payload_bytes")
             eff_payload_hash = content_digest
-            meta.setdefault("payload_hash_kind", "content_bytes")
+            # CU-R05: Authoritatively overwrite payload_hash_kind (never trust caller setdefault).
+            meta["payload_hash_kind"] = "content_bytes"
             if not eff_prov_hash:
                 owner_scope = (
                     str(meta.get("tenant_id") or "")
@@ -361,9 +362,7 @@ class ObservationEnvelope:
                     f"{observation_id}:{source_channel_id}:{sequence_number}:{wt}:{content_digest}:{owner_scope}".encode()
                 ).hexdigest()
         else:
-            meta.setdefault(
-                "payload_hash_kind", "ref_only" if not eff_payload_hash else "caller_supplied"
-            )
+            meta["payload_hash_kind"] = "ref_only" if not eff_payload_hash else "caller_supplied"
         return cls(
             observation_id=observation_id,
             source_modality=source_modality,

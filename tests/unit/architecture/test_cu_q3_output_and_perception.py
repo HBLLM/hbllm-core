@@ -177,16 +177,16 @@ class TestOutputCompilerScaffoldSeparation:
         # Genuine IndependentExecutionVerifier -> substantive_verified is True
         from hbllm.hcir.planning.output_compiler import IndependentExecutionVerifier
 
-        def _check_add(ns: dict[str, object]) -> int:
-            fn = ns["add"]
-            assert callable(fn)
-            assert fn(2, 3) == 5
-            assert fn(-1, 4) == 3
-            return 2
-
+        oracle_code = (
+            "assert add(2, 3) == 5\n"
+            "assert add(-1, 4) == 3\n"
+            'print("__HBLLM_VERIFY_RESULT__=" + _hbllm_json.dumps({"tests_executed": 2, "assertions_passed": 2}))\n'
+        )
         res_verified = OutputCompiler(
             synthesizer=_CustomSynthesizer(),
-            verifiers=(IndependentExecutionVerifier(verifier_id="add_check", test_fn=_check_add),),
+            verifiers=(
+                IndependentExecutionVerifier(verifier_id="add_check", test_code=oracle_code),
+            ),
         ).compile_blueprint(bp)
         assert res_verified.units["u_real"].is_scaffold is False
         assert res_verified.units["u_real"].substantive_verified is True

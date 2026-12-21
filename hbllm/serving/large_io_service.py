@@ -521,7 +521,6 @@ class LargeIOService:
                 body = candidate_body
 
         full_sha256 = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
-        resolved_doc_id = doc_id or f"turn_{session_id}_{full_sha256[:16]}"
         # CU-R04: Genuinely consume attributed_history with explicit untrusted provenance tags.
         history_block_lines: list[str] = []
         used_history_count = 0
@@ -542,10 +541,12 @@ class LargeIOService:
         eff_body = body
         if history_block_lines:
             eff_body = "\n".join(history_block_lines) + "\n\n" + body
-            # Keep principal scope bound ahead of ingest/query
+        eff_body_sha256 = hashlib.sha256(eff_body.encode("utf-8", errors="replace")).hexdigest()
+        # Scope doc_id by principal + effective context digest so different principals/histories never collide!
+        pid_tag = (principal_id or "anon").strip() or "anon"
+        resolved_doc_id = doc_id or f"turn_{session_id}_{pid_tag}_{eff_body_sha256[:16]}"
         eff_query = query
         if history_block_lines and len(query.split()) <= 10:
-            # Expand short follow-up queries with recent untrusted context hints for retrieval
             last_hist = history_block_lines[-1][:200]
             eff_query = f"{query} ({last_hist})"
 
@@ -566,6 +567,8 @@ class LargeIOService:
             content=eff_body,
         )
         ingest_info["principal_id"] = principal_id
+        ingest_info["original_content_sha256"] = full_sha256
+        ingest_info["effective_body_sha256"] = eff_body_sha256
         query_res = await target_svc.query_document(
             tenant_id=tenant_id,
             doc_id=resolved_doc_id,
@@ -575,6 +578,9 @@ class LargeIOService:
         )
         query_res["ingest"] = ingest_info
         query_res["content_sha256"] = full_sha256
+        query_res["original_content_sha256"] = full_sha256
+        query_res["effective_body_sha256"] = eff_body_sha256
+        query_res["doc_id"] = resolved_doc_id
         query_res["principal_id"] = principal_id
         query_res["persisted"] = not read_only
         query_res["attributed_history_count"] = used_history_count

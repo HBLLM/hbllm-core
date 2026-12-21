@@ -743,3 +743,340 @@ async def test_all_16_mm_reaudit_fixes_and_changed_sources() -> None:
         kernel=SimpleNamespace(),  # type: ignore[arg-type]
     )
     assert wres.status == CapabilityStatus.INVALID
+
+
+def test_cu_r12_sandboxed_verifier_blocks_hostile_hang_and_tampered_evidence() -> None:
+    """P0 CU-R12: no in-process exec; hostile/hanging code isolated; tampered evidence rejected."""
+    import os
+
+    from hbllm.hcir.planning.output_compiler import (
+        ArtifactBlueprint,
+        ArtifactFormat,
+        ArtifactUnitSpec,
+        IndependentExecutionVerifier,
+        OutputCompiler,
+        SemanticVerificationEvidence,
+        SynthesisContext,
+    )
+
+    os.environ["HBLLM_TEST_SECRET_CANARY"] = "TOP_SECRET_MUST_NOT_LEAK"
+    try:
+        bp = ArtifactBlueprint(
+            blueprint_id="bp_r12_sec",
+            tenant_id="t_r12",
+            doc_id="doc_r12",
+            title="Sec",
+            target_format=ArtifactFormat.PYTHON,
+            units=(
+                ArtifactUnitSpec(
+                    unit_id="u1", title="U1", ordinal=0, artifact_format=ArtifactFormat.PYTHON
+                ),
+            ),
+        )
+        oracle = (
+            "assert f() == 42\n"
+            'print("__HBLLM_VERIFY_RESULT__=" + _hbllm_json.dumps({"tests_executed": 1, "assertions_passed": 1}))\n'
+        )
+        ver = IndependentExecutionVerifier(
+            verifier_id="sec_oracle", test_code=oracle, timeout_s=1.5
+        )
+
+        # 1. Hostile code attempting to read process secret env var MUST NOT see it
+        class _SecretLeakSynth:
+            def synthesize(self, _ctx: SynthesisContext) -> str:
+                return (
+                    "import os\n"
+                    "def f() -> int:\n"
+                    '    assert "HBLLM_TEST_SECRET_CANARY" not in os.environ\n'
+                    "    return 42\n"
+                )
+
+        res_sec = OutputCompiler(
+            synthesizer=_SecretLeakSynth(), verifiers=(ver,)
+        ).compile_blueprint(bp)
+        assert res_sec.units["u1"].substantive_verified is True
+
+        # 2. Hanging infinite-loop candidate MUST time out cleanly in child process
+        class _HangSynth:
+            def synthesize(self, _ctx: SynthesisContext) -> str:
+                return "def f() -> int:\n    while True:\n        pass\n"
+
+        res_hang = OutputCompiler(synthesizer=_HangSynth(), verifiers=(ver,)).compile_blueprint(bp)
+        assert res_hang.passed is False
+        assert res_hang.units["u1"].substantive_verified is False
+
+        # 3. Forged/self-constructed SemanticVerificationEvidence without HMAC signature MUST be rejected
+        forged_ev = SemanticVerificationEvidence(
+            verifier_id="fake",
+            artifact_digest="abc",
+            spec_digest="def",
+            tests_executed=1,
+            assertions_passed=1,
+            oracle_kind="sandboxed_python_oracle",
+            passed=True,
+        )
+        assert forged_ev.is_valid_for(content_hash="abc", spec_digest="def") is False
+    finally:
+        os.environ.pop("HBLLM_TEST_SECRET_CANARY", None)
+
+
+def test_cu_r11_event_bus_live_subscription_stops_after_revoke() -> None:
+    """P0 CU-R11: already-subscribed admin handler MUST stop receiving events immediately after revoke."""
+    bus = KernelEventBus()
+    received: list[KernelEvent] = []
+    grant = bus.issue_admin_grant(principal_id="ops", reason="live_revoke_test", ttl_s=60.0)
+    bus.subscribe("*", received.append, admin_grant=grant)
+
+    ev1 = KernelEvent(event_type="priv.one", tenant_id="t1", principal_id="alice")
+    bus.publish(ev1)
+    assert received == [ev1]
+
+    assert bus.revoke_admin_grant(grant) is True
+    ev2 = KernelEvent(event_type="priv.two", tenant_id="t1", principal_id="alice")
+    bus.publish(ev2)
+    assert received == [ev1]
+
+
+def test_cu_r03_canonical_scope_user_id_and_r05_forged_hash_kind() -> None:
+    """CU-R03/R05/MM-042: canonical Scope.user_id ACL without legacy owner_principal_id property."""
+    from hbllm.hcir.types import SecurityLevel
+
+    ws = HCIRWorkspaceState(tenant_id="t_canon")
+    # Private node protected ONLY by canonical Scope.user_id + SecurityLevel.USER
+    priv_node = WorldVariableNode(
+        id="var_canon_priv",
+        variable_name="private_volt",
+        value=777.0,
+        unit="V",
+        scope=Scope(tenant_id="t_canon", user_id="alice", security_level=SecurityLevel.USER),
+        properties={"scene_id": "default"},
+    )
+    ws.commit_operations(
+        [TransactionOperation(op=TransactionOp.UPSERT_NODE, node=priv_node)],
+        author="test",
+        tenant_id="t_canon",
+    )
+    rt = MultimodalDialogueRuntime(workspace=ws)
+    assert (
+        "777"
+        not in rt.process_text(
+            "What is private_volt?", tenant_id="t_canon", read_only=True, principal_id="bob"
+        ).answer
+    )
+    assert (
+        "777"
+        not in rt.process_text(
+            "What is private_volt?", tenant_id="t_canon", read_only=True, principal_id=None
+        ).answer
+    )
+    assert (
+        "777"
+        in rt.process_text(
+            "What is private_volt?", tenant_id="t_canon", read_only=True, principal_id="alice"
+        ).answer
+    )
+
+    # Forged payload_hash_kind='content_bytes' without payload_bytes MUST be overwritten!
+    obs_forged = ObservationEnvelope.create(
+        observation_id="obs_forged_kind",
+        source_modality=ModalitySource.VISION,
+        source_channel_id="cam_1",
+        traffic_class=TrafficClass.CLASS_DISCRETE,
+        sequence_number=1,
+        payload_ref="mem://not_bytes",
+        metadata={"payload_hash_kind": "content_bytes"},
+    )
+    assert obs_forged.metadata["payload_hash_kind"] == "ref_only"
+
+
+@pytest.mark.asyncio
+async def test_cu_r04_concurrent_idempotency_single_execution() -> None:
+    """CU-R04: concurrent requests with identical key execute owner reservation ONCE."""
+    from hbllm.serving import api as serving_api
+
+    serving_api._IDEMPOTENCY_CACHE.clear()
+    serving_api._IDEMPOTENCY_INFLIGHT.clear()
+    calls = 0
+
+    async def _do_work() -> dict[str, Any]:
+        nonlocal calls
+        is_owner, cached = await serving_api._reserve_idempotency(
+            tenant_id="t_c4",
+            principal_id="alice",
+            session_id="s1",
+            idempotency_key="dup_key",
+            request_digest="dig_same",
+        )
+        if not is_owner and cached is not None:
+            return cached
+        calls += 1
+        await asyncio.sleep(0.05)
+        res = {"answer": "once"}
+        await serving_api._finish_idempotency(
+            tenant_id="t_c4",
+            principal_id="alice",
+            session_id="s1",
+            idempotency_key="dup_key",
+            request_digest="dig_same",
+            response_payload=res,
+        )
+        return res
+
+    r1, r2 = await asyncio.gather(_do_work(), _do_work())
+    assert calls == 1
+    assert r1 == r2 == {"answer": "once"}
+
+
+@pytest.mark.asyncio
+async def test_cu_r09_scalar_rejected_exact_dst_and_r10_manifest_mismatch(tmp_path: Path) -> None:
+    """CU-R09/R10: arbitrary scalar -> UNKNOWN; exact 23h DST spring-forward; mismatched artifact rejected."""
+    from datetime import datetime, timezone
+
+    from hbllm.hcir.grounding.contracts.enums import EvidenceRelation
+    from hbllm.hcir.grounding.contracts.evidence import EvidenceRecord
+    from hbllm.hcir.grounding.epistemics.calibration import (
+        CalibrationFitArtifact,
+        EvidenceCalibrator,
+    )
+
+    sched = ServingTaskScheduler(
+        persistence_path=str(tmp_path / "atomic_sched.json"), require_typed_receipt=True
+    )
+    await sched.start(num_workers=1)
+    try:
+
+        async def _scalar() -> int:
+            return 42
+
+        tid = await sched.submit_background(_scalar(), name="scalar_task")
+        await asyncio.sleep(0.15)
+        assert sched._task_states[tid].state == TaskState.UNKNOWN
+    finally:
+        await sched.stop()
+
+    # Exact America/New_York spring-forward DST check (2026-03-07 09:00 EST -> 2026-03-08 09:00 EDT = 23h!)
+    mar7_utc = datetime(2026, 3, 7, 14, 0, tzinfo=timezone.utc).timestamp()  # 09:00 EST (UTC-5)
+    mar8_next = ServingTaskScheduler.next_dst_aware_run_utc(
+        9, 0, "America/New_York", after_epoch=mar7_utc
+    )
+    assert int(mar8_next - mar7_utc) == 23 * 3600
+
+    # CU-R10: mismatched slope/ece vs verified JSON manifest MUST stay heuristic_profile
+    cal = EvidenceCalibrator()
+    manifest_bytes = b'{"dataset":"ds1","split":"heldout","n":100,"ece":0.04,"model_name":"m1","slope":4.0,"intercept":-1.5,"prior_prob":0.2}'
+    digest = hashlib.sha256(manifest_bytes).hexdigest()
+    art = CalibrationFitArtifact(
+        artifact_id="art_m1",
+        eval_split="heldout",
+        sample_size=100,
+        eval_ece=0.04,
+        artifact_digest=digest,
+        model_name="m1",
+        fit_dataset="ds1",
+        slope=4.0,
+        intercept=-1.5,
+        prior_prob=0.2,
+    )
+    assert cal.register_verified_artifact(art, manifest_bytes) is True
+    cal.register_profile(
+        "m1",
+        slope=99.0,  # Mismatched!
+        intercept=-1.5,
+        fitted=True,
+        fit_dataset="ds1",
+        fit_sample_size=100,
+        prior_prob=0.2,
+        fit_artifact_digest=digest,
+        eval_ece=0.04,
+        eval_split="heldout",
+    )
+    rec = EvidenceRecord(
+        evidence_id="ev_mm",
+        observation_id="o1",
+        source_channel_id="c1",
+        modality=ModalitySource.VISION,
+        model_name="m1",
+        model_version="1.0",
+        dependency_group="g1",
+        perceptual_score=0.8,
+        calibrated_likelihood=0.8,
+        calibrated_posterior=0.8,
+        likelihood_ratio=4.0,
+        evidence_strength=0.8,
+        relation=EvidenceRelation.SUPPORTS,
+    )
+    assert cal.calibrate_record(rec).confidence_kind == "heuristic_profile"
+
+
+@pytest.mark.asyncio
+async def test_mm032_mm035_mm043_edge_hardening() -> None:
+    """MM-032 repeated sentence/terminal preserved; MM-035 clock isolation; MM-043 mixed patch rejected."""
+    published: list[Message] = []
+
+    class _FakeBus:
+        async def publish(self, _topic: str, msg: Message) -> None:
+            published.append(msg)
+
+    vb = VoiceStreamBridge()
+    vb.bus = _FakeBus()  # type: ignore[assignment]
+    # Duplicate within same turn suppressed, repeated across distinct turns & is_final preserved!
+    await vb._dispatch_sentence(
+        "s1", "Alert!", False, tenant_id="t1", principal_id="a", turn_id="t1"
+    )
+    await vb._dispatch_sentence(
+        "s1", "Alert!", False, tenant_id="t1", principal_id="a", turn_id="t1"
+    )
+    await vb._dispatch_sentence(
+        "s1", "Alert!", False, tenant_id="t1", principal_id="a", turn_id="t2"
+    )
+    await vb._dispatch_sentence(
+        "s1", "Alert!", True, tenant_id="t1", principal_id="a", turn_id="t2"
+    )
+    assert len(published) == 3
+
+    # MM-035: incompatible clock domains MUST NOT correlate even under same tenant/principal/session
+    fuser = PerceptionFuser()
+    await fuser.on_perception_event(
+        Message(
+            type=MessageType.EVENT,
+            source_node_id="mic",
+            topic="perception.audio",
+            tenant_id="t1",
+            session_id="s1",
+            payload={"text": "ping", "principal_id": "alice", "clock_domain": "monotonic"},
+        )
+    )
+    await fuser.on_perception_event(
+        Message(
+            type=MessageType.EVENT,
+            source_node_id="cam",
+            topic="perception.visual",
+            tenant_id="t1",
+            session_id="s1",
+            payload={"text": "chair", "principal_id": "alice", "clock_domain": "external_ntp"},
+        )
+    )
+    if fuser._fusion_task is not None:
+        fuser._fusion_task.cancel()
+    assert fuser.correlate_window(tenant_id="t1", principal_id="alice", session_id="s1") == []
+
+    # MM-043: mixed UPSERT + REMOVE with base_revision > 0 and no CLEAR MUST raise ValueError
+    with pytest.raises(ValueError, match="without base state"):
+        SymbolicSceneProjector().rasterize_patch(
+            ScenePatch(
+                scene_id="sc",
+                tenant_id="t_mm",
+                seq=2,
+                base_revision=1,
+                target_revision=2,
+                viewport=SceneViewport(w=64, h=64),
+                ops=(
+                    ScenePatchOp(
+                        op=ScenePatchOpType.UPSERT,
+                        id="a",
+                        node={"op": "rect", "x": 0, "y": 0, "w": 10, "h": 10},
+                    ),
+                    ScenePatchOp(op=ScenePatchOpType.REMOVE, id="b"),
+                ),
+            )
+        )

@@ -15,7 +15,7 @@ DEFAULT_MAX_CALIBRATION_ECE = 0.15
 
 @dataclass(frozen=True)
 class CalibrationFitArtifact:
-    """Trusted empirical fit & held-out evaluation artifact verified by SHA-256 (CU-R10)."""
+    """Trusted empirical fit & held-out evaluation artifact verified by SHA-256 + manifest binding (CU-R10)."""
 
     artifact_id: str
     eval_split: str
@@ -23,16 +23,53 @@ class CalibrationFitArtifact:
     eval_ece: float
     artifact_digest: str
     max_ece: float = DEFAULT_MAX_CALIBRATION_ECE
+    model_name: str = ""
+    fit_dataset: str = ""
+    slope: float | None = None
+    intercept: float | None = None
+    prior_prob: float | None = None
 
     def verify_bytes(self, raw_bytes: bytes) -> bool:
-        """Return True only when raw evaluation bytes match digest, split, size & ECE threshold."""
+        """Verify SHA-256 digest AND parsed JSON manifest fields against declared parameters."""
         if not raw_bytes or self.sample_size < 30:
             return False
         if self.eval_split not in _ALLOWED_EVAL_SPLITS:
             return False
         if not (0.0 <= float(self.eval_ece) <= float(self.max_ece)):
             return False
-        return hashlib.sha256(raw_bytes).hexdigest() == self.artifact_digest
+        if hashlib.sha256(raw_bytes).hexdigest() != self.artifact_digest:
+            return False
+        import json as _json
+
+        try:
+            manifest = _json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return False
+        if not isinstance(manifest, dict):
+            return False
+        if str(manifest.get("split") or "") != self.eval_split:
+            return False
+        if int(manifest.get("n", -1)) != int(self.sample_size):
+            return False
+        if not math.isclose(float(manifest.get("ece", -1.0)), float(self.eval_ece), abs_tol=1e-9):
+            return False
+        if self.model_name and str(manifest.get("model_name") or "") != self.model_name:
+            return False
+        if self.fit_dataset and str(manifest.get("dataset") or "") != self.fit_dataset:
+            return False
+        if self.slope is not None and not math.isclose(
+            float(manifest.get("slope", float("nan"))), float(self.slope), abs_tol=1e-6
+        ):
+            return False
+        if self.intercept is not None and not math.isclose(
+            float(manifest.get("intercept", float("nan"))), float(self.intercept), abs_tol=1e-6
+        ):
+            return False
+        if self.prior_prob is not None and not math.isclose(
+            float(manifest.get("prior_prob", float("nan"))), float(self.prior_prob), abs_tol=1e-6
+        ):
+            return False
+        return True
 
 
 @dataclass(frozen=True)
@@ -130,8 +167,23 @@ class EvidenceCalibrator:
             and verified_art.sample_size == fit_sample_size
             and eval_ece is not None
             and 0.0 <= float(eval_ece) <= self._max_ece
+            and math.isclose(float(eval_ece), float(verified_art.eval_ece), abs_tol=1e-9)
             and verified_art.eval_split in _ALLOWED_EVAL_SPLITS
             and (not eval_split or eval_split == verified_art.eval_split)
+            and (not verified_art.model_name or verified_art.model_name == model_name)
+            and (not verified_art.fit_dataset or verified_art.fit_dataset == fit_dataset)
+            and (
+                verified_art.slope is None
+                or math.isclose(float(slope), float(verified_art.slope), abs_tol=1e-6)
+            )
+            and (
+                verified_art.intercept is None
+                or math.isclose(float(intercept), float(verified_art.intercept), abs_tol=1e-6)
+            )
+            and (
+                verified_art.prior_prob is None
+                or math.isclose(float(prior_prob), float(verified_art.prior_prob), abs_tol=1e-6)
+            )
         )
         self._profiles[model_name] = PlattProfile(
             slope=slope,

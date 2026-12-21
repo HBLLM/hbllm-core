@@ -313,6 +313,38 @@ class Scope(BaseModel):
     simulation_id: str = ""
     security_level: SecurityLevel = SecurityLevel.TENANT
 
+    def allows_principal(
+        self,
+        *,
+        tenant_id: str,
+        principal_id: str | None,
+        properties: dict[str, object] | None = None,
+    ) -> bool:
+        """Canonical Scope ACL check (CU-R03/CU-R05/MM-042).
+
+        Enforces ``tenant_id``, canonical ``user_id`` + ``security_level``,
+        and legacy ``properties["owner_principal_id"]`` when present.
+        """
+        if tenant_id and self.tenant_id != tenant_id:
+            return False
+        eff_pid = (
+            principal_id.strip() if isinstance(principal_id, str) and principal_id.strip() else ""
+        )
+        # Canonical Scope.user_id enforcement (protected regardless of extra properties)
+        scope_uid = str(self.user_id or "").strip()
+        if scope_uid and scope_uid not in ("default", "system"):
+            if not eff_pid or eff_pid != scope_uid:
+                return False
+        elif self.security_level in (SecurityLevel.USER, SecurityLevel.DEVICE):
+            if not eff_pid:
+                return False
+        # Legacy owner_principal_id property compatibility (never bypasses canonical user_id above)
+        if properties:
+            legacy_owner = str(properties.get("owner_principal_id") or "").strip()
+            if legacy_owner and (not eff_pid or eff_pid != legacy_owner):
+                return False
+        return True
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Cognitive Mode — runtime reasoning context

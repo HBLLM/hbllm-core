@@ -553,7 +553,10 @@ class ExecutiveRuntime:
                     batch_ops = ops[i : i + batch_size]
                     added_ids: list[str] = []
                     prev_nodes: dict[str, dict[str, Any]] = {}
+                    prev_edges: dict[str, dict[str, Any]] = {}
                     get_fn = getattr(dest_ws, "get_node", None)
+                    dest_graph = getattr(dest_ws, "graph", None)
+                    edges_from_fn = getattr(dest_graph, "edges_from", None)
                     for op in batch_ops:
                         nid = str(getattr(op, "node_id", "") or "")
                         if not nid:
@@ -567,6 +570,12 @@ class ExecutiveRuntime:
                                 prev_nodes[nid] = dump_fn()
                             elif isinstance(existing_node, dict):
                                 prev_nodes[nid] = dict(existing_node)
+                            if callable(edges_from_fn):
+                                for edge in edges_from_fn(nid):
+                                    eid = str(getattr(edge, "id", "") or "")
+                                    edump = getattr(edge, "model_dump", None)
+                                    if eid and callable(edump):
+                                        prev_edges[eid] = edump()
                     try:
                         batch_tx = dest_ws.commit_operations(
                             batch_ops,
@@ -578,7 +587,8 @@ class ExecutiveRuntime:
                         commit_ok = False
                         had_failure = True
                         failed_batch_index = batch_idx
-                        partial_writes_occurred = batches_committed > 0
+                        # CU-R08: An exception during commit may leave unknown partial effects.
+                        partial_writes_occurred = True
                         break
                     tx = batch_tx
                     if getattr(batch_tx, "is_committed", False) is not True:
@@ -597,6 +607,7 @@ class ExecutiveRuntime:
                         "tx_id": str(tx_id),
                         "added_node_ids": added_ids,
                         "prev_nodes": prev_nodes,
+                        "prev_edges": prev_edges,
                     }
                     batch_journal_entries.append(entry)
                     self._record_journal_event(

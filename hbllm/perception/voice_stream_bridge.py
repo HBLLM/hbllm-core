@@ -306,16 +306,22 @@ class VoiceStreamBridge(Node):
         *,
         tenant_id: str = "",
         principal_id: str = "",
+        turn_id: str = "",
     ) -> None:
-        """Send a sentence to AudioOutNode with duplicate-dispatch guard (MM-032)."""
+        """Send a sentence to AudioOutNode with per-turn duplicate guard (MM-032).
+
+        Never drops ``is_final=True`` terminal markers or legitimate repeated
+        sentences across distinct turns.
+        """
         skey = self._session_key(session_id, tenant_id, principal_id)
         norm = " ".join(sentence.strip().split())
         if not norm:
             return
-        if self._last_dispatched.get(skey) == norm:
+        dedup_key = f"{turn_id}:{norm}" if turn_id else norm
+        if not is_final and self._last_dispatched.get(skey) == dedup_key:
             self._deduplicated_sentences += 1
             return
-        self._last_dispatched[skey] = norm
+        self._last_dispatched[skey] = dedup_key
         self._total_sentences += 1
 
         await self.bus.publish(

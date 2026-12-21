@@ -90,18 +90,17 @@ def _resolve_base_sound(
             concept = graph.get_node(tgt_id)
             if concept is None:
                 continue
-            # MM-042: Honor owner_principal_id ACL on prototypes before resolving sound_ast.
-            n_owner = str(
-                getattr(node.scope, "owner_principal_id", None)
+            # MM-042: Honor canonical Scope.user_id/security_level + legacy owner_principal_id ACL on prototypes.
+            n_uid = str(
+                (node.scope.user_id if node.scope.user_id not in ("default", "system") else "")
                 or node.properties.get("owner_principal_id")
                 or ""
             ).strip()
-            c_owner = str(
-                getattr(concept.scope, "owner_principal_id", None)
-                or concept.properties.get("owner_principal_id")
-                or ""
-            ).strip()
-            if c_owner and c_owner != n_owner:
+            if not concept.scope.allows_principal(
+                tenant_id=node.scope.tenant_id,
+                principal_id=n_uid or None,
+                properties=concept.properties,
+            ):
                 continue
             if isinstance(concept, AcousticConceptNode):
                 sound_ast = concept.properties.get("sound_ast")
@@ -547,15 +546,12 @@ class SymbolicAudioProjector:
         self, patch: AudioPatch, *, use_native: bool = True, synthesize_speech: bool = False
     ) -> bytes:
         """Synthesize an ``AudioPatch`` into 16-bit PCM WAV bytes."""
-        # MM-043: Reject incremental patches targeting base_revision > 0 without CLEAR/base state.
+        # MM-043: Reject ANY patch targeting base_revision > 0 without CLEAR/prior base state
+        # (even mixed UPSERT + MODULATE/REMOVE patches!).
         if patch.base_revision > 0 and not any(op.op == AudioPatchOpType.CLEAR for op in patch.ops):
-            has_incremental = any(
-                op.op in (AudioPatchOpType.MODULATE, AudioPatchOpType.REMOVE) for op in patch.ops
+            raise ValueError(
+                f"Cannot apply incremental AudioPatch (base_revision={patch.base_revision}) without base state"
             )
-            if has_incremental and not any(op.op == AudioPatchOpType.UPSERT for op in patch.ops):
-                raise ValueError(
-                    f"Cannot apply incremental AudioPatch (base_revision={patch.base_revision}) without base state"
-                )
         materialized: dict[
             str, tuple[int, tuple[float, float, float, float, float], SoundNode]
         ] = {}

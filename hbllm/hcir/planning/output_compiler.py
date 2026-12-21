@@ -13,12 +13,16 @@ Zero LLM dependencies in core runtime.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import hmac
 import json
 import re
+import secrets
 import threading
+import uuid
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -176,9 +180,44 @@ def _format_bounded_prompt_context(ctx: SynthesisContext, *, max_chars: int = 40
     return "\n\n".join(parts)[:max_chars]
 
 
+_VERIFIER_ATTESTATION_KEY_ID = "output_compiler_ephemeral_v1"
+_VERIFIER_ATTESTATION_KEY: bytes = secrets.token_bytes(32)
+_VERIFY_RESULT_MARKER = "__HBLLM_VERIFY_RESULT__="
+
+
+def _run_coro_sync(coro: Any) -> Any:
+    """Run an async coroutine safely whether or not an event loop is already running."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def _sign_verification_evidence(
+    *,
+    run_id: str,
+    verifier_id: str,
+    profile: str,
+    oracle_kind: str,
+    artifact_digest: str,
+    spec_digest: str,
+    tests_executed: int,
+    assertions_passed: int,
+    passed: bool,
+    evidence_digest: str,
+) -> str:
+    msg = (
+        f"{run_id}|{verifier_id}|{profile}|{oracle_kind}|{artifact_digest}|{spec_digest}|"
+        f"{tests_executed}|{assertions_passed}|{int(passed)}|{evidence_digest}"
+    ).encode()
+    return hmac.new(_VERIFIER_ATTESTATION_KEY, msg, hashlib.sha256).hexdigest()
+
+
 @dataclass(frozen=True)
 class SemanticVerificationEvidence:
-    """Traceable independent verification evidence required for ``substantive_verified=True`` (CU-R12)."""
+    """Authority-attested independent verification evidence for ``substantive_verified=True`` (CU-R12)."""
 
     verifier_id: str
     artifact_digest: str
@@ -187,6 +226,10 @@ class SemanticVerificationEvidence:
     assertions_passed: int
     oracle_kind: str
     passed: bool
+    run_id: str = ""
+    profile: str = "sandbox_subprocess"
+    attestation_key_id: str = ""
+    signature: str = ""
     evidence_digest: str = ""
 
     def __post_init__(self) -> None:
@@ -199,20 +242,101 @@ class SemanticVerificationEvidence:
                 self, "evidence_digest", hashlib.sha256(raw.encode("utf-8")).hexdigest()
             )
 
-    def is_valid_for(self, *, content_hash: str, spec_digest: str) -> bool:
-        return (
-            bool(self.passed)
-            and bool(self.verifier_id.strip())
-            and self.oracle_kind != "self_declared_noop"
-            and int(self.tests_executed) >= 1
-            and int(self.assertions_passed) >= 1
-            and self.artifact_digest == content_hash
-            and self.spec_digest == spec_digest
+    @classmethod
+    def issue_attested(
+        cls,
+        *,
+        verifier_id: str,
+        artifact_digest: str,
+        spec_digest: str,
+        tests_executed: int,
+        assertions_passed: int,
+        oracle_kind: str,
+        passed: bool,
+        profile: str = "sandbox_subprocess",
+    ) -> SemanticVerificationEvidence:
+        run_id = f"vrun_{uuid.uuid4().hex[:12]}"
+        raw = (
+            f"{verifier_id}:{artifact_digest}:{spec_digest}:"
+            f"{tests_executed}:{assertions_passed}:{oracle_kind}:{passed}"
         )
+        ev_digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        sig = _sign_verification_evidence(
+            run_id=run_id,
+            verifier_id=verifier_id,
+            profile=profile,
+            oracle_kind=oracle_kind,
+            artifact_digest=artifact_digest,
+            spec_digest=spec_digest,
+            tests_executed=tests_executed,
+            assertions_passed=assertions_passed,
+            passed=passed,
+            evidence_digest=ev_digest,
+        )
+        return cls(
+            verifier_id=verifier_id,
+            artifact_digest=artifact_digest,
+            spec_digest=spec_digest,
+            tests_executed=tests_executed,
+            assertions_passed=assertions_passed,
+            oracle_kind=oracle_kind,
+            passed=passed,
+            run_id=run_id,
+            profile=profile,
+            attestation_key_id=_VERIFIER_ATTESTATION_KEY_ID,
+            signature=sig,
+            evidence_digest=ev_digest,
+        )
+
+    def is_valid_for(self, *, content_hash: str, spec_digest: str) -> bool:
+        if self.passed is not True:
+            return False
+        if not self.verifier_id.strip() or not self.run_id.strip():
+            return False
+        if self.oracle_kind in ("", "self_declared_noop"):
+            return False
+        if (
+            isinstance(self.tests_executed, bool)
+            or not isinstance(self.tests_executed, int)
+            or isinstance(self.assertions_passed, bool)
+            or not isinstance(self.assertions_passed, int)
+        ):
+            return False
+        if self.tests_executed < 1 or self.assertions_passed != self.tests_executed:
+            return False
+        if self.artifact_digest != content_hash or self.spec_digest != spec_digest:
+            return False
+        expected_ev_digest = hashlib.sha256(
+            (
+                f"{self.verifier_id}:{self.artifact_digest}:{self.spec_digest}:"
+                f"{self.tests_executed}:{self.assertions_passed}:{self.oracle_kind}:{self.passed}"
+            ).encode()
+        ).hexdigest()
+        if not hmac.compare_digest(self.evidence_digest, expected_ev_digest):
+            return False
+        if self.attestation_key_id != _VERIFIER_ATTESTATION_KEY_ID or not self.signature:
+            return False
+        expected_sig = _sign_verification_evidence(
+            run_id=self.run_id,
+            verifier_id=self.verifier_id,
+            profile=self.profile,
+            oracle_kind=self.oracle_kind,
+            artifact_digest=self.artifact_digest,
+            spec_digest=self.spec_digest,
+            tests_executed=self.tests_executed,
+            assertions_passed=self.assertions_passed,
+            passed=self.passed,
+            evidence_digest=self.evidence_digest,
+        )
+        return hmac.compare_digest(self.signature, expected_sig)
 
 
 class IndependentExecutionVerifier:
-    """Runs independent test assertions against compiled Python artifacts (CU-R12)."""
+    """Runs independent oracle test assertions strictly inside subprocess sandbox (CU-R12).
+
+    NEVER executes synthesized code in-process. Fails closed if the OS sandbox
+    is unavailable, times out, violates limits, or raises any exception.
+    """
 
     verifies_semantics = True
 
@@ -220,40 +344,58 @@ class IndependentExecutionVerifier:
         self,
         *,
         verifier_id: str,
-        test_fn: Callable[[dict[str, Any]], int],
-        oracle_kind: str = "independent_python_test",
+        test_code: str,
+        oracle_kind: str = "sandboxed_python_oracle",
+        timeout_s: float = 5.0,
+        max_memory_mb: int = 128,
+        max_cpu_seconds: int = 3,
+        strict_isolation: bool = False,
     ) -> None:
+        if not isinstance(test_code, str) or not test_code.strip():
+            raise ValueError("IndependentExecutionVerifier requires non-empty test_code string")
         self._verifier_id = verifier_id
-        self._test_fn = test_fn
+        self._test_code = test_code
         self._oracle_kind = oracle_kind
+        self._timeout_s = max(0.5, min(float(timeout_s), 30.0))
+        self._max_memory_mb = max(32, min(int(max_memory_mb), 512))
+        self._max_cpu_seconds = max(1, min(int(max_cpu_seconds), 15))
+        self._strict_isolation = bool(strict_isolation)
         self.last_evidence: SemanticVerificationEvidence | None = None
 
     def verify(
         self, spec: ArtifactUnitSpec, content: str, context: SynthesisContext
     ) -> list[ContractViolation]:
         del context
+        self.last_evidence = None
         content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
-        ns: dict[str, Any] = {"__builtins__": __builtins__}
-        try:
-            exec(compile(content, f"<verify:{spec.unit_id}>", "exec"), ns, ns)  # nosec B102
-            passed_cnt = int(self._test_fn(ns))
-            if passed_cnt < 1:
-                raise AssertionError("Independent verifier executed 0 passing assertions")
-            self.last_evidence = SemanticVerificationEvidence(
-                verifier_id=self._verifier_id,
-                artifact_digest=content_hash,
-                spec_digest=spec.spec_digest(),
-                tests_executed=passed_cnt,
-                assertions_passed=passed_cnt,
-                oracle_kind=self._oracle_kind,
-                passed=True,
+        spec_dig = spec.spec_digest()
+        from hbllm.hcir.kernel.subprocess_sandbox import run_sandboxed_python
+
+        combined = (
+            content
+            + "\n\n# --- Independent Oracle (CU-R12) ---\n"
+            + "import json as _hbllm_json\n"
+            + self._test_code
+            + "\n"
+        )
+        res = _run_coro_sync(
+            run_sandboxed_python(
+                combined,
+                timeout=self._timeout_s,
+                max_memory_mb=self._max_memory_mb,
+                max_cpu_seconds=self._max_cpu_seconds,
+                allow_network=False,
+                allow_filesystem=False,
+                allow_subprocess=False,
+                strict_isolation=self._strict_isolation,
             )
-            return []
-        except Exception as exc:
-            self.last_evidence = SemanticVerificationEvidence(
+        )
+        if not res.success:
+            err_detail = res.stderr.strip() or f"sandbox_status={res.status}"
+            self.last_evidence = SemanticVerificationEvidence.issue_attested(
                 verifier_id=self._verifier_id,
                 artifact_digest=content_hash,
-                spec_digest=spec.spec_digest(),
+                spec_digest=spec_dig,
                 tests_executed=1,
                 assertions_passed=0,
                 oracle_kind=self._oracle_kind,
@@ -265,10 +407,64 @@ class IndependentExecutionVerifier:
                     kind=ContractKind.INVARIANT,
                     unit_id=spec.unit_id,
                     severity="HARD",
-                    reason=f"Independent test failed: {exc}",
-                    repair_hint="Fix implementation so independent semantic test assertions pass.",
+                    reason=f"Sandboxed independent test failed: {err_detail}",
+                    repair_hint="Fix implementation so isolated oracle assertions pass.",
                 )
             ]
+
+        marker_payload: dict[str, Any] | None = None
+        for line in reversed((res.stdout or "").splitlines()):
+            if line.startswith(_VERIFY_RESULT_MARKER):
+                try:
+                    parsed = json.loads(line[len(_VERIFY_RESULT_MARKER) :])
+                    if isinstance(parsed, dict):
+                        marker_payload = parsed
+                        break
+                except json.JSONDecodeError:
+                    break
+
+        tests_exec = marker_payload.get("tests_executed") if marker_payload else None
+        asserts_ok = marker_payload.get("assertions_passed") if marker_payload else None
+        valid_counts = (
+            isinstance(tests_exec, int)
+            and not isinstance(tests_exec, bool)
+            and isinstance(asserts_ok, int)
+            and not isinstance(asserts_ok, bool)
+            and tests_exec >= 1
+            and asserts_ok == tests_exec
+        )
+        if not valid_counts:
+            self.last_evidence = SemanticVerificationEvidence.issue_attested(
+                verifier_id=self._verifier_id,
+                artifact_digest=content_hash,
+                spec_digest=spec_dig,
+                tests_executed=0,
+                assertions_passed=0,
+                oracle_kind=self._oracle_kind,
+                passed=False,
+            )
+            return [
+                ContractViolation(
+                    contract_id=self._verifier_id,
+                    kind=ContractKind.INVARIANT,
+                    unit_id=spec.unit_id,
+                    severity="HARD",
+                    reason="Sandboxed oracle did not emit valid __HBLLM_VERIFY_RESULT__ counts",
+                    repair_hint="Emit __HBLLM_VERIFY_RESULT__ JSON with positive tests_executed == assertions_passed.",
+                )
+            ]
+
+        assert isinstance(tests_exec, int) and isinstance(asserts_ok, int)
+        self.last_evidence = SemanticVerificationEvidence.issue_attested(
+            verifier_id=self._verifier_id,
+            artifact_digest=content_hash,
+            spec_digest=spec_dig,
+            tests_executed=tests_exec,
+            assertions_passed=asserts_ok,
+            oracle_kind=self._oracle_kind,
+            passed=True,
+        )
+        return []
 
 
 @dataclass(frozen=True)
@@ -1109,6 +1305,8 @@ class OutputCompiler:
                 last_contradiction_v = contradiction_v
 
                 for hook in self._verifiers:
+                    if hasattr(hook, "last_evidence"):
+                        hook.last_evidence = None
                     extra_v.extend(hook.verify(spec, content, ctx))
                 hard_extra = [v for v in extra_v if v.severity == "HARD"]
                 passed = len(hard_extra) == 0

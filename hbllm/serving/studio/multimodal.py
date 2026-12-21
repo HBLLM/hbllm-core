@@ -230,9 +230,12 @@ async def verify_scene_beliefs(request: Request, body: VerifyBeliefsRequest) -> 
 async def recall_concept_modalities_endpoint(request: Request, term: str) -> dict[str, Any]:
     """Recall book beliefs + Vision/Motion/Audio/Sensory node IDs linked to ``term``."""
     tenant_id = get_tenant_id(request)
+    from hbllm.serving.auth import resolve_authenticated_principal
+
+    principal_id = resolve_authenticated_principal(request, tenant_id)
     profile = await read_studio_snapshot_on_tenant(
         tenant_id,
-        None,
+        principal_id,
         lambda _sys, frozen, _p: _bridge.recall_concept_modalities(
             frozen, term, tenant_id=tenant_id
         ),
@@ -249,9 +252,12 @@ async def recall_percept_knowledge_endpoint(
     """Reverse-lookup words, book concepts/beliefs, and peer modalities for ``node_id``."""
     _ = scene_id
     tenant_id = get_tenant_id(request)
+    from hbllm.serving.auth import resolve_authenticated_principal
+
+    principal_id = resolve_authenticated_principal(request, tenant_id)
     summary = await read_studio_snapshot_on_tenant(
         tenant_id,
-        None,
+        principal_id,
         lambda _sys, frozen, _p: _bridge.recall_knowledge_for_percept(
             frozen, node_id, tenant_id=tenant_id
         ),
@@ -412,7 +418,7 @@ async def multimodal_dialogue_endpoint(
             return mm_turn, mm_ok, mm_status, used_wav_canon
 
         assert body.text is not None
-        # Converge text dialogue onto canonical CognitiveSystem.process_dialogue when available (CU-R03).
+        # CU-R03: Canonical CognitiveSystem runs FIRST; denials/invalid statuses are NEVER overridden.
         canon_fn = getattr(system, "process_dialogue", None)
         canon_res = None
         if callable(canon_fn):
@@ -424,10 +430,30 @@ async def multimodal_dialogue_endpoint(
                     language=body.language,
                 )
             except TypeError:
-                try:
-                    canon_res = canon_fn(body.text, principal=principal, read_only=True)
-                except TypeError:
-                    canon_res = None
+                canon_res = canon_fn(body.text, principal=principal, read_only=True)
+
+        if canon_res is not None:
+            c_status = str(getattr(canon_res, "turn_status", "") or "").lower()
+            if c_status in ("denied", "refused", "invalid"):
+                from hbllm.hcir.grounding.multimodal_dialogue import MultimodalDialogueTurn
+
+                denied_turn = MultimodalDialogueTurn(
+                    query=body.text,
+                    language=body.language,
+                    intent="query",
+                    answer=str(
+                        getattr(canon_res, "response_text", "")
+                        or "Request denied by canonical authority."
+                    ),
+                    confidence=0.0,
+                    uncertainty=1.0,
+                    is_known=False,
+                    source_language=body.language,
+                    epistemic_status=c_status,
+                    confidence_kind="canonical_denied",
+                    proposal_only=True,
+                )
+                return denied_turn, False, c_status, True
 
         mm_turn = rt.process_text(
             body.text,
@@ -893,10 +919,10 @@ async def multimodal_stream_websocket(ws: WebSocket) -> None:
                 await ws.close(code=1008, reason="Token missing principal_id/sub/user_id")
                 return
             principal_id = raw_pid
+            # CU-R06: Bind producer_id to verified JWT claim or server-generated ID (never client query param).
             producer_id = str(
                 payload.get("producer_id")
                 or payload.get("device_id")
-                or ws.query_params.get("producer_id")
                 or f"ws_{uuid.uuid4().hex[:12]}"
             ).strip()
             raw_exp = payload.get("exp")
@@ -919,9 +945,7 @@ async def multimodal_stream_websocket(ws: WebSocket) -> None:
             return
 
     if "producer_id" not in locals():
-        producer_id = str(
-            ws.query_params.get("producer_id") or f"ws_{uuid.uuid4().hex[:12]}"
-        ).strip()
+        producer_id = f"ws_{uuid.uuid4().hex[:12]}"
 
     await ws.accept()
     ws_state = resolve_studio_workspace(tenant_id)

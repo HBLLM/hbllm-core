@@ -193,16 +193,38 @@ class PerceptionFuser:
         tenant_id: str | None = None,
         principal_id: str | None = None,
         session_id: str | None = None,
+        clock_domain: str | None = None,
     ) -> list[CorrelationCandidate]:
-        """Compute cross-modal correlations strictly within matching scope windows (MM-035)."""
+        """Compute cross-modal correlations strictly within matching scope AND clock_domain (MM-035)."""
         self._prune_window()
-        if tenant_id is not None or principal_id is not None or session_id is not None:
-            key = (tenant_id or "", principal_id or "", session_id or "")
-            windows = [self._scoped_windows.get(key, deque())]
+        if (
+            tenant_id is not None
+            or principal_id is not None
+            or session_id is not None
+            or clock_domain is not None
+        ):
+            t_f = tenant_id or ""
+            p_f = principal_id or ""
+            s_f = session_id or ""
+            base_wins = [
+                win
+                for (wt, wp, ws), win in self._scoped_windows.items()
+                if wt == t_f and wp == p_f and ws == s_f
+            ]
         elif self._scoped_windows:
-            windows = list(self._scoped_windows.values())
+            base_wins = list(self._scoped_windows.values())
         else:
-            windows = [self._window]
+            base_wins = [self._window]
+
+        # Sub-partition every window by clock_domain so incomparable clocks never correlate (MM-035).
+        windows: list[list[PerceptionEvent]] = []
+        for raw_win in base_wins:
+            by_clock: dict[str, list[PerceptionEvent]] = {}
+            for ev in raw_win:
+                if clock_domain is not None and ev.clock_domain != clock_domain:
+                    continue
+                by_clock.setdefault(ev.clock_domain, []).append(ev)
+            windows.extend(by_clock.values())
 
         candidates: list[CorrelationCandidate] = []
         for win in windows:

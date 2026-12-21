@@ -363,13 +363,6 @@ class CapabilityResolver:
                 return {"status": "cancelled", "error": "cancelled_before_resolution"}
             if ctx.is_expired():
                 return {"status": "budget_exceeded", "error": "deadline_exceeded_before_resolution"}
-        else:
-            raw_cancel = (params or {}).get("_kernel_cancel_event")
-            raw_deadline = (params or {}).get("_kernel_deadline_mono")
-            if raw_cancel is not None and getattr(raw_cancel, "is_set", lambda: False)():
-                return {"status": "cancelled", "error": "cancelled_before_resolution"}
-            if raw_deadline is not None and time.monotonic() >= float(raw_deadline):
-                return {"status": "budget_exceeded", "error": "deadline_exceeded_before_resolution"}
 
         if budget is not None:
             impl = await self.resolve_cheapest(capability_name, max_cost=budget)
@@ -447,10 +440,11 @@ class CapabilityResolver:
                     impl.implementation_id,
                 )
                 return {
+                    "status": "denied",
                     "error": (
                         f"Sandbox policy violation: unverified capability '{capability_name}' "
                         "has no registered security policy"
-                    )
+                    ),
                 }
 
             for perm in effective_perms:
@@ -464,7 +458,8 @@ class CapabilityResolver:
                         impl.implementation_id,
                     )
                     return {
-                        "error": f"Sandbox policy violation: permission '{perm}' denied for '{capability_name}:{impl.implementation_id}'"
+                        "status": "denied",
+                        "error": f"Sandbox policy violation: permission '{perm}' denied for '{capability_name}:{impl.implementation_id}'",
                     }
 
             # Extract resource limit timeout if not explicitly overridden
@@ -534,12 +529,25 @@ class CapabilityResolver:
                 )
 
                 if policy.trust_level != TrustLevel.SYSTEM:
+                    if ctx is not None:
+                        if ctx.is_cancelled():
+                            return {"status": "cancelled", "error": "cancelled_before_sandbox"}
+                        if ctx.is_expired():
+                            return {
+                                "status": "budget_exceeded",
+                                "error": "deadline_exceeded_before_sandbox",
+                            }
                     sandbox_exec = SandboxedExecutor(
                         inner_executor=impl.executor,
                         permissions=policy.permissions,
                         resource_limits=policy.resource_limits,
                     )
-                    result = await sandbox_exec.execute(params)
+                    if timeout is not None and timeout > 0:
+                        result = await asyncio.wait_for(
+                            sandbox_exec.execute(params), timeout=timeout
+                        )
+                    else:
+                        result = await sandbox_exec.execute(params)
                     if budget is not None:
                         self._total_cost += impl.estimated_cost
                     return result

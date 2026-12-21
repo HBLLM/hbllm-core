@@ -854,9 +854,6 @@ class DialogueService:
         )
         from hbllm.hcir.language.runtime import LanguageTurnResult, MultilingualLanguageRuntime
 
-        if isinstance(dialogue, ObservationEnvelope) and self.bridge is not None and not read_only:
-            return self.bridge.process_dialogue(dialogue, speaker_id=speaker_id)
-
         if read_only:
             persist_long_term = False
             session_only = True
@@ -873,7 +870,7 @@ class DialogueService:
                 raw_text = dialogue.payload.get("text")
             text = str(raw_text) if raw_text is not None else ""
 
-            # CU-R05: Unified observation admission runs BEFORE BOTH text and non-text branches.
+            # CU-R05: Unified observation admission runs BEFORE live bridge, text, and non-text branches.
             caller_pid = getattr(principal, "principal_id", None) if principal is not None else None
             ws_tenant = str(getattr(self.workspace, "tenant_id", "") or "")
             meta_tenant = str(meta.get("tenant_id") or "").strip()
@@ -969,6 +966,9 @@ class DialogueService:
                         memory_commit_status="read_only_skipped",
                     )
 
+            if not read_only and self.bridge is not None:
+                return self.bridge.process_dialogue(dialogue, speaker_id=speaker_id)
+
             if read_only and not text.strip():
                 # Require genuine sensory payload keys (a bare "query" key is NOT sensory data, CU-R05).
                 has_sensory_data = any(
@@ -1000,21 +1000,24 @@ class DialogueService:
                                 if nd is None:
                                     continue
                                 n_scope = getattr(nd, "scope", None)
-                                n_tenant = getattr(n_scope, "tenant_id", None) if n_scope else None
-                                if ws_tenant and n_tenant and n_tenant != ws_tenant:
-                                    continue
                                 n_props = getattr(nd, "properties", None) or {}
-                                n_owner = str(
-                                    (
-                                        getattr(n_scope, "owner_principal_id", None)
-                                        if n_scope
-                                        else None
+                                allows_fn = getattr(n_scope, "allows_principal", None)
+                                if callable(allows_fn):
+                                    if not allows_fn(
+                                        tenant_id=ws_tenant,
+                                        principal_id=caller_pid,
+                                        properties=n_props,
+                                    ):
+                                        continue
+                                else:
+                                    n_tenant = (
+                                        getattr(n_scope, "tenant_id", None) if n_scope else None
                                     )
-                                    or n_props.get("owner_principal_id")
-                                    or ""
-                                ).strip()
-                                if n_owner and (not caller_pid or n_owner != caller_pid):
-                                    continue
+                                    if ws_tenant and n_tenant and n_tenant != ws_tenant:
+                                        continue
+                                    n_owner = str(n_props.get("owner_principal_id") or "").strip()
+                                    if n_owner and (not caller_pid or n_owner != caller_pid):
+                                        continue
                                 if (
                                     ch_tok in str(getattr(nd, "id", "")).lower()
                                     or ch_tok in str(getattr(nd, "label", "")).lower()

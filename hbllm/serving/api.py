@@ -766,7 +766,74 @@ _TERMINAL_TURN_STATUSES: frozenset[str] = frozenset(
 
 
 _IDEMPOTENCY_CACHE: dict[tuple[str, str, str, str], tuple[str, dict[str, Any]]] = {}
+_IDEMPOTENCY_INFLIGHT: dict[tuple[str, str, str, str], tuple[str, asyncio.Event]] = {}
+_IDEMPOTENCY_LOCK = asyncio.Lock()
 _IDEMPOTENCY_MAX_ENTRIES = 2048
+
+
+async def _reserve_idempotency(
+    *,
+    tenant_id: str,
+    principal_id: str,
+    session_id: str,
+    idempotency_key: str,
+    request_digest: str,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Atomically reserve an idempotency key or await an in-flight duplicate (CU-R04).
+
+    Returns ``(is_owner, cached_payload)``. Only the owner executes the turn;
+    concurrent duplicates wait on the owner's Event and replay the exact receipt.
+    """
+    clean_key = (idempotency_key or "").strip()
+    if not clean_key:
+        return True, None
+    ckey = (tenant_id, principal_id, session_id, clean_key)
+    while True:
+        async with _IDEMPOTENCY_LOCK:
+            existing = _IDEMPOTENCY_CACHE.get(ckey)
+            if existing is not None:
+                prev_digest, prev_payload = existing
+                if prev_digest != request_digest:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Idempotency-Key reused with conflicting request payload",
+                    )
+                return False, prev_payload
+            inflight = _IDEMPOTENCY_INFLIGHT.get(ckey)
+            if inflight is None:
+                _IDEMPOTENCY_INFLIGHT[ckey] = (request_digest, asyncio.Event())
+                return True, None
+            in_digest, in_event = inflight
+            if in_digest != request_digest:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Idempotency-Key reused with conflicting in-flight request payload",
+                )
+        await in_event.wait()
+
+
+async def _finish_idempotency(
+    *,
+    tenant_id: str,
+    principal_id: str,
+    session_id: str,
+    idempotency_key: str,
+    request_digest: str,
+    response_payload: dict[str, Any] | None,
+) -> None:
+    clean_key = (idempotency_key or "").strip()
+    if not clean_key:
+        return
+    ckey = (tenant_id, principal_id, session_id, clean_key)
+    async with _IDEMPOTENCY_LOCK:
+        if response_payload is not None:
+            if len(_IDEMPOTENCY_CACHE) >= _IDEMPOTENCY_MAX_ENTRIES:
+                oldest = next(iter(_IDEMPOTENCY_CACHE))
+                _IDEMPOTENCY_CACHE.pop(oldest, None)
+            _IDEMPOTENCY_CACHE[ckey] = (request_digest, response_payload)
+        inflight = _IDEMPOTENCY_INFLIGHT.pop(ckey, None)
+        if inflight is not None:
+            inflight[1].set()
 
 
 def _check_or_record_idempotency(
@@ -1252,23 +1319,34 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
     )
     if last_user_msg:
         import hashlib as _hashlib
+        import json as _idem_json
 
         oai_principal = extract_principal_context(api_req)
         idem_key = (api_req.headers.get("X-Idempotency-Key") or "").strip()
-        req_digest = _hashlib.sha256(
-            f"{tenant_id}:{oai_principal.principal_id}:{session_id}:{last_user_msg}".encode(
-                "utf-8", errors="replace"
-            )
-        ).hexdigest()
+        # CU-R04: Hash FULL canonical request context (all messages, roles, model, stream flag).
+        full_req_repr = _idem_json.dumps(
+            {
+                "tenant_id": tenant_id,
+                "principal_id": oai_principal.principal_id,
+                "session_id": session_id,
+                "model": request.model,
+                "stream": bool(request.stream),
+                "messages": [{"role": m.role, "content": m.content} for m in request.messages],
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        req_digest = _hashlib.sha256(full_req_repr.encode("utf-8", errors="replace")).hexdigest()
+        idem_owner = True
         if idem_key and not request.stream:
-            cached = _check_or_record_idempotency(
+            idem_owner, cached = await _reserve_idempotency(
                 tenant_id=tenant_id,
                 principal_id=oai_principal.principal_id,
                 session_id=session_id,
                 idempotency_key=idem_key,
                 request_digest=req_digest,
             )
-            if cached is not None:
+            if not idem_owner and cached is not None:
                 from fastapi.responses import JSONResponse
 
                 return JSONResponse(
@@ -1276,106 +1354,127 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
                     headers={"X-HBLLM-Idempotent-Replay": "true"},
                 )
 
-        lio = await _get_tenant_large_io_service(tenant_id)
-        if lio.should_route_large_io(last_user_msg) and not request.stream:
-            from fastapi.responses import JSONResponse
-
-            lio_res = await lio.process_large_turn(
-                tenant_id=tenant_id,
-                text=last_user_msg,
-                session_id=session_id,
-                principal_id=oai_principal.principal_id,
-                attributed_history=prior_history,
-            )
-            lio_ans = str(lio_res["answer"])
-            lio_status = str(lio_res.get("status") or ("success" if lio_ans else "unknown"))
-            lio_payload = {
-                "id": f"chatcmpl-{correlation_id}",
-                "object": "chat.completion",
-                "created": int(time.time()),
-                "model": "hbllm-large-io",
-                "hbllm_turn_status": lio_status,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": lio_ans},
-                        "finish_reason": _map_openai_finish_reason(lio_status, False),
-                    }
-                ],
-                "usage": {
-                    "prompt_tokens": int(lio_res.get("ingest", {}).get("total_tokens_est", 0)),
-                    "completion_tokens": len(lio_ans.split()),
-                    "total_tokens": int(lio_res["llm_tokens_used"]),
-                },
-            }
-            if idem_key:
-                _check_or_record_idempotency(
-                    tenant_id=tenant_id,
-                    principal_id=oai_principal.principal_id,
-                    session_id=session_id,
-                    idempotency_key=idem_key,
-                    request_digest=req_digest,
-                    response_payload=lio_payload,
-                )
-            return JSONResponse(
-                content=lio_payload,
-                headers={"X-HBLLM-Engine": "hcir-large-io"},
-            )
-        hcir_hit = await _try_pure_hcir_chat_result(
-            tenant_id,
-            last_user_msg,
-            session_id=session_id,
-            principal=oai_principal,
-            attributed_history=prior_history,
-        )
-        if hcir_hit is not None:
-            hcir_text, _conf, _intv_id, pending_intv, turn_status = hcir_hit
-            finish_reason = _map_openai_finish_reason(turn_status, pending_intv)
-            logger.info(
-                "HCIR autonomy: status=%s for tenant=%s input_chars=%d",
-                turn_status,
-                tenant_id,
-                len(last_user_msg),
-            )
-            if not request.stream:
+        try:
+            lio = await _get_tenant_large_io_service(tenant_id)
+            if lio.should_route_large_io(last_user_msg) and not request.stream:
                 from fastapi.responses import JSONResponse
 
-                hcir_payload = {
+                lio_res = await lio.process_large_turn(
+                    tenant_id=tenant_id,
+                    text=last_user_msg,
+                    session_id=session_id,
+                    principal_id=oai_principal.principal_id,
+                    attributed_history=prior_history,
+                )
+                lio_ans = str(lio_res["answer"])
+                lio_status = str(lio_res.get("status") or ("success" if lio_ans else "unknown"))
+                lio_payload = {
                     "id": f"chatcmpl-{correlation_id}",
                     "object": "chat.completion",
                     "created": int(time.time()),
-                    "model": "hbllm-pure-hcir",
-                    "hbllm_turn_status": turn_status,
-                    "pending_intervention": pending_intv,
+                    "model": "hbllm-large-io",
+                    "hbllm_turn_status": lio_status,
                     "choices": [
                         {
                             "index": 0,
-                            "message": {
-                                "role": "assistant",
-                                "content": hcir_text,
-                            },
-                            "finish_reason": finish_reason,
+                            "message": {"role": "assistant", "content": lio_ans},
+                            "finish_reason": _map_openai_finish_reason(lio_status, False),
                         }
                     ],
                     "usage": {
-                        "prompt_tokens": len(last_user_msg.split()),
-                        "completion_tokens": len(hcir_text.split()),
-                        "total_tokens": 0,
+                        "prompt_tokens": int(lio_res.get("ingest", {}).get("total_tokens_est", 0)),
+                        "completion_tokens": len(lio_ans.split()),
+                        "total_tokens": int(lio_res["llm_tokens_used"]),
                     },
                 }
                 if idem_key:
-                    _check_or_record_idempotency(
+                    await _finish_idempotency(
                         tenant_id=tenant_id,
                         principal_id=oai_principal.principal_id,
                         session_id=session_id,
                         idempotency_key=idem_key,
                         request_digest=req_digest,
-                        response_payload=hcir_payload,
+                        response_payload=lio_payload,
                     )
                 return JSONResponse(
-                    content=hcir_payload,
-                    headers={"X-HBLLM-Engine": "pure-hcir"},
+                    content=lio_payload,
+                    headers={"X-HBLLM-Engine": "hcir-large-io"},
                 )
+            hcir_hit = await _try_pure_hcir_chat_result(
+                tenant_id,
+                last_user_msg,
+                session_id=session_id,
+                principal=oai_principal,
+                attributed_history=prior_history,
+            )
+            if hcir_hit is not None:
+                hcir_text, _conf, _intv_id, pending_intv, turn_status = hcir_hit
+                finish_reason = _map_openai_finish_reason(turn_status, pending_intv)
+                logger.info(
+                    "HCIR autonomy: status=%s for tenant=%s input_chars=%d",
+                    turn_status,
+                    tenant_id,
+                    len(last_user_msg),
+                )
+                if not request.stream:
+                    from fastapi.responses import JSONResponse
+
+                    hcir_payload = {
+                        "id": f"chatcmpl-{correlation_id}",
+                        "object": "chat.completion",
+                        "created": int(time.time()),
+                        "model": "hbllm-pure-hcir",
+                        "hbllm_turn_status": turn_status,
+                        "pending_intervention": pending_intv,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": hcir_text,
+                                },
+                                "finish_reason": finish_reason,
+                            }
+                        ],
+                        "usage": {
+                            "prompt_tokens": len(last_user_msg.split()),
+                            "completion_tokens": len(hcir_text.split()),
+                            "total_tokens": 0,
+                        },
+                    }
+                    if idem_key:
+                        await _finish_idempotency(
+                            tenant_id=tenant_id,
+                            principal_id=oai_principal.principal_id,
+                            session_id=session_id,
+                            idempotency_key=idem_key,
+                            request_digest=req_digest,
+                            response_payload=hcir_payload,
+                        )
+                    return JSONResponse(
+                        content=hcir_payload,
+                        headers={"X-HBLLM-Engine": "pure-hcir"},
+                    )
+            elif idem_key and idem_owner and not request.stream:
+                await _finish_idempotency(
+                    tenant_id=tenant_id,
+                    principal_id=oai_principal.principal_id,
+                    session_id=session_id,
+                    idempotency_key=idem_key,
+                    request_digest=req_digest,
+                    response_payload=None,
+                )
+        except BaseException:
+            if idem_key and idem_owner and not request.stream:
+                await _finish_idempotency(
+                    tenant_id=tenant_id,
+                    principal_id=oai_principal.principal_id,
+                    session_id=session_id,
+                    idempotency_key=idem_key,
+                    request_digest=req_digest,
+                    response_payload=None,
+                )
+            raise
 
             async def hcir_completion_stream() -> Any:
                 import json as _json

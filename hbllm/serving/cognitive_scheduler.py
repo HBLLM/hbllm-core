@@ -243,7 +243,23 @@ class ServingTaskScheduler:
                     for tid, t in list(self._task_states.items())[-200:]
                 },
             }
-            p.write_text(_json.dumps(payload, indent=2), encoding="utf-8")
+            import os as _os
+            import tempfile as _tempfile
+
+            raw_json = _json.dumps(payload, indent=2)
+            fd, tmp_name = _tempfile.mkstemp(dir=str(p.parent), prefix=".sched_", suffix=".tmp")
+            try:
+                with _os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(raw_json)
+                    fh.flush()
+                    _os.fsync(fh.fileno())
+                _os.replace(tmp_name, p)
+            except BaseException:
+                try:
+                    _os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
         except Exception as exc:
             logger.warning("Scheduler persistence write failed: %s", exc)
 
@@ -656,9 +672,13 @@ class ServingTaskScheduler:
                         task.error = "missing_typed_terminal_status"
                     else:
                         task.state = TaskState.COMPLETED
-                elif task.result is None and self._require_typed_receipt:
+                elif self._require_typed_receipt:
                     task.state = TaskState.UNKNOWN
-                    task.error = "none_result_without_receipt"
+                    task.error = (
+                        "none_result_without_receipt"
+                        if task.result is None
+                        else "untyped_non_dict_result"
+                    )
                 else:
                     task.state = TaskState.COMPLETED
             except asyncio.TimeoutError:

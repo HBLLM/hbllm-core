@@ -670,6 +670,7 @@ class LiveMultimodalStreamSession:
                 " ".join(confident_words),
                 tenant_id=self.tenant_id,
                 scene_id=self.scene_id,
+                read_only=True,
                 principal_id=self.principal_id or None,
             )
             turn_dict = _turn_to_dict(turn)

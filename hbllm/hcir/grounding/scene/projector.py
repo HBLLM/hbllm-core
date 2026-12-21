@@ -528,15 +528,12 @@ class SymbolicSceneProjector:
         img = Image.new("RGBA", (w, h), bg)
         draw = ImageDraw.Draw(img, "RGBA")
 
-        # MM-043: Reject incremental patches targeting base_revision > 0 without CLEAR/base state.
+        # MM-043: Reject ANY patch targeting base_revision > 0 without CLEAR/prior base state
+        # (even mixed UPSERT + REMOVE/TRANSFORM patches!).
         if patch.base_revision > 0 and not any(op.op == ScenePatchOpType.CLEAR for op in patch.ops):
-            has_incremental = any(
-                op.op in (ScenePatchOpType.TRANSFORM, ScenePatchOpType.REMOVE) for op in patch.ops
+            raise ValueError(
+                f"Cannot apply incremental ScenePatch (base_revision={patch.base_revision}) without base state"
             )
-            if has_incremental and not any(op.op == ScenePatchOpType.UPSERT for op in patch.ops):
-                raise ValueError(
-                    f"Cannot apply incremental ScenePatch (base_revision={patch.base_revision}) without base state"
-                )
         materialized: dict[
             str, tuple[int, tuple[float, float, float, float, float], ShapeNode]
         ] = {}

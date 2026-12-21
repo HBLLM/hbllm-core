@@ -61,7 +61,7 @@ def test_q2_cu_r10_calibration_provenance_bayes_and_unmeasured_neutral() -> None
 
     from hbllm.hcir.grounding.epistemics.calibration import CalibrationFitArtifact
 
-    eval_bytes = b'{"dataset":"calib_split_2026","split":"heldout","n":250,"ece":0.03}'
+    eval_bytes = b'{"dataset":"calib_split_2026","split":"heldout","n":250,"ece":0.03,"model_name":"emp_cam_v2","slope":4.0,"intercept":-1.5,"prior_prob":0.2}'
     real_digest = _hashlib.sha256(eval_bytes).hexdigest()
     cal.register_verified_artifact(
         CalibrationFitArtifact(
@@ -70,6 +70,11 @@ def test_q2_cu_r10_calibration_provenance_bayes_and_unmeasured_neutral() -> None
             sample_size=250,
             eval_ece=0.03,
             artifact_digest=real_digest,
+            model_name="emp_cam_v2",
+            fit_dataset="calib_split_2026",
+            slope=4.0,
+            intercept=-1.5,
+            prior_prob=0.2,
         ),
         eval_bytes,
     )

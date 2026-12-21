@@ -585,7 +585,7 @@ def test_cu_r10_calibration_requires_digest_ece_and_rejects_out_of_range() -> No
 
     from hbllm.hcir.grounding.epistemics.calibration import CalibrationFitArtifact
 
-    eval_bytes = b'{"split":"heldout","n":100,"ece":0.04}'
+    eval_bytes = b'{"dataset":"ds_v1","split":"heldout","n":100,"ece":0.04,"model_name":"full_fit","slope":4.0,"intercept":-1.5,"prior_prob":0.2}'
     real_digest = _hashlib.sha256(eval_bytes).hexdigest()
     art = CalibrationFitArtifact(
         artifact_id="art_v1",
@@ -593,6 +593,11 @@ def test_cu_r10_calibration_requires_digest_ece_and_rejects_out_of_range() -> No
         sample_size=100,
         eval_ece=0.04,
         artifact_digest=real_digest,
+        model_name="full_fit",
+        fit_dataset="ds_v1",
+        slope=4.0,
+        intercept=-1.5,
+        prior_prob=0.2,
     )
     assert cal.register_verified_artifact(art, eval_bytes) is True
     cal.register_profile(
@@ -701,14 +706,12 @@ def test_cu_r12_output_compiler_semantic_verifier_and_counts() -> None:
     assert res_noop.units["u1"].substantive_verified is False
     assert res_noop.substantive_verified_count == 0
 
-    # Genuine IndependentExecutionVerifier fails wrong function, passes correct function
-    def _check_f(ns: dict[str, object]) -> int:
-        fn = ns["f"]
-        assert callable(fn)
-        assert fn() == 42
-        return 1
-
-    ind_verifier = IndependentExecutionVerifier(verifier_id="ind_f_test", test_fn=_check_f)
+    # Genuine sandboxed IndependentExecutionVerifier fails wrong function, passes correct function
+    oracle_code = (
+        "assert f() == 42\n"
+        'print("__HBLLM_VERIFY_RESULT__=" + _hbllm_json.dumps({"tests_executed": 1, "assertions_passed": 1}))\n'
+    )
+    ind_verifier = IndependentExecutionVerifier(verifier_id="ind_f_test", test_code=oracle_code)
     res_wrong = OutputCompiler(
         synthesizer=_WrongSynth(), verifiers=(ind_verifier,)
     ).compile_blueprint(bp)

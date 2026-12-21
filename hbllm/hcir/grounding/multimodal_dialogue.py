@@ -322,19 +322,27 @@ class MultimodalDialogueRuntime:
 
     @staticmethod
     def _node_visible_to_principal(node: Any, tenant_id: str, principal_id: str | None) -> bool:
-        """Enforce tenant + principal read ACL on graph nodes (CU-R03)."""
+        """Enforce canonical Scope ACL (user_id, security_level, legacy owner_principal_id) (CU-R03)."""
         scope = getattr(node, "scope", None)
-        if scope is None or getattr(scope, "tenant_id", None) != tenant_id:
+        if scope is None:
             return False
         if getattr(node, "lifecycle", None) == NodeLifecycle.FORGOTTEN:
             return False
         props = getattr(node, "properties", None) or {}
-        owner_pid = str(
-            getattr(scope, "owner_principal_id", None) or props.get("owner_principal_id") or ""
-        ).strip()
-        if owner_pid:
-            if not principal_id or owner_pid != principal_id:
-                return False
+        allows_fn = getattr(scope, "allows_principal", None)
+        if callable(allows_fn):
+            return bool(
+                allows_fn(
+                    tenant_id=tenant_id,
+                    principal_id=principal_id,
+                    properties=props,
+                )
+            )
+        if getattr(scope, "tenant_id", None) != tenant_id:
+            return False
+        owner_pid = str(props.get("owner_principal_id") or "").strip()
+        if owner_pid and (not principal_id or owner_pid != principal_id):
+            return False
         return True
 
     def _find_matching_concepts(
