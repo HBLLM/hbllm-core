@@ -122,8 +122,12 @@ def _run_paired_learning_cohort() -> dict[str, Any]:
         curve: list[tuple[int, float]] = [(0, 0.0)]
         exposures = 0
 
-        def _real_behavior_validator(cand: Any) -> tuple[bool, int, int]:
-            """Verify learned candidate has UNIFY, parameterized EXECUTE bindings, and RETURN."""
+        def _static_stream_shape_validator(cand: Any) -> tuple[bool, int, int]:
+            """Static structural check: verifies UNIFY, parameterized EXECUTE bindings, and RETURN.
+
+            Note: This is a syntactic shape check, NOT runtime behavioral execution.
+            See ``test_r25_real_vm_skill_transfer_and_revocation`` for live ISA v2 VM execution.
+            """
             stream = getattr(cand, "stream", None)
             if not isinstance(stream, InstructionStream):
                 return (False, 0, 1)
@@ -181,7 +185,7 @@ def _run_paired_learning_cohort() -> dict[str, Any]:
                 tenant_id="t_iiec",
                 principal_id="p_iiec",
                 world_id="w_iiec",
-                behavior_validator=_real_behavior_validator,
+                behavior_validator=_static_stream_shape_validator,
                 require_behavioral_validation=True,
                 require_durable_commit=False,
             )

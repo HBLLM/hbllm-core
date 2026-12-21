@@ -253,10 +253,12 @@ class EpistemicCuriosityController:
             tags=["web_curiosity", "autonomous_research", "unverified_testimony", source_url],
             properties={
                 "source_uri": source_url,
+                "source_lineage": url_digest,
                 "source_digest": url_digest,
                 "content_digest": content_digest,
                 "concept": concept,
                 "verified_evidence": False,
+                "evidence_role": "unverified_testimony",
             },
         )
         ops.append(

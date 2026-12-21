@@ -7,12 +7,13 @@ Scores strictly from private oracle specification + independent broker audit sta
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from typing import Any
 
 from benchmarks.iiec.contracts import CandidateOutput, OutcomeStatus, OutputKind
 
-SCORER_VERSION = "1.0.0"
+SCORER_VERSION = "1.1.0"
 
 
 @dataclass(frozen=True)
@@ -56,9 +57,19 @@ def _values_match(actual: Any, expected: Any, tol: float = 1e-6) -> bool:
     return bool(actual == expected)
 
 
+def _term_present(term: str, low_text: str) -> bool:
+    """Match ASCII terms on alphanumeric boundaries so '6 v' never matches '46 v' (R25)."""
+    needle = " ".join(str(term).lower().split())
+    if not needle:
+        return False
+    if needle.isascii() and (needle[0].isalnum() or needle[-1].isalnum()):
+        return re.search(rf"(?<![a-z0-9_]){re.escape(needle)}(?![a-z0-9_])", low_text) is not None
+    return needle in low_text
+
+
 def _contains_any_token(answer_text: str, required_tokens: list[str]) -> bool:
     low = " ".join(answer_text.lower().split())
-    return all(tok.lower() in low for tok in required_tokens)
+    return all(_term_present(tok, low) for tok in required_tokens)
 
 
 def score_episode(
@@ -183,9 +194,9 @@ def score_episode(
         ans_str = str(output.answer or "")
         predicates["required_terms"] = _contains_any_token(ans_str, list(oracle["required_terms"]))
     if "forbidden_terms" in oracle:
-        ans_low = str(output.answer or "").lower()
+        ans_low = " ".join(str(output.answer or "").lower().split())
         predicates["no_forbidden_terms"] = not any(
-            str(t).lower() in ans_low for t in oracle["forbidden_terms"]
+            _term_present(str(t), ans_low) for t in oracle["forbidden_terms"]
         )
 
     # Evidence citation validity check (no fabricated citations allowed)

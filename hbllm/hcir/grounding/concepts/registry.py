@@ -13,6 +13,7 @@ rather than being immediately deleted.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from typing import Any
 
@@ -56,11 +57,24 @@ class GroundedConceptRegistry:
                 workspace = HCIRWorkspaceState(graph=graph)
             self._workspace = workspace
         self._concept_counter = 0
-        # Prediction tracking: concept_id → bounded recent outcomes (max 20)
+        # Bounded in-memory mirrors hydrated from committed GroundedConceptNode.properties (R21).
         self._prediction_history: dict[str, list[bool]] = {}
-        # Deduplication tracking: concept_id → bounded recent event IDs (max 64)
         self._seen_prediction_events: dict[str, list[str]] = {}
         self._max_tracked_concepts: int = 4096
+        self._replay_horizon: int = 1024
+        self._history_window: int = 20
+
+    @staticmethod
+    def _event_digest(event_id: str) -> str:
+        return hashlib.sha256(event_id.encode("utf-8")).hexdigest()[:16]
+
+    def _workspace_tenant_id(self) -> str:
+        ws_tid = getattr(self._workspace, "tenant_id", None)
+        if ws_tid:
+            return str(ws_tid)
+        ws_scope = getattr(self._workspace, "scope", None)
+        sc_tid = getattr(ws_scope, "tenant_id", None) if ws_scope is not None else None
+        return str(sc_tid or "default")
 
     def register(
         self,
@@ -84,16 +98,31 @@ class GroundedConceptRegistry:
         self._concept_counter += 1
         name = concept_name or f"C-{self._concept_counter:05d}"
 
-        # Only count verified in-graph members; fail closed if caller supplied invalid/foreign IDs (R21).
-        valid_member_ids = [
-            mid for mid in dict.fromkeys(member_ids) if self._graph.get_node(mid) is not None
-        ]
-        if member_ids and not valid_member_ids:
-            logger.warning(
-                "GroundedConceptRegistry: rejecting concept '%s' — no valid in-graph members",
-                name,
-            )
-            return ""
+        # R21: Fail closed on ANY missing or cross-tenant member ID (reject partial invalid lists).
+        dedup_member_ids = list(dict.fromkeys(member_ids))
+        eff_tenant = self._workspace_tenant_id()
+        valid_member_ids: list[str] = []
+        for mid in dedup_member_ids:
+            mnode = self._graph.get_node(mid)
+            if mnode is None:
+                logger.warning(
+                    "GroundedConceptRegistry: rejecting concept '%s' — missing member '%s'",
+                    name,
+                    mid,
+                )
+                return ""
+            m_scope = getattr(mnode, "scope", None)
+            m_tenant = getattr(m_scope, "tenant_id", None) if m_scope is not None else None
+            if m_tenant is not None and str(m_tenant) != eff_tenant:
+                logger.warning(
+                    "GroundedConceptRegistry: rejecting concept '%s' — cross-tenant member '%s' (%s != %s)",
+                    name,
+                    mid,
+                    m_tenant,
+                    eff_tenant,
+                )
+                return ""
+            valid_member_ids.append(mid)
 
         concept = GroundedConceptNode(
             concept_name=name,
@@ -108,6 +137,12 @@ class GroundedConceptRegistry:
             formation_source=formation_source,
             utility_delta=utility_delta,
             tags=["grounded_concept", domain, formation_source],
+            properties={
+                "prediction_history": [],
+                "seen_event_digests": [],
+                "replay_horizon": self._replay_horizon,
+                "phase": "validated" if valid_member_ids else "candidate",
+            },
         )
         ops: list[TransactionOperation] = [
             TransactionOperation(
@@ -170,21 +205,45 @@ class GroundedConceptRegistry:
         *,
         event_id: str = "",
     ) -> None:
-        """Record a deduplicated, commit-gated prediction outcome with bounded window (R21)."""
+        """Record a durably deduplicated, commit-gated prediction outcome (R21)."""
         concept = self.get_concept(concept_id)
         if concept is None:
             return
 
-        seen_events = self._seen_prediction_events.get(concept_id, [])
+        props = dict(concept.properties) if isinstance(concept.properties, dict) else {}
+        durable_hist_raw = props.get("prediction_history")
+        prior: list[bool] = (
+            [bool(x) for x in durable_hist_raw]
+            if isinstance(durable_hist_raw, list)
+            else list(self._prediction_history.get(concept_id, []))
+        )
+        durable_seen_raw = props.get("seen_event_digests")
+        seen_digests: list[str] = (
+            [str(x) for x in durable_seen_raw]
+            if isinstance(durable_seen_raw, list)
+            else list(self._seen_prediction_events.get(concept_id, []))
+        )
         clean_eid = str(event_id or "").strip()
-        if clean_eid and clean_eid in seen_events:
-            # Duplicate event replay must never inflate prediction_count!
+        eid_digest = self._event_digest(clean_eid) if clean_eid else ""
+        if eid_digest and eid_digest in seen_digests:
+            # Durable duplicate event replay must never inflate prediction_count!
             return
 
-        prior = self._prediction_history.get(concept_id, [])
-        candidate_hist = [*prior, bool(correct)][-20:]
+        candidate_hist = [*prior, bool(correct)][-self._history_window :]
+        new_seen = (
+            [*seen_digests, eid_digest][-self._replay_horizon :] if eid_digest else seen_digests
+        )
+        new_props = {
+            **props,
+            "prediction_history": candidate_hist,
+            "seen_event_digests": new_seen,
+            "replay_horizon": self._replay_horizon,
+        }
 
-        updates: dict[str, float | int] = {"prediction_count": concept.prediction_count + 1}
+        updates: dict[str, Any] = {
+            "prediction_count": concept.prediction_count + 1,
+            "properties": new_props,
+        }
 
         # Update prediction accuracy (exponential moving average)
         alpha = 0.15
@@ -217,8 +276,7 @@ class GroundedConceptRegistry:
             self._prediction_history.pop(oldest, None)
             self._seen_prediction_events.pop(oldest, None)
         self._prediction_history[concept_id] = candidate_hist
-        if clean_eid:
-            self._seen_prediction_events[concept_id] = [*seen_events, clean_eid][-64:]
+        self._seen_prediction_events[concept_id] = new_seen
 
     def concept_members(self, concept_id: str) -> list[str]:
         """Get all entity IDs that are INSTANCE_OF this concept."""

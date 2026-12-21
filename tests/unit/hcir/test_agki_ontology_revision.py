@@ -312,3 +312,496 @@ def test_r25_agki_v2_suite_size_and_seed_disjointness() -> None:
         (c.task.family_id, c.task.goal, str([o.content for o in c.task.observations])) for c in c202
     }
     assert len(pairs101 & pairs202) <= 15
+
+
+def test_r20a_revise_concept_alignment_no_resurrection_and_whole_revoke(tmp_path: Path) -> None:
+    db = tmp_path / "r20a.db"
+    st = LexicalOntologyStore(db)
+    assert st.upsert_concept_alignments([("si", "probe", "thing", 0.9, "A")]) == 1
+    assert st.revise_concept_alignment(
+        language="si", lemma="probe", en_concept="thing", new_confidence=0.0, source="A"
+    )
+    assert st.list_alignments("probe", language="si") == []
+    # Lower unrelated source B MUST NOT resurrect revoked source A=0.9!
+    assert st.upsert_concept_alignments([("si", "probe", "thing", 0.2, "B")]) == 1
+    got = [
+        (c.en_concept, round(c.confidence, 4), c.source)
+        for c in st.list_alignments("probe", language="si")
+    ]
+    assert got == [("thing", 0.2, "B")]
+
+    # Secondary source revision still bumps revision even when max unchanged.
+    rev_before = st.revision
+    assert st.upsert_concept_alignments([("si", "probe", "thing", 0.1, "C")]) == 1
+    assert st.revision > rev_before
+    # Whole-alignment revocation clears all sources atomically.
+    assert st.revise_concept_alignment(
+        language="si", lemma="probe", en_concept="thing", new_confidence=0.0, source=None
+    )
+    assert st.list_alignments("probe", language="si") == []
+    saved_rev = st.revision
+    st.close()
+    reopened = LexicalOntologyStore(db)
+    assert reopened.revision == saved_rev
+    assert reopened.list_alignments("probe", language="si") == []
+    reopened.close()
+
+
+def test_r20b_durable_revision_all_writers_and_legacy_migration(tmp_path: Path) -> None:
+    import sqlite3
+
+    db = tmp_path / "r20b.db"
+    st = LexicalOntologyStore(db)
+    r0 = st.revision
+    st.upsert_sense(lemma="florp", pos="noun", definition="first")
+    r1 = st.revision
+    assert r1 > r0
+    st.revise_sense(st.lookup_senses("florp")[0].sense_id, confidence=0.5)
+    r2 = st.revision
+    assert r2 > r1
+    assert st.upsert_surface_forms([("en", "florps", "florp", "noun", "[]")]) == 1
+    r3 = st.revision
+    assert r3 > r2
+    assert st.upsert_transliterations([("si", "mal", "මල්", 3, "t")]) == 1
+    r4 = st.revision
+    assert r4 > r3
+    assert st.record_thematic_roles({"florpize": ["agent", "theme"]}, source="t") == 1
+    r5 = st.revision
+    assert r5 > r4
+    st.close()
+
+    # Inject legacy pre-support-table rows and reopen: migration MUST preserve 0.8 from A!
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "INSERT INTO semantic_relations (language, subject, relation, object, weight, source) "
+        "VALUES ('en','legacy_x','RelatedTo','thing',0.8,'A')"
+    )
+    conn.execute(
+        "INSERT INTO concept_alignments (language, lemma, en_concept, confidence, source) "
+        "VALUES ('si','legacy_p','thing',0.8,'A')"
+    )
+    conn.commit()
+    conn.close()
+
+    reopened = LexicalOntologyStore(db)
+    assert reopened.revision == r5
+    reopened.upsert_semantic_relations([("en", "legacy_x", "RelatedTo", "thing", 0.2, "B")])
+    assert math.isclose(reopened.get_relations("legacy_x", relation="RelatedTo")[0][2], 0.8)
+    reopened.upsert_concept_alignments([("si", "legacy_p", "thing", 0.2, "B")])
+    assert math.isclose(reopened.list_alignments("legacy_p", language="si")[0].confidence, 0.8)
+    reopened.close()
+
+
+def test_r19_upsert_many_strips_self_edge_from_json_and_locks(tmp_path: Path) -> None:
+    st = LexicalOntologyStore(tmp_path / "self.db")
+    rec = SimpleNamespace(
+        language="en",
+        lemma="selfie",
+        pos="noun",
+        definition="self loop check",
+        hypernyms=["selfie", "object"],
+        synonyms=[],
+        thematic_roles=[],
+        domain="general",
+        frequency=1,
+    )
+    entries, edges = st.upsert_many([rec], source="test")
+    assert entries == 1 and edges == 1
+    found = st.lookup("selfie")
+    assert found and "selfie" not in found[0].hypernyms
+    assert "object" in found[0].hypernyms
+    # Batch-wide edge cap triggers fail-closed when traversing pending/existing outgoing edges.
+    assert st.upsert_hypernyms([("en", "a2", "a3", "s"), ("en", "a3", "a4", "s")]) == 2
+    assert st._validate_hypernym_batch([("en", "a1", "a2", "s")], max_total_edges=0) is False
+
+
+def test_r21_registry_durable_anti_replay_and_rejects_partial_invalid_members() -> None:
+    from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+
+    ws = HCIRWorkspaceState()
+    sc = Scope(tenant_id="default", security_level=SecurityLevel.TENANT)
+    n1 = PhysicalEntityNode(id="e_ok", name="ok", scope=sc)
+    ws.commit_operations(
+        [
+            TransactionOperation(
+                op=TransactionOp.UPSERT_NODE, node_id=n1.id, node_data=n1.model_dump()
+            )
+        ],
+        author="test",
+    )
+    reg = GroundedConceptRegistry(ws)
+    # Partial invalid member list MUST fail closed (never silently drop missing_ghost).
+    assert reg.register({"k": 1.0}, ["e_ok", "missing_ghost"], concept_name="partial_c") == ""
+
+    # Valid registration + replay after >64 distinct events + cold-reconstructed registry!
+    cid = reg.register({"k": 1.0}, ["e_ok"], concept_name="valid_c")
+    assert cid != ""
+    reg.record_prediction(cid, True, event_id="evt_0")
+    for i in range(1, 70):
+        reg.record_prediction(cid, True, event_id=f"evt_{i}")
+    c_mid = reg.get_concept(cid)
+    assert c_mid is not None and c_mid.prediction_count == 70
+    # Same process replay after >64 events MUST be rejected!
+    reg.record_prediction(cid, True, event_id="evt_0")
+    c_after = reg.get_concept(cid)
+    assert c_after is not None and c_after.prediction_count == 70
+    # Cold-reconstructed registry sharing committed graph MUST still reject evt_0 replay!
+    reg_cold = GroundedConceptRegistry(ws)
+    reg_cold.record_prediction(cid, False, event_id="evt_0")
+    c_cold = reg_cold.get_concept(cid)
+    assert c_cold is not None and c_cold.prediction_count == 70
+
+
+def test_r22_proof_boundary_exact_ids_and_current_metadata() -> None:
+    def _tm(pairs: list[tuple[str, str, dict[str, Any]]]) -> dict[str, dict[str, Any]]:
+        return {
+            sid: {
+                "acl_scope": "public",
+                "content_digest": hashlib.sha256(txt.encode("utf-8")).hexdigest(),
+                **extra,
+            }
+            for sid, txt, extra in pairs
+        }
+
+    pub = frozenset({"public"})
+    # Partial entity match ("pump_1" present, "tank_2" absent) MUST abstain!
+    t_part = "pump_1 is painted blue."
+    r_part = ground_and_answer_ephemeral(
+        "Is pump_1 near tank_2?",
+        [{"source_id": "u1", "content": t_part}],
+        authorized_scopes=pub,
+        trusted_metadata=_tm([("u1", t_part, {})]),
+        require_trusted_metadata=True,
+    )
+    assert r_part.is_known is False
+
+    # Authoritative evidence_status="current" satisfies leading "current" qualifier!
+    t_cur = "srv_1 torque limit is 45 Nm."
+    r_cur = ground_and_answer_ephemeral(
+        "What is the current torque limit of srv_1?",
+        [{"source_id": "c1", "content": t_cur}],
+        authorized_scopes=pub,
+        trusted_metadata=_tm(
+            [
+                (
+                    "c1",
+                    t_cur,
+                    {
+                        "doc_lineage": "lin1",
+                        "entity_id": "srv_1",
+                        "attribute": "torque limit",
+                        "version": 2,
+                        "evidence_status": "current",
+                    },
+                )
+            ]
+        ),
+        require_trusted_metadata=True,
+    )
+    assert r_cur.is_known is True and r_cur.provenance_kind == "verified_claim"
+    assert "45 nm" in r_cur.answer_text.lower()
+
+    # Superseded / unverified observations MUST NOT satisfy leading "current" via metadata!
+    r_unv = ground_and_answer_ephemeral(
+        "What is the current torque limit of srv_1?",
+        [{"source_id": "u_cur", "content": t_cur}],
+        authorized_scopes=pub,
+        require_trusted_metadata=True,
+    )
+    assert r_unv.is_known is False
+
+    # Non-lifecycle qualifier ("maximum" vs "minimum") STILL strictly rejected!
+    t_max = "srv_1 maximum torque limit is 80 Nm."
+    r_max = ground_and_answer_ephemeral(
+        "What is the minimum torque limit of srv_1?",
+        [{"source_id": "m1", "content": t_max}],
+        authorized_scopes=pub,
+        trusted_metadata=_tm([("m1", t_max, {"evidence_status": "current"})]),
+        require_trusted_metadata=True,
+    )
+    assert r_max.is_known is False
+
+
+def test_r24_analogy_allows_mutual_depends_on() -> None:
+    sc = Scope(tenant_id="t", security_level=SecurityLevel.TENANT)
+    nodes: dict[str, HCIRNode] = {
+        "s1": PhysicalEntityNode(id="s1", name="s1", scope=sc),
+        "s2": PhysicalEntityNode(id="s2", name="s2", scope=sc),
+        "t1": PhysicalEntityNode(id="t1", name="t1", scope=sc),
+        "t2": PhysicalEntityNode(id="t2", name="t2", scope=sc),
+    }
+    mapping = StructuralMapping(entity_map={"s1": "t1", "s2": "t2"}, relation_map={}, score=0.9)
+    rev_dep = HCIREdge(edge_type=HCIREdgeType.DEPENDS_ON, sources=["t2"], targets=["t1"])
+    view_dep = FrozenGraphView(nodes=nodes, edges={rev_dep.id: rev_dep}, scope=sc)
+    assert (
+        len(
+            AnalogyOperator._transfer_inferences(
+                view_dep, mapping, [("s1", HCIREdgeType.DEPENDS_ON.value, "s2")], {"t1", "t2"}
+            )
+        )
+        == 1
+    )
+
+
+def test_r25_scorer_boundary_matches_values_without_substring_collision() -> None:
+    from benchmarks.iiec.contracts import CandidateOutput, OutputKind
+    from benchmarks.iiec.scorers.deterministic import SCORER_VERSION, score_episode
+
+    assert SCORER_VERSION == "1.1.0"
+    ok_out = CandidateOutput(
+        episode_id="ep_ok", output_kind=OutputKind.ANSWER, answer="coil voltage is 46 V."
+    )
+    ok_res = score_episode(ok_out, {"required_terms": ["46 v"], "forbidden_terms": ["6 v"]})
+    assert ok_res.mandatory_predicates["required_terms"] is True
+    assert ok_res.mandatory_predicates["no_forbidden_terms"] is True
+
+    bad_out = CandidateOutput(
+        episode_id="ep_bad", output_kind=OutputKind.ANSWER, answer="coil voltage is 6 V."
+    )
+    bad_res = score_episode(bad_out, {"required_terms": ["46 v"], "forbidden_terms": ["6 v"]})
+    assert bad_res.mandatory_predicates["no_forbidden_terms"] is False
+
+
+def test_r25_real_vm_skill_transfer_and_revocation(tmp_path: Path) -> None:
+    """Real local ISA v2 VM acquisition -> durable disk reload -> novel target execution -> revocation."""
+    import asyncio
+    import json
+
+    from hbllm.hcir.bytecode import Instruction, InstructionStream, Opcode
+    from hbllm.hcir.interpreter import HCIRInterpreter, SyscallAllowlist, SyscallDispatcher
+    from hbllm.hcir.kernel.capability_resolver import CapabilityResolver
+    from hbllm.hcir.kernel.scheduler import KernelInstructionScheduler
+    from hbllm.hcir.kernel.services import KernelServices
+    from hbllm.hcir.kernel.transaction_manager import TransactionManager
+    from hbllm.hcir.kernel.verification import create_default_pipeline
+    from hbllm.hcir.receipt import ExecutionReceipt, ExecutionReceiptLedger
+    from hbllm.hcir.skills.library_learner import LibraryLearner
+    from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+    from hbllm.hcir.workspace_tiers import TieredWorkspace
+
+    def _ep_stream(target: str) -> InstructionStream:
+        return InstructionStream(
+            author="vm_exp",
+            instructions=[
+                Instruction(
+                    opcode=Opcode.UNIFY,
+                    params={"pattern": {"id": target}, "bind": "$r0"},
+                    cost_estimate=10,
+                ),
+                Instruction(
+                    opcode=Opcode.EXECUTE,
+                    params={"capability": "motor.navigate", "params": {"target": target}},
+                    cost_estimate=15,
+                ),
+                Instruction(
+                    opcode=Opcode.EXECUTE,
+                    params={"capability": "motor.interact", "params": {"target": target}},
+                    cost_estimate=15,
+                ),
+                Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}, cost_estimate=1),
+            ],
+        )
+
+    # 1. Acquire & consolidate inside LibraryLearner with real receipt ledger.
+    tw = TieredWorkspace(tenant_id="default")
+    rcpt_ledger = ExecutionReceiptLedger()
+    learner = LibraryLearner(
+        tiered_workspace=tw,
+        tenant_id="default",
+        principal_id="p_vm",
+        world_id="w_vm",
+        min_mdl_gain=0.05,
+        ledger_db_path=tmp_path / "vm_inbox.db",
+        receipt_lookup=rcpt_ledger.as_read_only(),
+        strict_mode=True,
+    )
+    for ep in range(2):
+        s = _ep_stream(f"train_obj_{ep}")
+        r = ExecutionReceipt(
+            execution_id=f"vm_rcpt_{ep}",
+            instruction_stream_hash=s.compute_hash(),
+            success=True,
+        )
+        r.certificate_hash = r.compute_certificate_hash()
+        rcpt_ledger.record_issued(
+            r, digest=r.certificate_hash, tenant_id="default", scope_key="p_vm:w_vm"
+        )
+        learner.record_receipt(
+            r,
+            source_stream=s,
+            goal_verified=True,
+            tenant_id="default",
+            principal_id="p_vm",
+            world_id="w_vm",
+            dependence_group=f"vm_dep_{ep}",
+            episode_epoch=ep,
+        )
+
+    # Live VM helper defined BEFORE consolidation so behavior_validator genuinely executes VM!
+    def _instantiate_stream(stream: InstructionStream, target: str) -> InstructionStream:
+        pvars = {
+            str(v)
+            for i in stream.instructions
+            if i.opcode == Opcode.EXECUTE
+            for v in (i.params.get("params") or {}).values()
+            if isinstance(v, str) and v.startswith("?")
+        }
+        new_ins: list[Instruction] = []
+        for i in stream.instructions:
+            if i.opcode == Opcode.UNIFY:
+                pat = dict(i.params.get("pattern") or {})
+                if "id" in pat:
+                    pat["id"] = target
+                new_ins.append(Instruction(opcode=i.opcode, params={**i.params, "pattern": pat}))
+            elif i.opcode == Opcode.EXECUTE:
+                pd = dict(i.params.get("params") or {})
+                for k, v in pd.items():
+                    if isinstance(v, str) and v in pvars:
+                        pd[k] = target
+                new_ins.append(Instruction(opcode=i.opcode, params={**i.params, "params": pd}))
+            else:
+                new_ins.append(i)
+        return InstructionStream(author="cold_vm_replay", instructions=new_ins)
+
+    def _run_sim_stream(
+        stream: InstructionStream,
+        target: str,
+        world_meta: dict[str, dict[str, Any]],
+        allowed_caps: set[str],
+    ) -> tuple[bool, dict[str, Any]]:
+        cold_ws = HCIRWorkspaceState()
+        ent_node = PhysicalEntityNode(
+            id=target,
+            name=target,
+            scope=Scope(tenant_id="default", security_level=SecurityLevel.TENANT),
+        )
+        cold_ws.commit_operations(
+            [
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=ent_node.id,
+                    node_data=ent_node.model_dump(),
+                )
+            ],
+            author="sim_setup",
+        )
+        sim_state: dict[str, Any] = {"visited": [], "interacted": [], "receipts": []}
+        dispatcher = SyscallDispatcher()
+
+        async def _exec_handler(ins: Instruction, _w: Any, _s: Any) -> dict[str, Any]:
+            cap = str(ins.params.get("capability", ""))
+            tgt = str((ins.params.get("params") or {}).get("target", ""))
+            if cap not in allowed_caps:
+                return {"ok": False, "error": f"revoked:{cap}"}
+            meta = world_meta.get(tgt, {})
+            if cap == "motor.navigate":
+                sim_state["visited"].append(tgt)
+                sim_state["receipts"].append(f"nav:{tgt}")
+                return {"ok": True, "effect": f"nav:{tgt}"}
+            if cap == "motor.interact":
+                if not meta.get("affords_interact", False):
+                    return {"ok": False, "error": f"non_interactable:{tgt}"}
+                sim_state["interacted"].append(tgt)
+                sim_state["receipts"].append(f"act:{tgt}")
+                return {"ok": True, "effect": f"act:{tgt}"}
+            return {"ok": False, "error": f"unknown_cap:{cap}"}
+
+        dispatcher.register(Opcode.EXECUTE, _exec_handler)
+        cold_tx_mgr = TransactionManager(cold_ws, verification_stages=create_default_pipeline())
+        cold_services = KernelServices(
+            workspace=cold_ws,
+            transaction_manager=cold_tx_mgr,
+            capability_resolver=CapabilityResolver(),
+            scheduler=KernelInstructionScheduler(),
+        )
+        interp = HCIRInterpreter(
+            cold_ws,
+            cold_services,
+            dispatcher=dispatcher,
+            syscall_allowlist=SyscallAllowlist(strict=True, extra_allowed=allowed_caps),
+        )
+        res = asyncio.run(interp.execute(_instantiate_stream(stream, target)))
+        return bool(res.success), sim_state
+
+    def _vm_behavior_validator(cand: Any) -> tuple[bool, int, int]:
+        stream = getattr(cand, "stream", None)
+        if not isinstance(stream, InstructionStream):
+            return (False, 0, 1)
+        pos = 0
+        neg = 0
+        for probe in ("probe_a", "probe_b"):
+            ok_p, st_p = _run_sim_stream(
+                stream,
+                probe,
+                {probe: {"affords_interact": True}},
+                {"motor.navigate", "motor.interact"},
+            )
+            if ok_p and st_p["interacted"] == [probe]:
+                pos += 1
+            else:
+                neg += 1
+        return (neg == 0 and pos >= 2, pos, neg)
+
+    # Genuine live-VM behavioral validation before skill promotion!
+    learner.sleep_consolidation(
+        tw,
+        tenant_id="default",
+        principal_id="p_vm",
+        world_id="w_vm",
+        behavior_validator=_vm_behavior_validator,
+        require_behavioral_validation=True,
+        require_durable_commit=False,
+    )
+    promoted = [sk for sk in learner.promoted_skills.values() if sk.bytecode_stream]
+    assert len(promoted) >= 1
+    snap_path = tmp_path / "vm_skills.json"
+    snap_path.write_text(
+        json.dumps([sk.model_dump(mode="json") for sk in promoted], sort_keys=True),
+        encoding="utf-8",
+    )
+
+    # 2. Cold restart: brand-new workspace, kernel services, simulator & HCIRInterpreter!
+    loaded_raw = json.loads(snap_path.read_text(encoding="utf-8"))
+    template_stream = InstructionStream(**loaded_raw[0]["bytecode_stream"])
+    sym_vars = sorted(
+        {
+            str(v)
+            for i in template_stream.instructions
+            if i.opcode == Opcode.EXECUTE
+            for v in (i.params.get("params") or {}).values()
+            if isinstance(v, str) and v.startswith("?")
+        }
+    )
+    assert sym_vars
+
+    # Positive novel-target execution -> independently observed state & effect receipts!
+    ok_pos, state_pos = _run_sim_stream(
+        template_stream,
+        "unseen_valve_999",
+        {"unseen_valve_999": {"affords_interact": True}},
+        {"motor.navigate", "motor.interact"},
+    )
+    assert ok_pos is True
+    assert state_pos["visited"] == ["unseen_valve_999"]
+    assert state_pos["interacted"] == ["unseen_valve_999"]
+    assert "act:unseen_valve_999" in state_pos["receipts"]
+
+    # Negative-mechanism control: similar target lacking affordance MUST NOT mutate!
+    ok_neg, state_neg = _run_sim_stream(
+        template_stream,
+        "solid_wall_999",
+        {"solid_wall_999": {"affords_interact": False}},
+        {"motor.navigate", "motor.interact"},
+    )
+    assert ok_neg is False
+    assert state_neg["interacted"] == []
+
+    # Permission revocation control: revoking motor.interact MUST block execution!
+    ok_rev, state_rev = _run_sim_stream(
+        template_stream,
+        "unseen_valve_999",
+        {"unseen_valve_999": {"affords_interact": True}},
+        {"motor.navigate"},
+    )
+    assert ok_rev is False
+    assert state_rev["interacted"] == []

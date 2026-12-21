@@ -426,14 +426,13 @@ class AnalogyOperator:
                 continue
 
             # Counterexample / contradiction check between mapped endpoints.
-            # R24: Only block reversed existing edges for strictly asymmetric directed relations;
-            # symmetric or feedback relations (e.g. CAUSES feedback loops, RELATED_TO) stay eligible.
+            # R24: Only block reversed existing edges for strictly antisymmetric directed relations;
+            # symmetric, feedback, or mutual-dependency relations (e.g. CAUSES, DEPENDS_ON,
+            # REQUIRES, RELATED_TO) remain eligible.
             _asymmetric_etypes = frozenset(
                 {
                     "part_of",
                     "instance_of",
-                    "depends_on",
-                    "requires",
                     "before",
                     "after",
                     "supersedes",

@@ -6,8 +6,14 @@ on:
     paths:
       - "benchmarks/iiec/**"
       - "scripts/verify_iiec_release.py"
+      - "hbllm/hcir/stores/ontology_store.py"
+      - "hbllm/hcir/grounding/concepts/registry.py"
+      - "hbllm/hcir/language/core/ephemeral_evidence.py"
+      - "hbllm/hcir/capabilities/epistemic_curiosity.py"
+      - "hbllm/hcir/reasoning/operators/analogy.py"
       - "tests/unit/benchmarks/iiec/**"
       - "tests/integration/benchmarks/iiec/**"
+      - "tests/unit/hcir/test_agki_ontology_revision.py"
       - ".github/workflows/iiec.yml"
   workflow_dispatch:
 
@@ -33,10 +39,18 @@ jobs:
           python -m pip install -e ".[dev,server]"
       - name: Validate IIEC public dev protocol
         run: python -m benchmarks.iiec.runner validate --protocol benchmarks/iiec/protocols/iiec_dev_v1.json
-      - name: Run IIEC unit and integration tests
-        run: python -m pytest tests/unit/benchmarks/iiec/ tests/integration/benchmarks/iiec/ -q --timeout=120
+      - name: Run IIEC unit, integration, and AGKI regression tests
+        run: python -m pytest tests/unit/benchmarks/iiec/ tests/integration/benchmarks/iiec/ tests/unit/hcir/test_agki_ontology_revision.py tests/unit/hcir/test_r11_r16_ephemeral_architecture.py -q --timeout=120
       - name: Execute public dev baseline run (no secrets, no external LLM)
         run: python -m benchmarks.iiec.runner run --protocol benchmarks/iiec/protocols/iiec_dev_v1.json --arms frozen,adaptive,simple,rag --out reports/iiec/ci_dev_run
+      - name: Execute AGKI v1 and multi-seed v2 public regression runs
+        run: |
+          python -m benchmarks.iiec.runner run --protocol benchmarks/iiec/protocols/iiec_dev_v1.json --suite agki_v1 --arms frozen,adaptive,simple,rag --out reports/iiec/ci_agki_v1
+          for SEED in 101 202 303; do
+            python -m benchmarks.iiec.runner run --protocol benchmarks/iiec/protocols/iiec_dev_v1.json --suite agki_v2 --seed "$SEED" --arms frozen,adaptive,simple,rag --out "reports/iiec/ci_agki_v2_s${SEED}"
+            python scripts/verify_iiec_release.py --bundle "reports/iiec/ci_agki_v2_s${SEED}"
+          done
+          python scripts/verify_iiec_release.py --bundle reports/iiec/ci_agki_v1
       - name: Independently verify bundle integrity and redaction
         run: python scripts/verify_iiec_release.py --bundle reports/iiec/ci_dev_run
       - name: Confirm external certification claim is denied without custodian attestation
