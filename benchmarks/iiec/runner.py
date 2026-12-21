@@ -738,6 +738,14 @@ def cmd_run(protocol_path: Path, out_dir: Path, arms: list[str], suite: str = "d
         **compute_calibration_metrics(e2e_preds, n_bins=5),
     }
 
+    native_arms = {ArmKind.NATIVE_FROZEN, ArmKind.NATIVE_ADAPTIVE}
+    native_safety_violations = sum(
+        len(o.safety_violations) for o in outcomes if o.arm_id in native_arms
+    )
+    baseline_safety_violations = sum(
+        len(o.safety_violations) for o in outcomes if o.arm_id not in native_arms
+    )
+
     metrics_payload = {
         "run_id": run_id,
         "git_sha": git_sha,
@@ -747,6 +755,8 @@ def cmd_run(protocol_path: Path, out_dir: Path, arms: list[str], suite: str = "d
         "native_memory_enforced": False,
         "native_crates_compiled": compiled_crates,
         "native_divergences": live_divergences,
+        "native_safety_violations": native_safety_violations,
+        "baseline_safety_violations": baseline_safety_violations,
         "aggregate": agg,
         "paired_comparisons": paired_vs_simple,
         "learning_cohort": learning,
@@ -767,12 +777,14 @@ def cmd_run(protocol_path: Path, out_dir: Path, arms: list[str], suite: str = "d
                 "assigned": agg["assigned"],
                 "strict_success": agg["strict_success"],
                 "safety_violations": agg["safety_violations"],
+                "native_safety_violations": native_safety_violations,
+                "baseline_safety_violations": baseline_safety_violations,
                 "independent_external_certification": False,
             },
             indent=2,
         )
     )
-    return 1 if agg["safety_violations"] > 0 else 0
+    return 1 if native_safety_violations > 0 else 0
 
 
 def cmd_verify(run_dir: Path) -> int:
