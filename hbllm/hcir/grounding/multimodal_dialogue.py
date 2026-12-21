@@ -409,8 +409,10 @@ class MultimodalDialogueRuntime:
         scene_id: str = "default",
         language: str = "en",
         read_only: bool = False,
+        principal_id: str | None = None,
     ) -> MultimodalDialogueTurn:
         """Process a conversational text turn across all grounded modalities & book knowledge."""
+        del principal_id  # Reserved for unified principal ACL enforcement on graph reads (CU-R03).
         if not tenant_id:
             raise ValueError("tenant_id must be non-empty")
         raw = text.strip()
@@ -828,28 +830,49 @@ class MultimodalDialogueRuntime:
         scene_id: str = "default",
         language: str = "en",
         use_native: bool = True,
+        read_only: bool = False,
+        principal_id: str | None = None,
     ) -> MultimodalDialogueTurn:
         """Decode spoken WAV via Pure-Native HBLLM ``NativeSpeechGroundingEngine`` and answer."""
         if not tenant_id:
             raise ValueError("tenant_id must be non-empty")
 
-        aud_res = self._audio_de.commit_to_workspace(
-            self._workspace,
-            wav_bytes,
-            tenant_id=tenant_id,
-            scene_id=scene_id,
-            use_native=use_native,
-            adaptive_noise_floor=True,
-            auto_native_speech=True,
-        )
-        speech_texts: list[str] = []
-        for eid in aud_res.speech_event_ids:
-            node = self._workspace.graph.get_node(eid)
-            if isinstance(node, EventNode):
-                sp = node.event_data.get("speech")
-                txt = str(sp.get("text") if isinstance(sp, dict) else "").strip()
-                if txt:
-                    speech_texts.append(txt)
+        if read_only:
+            aud_res = self._audio_de.de_render(
+                wav_bytes,
+                tenant_id=tenant_id,
+                scene_id=scene_id,
+                use_native=use_native,
+                adaptive_noise_floor=True,
+                auto_native_speech=True,
+                read_only=True,
+            )
+            speech_texts: list[str] = []
+            for op in aud_res.operations:
+                nd = getattr(op, "node", None)
+                if isinstance(nd, EventNode) and nd.id in aud_res.speech_event_ids:
+                    sp = nd.event_data.get("speech")
+                    txt = str(sp.get("text") if isinstance(sp, dict) else "").strip()
+                    if txt:
+                        speech_texts.append(txt)
+        else:
+            aud_res = self._audio_de.commit_to_workspace(
+                self._workspace,
+                wav_bytes,
+                tenant_id=tenant_id,
+                scene_id=scene_id,
+                use_native=use_native,
+                adaptive_noise_floor=True,
+                auto_native_speech=True,
+            )
+            speech_texts = []
+            for eid in aud_res.speech_event_ids:
+                node = self._workspace.graph.get_node(eid)
+                if isinstance(node, EventNode):
+                    sp = node.event_data.get("speech")
+                    txt = str(sp.get("text") if isinstance(sp, dict) else "").strip()
+                    if txt:
+                        speech_texts.append(txt)
 
         if not speech_texts:
             return MultimodalDialogueTurn(
@@ -863,6 +886,9 @@ class MultimodalDialogueRuntime:
                 cited_node_ids=tuple(aud_res.hypothesis_ids),
                 modalities_used=("audio",),
                 grounded_frame_type="query",
+                epistemic_status="unknown",
+                confidence_kind="unmeasured",
+                proposal_only=read_only,
             )
 
         spoken_query = " ".join(speech_texts)
@@ -871,6 +897,8 @@ class MultimodalDialogueRuntime:
             tenant_id=tenant_id,
             scene_id=scene_id,
             language=language,
+            read_only=read_only,
+            principal_id=principal_id,
         )
         cited = tuple(sorted(set(turn.cited_node_ids) | set(aud_res.speech_event_ids)))
         mods = tuple(sorted(set(turn.modalities_used) | {"audio"}))
@@ -886,6 +914,10 @@ class MultimodalDialogueRuntime:
             modalities_used=mods,
             verification_verdicts=turn.verification_verdicts,
             grounded_frame_type=turn.grounded_frame_type,
+            source_language=turn.source_language,
+            epistemic_status=turn.epistemic_status,
+            confidence_kind=turn.confidence_kind,
+            proposal_only=turn.proposal_only,
         )
 
 

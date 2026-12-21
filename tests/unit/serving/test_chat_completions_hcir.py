@@ -95,16 +95,17 @@ def test_chat_completions_logs_warning_and_counts_exception_fallback(
     _state["cognitive_system"] = _BrokenSystem()
     try:
         client = TestClient(app)
-        with caplog.at_level(logging.WARNING, logger="hbllm.serving.api"):
-            # No brain/provider configured -> returns 503 after fallback, but warning & counter fire
+        with caplog.at_level(logging.ERROR, logger="hbllm.serving.api"):
+            # CU-R04: post-start exception returns honest typed error instead of silent fallback.
             resp = client.post(
                 "/v1/chat/completions",
                 headers=_auth_headers(monkeypatch, "tenant_err"),
                 json={"messages": [{"role": "user", "content": "Hello"}]},
             )
-            assert resp.status_code == 503
-        assert registry.hcir_fallback_count == 1
-        assert any("Pure-HCIR fast path failed" in rec.message for rec in caplog.records)
+            assert resp.status_code == 200
+            assert resp.json()["hbllm_turn_status"] == "error"
+        assert registry.hcir_fallback_count == 0
+        assert any("refusing silent fallback" in rec.message for rec in caplog.records)
     finally:
         registry.clear()
         _state.pop("cognitive_system", None)

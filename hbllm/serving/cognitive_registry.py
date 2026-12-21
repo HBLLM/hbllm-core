@@ -86,12 +86,13 @@ _FORBIDDEN_AUTHORITY_KEYS = frozenset(
 
 
 def _deep_sanitize_params(obj: Any) -> Any:
-    """Recursively strip spoofed authority keys from nested capability parameter dicts (CU-R07)."""
+    """Recursively strip spoofed authority and kernel-sideband keys from params (CU-R07)."""
     if isinstance(obj, dict):
         return {
             k: _deep_sanitize_params(v)
             for k, v in obj.items()
             if k not in _FORBIDDEN_AUTHORITY_KEYS
+            and not (isinstance(k, str) and k.startswith("_kernel_"))
         }
     if isinstance(obj, list):
         return [_deep_sanitize_params(v) for v in obj]
@@ -317,6 +318,7 @@ class CognitiveSystemRegistry:
         deadline_mono: float | None = None,
         max_steps: int | None = None,
         cancel_event: Any | None = None,
+        ephemeral_evidence: list[dict[str, Any]] | None = None,
     ) -> Any:
         """Execute a synchronous HCIR dialogue turn on the tenant's owner thread.
 
@@ -388,6 +390,8 @@ class CognitiveSystemRegistry:
                     kw_live["max_steps"] = max_steps
                 if "cancel_event" in params and cancel_event is not None:
                     kw_live["cancel_event"] = cancel_event
+                if "ephemeral_evidence" in params and ephemeral_evidence:
+                    kw_live["ephemeral_evidence"] = ephemeral_evidence
                 return system.process_dialogue(text, **kw_live)
 
             if "read_only" not in params:
@@ -405,6 +409,8 @@ class CognitiveSystemRegistry:
                 kw["max_steps"] = max_steps
             if "cancel_event" in params and cancel_event is not None:
                 kw["cancel_event"] = cancel_event
+            if "ephemeral_evidence" in params and ephemeral_evidence:
+                kw["ephemeral_evidence"] = ephemeral_evidence
 
             before = _snapshot_isolation_state(system)
             try:
@@ -467,9 +473,49 @@ class CognitiveSystemRegistry:
             "capability": capability,
             "tenant_id": tenant_id,
             "principal_id": pkey,
+            "_kernel_effect_mode": (
+                str(mode.value)
+                if mode is not None and hasattr(mode, "value")
+                else ("read_only" if non_live else "live")
+            ),
         }
         if non_live:
             payload["read_only"] = True
+        if cancel_event is not None:
+            payload["_kernel_cancel_event"] = cancel_event
+        if deadline_mono is not None:
+            payload["_kernel_deadline_mono"] = deadline_mono
+
+        async def _execute_with_cancel(system: Any, timeout_override: float | None) -> Any:
+            exec_task = asyncio.create_task(
+                system.services.capability_resolver.resolve_and_execute(
+                    capability, payload, timeout_override=timeout_override
+                )
+            )
+            if cancel_event is None:
+                return await exec_task
+
+            async def _watch_cancel() -> None:
+                while not cancel_event.is_set() and not exec_task.done():
+                    await asyncio.sleep(0.01)
+
+            watch_task = asyncio.create_task(_watch_cancel())
+            try:
+                done, _ = await asyncio.wait(
+                    {exec_task, watch_task}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if exec_task in done:
+                    return await exec_task
+                exec_task.cancel()
+                try:
+                    return await exec_task
+                except asyncio.CancelledError:
+                    return {"status": "cancelled", "error": "cancelled_in_flight"}
+            finally:
+                if not watch_task.done():
+                    watch_task.cancel()
+                if not exec_task.done():
+                    exec_task.cancel()
 
         def _run(system: Any) -> dict[str, Any]:
             if cancel_event is not None and cancel_event.is_set():
@@ -479,14 +525,28 @@ class CognitiveSystemRegistry:
             timeout_override = (
                 max(0.001, deadline_mono - time.monotonic()) if deadline_mono is not None else None
             )
-            res = asyncio.run(
-                system.services.capability_resolver.resolve_and_execute(
-                    capability, payload, timeout_override=timeout_override
-                )
-            )
+            res = asyncio.run(_execute_with_cancel(system, timeout_override))
             if cancel_event is not None and cancel_event.is_set():
+                if not non_live and isinstance(res, dict) and res.get("status") != "cancelled":
+                    return {
+                        "status": "cancelled_after_dispatch",
+                        "reconciliation_required": True,
+                        "dispatched_result": res,
+                        "error": "cancelled_after_dispatch",
+                    }
                 return {"status": "cancelled", "error": "cancelled_in_flight"}
             if deadline_mono is not None and time.monotonic() > deadline_mono:
+                if (
+                    not non_live
+                    and isinstance(res, dict)
+                    and res.get("status") != "budget_exceeded"
+                ):
+                    return {
+                        "status": "budget_exceeded_after_dispatch",
+                        "reconciliation_required": True,
+                        "dispatched_result": res,
+                        "error": "deadline_exceeded_after_dispatch",
+                    }
                 return {"status": "budget_exceeded", "error": "deadline_exceeded_in_flight"}
             return res
 

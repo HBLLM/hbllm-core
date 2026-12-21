@@ -340,9 +340,15 @@ async def multimodal_dialogue_endpoint(
             scene_id=body.scene_id,
             language=body.language,
             use_native=body.use_native,
+            read_only=True,
+            principal_id=principal_id,
         )
-        turn_ok = bool(turn.answer.strip()) and getattr(turn, "epistemic_status", "") != "error"
-        turn_status = getattr(turn, "epistemic_status", "completed") or "completed"
+        turn_ok = bool(turn.answer.strip()) and getattr(turn, "epistemic_status", "") not in (
+            "error",
+            "refused",
+            "denied",
+        )
+        turn_status = getattr(turn, "epistemic_status", "read_only") or "read_only"
     elif body.text and body.text.strip():
         turn = rt.process_text(
             body.text,
@@ -350,6 +356,7 @@ async def multimodal_dialogue_endpoint(
             scene_id=body.scene_id,
             language=body.language,
             read_only=True,
+            principal_id=principal_id,
         )
         turn_ok = bool(turn.answer.strip()) and getattr(turn, "epistemic_status", "") not in (
             "error",
@@ -502,11 +509,13 @@ class MultimodalStreamHub:
         *,
         max_payload_bytes: int = 2_097_152,
         max_messages_per_second: int = 60,
+        max_sessions: int = 256,
     ) -> None:
         self._max_payload_bytes = max(1024, int(max_payload_bytes))
         self._max_messages_per_second = max(1, int(max_messages_per_second))
-        self._subscribers: dict[tuple[str, str, str], set[WebSocket]] = defaultdict(set)
-        self._sessions: dict[tuple[str, str, str], LiveMultimodalStreamSession] = {}
+        self._max_sessions = max(1, int(max_sessions))
+        self._subscribers: dict[tuple[str, str, str, str], set[WebSocket]] = defaultdict(set)
+        self._sessions: dict[tuple[str, str, str, str], LiveMultimodalStreamSession] = {}
         self._rate_windows: dict[int, deque[float]] = defaultdict(deque)
 
     @property
@@ -534,19 +543,34 @@ class MultimodalStreamHub:
         return True
 
     def register(
-        self, tenant_id: str, scene_id: str, ws: WebSocket, *, principal_id: str = ""
+        self,
+        tenant_id: str,
+        scene_id: str,
+        ws: WebSocket,
+        *,
+        principal_id: str = "",
+        producer_id: str = "",
     ) -> None:
-        self._subscribers[(tenant_id, principal_id, scene_id)].add(ws)
+        self._subscribers[(tenant_id, principal_id, scene_id, producer_id)].add(ws)
 
     def unregister(
-        self, tenant_id: str, scene_id: str, ws: WebSocket, *, principal_id: str = ""
+        self,
+        tenant_id: str,
+        scene_id: str,
+        ws: WebSocket,
+        *,
+        principal_id: str = "",
+        producer_id: str = "",
+        cleanup_empty: bool = True,
     ) -> None:
-        key = (tenant_id, principal_id, scene_id)
+        key = (tenant_id, principal_id, scene_id, producer_id)
         subs = self._subscribers.get(key)
         if subs is not None:
             subs.discard(ws)
             if not subs:
                 self._subscribers.pop(key, None)
+                if cleanup_empty:
+                    self._sessions.pop(key, None)
         self._rate_windows.pop(id(ws), None)
 
     def get_or_create_session(
@@ -556,10 +580,14 @@ class MultimodalStreamHub:
         tenant_id: str,
         scene_id: str,
         principal_id: str = "",
+        producer_id: str = "",
     ) -> LiveMultimodalStreamSession:
-        key = (tenant_id, principal_id, scene_id)
+        key = (tenant_id, principal_id, scene_id, producer_id)
         sess = self._sessions.get(key)
         if sess is None:
+            if len(self._sessions) >= self._max_sessions:
+                oldest_key = next(iter(self._sessions))
+                self._sessions.pop(oldest_key, None)
             sess = LiveMultimodalStreamSession(
                 workspace,
                 tenant_id=tenant_id,
@@ -575,14 +603,15 @@ class MultimodalStreamHub:
         self, tenant_id: str, *, principal_id: str | None = None
     ) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
-        for (t_id, p_id, s_id), sess in sorted(self._sessions.items()):
+        for (t_id, p_id, s_id, prod_id), sess in sorted(self._sessions.items()):
             if t_id != tenant_id:
                 continue
             if principal_id is not None and p_id != principal_id:
                 continue
             snap = sess.status_snapshot()
             snap["principal_id"] = p_id
-            snap["subscriber_count"] = len(self._subscribers.get((t_id, p_id, s_id), ()))
+            snap["producer_id"] = prod_id
+            snap["subscriber_count"] = len(self._subscribers.get((t_id, p_id, s_id, prod_id), ()))
             out.append(snap)
         return out
 
@@ -593,8 +622,9 @@ class MultimodalStreamHub:
         payload: dict[str, Any],
         *,
         principal_id: str = "",
+        producer_id: str = "",
     ) -> None:
-        key = (tenant_id, principal_id, scene_id)
+        key = (tenant_id, principal_id, scene_id, producer_id)
         subs = list(self._subscribers.get(key, ()))
         if subs:
             text_payload = json.dumps(payload)
@@ -606,7 +636,13 @@ class MultimodalStreamHub:
                     logger.debug("Multimodal WS send failed (%s:%s): %s", tenant_id, scene_id, exc)
                     dead.append(sub_ws)
             for dead_ws in dead:
-                self.unregister(tenant_id, scene_id, dead_ws, principal_id=principal_id)
+                self.unregister(
+                    tenant_id,
+                    scene_id,
+                    dead_ws,
+                    principal_id=principal_id,
+                    producer_id=producer_id,
+                )
 
         bus = get_bus()
         if bus is not None and hasattr(bus, "publish"):
@@ -619,7 +655,11 @@ class MultimodalStreamHub:
                         topic="multimodal.stream.update",
                         tenant_id=tenant_id,
                         session_id=scene_id,
-                        payload={**payload, "principal_id": principal_id},
+                        payload={
+                            **payload,
+                            "principal_id": principal_id,
+                            "producer_id": producer_id,
+                        },
                     ),
                 )
             except Exception as exc:

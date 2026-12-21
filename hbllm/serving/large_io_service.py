@@ -506,6 +506,7 @@ class LargeIOService:
         read_only: bool = False,
         mode: NavigatorTaskMode | str = NavigatorTaskMode.LOCAL,
         use_transducer: bool = False,
+        attributed_history: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         """Auto-route an oversized chat/API prompt natively through P0–P2 (+ optional P4)."""
         body = text
@@ -548,6 +549,7 @@ class LargeIOService:
         query_res["content_sha256"] = full_sha256
         query_res["principal_id"] = principal_id
         query_res["persisted"] = not read_only
+        query_res["attributed_history_count"] = len(attributed_history) if attributed_history else 0
         return query_res
 
     def compile_blueprint(

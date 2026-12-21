@@ -752,6 +752,15 @@ _TERMINAL_TURN_STATUSES: frozenset[str] = frozenset(
         "conflicted",
         "unsupported",
         "persistence_failed",
+        "read_only_evaluated",
+        "read_only_admitted",
+        "unavailable",
+        "partial",
+        "unknown",
+        "failed",
+        "error",
+        "stale",
+        "invalid",
     }
 )
 
@@ -800,6 +809,7 @@ async def _try_pure_hcir_chat_result(
         if attributed_history
         else None
     )
+    execution_started = False
     try:
         override_system = _state.get("cognitive_system")
         if override_system is not None:
@@ -813,6 +823,7 @@ async def _try_pure_hcir_chat_result(
                 call_kw["session_id"] = session_id
             if ephemeral_hist and (accepts_var_kw or "ephemeral_evidence" in params):
                 call_kw["ephemeral_evidence"] = ephemeral_hist
+            execution_started = True
             hcir_result = await run_in_threadpool(
                 lambda: override_system.process_dialogue(text, **call_kw)
             )
@@ -826,8 +837,13 @@ async def _try_pure_hcir_chat_result(
                     tenant_id, session_id, "assistant", hcir_text, principal=principal
                 )
         else:
+            execution_started = True
             hcir_result = await registry.process_dialogue(
-                tenant_id, text, session_id=session_id, principal=principal
+                tenant_id,
+                text,
+                session_id=session_id,
+                principal=principal,
+                ephemeral_evidence=ephemeral_hist,
             )
             hcir_ok = bool(getattr(hcir_result, "is_success", False))
             hcir_text = str(getattr(hcir_result, "response_text", "") or "")
@@ -852,9 +868,15 @@ async def _try_pure_hcir_chat_result(
     except HTTPException:
         raise
     except Exception:
+        if execution_started:
+            logger.error(
+                "Pure-HCIR turn failed after execution started; refusing silent fallback",
+                exc_info=True,
+            )
+            return "", None, None, False, "error"
         fallbacks = registry.record_fallback()
         logger.warning(
-            "Pure-HCIR fast path failed (fallbacks=%d); falling back to brain pipeline",
+            "Pure-HCIR fast path failed before execution (fallbacks=%d); falling back to brain pipeline",
             fallbacks,
             exc_info=True,
         )
@@ -1203,6 +1225,7 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
                 text=last_user_msg,
                 session_id=session_id,
                 principal_id=oai_principal.principal_id,
+                attributed_history=prior_history,
             )
             lio_ans = str(lio_res["answer"])
             return JSONResponse(

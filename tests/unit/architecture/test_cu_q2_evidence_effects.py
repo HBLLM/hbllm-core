@@ -56,7 +56,7 @@ def test_q2_cu_r10_calibration_provenance_bayes_and_unmeasured_neutral() -> None
     out_builtin = cal.calibrate_record(rec_builtin)
     assert out_builtin.confidence_kind == "heuristic_profile"
 
-    # Empirically fitted profile with prior != 0.5 separates likelihood P(E|H) from posterior P(H|E).
+    # Empirically fitted profile with held-out digest + ECE + prior != 0.5 separates likelihood from posterior.
     cal.register_profile(
         "emp_cam_v2",
         slope=4.0,
@@ -65,6 +65,8 @@ def test_q2_cu_r10_calibration_provenance_bayes_and_unmeasured_neutral() -> None
         fit_dataset="calib_split_2026",
         fit_sample_size=250,
         prior_prob=0.2,
+        fit_artifact_digest="sha256:calibsplit2026",
+        eval_ece=0.03,
     )
     rec_emp = EvidenceRecord(
         evidence_id="e2",
@@ -134,9 +136,9 @@ async def test_q2_cu_r08_explicit_verified_flags_and_journal_fields() -> None:
 
     await rt.run_offline_consolidation()
     assert cortex.replayed == [2.0]
-    assert journal[0]["stages"]["hippocampal_replay"]["rejected_unverified"] == 2  # type: ignore[index]
-    assert str(journal[0]["consolidation_run_id"]).startswith("cons_")
-    assert journal[0]["requires_reconciliation"] is False
+    assert journal[-1]["stages"]["hippocampal_replay"]["rejected_unverified"] == 2  # type: ignore[index]
+    assert str(journal[-1]["consolidation_run_id"]).startswith("cons_")
+    assert journal[-1]["requires_reconciliation"] is False
 
 
 @pytest.mark.asyncio
@@ -194,7 +196,7 @@ def test_q2_cu_r05_readonly_sensory_envelope_and_unavailable() -> None:
     )
     res_ok = svc.process_dialogue(sensory_env, read_only=True)
     assert res_ok.is_success is True
-    assert res_ok.turn_status == "read_only_evaluated"
+    assert res_ok.turn_status == "read_only_admitted"
     assert res_ok.memory_commit_status == "read_only_skipped"
     assert "92.5 C" in res_ok.response_text
     assert set(ws.graph.nodes.keys()) == before

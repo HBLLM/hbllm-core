@@ -297,6 +297,7 @@ async def audio_websocket(ws: WebSocket) -> None:
 
     # ── Auth (fail closed unless JWT verifies tenant_id) ──
     token = ws.query_params.get("token", "")
+    device_id = (ws.query_params.get("device_id") or "audio_ws").strip() or "audio_ws"
     session_id = str(uuid.uuid4())
     unsafe_dev_auth = os.environ.get("HBLLM_UNSAFE_DEV_AUTH", "").strip().lower() in (
         "1",
@@ -329,13 +330,20 @@ async def audio_websocket(ws: WebSocket) -> None:
             return
         try:
             payload = pyjwt.decode(
-                token, secret_key, algorithms=["HS256"], options={"require": ["tenant_id"]}
+                token,
+                secret_key,
+                algorithms=["HS256"],
+                options={"require": ["tenant_id", "exp"]},
             )
             tenant_id = payload.get("tenant_id", "")
             if not tenant_id:
                 await ws.close(code=1008, reason="Token missing tenant_id")
                 return
-            user_id = payload.get("user_id") or tenant_id
+            raw_uid = payload.get("user_id") or payload.get("sub") or ""
+            user_id = str(raw_uid).strip()
+            if not user_id:
+                await ws.close(code=1008, reason="Token missing user_id/sub")
+                return
         except pyjwt.ExpiredSignatureError:
             await ws.close(code=1008, reason="Token expired")
             return
@@ -352,21 +360,42 @@ async def audio_websocket(ws: WebSocket) -> None:
         await ws.close(code=1011)
         return
 
-    # ── Subscribe to audio response chunks (bounded + tenant-verified, MM-037) ──
+    # ── Subscribe to audio response chunks (bounded + tenant/principal-verified, CU-R06/MM-037) ──
     audio_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=128)
+    dropped_frames = 0
 
     def _enqueue_bounded(item: dict) -> None:
+        nonlocal dropped_frames
         try:
             audio_queue.put_nowait(item)
         except asyncio.QueueFull:
+            dropped_frames += 1
+            if item.get("is_final") or item.get("type") == "error":
+                try:
+                    audio_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+                try:
+                    audio_queue.put_nowait({**item, "overflow_dropped": dropped_frames})
+                except asyncio.QueueFull:
+                    pass
             logger.warning(
-                "Audio WS queue full for tenant=%s session=%s; dropping frame",
+                "Audio WS queue full for tenant=%s session=%s; dropped=%d",
                 tenant_id,
                 session_id[:8],
+                dropped_frames,
             )
 
+    def _principal_allowed(msg: Message) -> bool:
+        msg_pid = str(msg.payload.get("principal_id") or "").strip()
+        return not msg_pid or msg_pid == user_id
+
     async def _on_audio_chunk(msg: Message) -> None:
-        if msg.session_id == session_id and (msg.tenant_id or "") == tenant_id:
+        if (
+            msg.session_id == session_id
+            and (msg.tenant_id or "") == tenant_id
+            and _principal_allowed(msg)
+        ):
             _enqueue_bounded(
                 {
                     "type": "audio_chunk",
@@ -378,7 +407,11 @@ async def audio_websocket(ws: WebSocket) -> None:
             )
 
     async def _on_output(msg: Message) -> None:
-        if msg.session_id == session_id and (msg.tenant_id or "") == tenant_id:
+        if (
+            msg.session_id == session_id
+            and (msg.tenant_id or "") == tenant_id
+            and _principal_allowed(msg)
+        ):
             text = msg.payload.get("text", "")
             _enqueue_bounded({"type": "response_text", "text": text})
             if text.strip():
@@ -387,13 +420,18 @@ async def audio_websocket(ws: WebSocket) -> None:
                     source_node_id="audio_ws",
                     tenant_id=tenant_id,
                     session_id=session_id,
+                    device_id=device_id,
                     topic="sensory.audio.out",
-                    payload={"text": text, "stream": True},
+                    payload={"text": text, "stream": True, "principal_id": user_id},
                 )
                 await bus.publish("sensory.audio.out", tts_msg)
 
     async def _on_transcription(msg: Message) -> None:
-        if msg.session_id == session_id and (msg.tenant_id or "") == tenant_id:
+        if (
+            msg.session_id == session_id
+            and (msg.tenant_id or "") == tenant_id
+            and _principal_allowed(msg)
+        ):
             _enqueue_bounded(
                 {
                     "type": "transcription",
@@ -441,25 +479,29 @@ async def audio_websocket(ws: WebSocket) -> None:
                     source_node_id="audio_ws",
                     tenant_id=tenant_id,
                     session_id=session_id,
+                    device_id=device_id,
                     topic="sensory.audio.stream",
                     payload={
                         "chunk": chunk_data,
                         "sample_rate": data.get("sample_rate", 16000),
                         "is_final": data.get("is_final", False),
+                        "principal_id": user_id,
                     },
                 )
                 await bus.publish("sensory.audio.stream", stream_msg)
 
             elif msg_type == "config":
-                # Update voice config
+                # Update voice config (honest dispatched ack, not unverified "updated")
                 config_msg = Message(
                     type=MessageType.EVENT,
                     source_node_id="audio_ws",
                     tenant_id=tenant_id,
                     session_id=session_id,
+                    device_id=device_id,
                     topic="voice.config",
                     payload={
                         "tenant_id": tenant_id,
+                        "principal_id": user_id,
                         "voice_id": data.get("voice_id", "af_heart"),
                         "speed": data.get("speed", 1.0),
                         "backend": data.get("backend", "kokoro"),
@@ -467,7 +509,9 @@ async def audio_websocket(ws: WebSocket) -> None:
                     },
                 )
                 await bus.publish("voice.config", config_msg)
-                await ws.send_json({"type": "config_ack", "status": "updated"})
+                await ws.send_json(
+                    {"type": "config_ack", "status": "dispatched", "verified": False}
+                )
 
             elif msg_type == "synthesize":
                 # Direct TTS request
@@ -476,10 +520,12 @@ async def audio_websocket(ws: WebSocket) -> None:
                     source_node_id="audio_ws",
                     tenant_id=tenant_id,
                     session_id=session_id,
+                    device_id=device_id,
                     topic="sensory.audio.out",
                     payload={
                         "text": data.get("text", ""),
                         "stream": True,
+                        "principal_id": user_id,
                     },
                 )
                 await bus.publish("sensory.audio.out", tts_msg)
@@ -498,8 +544,9 @@ async def audio_websocket(ws: WebSocket) -> None:
                         source_node_id="audio_ws",
                         tenant_id=tenant_id,
                         session_id=session_id,
+                        device_id=device_id,
                         topic="sensory.transcription",
-                        payload={"text": text},
+                        payload={"text": text, "principal_id": user_id},
                     )
                     await bus.publish("sensory.transcription", trans_msg)
 
@@ -509,8 +556,9 @@ async def audio_websocket(ws: WebSocket) -> None:
                         source_node_id="audio_ws",
                         tenant_id=tenant_id,
                         session_id=session_id,
+                        device_id=device_id,
                         topic="router.query",
-                        payload={"text": text, "source": "voice_chat"},
+                        payload={"text": text, "source": "voice_chat", "principal_id": user_id},
                     )
                     asyncio.create_task(bus.publish("router.query", query_msg))
 

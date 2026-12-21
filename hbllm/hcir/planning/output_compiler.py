@@ -256,6 +256,8 @@ class CompiledArtifactResult:
     resumed_count: int
     total_repairs: int
     passed: bool
+    substantive_verified_count: int = 0
+    scaffold_count: int = 0
 
     def get_unit_content(self, unit_id: str, *, span_store: ISpanStore | None = None) -> str | None:
         unit = self.units.get(unit_id)
@@ -1058,7 +1060,11 @@ class OutputCompiler:
                     )
 
             is_scaffold = isinstance(self._synthesizer, DeterministicArtifactSynthesizer)
-            substantive_verified = unit_passed and not is_scaffold and bool(self._verifiers)
+            # CU-R12: A generic format-only UnitVerifier cannot stamp substantive_verified=True.
+            has_semantic_verifier = any(
+                getattr(h, "verifies_semantics", False) is True for h in self._verifiers
+            )
+            substantive_verified = unit_passed and not is_scaffold and has_semantic_verifier
 
             cunit = CompiledArtifactUnit(
                 unit_id=spec.unit_id,
@@ -1269,6 +1275,12 @@ class OutputCompiler:
         # Mark blueprint GoalNode resolved if every unit compiled and verified
         verified_cnt = sum(1 for u in compiled_units.values() if u.status == UnitStatus.VERIFIED)
         failed_cnt = sum(1 for u in compiled_units.values() if u.status == UnitStatus.FAILED)
+        substantive_cnt = sum(
+            1
+            for u in compiled_units.values()
+            if u.status == UnitStatus.VERIFIED and u.substantive_verified
+        )
+        scaffold_cnt = sum(1 for u in compiled_units.values() if u.is_scaffold)
         all_complete = len(compiled_units) == len(blueprint.units) and failed_cnt == 0
 
         if target_ws is not None and all_complete:
@@ -1299,6 +1311,8 @@ class OutputCompiler:
             resumed_count=resumed_count,
             total_repairs=total_repairs,
             passed=all_complete,
+            substantive_verified_count=substantive_cnt,
+            scaffold_count=scaffold_cnt,
         )
 
 

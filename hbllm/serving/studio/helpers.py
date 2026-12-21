@@ -8,6 +8,7 @@ boilerplate from every endpoint.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from typing import Any
 
 from fastapi import HTTPException
@@ -91,8 +92,12 @@ def get_user_id(request: Any) -> str:
     return resolve_authenticated_principal(request, tenant_id)
 
 
-def ensure_studio_hubs_attached(event_bus: Any | None = None) -> bool:
-    """Attach all 4 Studio WS hubs (canvas, audio, sensory, motion) to the active KernelEventBus."""
+def ensure_studio_hubs_attached(event_bus: Any | None = None, *, force: bool = False) -> bool:
+    """Attach all 4 Studio WS hubs (canvas, audio, sensory, motion) to the active KernelEventBus.
+
+    Guards against silently clobbering an already-attached bus from a different tenant
+    unless ``force=True`` is explicitly passed (CU-R02).
+    """
     bus = event_bus
     if bus is None:
         brain = get_brain()
@@ -106,9 +111,14 @@ def ensure_studio_hubs_attached(event_bus: Any | None = None) -> bool:
     from hbllm.serving.studio.sensory import get_sensory_hub
     from hbllm.serving.studio.soundscape import get_soundscape_hub
 
+    attached_any = False
     for hub in (get_canvas_hub(), get_soundscape_hub(), get_sensory_hub(), get_motion_hub()):
+        current_bus = getattr(hub, "_kernel_event_bus", None)
+        if not force and current_bus is not None and current_bus is not bus:
+            continue
         hub.attach_kernel_event_bus(bus)
-    return True
+        attached_any = True
+    return attached_any
 
 
 def resolve_studio_workspace(tenant_id: str | None = None) -> HCIRWorkspaceState:
@@ -181,6 +191,29 @@ def resolve_studio_seed_grant(ws: HCIRWorkspaceState) -> Any:
     return None
 
 
+async def run_studio_on_tenant(
+    tenant_id: str,
+    operation: Callable[[Any], Any],
+) -> Any:
+    """Serialize Studio read/write work on the canonical tenant owner thread (CU-R02)."""
+    clean_tenant = tenant_id.strip() if isinstance(tenant_id, str) else ""
+    if not clean_tenant:
+        raise HTTPException(status_code=401, detail="Authenticated tenant_id required")
+
+    override_sys = _state.get("cognitive_system")
+    if override_sys is not None:
+        sys_ws = getattr(override_sys, "workspace", None)
+        sys_tenant = getattr(override_sys, "tenant_id", None) or getattr(sys_ws, "tenant_id", None)
+        if sys_tenant == clean_tenant:
+            return operation(override_sys)
+
+    from hbllm.serving.cognitive_registry import get_cognitive_registry
+
+    registry = _state.get("cognitive_registry") or get_cognitive_registry()
+    _state.setdefault("cognitive_registry", registry)
+    return await registry.run_on_tenant(clean_tenant, operation)
+
+
 def commit_studio_request_operations(
     ws: HCIRWorkspaceState,
     operations: Any,
@@ -203,3 +236,33 @@ def commit_studio_request_operations(
         author=author,
         capability_name=capability_name,
     )
+
+
+async def commit_studio_request_operations_async(
+    operations: Any,
+    *,
+    tenant_id: str,
+    request: Any,
+    author: str,
+    capability_name: str,
+) -> Any:
+    """Execute a signed Studio commit strictly on the tenant's owner thread (CU-R02)."""
+    from hbllm.hcir.kernel.commit_authority import commit_authenticated_operations
+    from hbllm.serving.auth import resolve_authenticated_principal
+
+    principal_id = resolve_authenticated_principal(request, tenant_id)
+
+    def _commit(system: Any) -> Any:
+        ws = getattr(system, "workspace", None)
+        if not isinstance(ws, HCIRWorkspaceState):
+            raise HTTPException(status_code=503, detail="Canonical tenant workspace unavailable")
+        return commit_authenticated_operations(
+            ws,
+            operations,
+            tenant_id=tenant_id,
+            principal_id=principal_id,
+            author=author,
+            capability_name=capability_name,
+        )
+
+    return await run_studio_on_tenant(tenant_id, _commit)

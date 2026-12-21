@@ -11,7 +11,12 @@ from hbllm.hcir.grounding.contracts.evidence import (
 
 @dataclass(frozen=True)
 class PlattProfile:
-    """Platt scaling parameters with explicit empirical fit provenance (CU-R10)."""
+    """Platt scaling parameters with explicit empirical fit & evaluation provenance (CU-R10).
+
+    The Platt sigmoid outputs a neutral-prior evidence score ``P0(H|E)`` so that
+    ``LR = P0 / (1 - P0)`` for ``SUPPORTS`` and ``(1 - P0) / P0`` for ``REFUTES``,
+    followed by Bayes prior-odds updating using ``prior_prob``.
+    """
 
     slope: float
     intercept: float
@@ -19,6 +24,8 @@ class PlattProfile:
     fit_dataset: str = ""
     fit_sample_size: int = 0
     prior_prob: float = 0.5
+    fit_artifact_digest: str = ""
+    eval_ece: float | None = None
 
     def __post_init__(self) -> None:
         if not (math.isfinite(float(self.slope)) and math.isfinite(float(self.intercept))):
@@ -32,6 +39,14 @@ class PlattProfile:
             raise ValueError(f"PlattProfile prior_prob must be in (0, 1), got {self.prior_prob!r}")
         if int(self.fit_sample_size) < 0:
             raise ValueError("PlattProfile fit_sample_size must be >= 0")
+        if self.eval_ece is not None:
+            if (
+                isinstance(self.eval_ece, bool)
+                or not isinstance(self.eval_ece, (int, float))
+                or not math.isfinite(float(self.eval_ece))
+                or not (0.0 <= float(self.eval_ece) <= 1.0)
+            ):
+                raise ValueError(f"PlattProfile eval_ece must be in [0, 1], got {self.eval_ece!r}")
 
 
 class EvidenceCalibrator:
@@ -59,8 +74,10 @@ class EvidenceCalibrator:
         fit_dataset: str = "",
         fit_sample_size: int = 0,
         prior_prob: float = 0.5,
+        fit_artifact_digest: str = "",
+        eval_ece: float | None = None,
     ) -> None:
-        """Register a calibration profile with optional empirical fit provenance."""
+        """Register a calibration profile with optional empirical fit & eval provenance."""
         self._profiles[model_name] = PlattProfile(
             slope=slope,
             intercept=intercept,
@@ -68,6 +85,8 @@ class EvidenceCalibrator:
             fit_dataset=fit_dataset,
             fit_sample_size=fit_sample_size,
             prior_prob=prior_prob,
+            fit_artifact_digest=fit_artifact_digest,
+            eval_ece=eval_ece,
         )
 
     def get_profile(self, model_name: str) -> PlattProfile:
@@ -94,15 +113,16 @@ class EvidenceCalibrator:
         return max(0.001, min(0.999, calibrated))
 
     def calibrate_record(self, record: EvidenceRecord) -> EvidenceRecord:
-        """Return an EvidenceRecord separating likelihood P(E|H), LR, and prior-adjusted posterior P(H|E)."""
+        """Return an EvidenceRecord separating neutral-prior score P0(H|E), LR, and Bayes posterior P(H|E)."""
         raw_score = record.perceptual_score
         is_valid_score = (
             not isinstance(raw_score, bool)
             and isinstance(raw_score, (int, float))
             and math.isfinite(float(raw_score))
+            and 0.0 <= float(raw_score) <= 1.0
         )
         if not is_valid_score:
-            # Invalid/unmeasured scores MUST yield neutral LR=1.0 (never positive evidence!).
+            # Invalid/out-of-range/unmeasured scores MUST yield neutral LR=1.0 (never positive evidence!).
             profile_name = "uncalibrated_fallback"
             conf_kind = "unmeasured"
             calibrated_lik = 0.5
@@ -115,8 +135,10 @@ class EvidenceCalibrator:
                 profile_name = record.model_name
                 if (
                     profile.fitted
-                    and profile.fit_sample_size > 0
+                    and profile.fit_sample_size >= 30
                     and bool(profile.fit_dataset.strip())
+                    and bool(profile.fit_artifact_digest.strip())
+                    and profile.eval_ece is not None
                 ):
                     conf_kind = "calibrated_posterior"
                 else:

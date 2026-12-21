@@ -535,6 +535,19 @@ class ExecutiveRuntime:
                                 nd["scope"] = dict(target_scope)
                 batch_size = 400
                 batches_total = (len(ops) + batch_size - 1) // batch_size if ops else 0
+                if batches_total > 0:
+                    self._record_journal_event(
+                        author="offline_consolidation",
+                        session_id=self._session_id,
+                        data={
+                            "event": "offline_consolidation_intent",
+                            "consolidation_run_id": consolidation_run_id,
+                            "pre_snapshot_digest": pre_snapshot_digest,
+                            "batches_total": batches_total,
+                            "op_count": len(ops),
+                            "tenant_id": self._state.tenant_id,
+                        },
+                    )
                 for batch_idx, i in enumerate(range(0, len(ops), batch_size)):
                     batch_tx = dest_ws.commit_operations(
                         ops[i : i + batch_size],
@@ -556,6 +569,15 @@ class ExecutiveRuntime:
                 if commit_ok and tiered is not None:
                     tiered.notify_commit()
 
+            reconciled = False
+            if partial_writes_occurred and dest_ws is not None:
+                reconciled = self.reconcile_partial_consolidation(
+                    dest_ws,
+                    consolidation_run_id=consolidation_run_id,
+                    pre_snapshot_digest=pre_snapshot_digest,
+                    committed_tx_ids=committed_tx_ids,
+                )
+
             if commit_ok and not had_failure:
                 self._consolidation_count += 1
                 self._is_idle_consolidated = True
@@ -576,7 +598,8 @@ class ExecutiveRuntime:
                 "batches_total": batches_total,
                 "failed_batch_index": failed_batch_index,
                 "partial_writes_occurred": partial_writes_occurred,
-                "requires_reconciliation": partial_writes_occurred,
+                "reconciled": reconciled,
+                "requires_reconciliation": partial_writes_occurred and not reconciled,
                 "commit_ok": commit_ok,
                 "stages": stage_outcomes,
             }
@@ -599,6 +622,41 @@ class ExecutiveRuntime:
         finally:
             if neuromod is not None:
                 neuromod.exit_sleep_mode()
+
+    def reconcile_partial_consolidation(
+        self,
+        dest_ws: Any,
+        *,
+        consolidation_run_id: str,
+        pre_snapshot_digest: str,
+        committed_tx_ids: list[str],
+    ) -> bool:
+        """Attempt rollback/reconciliation after a mid-batch consolidation failure (CU-R08)."""
+        rollback_fn = getattr(dest_ws, "rollback_to_snapshot", None)
+        if not callable(rollback_fn) or not pre_snapshot_digest:
+            logger.warning(
+                "Partial consolidation %s requires manual reconciliation (txs=%s)",
+                consolidation_run_id,
+                committed_tx_ids,
+            )
+            return False
+        try:
+            res = rollback_fn(pre_snapshot_digest)
+            ok = res is not False
+            logger.info(
+                "Reconciled partial consolidation %s via snapshot %s (ok=%s)",
+                consolidation_run_id,
+                pre_snapshot_digest[:12],
+                ok,
+            )
+            return ok
+        except Exception as exc:
+            logger.error(
+                "Failed to reconcile partial consolidation %s: %s",
+                consolidation_run_id,
+                exc,
+            )
+            return False
 
     async def start_autonomous_loop(
         self,

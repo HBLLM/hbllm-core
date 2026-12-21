@@ -43,6 +43,8 @@ class _CustomSynthesizer:
 
 
 class _PassingExternalVerifier:
+    verifies_semantics = True
+
     def verify(
         self,
         unit: ArtifactUnitSpec,

@@ -87,6 +87,12 @@ class TaskState:
     DEFERRED = "deferred"
     EXPIRED = "expired"
     REJECTED = "rejected"
+    UNKNOWN = "unknown"
+    UNAVAILABLE = "unavailable"
+    PARTIAL = "partial"
+    PENDING_INTERVENTION = "pending_intervention"
+    CONFLICTED = "conflicted"
+    UNSUPPORTED = "unsupported"
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -502,16 +508,38 @@ class ServingTaskScheduler:
 
                 task.result = await asyncio.wait_for(run_task, timeout=eff_timeout)
                 if isinstance(task.result, dict):
-                    st = str(task.result.get("status", "")).strip().lower()
-                    if st in ("failed", "error", "denied", "rejected"):
-                        task.state = TaskState.FAILED
-                        task.error = str(task.result.get("error") or st)
-                    elif st == "cancelled":
-                        task.state = TaskState.CANCELLED
-                        task.error = str(task.result.get("error") or "cancelled")
-                    elif st in ("expired", "budget_exceeded"):
-                        task.state = TaskState.EXPIRED
-                        task.error = str(task.result.get("error") or st)
+                    if "status" in task.result:
+                        st = str(task.result.get("status") or "").strip().lower()
+                        err_msg = str(task.result.get("error") or st or "unknown_status")
+                        if st in ("ok", "success", "completed", "committed", "verified"):
+                            task.state = TaskState.COMPLETED
+                        elif st in ("failed", "error", "denied", "rejected"):
+                            task.state = TaskState.FAILED
+                            task.error = err_msg
+                        elif st in ("cancelled", "canceled"):
+                            task.state = TaskState.CANCELLED
+                            task.error = str(task.result.get("error") or "cancelled")
+                        elif st in ("expired", "budget_exceeded", "timeout"):
+                            task.state = TaskState.EXPIRED
+                            task.error = err_msg
+                        elif st in ("pending_intervention", "awaiting_approval"):
+                            task.state = TaskState.PENDING_INTERVENTION
+                            task.error = err_msg
+                        elif st == "unavailable":
+                            task.state = TaskState.UNAVAILABLE
+                            task.error = err_msg
+                        elif st == "partial":
+                            task.state = TaskState.PARTIAL
+                            task.error = err_msg
+                        elif st == "conflicted":
+                            task.state = TaskState.CONFLICTED
+                            task.error = err_msg
+                        elif st == "unsupported":
+                            task.state = TaskState.UNSUPPORTED
+                            task.error = err_msg
+                        else:
+                            task.state = TaskState.UNKNOWN
+                            task.error = err_msg
                     else:
                         task.state = TaskState.COMPLETED
                 else:

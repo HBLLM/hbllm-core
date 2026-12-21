@@ -185,12 +185,16 @@ class KernelEventBus:
         admin_wildcard: bool,
         is_wildcard: bool,
     ) -> bool:
-        """Fail-closed event scoping (CU-R11): private events require matching principal or admin grant."""
+        """Fail-closed event scoping (CU-R11): private events require matching tenant+principal."""
         if admin_wildcard:
             return True
         if sub_tenant is not None and event.tenant_id != sub_tenant:
             return False
         if event.principal_id is not None:
+            if event.tenant_id is not None and (
+                sub_tenant is None or sub_tenant != event.tenant_id
+            ):
+                return False
             if sub_principal is None or event.principal_id != sub_principal:
                 return False
         elif sub_principal is not None:
@@ -390,10 +394,22 @@ class KernelEventBus:
         if not admin_export:
             if tenant_id is not None:
                 events = [e for e in events if e.tenant_id == tenant_id]
-            if principal_id is not None:
-                events = [e for e in events if e.principal_id == principal_id]
+                if principal_id is not None:
+                    events = [e for e in events if e.principal_id == principal_id]
+                else:
+                    events = [e for e in events if e.principal_id is None]
             else:
-                events = [e for e in events if e.principal_id is None]
+                # Without explicit tenant_id, tenant-scoped private events are never returned (CU-R11).
+                events = [
+                    e
+                    for e in events
+                    if not (e.tenant_id is not None and e.principal_id is not None)
+                    and (
+                        e.principal_id == principal_id
+                        if principal_id is not None
+                        else e.principal_id is None
+                    )
+                ]
         return events[-last_n:]
 
     @property
