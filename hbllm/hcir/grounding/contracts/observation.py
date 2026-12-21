@@ -286,7 +286,7 @@ class ObservationEnvelope:
             self.provenance_hash
             or hashlib.sha256(
                 f"{self.observation_id}:{self.source_channel_id}:"
-                f"{self.sequence_number}:{self.wall_timestamp}:{eff_payload_hash}".encode()
+                f"{self.sequence_number}:{self.wall_timestamp}:{effective_payload_ref}".encode()
             ).hexdigest()
         )
 
@@ -340,7 +340,6 @@ class ObservationEnvelope:
         reference_frame: ReferenceFrame | None = None,
     ) -> ObservationEnvelope:
         ref = payload_ref or raw_payload_ref
-        hash_val = payload_hash or provenance_hash
         return cls(
             observation_id=observation_id,
             source_modality=source_modality,
@@ -354,8 +353,8 @@ class ObservationEnvelope:
             raw_payload_ref=ref,
             payload_ref=ref,
             metadata=metadata or {},
-            provenance_hash=hash_val,
-            payload_hash=hash_val,
+            provenance_hash=provenance_hash,
+            payload_hash=payload_hash,
             clock_domain=clock_domain,
             reference_frame=reference_frame,
         )

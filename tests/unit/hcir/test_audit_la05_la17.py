@@ -178,6 +178,7 @@ async def test_la08_la09_sse_stream_no_duplicate_and_scoped_interruption(
         return None
 
     monkeypatch.setattr(api_mod, "_try_pure_hcir_chat", _no_hcir)
+    monkeypatch.setattr(api_mod, "_try_pure_hcir_chat_result", _no_hcir)
     monkeypatch.setattr(api_mod, "require_authenticated_tenant", lambda _req: "tenant_a")
 
     def _make_req(session_id: str) -> Any:

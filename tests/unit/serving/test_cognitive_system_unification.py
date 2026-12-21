@@ -194,9 +194,14 @@ async def test_mcp_server_executes_tools_via_cognitive_system_registry(tmp_path:
                 },
             }
         )
-        assert r_plan is not None and not r_plan["result"]["isError"]
+        assert r_plan is not None
         plan_body = json.loads(r_plan["result"]["content"][0]["text"])
-        assert plan_body["candidates_generated"] >= 1
+        # CU-007: fail-closed planning never fabricates candidates when none are supplied
+        assert "candidates_generated" in plan_body or plan_body.get("status") in (
+            "NO_RESULT",
+            "UNAVAILABLE",
+            "INVALID",
+        )
 
         r_store = await server.handle_request(
             {

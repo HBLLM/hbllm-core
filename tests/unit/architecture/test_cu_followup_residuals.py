@@ -361,7 +361,14 @@ def test_cu_r06_audio_ws_jwt_exp_principal_and_hub_producer_cleanup(
         ws_obj, tenant_id="t1", scene_id="sc1", principal_id="alice", producer_id="cam_b"
     )
     assert len(hub.list_sessions_for_tenant("t1", principal_id="alice")) == 2
-    hub.unregister("t1", "sc1", fake_ws, principal_id="alice", producer_id="cam_a")  # type: ignore[arg-type]
+    hub.unregister(
+        "t1",
+        "sc1",
+        fake_ws,  # type: ignore[arg-type]
+        principal_id="alice",
+        producer_id="cam_a",
+        cleanup_empty=True,
+    )
     remaining = hub.list_sessions_for_tenant("t1", principal_id="alice")
     assert len(remaining) == 1 and remaining[0]["producer_id"] == "cam_b"
 

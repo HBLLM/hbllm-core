@@ -561,7 +561,7 @@ class MultimodalStreamHub:
         *,
         principal_id: str = "",
         producer_id: str = "",
-        cleanup_empty: bool = True,
+        cleanup_empty: bool = False,
     ) -> None:
         key = (tenant_id, principal_id, scene_id, producer_id)
         subs = self._subscribers.get(key)
@@ -751,7 +751,7 @@ async def multimodal_stream_websocket(ws: WebSocket) -> None:
                 payload.get("principal_id")
                 or payload.get("sub")
                 or payload.get("user_id")
-                or tenant_id
+                or "default"
             )
             raw_exp = payload.get("exp")
             if raw_exp is not None:

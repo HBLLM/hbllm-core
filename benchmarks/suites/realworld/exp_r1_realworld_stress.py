@@ -648,7 +648,9 @@ def _run_track_r5_multichapter_book(rng: np.random.Generator) -> RealWorldTrackS
     ws = HCIRWorkspaceState()
     tenant = "rw_book_tenant"
     scene = "rw_plant"
-    ReadingCurriculumIngestor().ingest_book(chapters, ws, source_name="engineering_manual.md")
+    ReadingCurriculumIngestor().ingest_book(
+        chapters, ws, source_name="engineering_manual.md", tenant_id=tenant
+    )
 
     # Degraded visual JPEG with real Tesseract OCR ("TURBINE")
     img = Image.new("RGB", (340, 200), (240, 244, 248))
@@ -941,7 +943,7 @@ def evaluate_external_directory(
         if suf in (".txt", ".md"):
             text = p.read_text(encoding="utf-8", errors="replace")
             if text.strip():
-                ingestor.ingest_book(text, ws, source_name=p.name)
+                ingestor.ingest_book(text, ws, source_name=p.name, tenant_id=tenant_id)
                 books += 1
         elif suf in (".png", ".jpg", ".jpeg"):
             img_bytes = p.read_bytes()

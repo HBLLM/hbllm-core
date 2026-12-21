@@ -472,6 +472,7 @@ def _run_ow3_multimodal_dialogue_qa(rng: np.random.Generator) -> RealWorldTrackS
         "The valve regulates coolant flow.",
         ws,
         source_name="manual_ow3.md",
+        tenant_id=tenant,
     )
 
     # 2. Natural visual concept learned & observed
@@ -746,6 +747,7 @@ def _run_ow6_active_curiosity_and_skill(rng: np.random.Generator) -> RealWorldTr
         "The cobalt gear regulates pressure. A turbine is a rotary machine.",
         ws,
         source_name="manual_ow6.md",
+        tenant_id=tenant,
     )
 
     # 1. Unknown visual object + co-occurring OCR text -> autonomous OCR self-teaching
@@ -840,6 +842,7 @@ def _run_ow7_live_streaming_multimodal(rng: np.random.Generator) -> RealWorldTra
         "The turbine temperature must stay below 80 degrees. Cobalt gear regulates turbine speed.",
         ws,
         source_name="ow7_manual.md",
+        tenant_id=tenant,
     )
 
     vis = VisualConceptGroundingEngine()

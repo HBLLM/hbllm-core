@@ -100,6 +100,7 @@ def test_live_multimodal_stream_session_end_to_end() -> None:
         "The turbine temperature must stay below 80 degrees. Cobalt gear regulates valve flow.",
         ws,
         source_name="live_manual.md",
+        tenant_id=tenant,
     )
 
     vis = VisualConceptGroundingEngine()

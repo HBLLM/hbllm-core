@@ -461,7 +461,10 @@ class MultimodalDialogueRuntime:
             from hbllm.hcir.language.reading_curriculum import ReadingCurriculumIngestor
 
             ReadingCurriculumIngestor().ingest_book(
-                en_text, self._workspace, source_name="dialogue_assertion"
+                en_text,
+                self._workspace,
+                source_name="dialogue_assertion",
+                tenant_id=tenant_id,
             )
             kb = self._bridge.commit_scene_to_book_knowledge(
                 self._workspace, tenant_id=tenant_id, scene_id=scene_id
@@ -845,16 +848,25 @@ class MultimodalDialogueRuntime:
                 use_native=use_native,
                 adaptive_noise_floor=True,
                 auto_native_speech=True,
+                speech_workspace=self._workspace,
                 read_only=True,
             )
             speech_texts: list[str] = []
+            speech_id_set = set(aud_res.speech_event_ids)
             for op in aud_res.operations:
-                nd = getattr(op, "node", None)
-                if isinstance(nd, EventNode) and nd.id in aud_res.speech_event_ids:
-                    sp = nd.event_data.get("speech")
+                if op.node_id in speech_id_set and isinstance(op.node_data, dict):
+                    ev_data = op.node_data.get("event_data") or {}
+                    sp = ev_data.get("speech") if isinstance(ev_data, dict) else None
                     txt = str(sp.get("text") if isinstance(sp, dict) else "").strip()
                     if txt:
                         speech_texts.append(txt)
+                else:
+                    nd = getattr(op, "node", None)
+                    if isinstance(nd, EventNode) and nd.id in speech_id_set:
+                        sp = nd.event_data.get("speech")
+                        txt = str(sp.get("text") if isinstance(sp, dict) else "").strip()
+                        if txt:
+                            speech_texts.append(txt)
         else:
             aud_res = self._audio_de.commit_to_workspace(
                 self._workspace,

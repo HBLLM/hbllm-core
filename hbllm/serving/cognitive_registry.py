@@ -115,6 +115,9 @@ def _is_capability_allowed_read_only(capability: str) -> bool:
         "knowledge.explain_how",
         "knowledge.explain_why",
         "world.query_state",
+        "planning.generate_candidates",
+        "planning.validate",
+        "planning.expand",
         "agents.list",
         "agents.status",
     }

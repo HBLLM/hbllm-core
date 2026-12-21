@@ -28,6 +28,7 @@ import pytest_asyncio
 from hbllm.network.bus import InProcessBus
 from hbllm.perception.audio_in_node import AudioInputNode
 from hbllm.perception.audio_out_node import AudioOutputNode
+from hbllm.perception.voice_config import ASRBackend, AudioPipelineConfig
 
 
 @pytest_asyncio.fixture
@@ -41,7 +42,10 @@ async def bus():
 @pytest.mark.asyncio
 async def test_audio_in_nvidia_rest_success(bus):
     """Verify that AudioInputNode makes the correct REST POST request to NVIDIA."""
-    node = AudioInputNode(node_id="test_audio_in")
+    node = AudioInputNode(
+        node_id="test_audio_in",
+        config=AudioPipelineConfig(asr_backend=ASRBackend.NVIDIA, allow_cloud_fallback=True),
+    )
     await node.start(bus)
 
     # Set up environment variables
@@ -77,7 +81,10 @@ async def test_audio_in_nvidia_rest_success(bus):
 @pytest.mark.asyncio
 async def test_audio_in_nvidia_rest_fallback(bus):
     """Verify that AudioInputNode falls back to local Moonshine on REST failure."""
-    node = AudioInputNode(node_id="test_audio_in")
+    node = AudioInputNode(
+        node_id="test_audio_in",
+        config=AudioPipelineConfig(asr_backend=ASRBackend.NVIDIA, allow_cloud_fallback=True),
+    )
     await node.start(bus)
 
     # Set up environment variables

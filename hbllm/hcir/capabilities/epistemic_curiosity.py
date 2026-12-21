@@ -68,7 +68,11 @@ class EpistemicCuriosityController:
         self._fetch_top_result = fetch_top_result
         self._grant = grant
         self._neuromodulation = neuromodulation
-        self._tenant_id = tenant_id
+        if tenant_id == "default" and tiered_workspace is not None:
+            tw_tenant = str(getattr(tiered_workspace, "tenant_id", "") or "").strip()
+            self._tenant_id = tw_tenant or tenant_id
+        else:
+            self._tenant_id = tenant_id
         self._principal_id = principal_id
         self._allow_network = bool(allow_network)
         self._recent_queries: deque[str] = deque(maxlen=max(1, self._max_session_queries))

@@ -149,7 +149,15 @@ def execute_world_capability(
         return _world_unavailable(name)
 
     if name in ("world.predict", "world.predict_outcome", "world_prediction"):
-        action_intent = str(params.get("action_intent") or "").strip()
+        action_intent = str(
+            params.get("action_intent")
+            or params.get("action")
+            or params.get("hypothesis")
+            or params.get("scenario")
+            or params.get("intent")
+            or params.get("target")
+            or ""
+        ).strip()
         if not action_intent:
             return CapabilityResult(
                 capability_name=name,

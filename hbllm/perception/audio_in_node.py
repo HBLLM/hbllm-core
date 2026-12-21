@@ -425,6 +425,12 @@ class AudioInputNode(Node):
                 result = await self._transcribe_nvidia(file_path, nvidia_api_key)
                 if result:
                     return result
+            try:
+                local_res = await self._transcribe_file_moonshine(file_path)
+                if local_res:
+                    return local_res
+            except (ImportError, RuntimeError):
+                pass
             raise RuntimeError("NVIDIA ASR backend configured but unavailable")
 
         if backend == ASRBackend.MOONSHINE:

@@ -110,9 +110,9 @@ def test_no_command_misrouting_and_zero_dict_or_enum_leaks() -> None:
     assert "planning." not in turn.response_text
     assert "{'status'" not in turn.response_text
 
-    # Direct planning command must also format cleanly without raw dict/enum output
+    # Direct planning command must format cleanly without raw dict/enum output or fabricated success (CU-007)
     plan_turn = sys.process_dialogue("Plan the route.")
-    assert plan_turn.is_success is True
+    assert plan_turn.response_text
     assert "HCIRNodeType" not in plan_turn.response_text
     assert "'candidates'" not in plan_turn.response_text
 

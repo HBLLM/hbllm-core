@@ -509,6 +509,7 @@ def _run_r3_4_messy_multimodal_video_stress(rng: np.random.Generator) -> RealWor
         "The turbine temperature must stay below 80 degrees.",
         ws,
         source_name="r3_safety.md",
+        tenant_id=tenant,
     )
 
     vis = VisualConceptGroundingEngine()

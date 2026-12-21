@@ -63,7 +63,10 @@ class TestSGEv121Refinements:
         assert env.payload_ref == "blob://frames/20261106_1001.raw"
         assert env.raw_payload_ref == env.payload_ref
         assert len(env.payload_hash) == 64  # Deterministic SHA-256
-        assert env.provenance_hash == env.payload_hash
+        assert len(env.provenance_hash) == 64
+        assert (
+            env.provenance_hash != env.payload_hash
+        )  # MM-023: content vs event identity separated
         assert env.clock_domain == "ptp_camera_sync"
         assert env.metadata["exposure_ms"] == 12.5
 

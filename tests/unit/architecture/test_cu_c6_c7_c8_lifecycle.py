@@ -381,13 +381,15 @@ async def test_c7_cu017_executive_runtime_consolidation_guards() -> None:
     assert cortex.replayed == []
     assert len(ws.graph.nodes) == 0
 
-    # Normal consolidation replays ONLY verified finite positive reward trajectory within replay_window
+    # Normal consolidation emits pre-write intent + post-commit completion (CU-R08)
+    # and replays ONLY verified finite positive reward trajectory within replay_window
     await rt.run_offline_consolidation(read_only=False)
     assert cortex.replayed == [2.0]
-    assert len(journal) == 1
-    assert journal[0]["stages"]["hippocampal_replay"]["replayed"] == 1  # type: ignore[index]
-    assert journal[0]["stages"]["hippocampal_replay"]["rejected_unverified"] >= 2  # type: ignore[index]
-    assert journal[0]["partial_writes_occurred"] is False
+    assert len(journal) == 2
+    assert journal[0]["event"] == "offline_consolidation_intent"
+    assert journal[-1]["stages"]["hippocampal_replay"]["replayed"] == 1  # type: ignore[index]
+    assert journal[-1]["stages"]["hippocampal_replay"]["rejected_unverified"] >= 2  # type: ignore[index]
+    assert journal[-1]["partial_writes_occurred"] is False
 
     # Also verify missing, NaN, and bool rewards are rejected even when inside the tail window
     cortex.successful_trajectories = [
@@ -398,7 +400,7 @@ async def test_c7_cu017_executive_runtime_consolidation_guards() -> None:
     cortex.replayed.clear()
     await rt.run_offline_consolidation(read_only=False)
     assert cortex.replayed == []
-    assert journal[1]["stages"]["hippocampal_replay"]["rejected_unverified"] == 3  # type: ignore[index]
+    assert journal[-1]["stages"]["hippocampal_replay"]["rejected_unverified"] == 3  # type: ignore[index]
 
 
 @pytest.mark.asyncio

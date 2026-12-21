@@ -1410,6 +1410,7 @@ def commit_propositions(
     on_batch_precondition: Callable[[list[TransactionOperation], str], Any] | None = None,
     on_store_prepare: Callable[[dict[str, Any], str], None] | None = None,
     saga_metadata: dict[str, Any] | None = None,
+    tenant_id: str | None = None,
 ) -> tuple[int, int, int]:
     """Commit extracted propositions into HCIR workspace & optional ontology store atomically.
 
@@ -1440,6 +1441,13 @@ def commit_propositions(
         if not hasattr(workspace, "commit_operations") and hasattr(workspace, "persistent")
         else workspace
     ) or workspace
+    eff_tenant = (
+        tenant_id
+        or str(getattr(target_ws, "tenant_id", "") or "")
+        or str(getattr(workspace, "tenant_id", "") or "")
+        or "default"
+    )
+    node_scope = Scope(tenant_id=eff_tenant)
     node_ops: list[TransactionOperation] = []
     edge_ops: list[TransactionOperation] = []
     created_concepts: set[str] = set()
@@ -1529,6 +1537,7 @@ def commit_propositions(
                         label=display,
                         definition=defn,
                         domain="t4_reading_curriculum",
+                        scope=node_scope,
                         tags=["t4_reading", display],
                     )
                 )
@@ -1547,6 +1556,7 @@ def commit_propositions(
             id=f"t4_belief_{prop.subject}_{prop.relation}_{prop.obj}",
             statement=f"{prop.subject.replace('_', ' ')} {prop.relation} {prop.obj.replace('_', ' ')}",
             confidence=0.88 if not prop.polarity else 0.82,
+            scope=node_scope,
             tags=["t4_reading_curriculum", prop.relation, prop.source_file],
             properties={
                 "source_file": prop.source_file,
@@ -1631,6 +1641,7 @@ def commit_propositions(
                             label=rec_display,
                             definition="",
                             domain="t4_reading_curriculum",
+                            scope=node_scope,
                             tags=["t4_reading", rec_display],
                         )
                     )
@@ -2182,6 +2193,7 @@ class ReadingCurriculumIngestor:
         max_propositions: int = 500,
         batch_size: int = 100,
         source_name: str = "",
+        tenant_id: str | None = None,
     ) -> ReadingCurriculumStats:
         """Read an entire book/text, consolidate by entity-salience, and commit chronologically."""
         t0 = time.perf_counter()
@@ -2243,6 +2255,7 @@ class ReadingCurriculumIngestor:
         for prop in selected:
             _record_prop_tally(prop, stats)
 
+        eff_tenant = tenant_id or str(getattr(workspace, "tenant_id", "") or "default")
         nodes_committed, edges_committed, store_hypernyms_added = commit_propositions(
             selected,
             workspace,
@@ -2251,9 +2264,15 @@ class ReadingCurriculumIngestor:
             author="t4_reading_curriculum",
             batch_size=batch_size,
             link_temporal_events=True,
+            tenant_id=eff_tenant,
         )
         proc_nodes = commit_procedural_definitions(
-            raw_text, workspace, grant=grant, author="t4_reading_curriculum", source_label=label
+            raw_text,
+            workspace,
+            grant=grant,
+            author="t4_reading_curriculum",
+            source_label=label,
+            tenant_id=eff_tenant,
         )
         stats.nodes_committed = nodes_committed + proc_nodes
         stats.edges_committed, stats.store_hypernyms_added = edges_committed, store_hypernyms_added
