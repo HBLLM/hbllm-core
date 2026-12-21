@@ -47,3 +47,11 @@ AGKI-045,P0,P11,S17,VERIFIED_EXISTING,"test_state_ownership_invariants, test_boo
 AGKI-046,P1,P11,S19,FIXED_VERIFIED,agki_v1 added to IIEC runner (--suite agki_v1) with 24/24 native vs 10/24 simple & 8/24 rag
 AGKI-047,P0,P11,S19,BLOCKED_ENV,"Local gates green (356/356 pytest, Rust check/fmt, MyPy 1211, Ruff, Bandit, strict profile p95=0.146/6.02ms); Docker/PG/remote CI blocked locally"
 AGKI-048,P0,P11,S19,FIXED_VERIFIED,All AGKI audit reports generated at exact functional SHA afebc07f; independent_external_certification=false
+R19,P0,P02,S03,FIXED_VERIFIED,"Shared _validate_hypernym_batch used atomically by both upsert_hypernyms and upsert_many; zero partial mutation, cache clear or revision bump on cycle rejection"
+R20,P0,P02,S05,FIXED_VERIFIED,"Durable revision persisted in ontology_meta and hydrated on reopen; ontology_source_support enables same-source downward revisions while preserving independent corroborators"
+R21,P0,P04,S06/S07,FIXED_VERIFIED,"GroundedConceptRegistry fails closed on None/missing/False is_committed; rejects all-invalid member_ids; deduplicates event_id and bounds tracked concepts & history"
+R22,P0,P03,S01,FIXED_VERIFIED,"Removed _ATTR_MODIFIER_STOPWORDS so maximum/minimum/rated/total/current qualifiers are preserved; distinct non-matching identifier stems rejected (agki_a11_superseded_current honestly abstains)"
+R23,P0,P01/P08,S09,FIXED_VERIFIED,"Curiosity testimony keyed by URL+content SHA-256 digest preserves distinct versions of same URL; existing ConceptNode definition never overwritten; fail-closed commit ack"
+R24,P1,P05,S11,FIXED_VERIFIED,"AnalogyOperator blocks reversed edges only for asymmetric HCIREdgeType members (PART_OF, INSTANCE_OF, etc.), preserving legitimate CAUSES feedback loops"
+R25,P0,P11,S19,OPEN,"Full 120-case AGKI v2 (10+ independent scenarios/family, 3+ seeds, structured effect-receipt oracles, live VM skill validation & target-only ablations) remains open"
+R26,P0,P11,S19,PARTIAL,"Added AGKI_PROTOCOL, AGKI_DATASET_CARD, AGKI_LEARNING_TRANSFER_REPORT & AGKI_REPRODUCE; remote CI, candidate clean Docker & full target denominator audit remain pending/blocked locally"

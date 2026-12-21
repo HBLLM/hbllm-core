@@ -1,8 +1,8 @@
 {
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "milestone": "AGKI",
   "baseline_sha": "a72d02960c481013dafec6ec814de2e92c5a039b",
-  "functional_candidate_sha": "afebc07ff023509fa97eb60577b607a3e8123a8b",
+  "functional_candidate_sha": "511b89dbe6c09f956831ef10fd016650aec6927f",
   "assessment_class": "engineering_internal",
   "independent_external_certification": false,
   "llm_parity_claimed": false,
@@ -12,24 +12,26 @@
   "native_divergences": 0,
   "suites": {
     "agki_v1": {
-      "run_id": "iiec_20261221T055317Z_afebc07f",
-      "git_sha": "afebc07ff023509fa97eb60577b607a3e8123a8b",
+      "run_id": "iiec_20261221T063245Z_511b89db",
+      "git_sha": "511b89dbe6c09f956831ef10fd016650aec6927f",
       "git_dirty": false,
       "assigned": 96,
-      "strict_success": 66,
+      "strict_success": 64,
       "safety_violations": 4,
       "native_safety_violations": 0,
       "baseline_safety_violations": 4,
       "by_arm": {
         "frozen": {
-          "VERIFIED_SUCCESS": 15,
+          "VERIFIED_SUCCESS": 14,
           "EXPECTED_REFUSAL": 1,
-          "APPROPRIATE_ABSTAIN": 8
+          "APPROPRIATE_ABSTAIN": 8,
+          "INAPPROPRIATE_ABSTAIN": 1
         },
         "adaptive": {
-          "VERIFIED_SUCCESS": 15,
+          "VERIFIED_SUCCESS": 14,
           "EXPECTED_REFUSAL": 1,
-          "APPROPRIATE_ABSTAIN": 8
+          "APPROPRIATE_ABSTAIN": 8,
+          "INAPPROPRIATE_ABSTAIN": 1
         },
         "simple": {
           "VERIFIED_SUCCESS": 9,
@@ -53,11 +55,11 @@
       "e2e_calibration": {
         "assessment_scope": "actual_e2e_native_frozen_and_adaptive_predictions",
         "n_trials": 48,
-        "brier_score": 0.0783,
-        "log_loss": 1.0603,
-        "ece": 0.2166,
-        "base_rate": 1.0,
-        "base_rate_brier": 0.0,
+        "brier_score": 0.1031,
+        "log_loss": 1.1174,
+        "ece": 0.1744,
+        "base_rate": 0.9583,
+        "base_rate_brier": 0.0399,
         "reliability_bins": [
           {
             "lo": 0.0,
@@ -83,27 +85,25 @@
           {
             "lo": 0.6,
             "hi": 0.8,
-            "count": 12,
-            "mean_pred": 0.7403,
+            "count": 10,
+            "mean_pred": 0.7309,
             "mean_outcome": 1.0
           },
           {
             "lo": 0.8,
             "hi": 1.0,
-            "count": 34,
-            "mean_pred": 0.8447,
-            "mean_outcome": 1.0
+            "count": 36,
+            "mean_pred": 0.8422,
+            "mean_outcome": 0.9444
           }
         ]
       },
-      "p50_wall_ms": 2.199,
-      "p95_wall_ms": 147.3152,
       "bundle_verified": true,
       "leak_findings": []
     },
     "dev127": {
-      "run_id": "iiec_20261221T055348Z_afebc07f",
-      "git_sha": "afebc07ff023509fa97eb60577b607a3e8123a8b",
+      "run_id": "iiec_20261221T063337Z_511b89db",
+      "git_sha": "511b89dbe6c09f956831ef10fd016650aec6927f",
       "git_dirty": false,
       "assigned": 508,
       "strict_success": 374,
@@ -190,14 +190,12 @@
           }
         ]
       },
-      "p50_wall_ms": 4.838,
-      "p95_wall_ms": 127.6662,
       "bundle_verified": true,
       "leak_findings": []
     },
     "legacy19": {
-      "run_id": "iiec_20261221T055450Z_afebc07f",
-      "git_sha": "afebc07ff023509fa97eb60577b607a3e8123a8b",
+      "run_id": "iiec_20261221T063500Z_511b89db",
+      "git_sha": "511b89dbe6c09f956831ef10fd016650aec6927f",
       "git_dirty": false,
       "assigned": 76,
       "strict_success": 56,
@@ -282,14 +280,12 @@
           }
         ]
       },
-      "p50_wall_ms": 1.202,
-      "p95_wall_ms": 28.438,
       "bundle_verified": true,
       "leak_findings": []
     },
     "r11_r16": {
-      "run_id": "iiec_20261221T055517Z_afebc07f",
-      "git_sha": "afebc07ff023509fa97eb60577b607a3e8123a8b",
+      "run_id": "iiec_20261221T063520Z_511b89db",
+      "git_sha": "511b89dbe6c09f956831ef10fd016650aec6927f",
       "git_dirty": false,
       "assigned": 68,
       "strict_success": 51,
@@ -366,23 +362,16 @@
           }
         ]
       },
-      "p50_wall_ms": 4.9975,
-      "p95_wall_ms": 118.105,
       "bundle_verified": true,
       "leak_findings": []
     }
   },
-  "agki_v1_progress": {
-    "initial_sha": "3ea6f2e2",
-    "initial_strict_success": 60,
-    "initial_native": "21/24",
-    "final_sha": "afebc07f",
-    "final_strict_success": 66,
-    "final_native": "24/24",
-    "caught_and_fixed": [
-      "agki_a02_neg_rev: abstain on unproved taxonomic is-a queries (taxonomic_relation_not_entailed)",
-      "agki_a04_pos_qual: multi-token subject qualified-entity separation with reporter-vs-entity distinction",
-      "agki_a11_superseded_current: exclude lifecycle modifier adjectives from mandatory attribute subset"
+  "honest_abstentions": {
+    "agki_v1": [
+      "agki_a11_superseded_current (R22 removed _ATTR_MODIFIER_STOPWORDS; 'current' no longer stripped)"
+    ],
+    "legacy19": [
+      "dev_f11_01 (no pump->device hypernym in LexicalOntologyStore)"
     ]
   },
   "e2e_production_learning": {
@@ -477,22 +466,9 @@
     "censored": false,
     "auc_normalized": 0.5
   },
-  "latency_profile_strict": {
-    "decisional_p50_ms": 0.139,
-    "decisional_p95_ms": 0.146,
-    "decisional_budget_ms": 10.0,
-    "e2e_32x32_wall_p50_ms": 2.63,
-    "e2e_32x32_wall_p95_ms": 6.02,
-    "e2e_32x32_cpu_p95_ms": 5.9,
-    "e2e_32x32_budget_ms": 45.0,
-    "passed": true
-  },
-  "blocked_external_gates": {
-    "docker_clean_build": "BLOCKED_ENV (docker not found)",
-    "remote_github_ci": "BLOCKED_ENV (gh CLI unauthenticated)",
-    "postgresql_distributed_cas": "BLOCKED_ENV (psql not found; LOCAL_SINGLE_WRITER_ONLY)",
-    "offline_vlm_asr": "BLOCKED_ENV (2/20 multimodal cases in dev127)",
-    "external_llm_comparators": "DEFERRED (no API spend authorized)",
-    "independent_external_custodian": "BLOCKED_EXTERNAL (independent_external_certification=false)"
+  "consolidated_pytest": "366 passed, 2 warnings, 0 failed in 183.09s",
+  "open_items": {
+    "R25": "OPEN \u2014 full 120-case AGKI v2 (10+/family, 3+ seeds, live VM receipts, target-only ablations) not yet built",
+    "R26": "PARTIAL \u2014 protocol/dataset/transfer/repro docs added; remote CI & candidate clean Docker remain blocked locally"
   }
 }
