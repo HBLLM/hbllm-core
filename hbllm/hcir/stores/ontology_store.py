@@ -1459,13 +1459,20 @@ class LexicalOntologyStore:
         """Authoritative single-source/whole-alignment support mutation + projection sync (R20A)."""
         key_id = f"{lang_c}\0{lem_c}\0{en_c}"
         support_changed = False
-        if whole_alignment and conf_c <= 0.0:
+        if whole_alignment:
             dcur = self._conn.execute(
                 "DELETE FROM ontology_source_support "
                 "WHERE table_name = 'concept_alignments' AND key_id = ?",
                 (key_id,),
             )
             support_changed = bool(dcur.rowcount and dcur.rowcount > 0)
+            if conf_c > 0.0:
+                self._conn.execute(
+                    "INSERT INTO ontology_source_support (table_name, key_id, source, weight) "
+                    "VALUES ('concept_alignments', ?, ?, ?)",
+                    (key_id, src_c or "revision", conf_c),
+                )
+                support_changed = True
         elif conf_c <= 0.0:
             dcur = self._conn.execute(
                 "DELETE FROM ontology_source_support "
@@ -1564,9 +1571,9 @@ class LexicalOntologyStore:
         lemma: str,
         en_concept: str,
         new_confidence: float,
-        source: str | None = "revision",
+        source: str | None = None,
     ) -> bool:
-        """Atomically revise/revoke source support (or whole alignment if ``source is None``) (R20A)."""
+        """Atomically revise/revoke a specific source or whole alignment (when ``source is None``) (R20A)."""
         lang_c = language.strip().lower()
         lem_c = lemma.strip().lower()
         en_c = en_concept.strip().lower()
