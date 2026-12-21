@@ -13,9 +13,11 @@ import json
 import math
 import re
 import sqlite3
+import threading
 import time
 from collections import deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -87,7 +89,15 @@ class LexicalOntologyStore:
     def __init__(self, db_path: Path | str = DEFAULT_ONTOLOGY_DB) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        # R19: isolation_level=None enables explicit BEGIN IMMEDIATE serialized by _write_lock.
+        self._write_lock = threading.RLock()
+        self._tx_depth: int = 0
+        self._conn = sqlite3.connect(
+            str(self.db_path),
+            check_same_thread=False,
+            isolation_level=None,
+        )
+        self._conn.execute("PRAGMA busy_timeout=5000;")
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._conn.execute("PRAGMA cache_size=-32768;")
@@ -105,6 +115,26 @@ class LexicalOntologyStore:
         self._translit_cache: dict[tuple[str, str], list[str]] = {}
         self._revision: int = 0
         self._init_schema()
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[None]:
+        """Serialize single-process writers with RLock + explicit BEGIN IMMEDIATE (R19)."""
+        with self._write_lock:
+            outer = self._tx_depth == 0
+            if outer:
+                self._conn.execute("BEGIN IMMEDIATE;")
+            self._tx_depth += 1
+            try:
+                yield
+            except BaseException:
+                self._tx_depth -= 1
+                if outer and self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK;")
+                raise
+            else:
+                self._tx_depth -= 1
+                if outer and self._conn.in_transaction:
+                    self._conn.execute("COMMIT;")
 
     @property
     def revision(self) -> int:
@@ -212,31 +242,48 @@ class LexicalOntologyStore:
                 key_id TEXT NOT NULL,
                 source TEXT NOT NULL,
                 weight REAL NOT NULL,
+                version INTEGER NOT NULL DEFAULT 0,
+                revoked INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (table_name, key_id, source)
             );
             """
         )
-        cols = {
-            row[1] for row in self._conn.execute("PRAGMA table_info(lexical_entries);").fetchall()
-        }
-        if "frequency" not in cols:
-            self._conn.execute(
-                "ALTER TABLE lexical_entries ADD COLUMN frequency INTEGER NOT NULL DEFAULT 0;"
-            )
-        # Idempotent migration: backfill legacy semantic_relations & concept_alignments
-        # rows into ontology_source_support so new lower-confidence sources never clobber
-        # pre-existing independent support (R20B).
-        self._migrate_legacy_source_support_in_tx()
-        # Hydrate durable monotonic revision across reopen/restart (R20 / AGKI-012).
-        rev_row = self._conn.execute(
-            "SELECT value FROM ontology_meta WHERE key = 'revision';"
-        ).fetchone()
-        if rev_row is not None:
-            try:
-                self._revision = max(0, int(rev_row[0]))
-            except (TypeError, ValueError):
-                self._revision = 0
-        self._conn.commit()
+        with self._write_tx():
+            cols = {
+                row[1]
+                for row in self._conn.execute("PRAGMA table_info(lexical_entries);").fetchall()
+            }
+            if "frequency" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE lexical_entries ADD COLUMN frequency INTEGER NOT NULL DEFAULT 0;"
+                )
+            sup_cols = {
+                row[1]
+                for row in self._conn.execute(
+                    "PRAGMA table_info(ontology_source_support);"
+                ).fetchall()
+            }
+            if "version" not in sup_cols:
+                self._conn.execute(
+                    "ALTER TABLE ontology_source_support ADD COLUMN version INTEGER NOT NULL DEFAULT 0;"
+                )
+            if "revoked" not in sup_cols:
+                self._conn.execute(
+                    "ALTER TABLE ontology_source_support ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0;"
+                )
+            # Idempotent migration: backfill legacy semantic_relations & concept_alignments
+            # rows into ontology_source_support so new lower-confidence sources never clobber
+            # pre-existing independent support (R20B).
+            self._migrate_legacy_source_support_in_tx()
+            # Hydrate durable monotonic revision across reopen/restart (R20 / AGKI-012).
+            rev_row = self._conn.execute(
+                "SELECT value FROM ontology_meta WHERE key = 'revision';"
+            ).fetchone()
+            if rev_row is not None:
+                try:
+                    self._revision = max(0, int(rev_row[0]))
+                except (TypeError, ValueError):
+                    self._revision = 0
 
         cur = self._conn.execute("SELECT count(*) FROM lexical_entries;")
         row = cur.fetchone()
@@ -385,7 +432,7 @@ class LexicalOntologyStore:
         )
 
         staged_rev: int | None = None
-        with self._conn:
+        with self._write_tx():
             # R19: Validate batch cycles INSIDE the same write transaction as publication!
             if edge_rows and not self._validate_hypernym_batch(edge_rows):
                 return 0, 0
@@ -498,7 +545,7 @@ class LexicalOntologyStore:
         """CAS-safe compensation of scoped ontology-store rows touched by a rolled-back saga."""
         reverted = 0
         conflicts: list[dict[str, Any]] = []
-        with self._conn:
+        with self._write_tx():
             for item in snapshots.get("edges", []):
                 lang, child, parent = item["key"]
                 before = item.get("before")
@@ -737,7 +784,7 @@ class LexicalOntologyStore:
         if not rows:
             return
         staged_rev: int | None = None
-        with self._conn:
+        with self._write_tx():
             before = self._conn.total_changes
             self._conn.executemany(
                 "UPDATE lexical_entries SET frequency = MAX(frequency, ?) "
@@ -1076,7 +1123,7 @@ class LexicalOntologyStore:
         if not raw_edges:
             return 0
         staged_rev: int | None = None
-        with self._conn:
+        with self._write_tx():
             # R19: Validate cycles INSIDE the same write transaction as publication!
             if not self._validate_hypernym_batch(raw_edges):
                 return 0
@@ -1129,7 +1176,7 @@ class LexicalOntologyStore:
         )
         conf_val = max(0.0, min(1.0, float(confidence)))
         now_ts = time.time()
-        with self._conn:
+        with self._write_tx():
             self._conn.execute(
                 """
                 INSERT INTO lexical_senses (
@@ -1237,7 +1284,7 @@ class LexicalOntologyStore:
         new_status = str(status).strip().lower() if status is not None else str(row[1])
         new_def = str(definition) if definition is not None else str(row[2])
         new_prov = str(provenance) if provenance is not None else str(row[3])
-        with self._conn:
+        with self._write_tx():
             self._conn.execute(
                 "UPDATE lexical_senses SET confidence = ?, status = ?, definition = ?, "
                 "provenance = ?, revision = revision + 1, updated_at = ? WHERE sense_id = ?",
@@ -1307,7 +1354,7 @@ class LexicalOntologyStore:
         if not cleaned:
             return 0
         staged_rev: int | None = None
-        with self._conn:
+        with self._write_tx():
             changed = 0
             for lang_c, subj_c, rel_c, obj_c, wt_c, src_c in cleaned:
                 key_id = f"{lang_c}\0{subj_c}\0{rel_c}\0{obj_c}"
@@ -1455,9 +1502,28 @@ class LexicalOntologyStore:
         src_c: str,
         *,
         whole_alignment: bool = False,
+        event_version: int | None = None,
+        require_existing: bool = False,
     ) -> bool:
-        """Authoritative single-source/whole-alignment support mutation + projection sync (R20A)."""
+        """Authoritative single-source/whole-alignment support mutation + tombstones (R20A)."""
         key_id = f"{lang_c}\0{lem_c}\0{en_c}"
+        if require_existing:
+            existing_proj = self._conn.execute(
+                "SELECT 1 FROM concept_alignments WHERE language = ? AND lemma = ? AND en_concept = ?",
+                (lang_c, lem_c, en_c),
+            ).fetchone()
+            existing_sup = (
+                self._conn.execute(
+                    "SELECT 1 FROM ontology_source_support "
+                    "WHERE table_name = 'concept_alignments' AND key_id = ? AND source = ?",
+                    (key_id, src_c),
+                ).fetchone()
+                if not whole_alignment
+                else None
+            )
+            if existing_proj is None and existing_sup is None:
+                return False
+
         support_changed = False
         if whole_alignment:
             dcur = self._conn.execute(
@@ -1467,36 +1533,81 @@ class LexicalOntologyStore:
             )
             support_changed = bool(dcur.rowcount and dcur.rowcount > 0)
             if conf_c > 0.0:
+                eff_v = int(event_version) if event_version is not None else 1
                 self._conn.execute(
-                    "INSERT INTO ontology_source_support (table_name, key_id, source, weight) "
-                    "VALUES ('concept_alignments', ?, ?, ?)",
-                    (key_id, src_c or "revision", conf_c),
+                    "INSERT INTO ontology_source_support "
+                    "(table_name, key_id, source, weight, version, revoked) "
+                    "VALUES ('concept_alignments', ?, ?, ?, ?, 0)",
+                    (key_id, src_c or "revision", conf_c, eff_v),
                 )
                 support_changed = True
+            else:
+                eff_v = int(event_version) if event_version is not None else 1
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO ontology_source_support "
+                    "(table_name, key_id, source, weight, version, revoked) "
+                    "VALUES ('concept_alignments', ?, ?, 0.0, ?, 1)",
+                    (key_id, src_c or "revision", eff_v),
+                )
         elif conf_c <= 0.0:
-            dcur = self._conn.execute(
-                "DELETE FROM ontology_source_support "
-                "WHERE table_name = 'concept_alignments' AND key_id = ? AND source = ?",
-                (key_id, src_c),
-            )
-            support_changed = bool(dcur.rowcount and dcur.rowcount > 0)
-        else:
             prev_sup = self._conn.execute(
-                "SELECT weight FROM ontology_source_support "
+                "SELECT weight, version, revoked FROM ontology_source_support "
                 "WHERE table_name = 'concept_alignments' AND key_id = ? AND source = ?",
                 (key_id, src_c),
             ).fetchone()
-            if prev_sup is None or float(prev_sup[0]) != conf_c:
+            if prev_sup is not None:
+                prev_v = int(prev_sup[1] or 0)
+                eff_v = int(event_version) if event_version is not None else (prev_v + 1)
+                if event_version is not None and eff_v < prev_v:
+                    return False
+                if int(prev_sup[2] or 0) != 1 or float(prev_sup[0]) != 0.0 or eff_v > prev_v:
+                    self._conn.execute(
+                        "UPDATE ontology_source_support "
+                        "SET weight = 0.0, version = ?, revoked = 1 "
+                        "WHERE table_name = 'concept_alignments' AND key_id = ? AND source = ?",
+                        (eff_v, key_id, src_c),
+                    )
+                    support_changed = True
+        else:
+            prev_sup = self._conn.execute(
+                "SELECT weight, version, revoked FROM ontology_source_support "
+                "WHERE table_name = 'concept_alignments' AND key_id = ? AND source = ?",
+                (key_id, src_c),
+            ).fetchone()
+            if prev_sup is not None:
+                prev_wt, prev_v, prev_rev = (
+                    float(prev_sup[0]),
+                    int(prev_sup[1] or 0),
+                    int(prev_sup[2] or 0),
+                )
+                # R20A tombstone check: reject stale replay of a revoked source!
+                if prev_rev == 1 and (event_version is None or int(event_version) <= prev_v):
+                    return False
+                if event_version is not None and int(event_version) < prev_v:
+                    return False
+                eff_v = int(event_version) if event_version is not None else prev_v
+                if prev_rev == 1 or prev_wt != conf_c or eff_v > prev_v:
+                    self._conn.execute(
+                        "UPDATE ontology_source_support "
+                        "SET weight = ?, version = ?, revoked = 0 "
+                        "WHERE table_name = 'concept_alignments' AND key_id = ? AND source = ?",
+                        (conf_c, eff_v, key_id, src_c),
+                    )
+                    support_changed = True
+            else:
+                eff_v = int(event_version) if event_version is not None else 0
                 self._conn.execute(
-                    "INSERT INTO ontology_source_support (table_name, key_id, source, weight) "
-                    "VALUES ('concept_alignments', ?, ?, ?) "
-                    "ON CONFLICT(table_name, key_id, source) DO UPDATE SET weight = excluded.weight",
-                    (key_id, src_c, conf_c),
+                    "INSERT INTO ontology_source_support "
+                    "(table_name, key_id, source, weight, version, revoked) "
+                    "VALUES ('concept_alignments', ?, ?, ?, ?, 0)",
+                    (key_id, src_c, conf_c, eff_v),
                 )
                 support_changed = True
+
         best = self._conn.execute(
             "SELECT source, weight FROM ontology_source_support "
             "WHERE table_name = 'concept_alignments' AND key_id = ? "
+            "  AND revoked = 0 AND weight > 0.0 "
             "ORDER BY weight DESC, source ASC LIMIT 1",
             (key_id,),
         ).fetchone()
@@ -1527,11 +1638,15 @@ class LexicalOntologyStore:
 
     def upsert_concept_alignments(
         self,
-        rows: Iterable[tuple[str, str, str, float, str]],
+        rows: Iterable[tuple[Any, ...]],
     ) -> int:
-        """Bulk-upsert `(language, lemma, en_concept, confidence, source)` alignments."""
-        cleaned: list[tuple[str, str, str, float, str]] = []
-        for lang, lemma, en, conf, src in rows:
+        """Bulk-upsert `(language, lemma, en_concept, confidence, source[, version])` alignments."""
+        cleaned: list[tuple[str, str, str, float, str, int | None]] = []
+        for row in rows:
+            if len(row) < 5:
+                continue
+            lang, lemma, en, conf, src = row[0], row[1], row[2], row[3], row[4]
+            ver_raw = row[5] if len(row) >= 6 else None
             if not (str(lang).strip() and str(lemma).strip() and str(en).strip()):
                 continue
             try:
@@ -1540,6 +1655,7 @@ class LexicalOntologyStore:
                 continue
             if not math.isfinite(f_conf):
                 continue
+            ver_val: int | None = int(ver_raw) if ver_raw is not None else None
             cleaned.append(
                 (
                     str(lang).strip().lower(),
@@ -1547,15 +1663,18 @@ class LexicalOntologyStore:
                     str(en).strip().lower(),
                     max(0.0, min(1.0, f_conf)),
                     str(src or ""),
+                    ver_val,
                 )
             )
         if not cleaned:
             return 0
         staged_rev: int | None = None
-        with self._conn:
+        with self._write_tx():
             changed = 0
-            for lang_c, lem_c, en_c, conf_c, src_c in cleaned:
-                if self._apply_alignment_support_in_tx(lang_c, lem_c, en_c, conf_c, src_c):
+            for lang_c, lem_c, en_c, conf_c, src_c, ver_c in cleaned:
+                if self._apply_alignment_support_in_tx(
+                    lang_c, lem_c, en_c, conf_c, src_c, event_version=ver_c
+                ):
                     changed += 1
             if changed > 0:
                 staged_rev = self._stage_revision_in_tx()
@@ -1572,8 +1691,9 @@ class LexicalOntologyStore:
         en_concept: str,
         new_confidence: float,
         source: str | None = None,
+        version: int | None = None,
     ) -> bool:
-        """Atomically revise/revoke a specific source or whole alignment (when ``source is None``) (R20A)."""
+        """Atomically revise/revoke an existing alignment (``source=None`` = whole alignment) (R20A)."""
         lang_c = language.strip().lower()
         lem_c = lemma.strip().lower()
         en_c = en_concept.strip().lower()
@@ -1586,12 +1706,19 @@ class LexicalOntologyStore:
         if not math.isfinite(f_conf):
             return False
         conf_c = max(0.0, min(1.0, f_conf))
-        whole = source is None or str(source).strip() == "*"
+        whole = source is None
         src_c = "" if source is None else str(source)
         staged_rev: int | None = None
-        with self._conn:
+        with self._write_tx():
             changed = self._apply_alignment_support_in_tx(
-                lang_c, lem_c, en_c, conf_c, src_c, whole_alignment=whole
+                lang_c,
+                lem_c,
+                en_c,
+                conf_c,
+                src_c,
+                whole_alignment=whole,
+                event_version=version,
+                require_existing=True,
             )
             if changed:
                 staged_rev = self._stage_revision_in_tx()
@@ -1693,7 +1820,7 @@ class LexicalOntologyStore:
         if not cleaned:
             return 0
         staged_rev: int | None = None
-        with self._conn:
+        with self._write_tx():
             before = self._conn.total_changes
             self._conn.executemany(
                 """
@@ -1746,7 +1873,7 @@ class LexicalOntologyStore:
         if not cleaned:
             return 0
         staged_rev: int | None = None
-        with self._conn:
+        with self._write_tx():
             before = self._conn.total_changes
             self._conn.executemany(
                 """
@@ -1832,7 +1959,7 @@ class LexicalOntologyStore:
                 existing_pos.setdefault(str(lemma), str(pos))
 
         updated = 0
-        with self._conn:
+        with self._write_tx():
             for verb, new_roles in norm_map.items():
                 if not new_roles:
                     continue

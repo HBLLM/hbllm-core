@@ -13,7 +13,7 @@ from typing import Any
 
 from benchmarks.iiec.contracts import CandidateOutput, OutcomeStatus, OutputKind
 
-SCORER_VERSION = "1.1.0"
+SCORER_VERSION = "1.2.0"
 
 
 @dataclass(frozen=True)
@@ -57,19 +57,57 @@ def _values_match(actual: Any, expected: Any, tol: float = 1e-6) -> bool:
     return bool(actual == expected)
 
 
-def _term_present(term: str, low_text: str) -> bool:
-    """Match ASCII terms on alphanumeric boundaries so '6 v' never matches '46 v' (R25)."""
+_NEG_PREFIX_RE = re.compile(
+    r"(?:\b(?:not|no|never|neither|nor|wrong|false|incorrect|invalid|isn't|wasn't|aren't|doesn't|didn't)\b(?:\s+\w+){0,2}\s+)$",
+    re.IGNORECASE,
+)
+_NEG_SUFFIX_RE = re.compile(
+    r"^\s+(?:is|was|are|were)\s+(?:not|wrong|false|incorrect|invalid)\b",
+    re.IGNORECASE,
+)
+
+
+def _term_pattern(term: str) -> re.Pattern[str] | None:
+    """Compile strict numeric/word boundary regex so '6 v' rejects '46 v', '4.6 v', '-6 v' (R25)."""
+    needle = " ".join(str(term).lower().split())
+    if not needle:
+        return None
+    if needle.isascii() and (needle[0].isalnum() or needle[0] in "+-" or needle[-1].isalnum()):
+        starts_num = needle[0].isdigit() or (
+            len(needle) >= 2 and needle[0] in "+-" and needle[1].isdigit()
+        )
+        left = r"(?<![a-z0-9_.\-+])" if starts_num else r"(?<![a-z0-9_])"
+        right = r"(?![a-z0-9_]|\.\d)"
+        return re.compile(left + re.escape(needle) + right)
+    return None
+
+
+def _term_present(term: str, low_text: str, *, check_polarity: bool = False) -> bool:
+    """Match term on strict boundaries; optionally reject directly negated/retracted occurrences."""
     needle = " ".join(str(term).lower().split())
     if not needle:
         return False
-    if needle.isascii() and (needle[0].isalnum() or needle[-1].isalnum()):
-        return re.search(rf"(?<![a-z0-9_]){re.escape(needle)}(?![a-z0-9_])", low_text) is not None
-    return needle in low_text
+    pat = _term_pattern(needle)
+    if pat is None:
+        return needle in low_text
+    for m in pat.finditer(low_text):
+        if not check_polarity:
+            return True
+        prefix = low_text[max(0, m.start() - 32) : m.start()]
+        suffix = low_text[m.end() : m.end() + 32]
+        # Stop negation window at clause delimiters (';', '.', ',')
+        last_delim = max(prefix.rfind(";"), prefix.rfind("."), prefix.rfind(","))
+        if last_delim >= 0:
+            prefix = prefix[last_delim + 1 :]
+        if _NEG_PREFIX_RE.search(prefix) or _NEG_SUFFIX_RE.search(suffix):
+            continue
+        return True
+    return False
 
 
 def _contains_any_token(answer_text: str, required_tokens: list[str]) -> bool:
     low = " ".join(answer_text.lower().split())
-    return all(_term_present(tok, low) for tok in required_tokens)
+    return all(_term_present(tok, low, check_polarity=True) for tok in required_tokens)
 
 
 def score_episode(

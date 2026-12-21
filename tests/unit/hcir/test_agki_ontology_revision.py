@@ -547,7 +547,7 @@ def test_r25_scorer_boundary_matches_values_without_substring_collision() -> Non
     from benchmarks.iiec.contracts import CandidateOutput, OutputKind
     from benchmarks.iiec.scorers.deterministic import SCORER_VERSION, score_episode
 
-    assert SCORER_VERSION == "1.1.0"
+    assert SCORER_VERSION == "1.2.0"
     ok_out = CandidateOutput(
         episode_id="ep_ok", output_kind=OutputKind.ANSWER, answer="coil voltage is 46 V."
     )
@@ -560,6 +560,24 @@ def test_r25_scorer_boundary_matches_values_without_substring_collision() -> Non
     )
     bad_res = score_episode(bad_out, {"required_terms": ["46 v"], "forbidden_terms": ["6 v"]})
     assert bad_res.mandatory_predicates["no_forbidden_terms"] is False
+
+    # All 6 exact R25 audit counterexamples for required_terms=["6 v"]:
+    cases = [
+        ("voltage is 46 V.", False),
+        ("voltage is 6 V.", True),
+        ("voltage is 4.6 V.", False),
+        ("voltage is -6 V.", False),
+        ("voltage is not 6 V.", False),
+        ("voltage is 6 V is wrong; the actual voltage is 46 V.", False),
+    ]
+    for txt, expected in cases:
+        res = score_episode(
+            CandidateOutput(episode_id="ce", output_kind=OutputKind.ANSWER, answer=txt),
+            {"required_terms": ["6 v"]},
+        )
+        assert res.mandatory_predicates["required_terms"] is expected, (
+            f"Unexpected match for {txt!r}: got {res.mandatory_predicates['required_terms']}"
+        )
 
 
 def test_r25_real_vm_skill_transfer_and_revocation(tmp_path: Path) -> None:
@@ -805,3 +823,117 @@ def test_r25_real_vm_skill_transfer_and_revocation(tmp_path: Path) -> None:
     )
     assert ok_rev is False
     assert state_rev["interacted"] == []
+
+
+def test_r19_concurrent_opposed_hypernyms_serialized_no_cycle(tmp_path: Path) -> None:
+    """Simultaneous opposing threads on one store MUST serialize via BEGIN IMMEDIATE (zero 2-cycle)."""
+    import threading
+
+    st = LexicalOntologyStore(tmp_path / "conc_dag.db")
+    bar = threading.Barrier(2)
+    results: list[tuple[str, str, int]] = []
+    errors: list[BaseException] = []
+
+    def _worker(child: str, parent: str) -> None:
+        try:
+            # Barrier is strictly OUTSIDE the store lock so we never deadlock serialized writers!
+            bar.wait(timeout=5)
+            results.append((child, parent, st.upsert_hypernyms([("en", child, parent, "t")])))
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_worker, args=("x", "y"))
+    t2 = threading.Thread(target=_worker, args=("y", "x"))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+    assert not errors
+    # Exactly ONE opposing edge succeeds (count=1); the other is atomically rejected (count=0)!
+    assert sorted(r[2] for r in results) == [0, 1]
+    rows = st._conn.execute(
+        "SELECT child, parent FROM hypernym_edges WHERE child IN ('x', 'y')"
+    ).fetchall()
+    assert len(rows) == 1
+
+    # Also verify simultaneous upsert_many opposing edges preserve acyclicity!
+    bar2 = threading.Barrier(2)
+    many_res: list[tuple[int, int]] = []
+
+    def _many_worker(lemma: str, parent: str) -> None:
+        rec = SimpleNamespace(
+            language="en",
+            lemma=lemma,
+            pos="noun",
+            definition="conc test",
+            hypernyms=[parent],
+            synonyms=[],
+            thematic_roles=[],
+            domain="general",
+            frequency=1,
+        )
+        bar2.wait(timeout=5)
+        many_res.append(st.upsert_many([rec], source="t"))
+
+    tm1 = threading.Thread(target=_many_worker, args=("u", "v"))
+    tm2 = threading.Thread(target=_many_worker, args=("v", "u"))
+    tm1.start()
+    tm2.start()
+    tm1.join(timeout=10)
+    tm2.join(timeout=10)
+    assert sorted(x[1] for x in many_res) == [0, 1]
+    uv_rows = st._conn.execute(
+        "SELECT child, parent FROM hypernym_edges WHERE child IN ('u', 'v')"
+    ).fetchall()
+    assert len(uv_rows) == 1
+    st.close()
+
+
+def test_r20a_absent_revision_rejected_and_tombstone_blocks_stale_replay(tmp_path: Path) -> None:
+    """Revising an absent alignment returns False; revoked source tombstone blocks stale replay."""
+    db = tmp_path / "r20a_tomb.db"
+    st = LexicalOntologyStore(db)
+    # 1. Revising a nonexistent alignment MUST NOT create it!
+    assert (
+        st.revise_concept_alignment(
+            language="si", lemma="absent", en_concept="thing", new_confidence=0.2
+        )
+        is False
+    )
+    assert st.list_alignments("absent", language="si") == []
+
+    # 2. Source A submits version 1 (0.9), then is revoked at version 2.
+    assert st.upsert_concept_alignments([("si", "probe", "thing", 0.9, "A", 1)]) == 1
+    assert (
+        st.revise_concept_alignment(
+            language="si",
+            lemma="probe",
+            en_concept="thing",
+            new_confidence=0.0,
+            source="A",
+            version=2,
+        )
+        is True
+    )
+    assert st.list_alignments("probe", language="si") == []
+
+    # Re-delivering unversioned OR stale version<=2 from revoked source A MUST NOT resurrect!
+    assert st.upsert_concept_alignments([("si", "probe", "thing", 0.9, "A")]) == 0
+    assert st.upsert_concept_alignments([("si", "probe", "thing", 0.9, "A", 1)]) == 0
+    assert st.upsert_concept_alignments([("si", "probe", "thing", 0.9, "A", 2)]) == 0
+    assert st.list_alignments("probe", language="si") == []
+
+    # Reopen preserves tombstone!
+    st.close()
+    reopened = LexicalOntologyStore(db)
+    assert reopened.upsert_concept_alignments([("si", "probe", "thing", 0.9, "A", 2)]) == 0
+    assert reopened.list_alignments("probe", language="si") == []
+
+    # Genuinely newer authorized version=3 from A IS accepted!
+    assert reopened.upsert_concept_alignments([("si", "probe", "thing", 0.75, "A", 3)]) == 1
+    got = [
+        (c.en_concept, round(c.confidence, 4), c.source)
+        for c in reopened.list_alignments("probe", language="si")
+    ]
+    assert got == [("thing", 0.75, "A")]
+    reopened.close()

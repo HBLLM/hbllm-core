@@ -59,10 +59,10 @@ jobs:
             echo "ERROR: external_independent claim unexpectedly allowed!"
             exit 1
           fi
-      - name: Upload sanitized public dev evidence
+      - name: Upload sanitized public dev and AGKI evidence
         uses: actions/upload-artifact@v4
         with:
-          name: iiec-public-dev-evidence
+          name: iiec-public-dev-and-agki-evidence
           retention-days: 30
-          path: reports/iiec/ci_dev_run/
+          path: reports/iiec/ci_*/
 
