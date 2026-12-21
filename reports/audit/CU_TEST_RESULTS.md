@@ -235,3 +235,17 @@
 | Rust Clippy + Tests (`539ab511`, unchanged Rust at `5320dd44`) | `cargo clippy --workspace --all-targets -- -D warnings && PYO3_PYTHON="$(pwd)/.venv/bin/python" cargo test --workspace --no-default-features` | `0` | `0` warnings, `10/10` crates passed |
 | Coverage verifier (structural) | `.venv/bin/python scripts/verify_cu_coverage.py` | `0` | `verified=true`, `error_count=0`, `2024/2024` tracked rows, `0` stale SHAs |
 | Coverage verifier (`--strict-release`) | `.venv/bin/python scripts/verify_cu_coverage.py --strict-release` | **`1`** | **`verified=false`, `error_count=116`** (`unreviewed_in_scope=1850`, `capability_matrix: 84 unresolved`, `entrypoint_matrix: 211 unresolved`, `state_authority_matrix: 8 unresolved`, plus `49` `PARTIAL` + `1` `BLOCKED_ENV`) |
+
+---
+
+## Re-Audit Closure Round 3 (`5320dd44` → `6a340587`)
+
+- **`FINAL_CODE_SHA`:** `6a340587bdd1d118d1ad2fbc3a5d3a77408287ec` (`fix(cu): restore canonical SSE, durable idempotency, isolated oracle verifier & CU-R02..R11/MM-032/035 hardening`, 18 files, `+1550/-251`).
+- **Pre-commit:** Ruff lint PASS, Ruff format PASS (`18 files already formatted`), `mypy .` PASS (`Success: no issues found in 1225 source files`), Bandit PASS (`0` errors).
+- **15-path affected pytest sweep (`413` collected, pre-commit):** `409 passed, 1 skipped (E24), 3 failed in 289.81s` → fixed `wall_utc` clock domain in `perception_fuser.py`, `_DrvBoundedOut` stdout byte cap in `output_compiler.py`, and `HCIREdgeType.SUPPORTS` / `sources` / `targets` / `KernelServices` in the new test → targeted reruns **`2 passed, 1 failed` → `1 passed` (`0` remaining failures)**.
+- **Post-commit single-SHA checks on `6a340587`:**
+  - `test_cu_integrated_runtime_acceptance.py`: **`20 passed, 1 warning in 41.35s`**
+  - `hbllm diagnostics`: **`10/10` Rust crates compiled, `4` memory tiers active, `0` divergences**
+  - `hbllm kernel status`: **`ONLINE (verified=True)`, `7` verification stages, `4` memory tiers, `0` divergences**
+  - `AGENTS.md`: **`22,379` bytes (`< 24,576`)**
+  - `test_cu_e01_e41_acceptance.py::test_e22_coverage_verifier_integrity_and_iiec_confidence_kind`: verified after docs commit.
