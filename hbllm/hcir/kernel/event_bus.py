@@ -185,18 +185,15 @@ class KernelEventBus:
         admin_wildcard: bool,
         is_wildcard: bool,
     ) -> bool:
+        """Fail-closed event scoping (CU-R11): private events require matching principal or admin grant."""
         if admin_wildcard:
             return True
         if sub_tenant is not None and event.tenant_id != sub_tenant:
             return False
-        if sub_principal is not None and event.principal_id != sub_principal:
-            return False
-        if (
-            is_wildcard
-            and sub_tenant is None
-            and sub_principal is None
-            and event.principal_id is not None
-        ):
+        if event.principal_id is not None:
+            if sub_principal is None or event.principal_id != sub_principal:
+                return False
+        elif sub_principal is not None:
             return False
         return True
 
@@ -351,20 +348,12 @@ class KernelEventBus:
         event_type: str,
         timeout_ms: int = 1000,
         predicate: Callable[[KernelEvent], bool] | None = None,
+        *,
+        tenant_id: str | None = None,
+        principal_id: str | None = None,
+        admin_wildcard: bool = False,
     ) -> KernelEvent:
-        """Asynchronously wait for a specific kernel event.
-
-        Args:
-            event_type: Exact event type, prefix ("transaction.*"), or wildcard "*".
-            timeout_ms: Timeout in milliseconds.
-            predicate: Optional filter callable returning True for matching events.
-
-        Returns:
-            The matched KernelEvent.
-
-        Raises:
-            TimeoutError: If no matching event is observed within timeout_ms.
-        """
+        """Asynchronously wait for a scoped kernel event (CU-R11)."""
         loop = asyncio.get_running_loop()
         future: asyncio.Future[KernelEvent] = loop.create_future()
 
@@ -373,7 +362,13 @@ class KernelEventBus:
                 if predicate is None or predicate(ev):
                     future.set_result(ev)
 
-        self.subscribe(event_type, listener)
+        self.subscribe(
+            event_type,
+            listener,
+            tenant_id=tenant_id,
+            principal_id=principal_id,
+            admin_wildcard=admin_wildcard,
+        )
         try:
             return await asyncio.wait_for(future, timeout=timeout_ms / 1000.0)
         finally:
@@ -388,7 +383,7 @@ class KernelEventBus:
         principal_id: str | None = None,
         admin_export: bool = False,
     ) -> list[KernelEvent]:
-        """Retrieve recent events from the ring buffer with optional tenant/principal scoping."""
+        """Retrieve recent events with strict tenant/principal scoping (CU-R11)."""
         events = list(self._history)
         if event_type:
             events = [e for e in events if e.event_type == event_type]
@@ -397,7 +392,7 @@ class KernelEventBus:
                 events = [e for e in events if e.tenant_id == tenant_id]
             if principal_id is not None:
                 events = [e for e in events if e.principal_id == principal_id]
-            elif tenant_id is None:
+            else:
                 events = [e for e in events if e.principal_id is None]
         return events[-last_n:]
 

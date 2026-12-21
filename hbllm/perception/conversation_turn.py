@@ -84,8 +84,8 @@ class ConversationTurnManager(Node):
             node_type=NodeType.PERCEPTION,
             capabilities=["turn_management", "barge_in", "conversation_state"],
         )
-        self._sessions: dict[tuple[str, str], _TurnSessionState] = {}
-        self._last_key: tuple[str, str] | None = None
+        self._sessions: dict[tuple[str, str, str, str], _TurnSessionState] = {}
+        self._last_key: tuple[str, str, str, str] | None = None
         self._state = TurnState.IDLE
         self._state_since = time.monotonic()
         self._current_session: str | None = None
@@ -93,20 +93,22 @@ class ConversationTurnManager(Node):
         self._timeout_task: asyncio.Task[Any] | None = None
         self._turn_count = 0
 
-    def _session_key(self, msg: Message) -> tuple[str, str]:
+    def _session_key(self, msg: Message) -> tuple[str, str, str, str]:
         tenant_id = msg.tenant_id or "default"
+        principal_id = str(msg.payload.get("principal_id") or "")
         session_id = msg.session_id or f"voice_{tenant_id}_default"
-        return (tenant_id, session_id)
+        device_id = str(msg.device_id or "default")
+        return (tenant_id, principal_id, session_id, device_id)
 
-    def _get_session(self, key: tuple[str, str]) -> _TurnSessionState:
+    def _get_session(self, key: tuple[str, str, str, str]) -> _TurnSessionState:
         sess = self._sessions.get(key)
         if sess is None:
-            sess = _TurnSessionState(tenant_id=key[0], session_id=key[1])
+            sess = _TurnSessionState(tenant_id=key[0], session_id=key[2])
             self._sessions[key] = sess
         return sess
 
     def _sync_compat_fields(self, sess: _TurnSessionState) -> None:
-        self._last_key = (sess.tenant_id, sess.session_id)
+        self._last_key = (sess.tenant_id, "", sess.session_id, "default")
         self._state = sess.state
         self._state_since = sess.state_since
         self._current_session = sess.session_id
@@ -119,9 +121,16 @@ class ConversationTurnManager(Node):
             return self._sessions[self._last_key].state
         return self._state
 
-    def get_session_state(self, tenant_id: str, session_id: str) -> TurnState:
-        """Return the isolated turn state for ``(tenant_id, session_id)``."""
-        sess = self._sessions.get((tenant_id, session_id))
+    def get_session_state(
+        self,
+        tenant_id: str,
+        session_id: str,
+        *,
+        principal_id: str = "",
+        device_id: str = "default",
+    ) -> TurnState:
+        """Return isolated turn state for ``(tenant_id, principal_id, session_id, device_id)``."""
+        sess = self._sessions.get((tenant_id, principal_id, session_id, device_id or "default"))
         return sess.state if sess is not None else TurnState.IDLE
 
     # ── Lifecycle ────────────────────────────────────────────────────────
@@ -160,7 +169,7 @@ class ConversationTurnManager(Node):
     ) -> None:
         """Perform a scoped state transition with logging and notification."""
         if session is None:
-            key = self._last_key or ("default", self._current_session or "default")
+            key = self._last_key or ("default", "", self._current_session or "default", "")
             session = self._get_session(key)
         old = session.state
         if old == new_state:
@@ -320,7 +329,7 @@ class ConversationTurnManager(Node):
     ) -> None:
         """User interrupted during speech — cancel TTS and listen."""
         if session is None:
-            key = self._last_key or ("default", self._current_session or "default")
+            key = self._last_key or ("default", "", self._current_session or "default", "")
             session = self._get_session(key)
         logger.info("Barge-in detected (reason=%s, tenant=%s)", reason, session.tenant_id)
 

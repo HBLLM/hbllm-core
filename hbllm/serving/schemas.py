@@ -55,6 +55,7 @@ class ChatResponse(BaseModel):
     usage: dict[str, int] | None = None
     intervention_id: str | None = None
     pending_intervention: bool = False
+    turn_status: str | None = None
 
 
 class OpenAIMessage(BaseModel):
@@ -69,6 +70,8 @@ class OpenAICompletionRequest(BaseModel):
     stream: bool = False
     temperature: float | None = None
     max_tokens: int | None = None
+    user: str | None = None
+    session_id: str | None = None
 
 
 class HealthResponse(BaseModel):

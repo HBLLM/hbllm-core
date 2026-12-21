@@ -69,8 +69,39 @@ def _resolve_principal_key(
     return "anonymous"
 
 
+_FORBIDDEN_AUTHORITY_KEYS = frozenset(
+    {
+        "tenant_id",
+        "principal_id",
+        "principal",
+        "read_only",
+        "mode",
+        "capability",
+        "system_grant",
+        "grant",
+        "admin_export",
+        "admin_wildcard",
+    }
+)
+
+
+def _deep_sanitize_params(obj: Any) -> Any:
+    """Recursively strip spoofed authority keys from nested capability parameter dicts (CU-R07)."""
+    if isinstance(obj, dict):
+        return {
+            k: _deep_sanitize_params(v)
+            for k, v in obj.items()
+            if k not in _FORBIDDEN_AUTHORITY_KEYS
+        }
+    if isinstance(obj, list):
+        return [_deep_sanitize_params(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_deep_sanitize_params(v) for v in obj)
+    return obj
+
+
 def _is_capability_allowed_read_only(capability: str) -> bool:
-    """Fail-closed allowlist check for pure/read-only capability execution."""
+    """Fail-closed allowlist check for pure/read-only capability execution (CU-R07)."""
     if capability in ("math.discover", "memory.store", "memory.forget", "knowledge.ingest"):
         return False
     from hbllm.hcir.replay_debugger import _TRUSTED_PURE_MATH_CAPABILITIES
@@ -83,10 +114,6 @@ def _is_capability_allowed_read_only(capability: str) -> bool:
         "knowledge.explain_how",
         "knowledge.explain_why",
         "world.query_state",
-        "fs.list",
-        "fs.read",
-        "fs.search",
-        "git.status",
         "agents.list",
         "agents.status",
     }
@@ -429,14 +456,14 @@ class CognitiveSystemRegistry:
             }
 
         pkey = _resolve_principal_key(principal=principal)
-        sanitized = {
-            k: v
-            for k, v in (params or {}).items()
-            if k
-            not in ("tenant_id", "principal_id", "principal", "read_only", "mode", "capability")
-        }
+        if not non_live and pkey == "anonymous":
+            return {
+                "status": "denied",
+                "error": "Authenticated non-anonymous principal required for mutating capability",
+            }
+        sanitized = _deep_sanitize_params(params or {})
         payload: dict[str, Any] = {
-            **sanitized,
+            **(sanitized if isinstance(sanitized, dict) else {}),
             "capability": capability,
             "tenant_id": tenant_id,
             "principal_id": pkey,
@@ -452,11 +479,16 @@ class CognitiveSystemRegistry:
             timeout_override = (
                 max(0.001, deadline_mono - time.monotonic()) if deadline_mono is not None else None
             )
-            return asyncio.run(
+            res = asyncio.run(
                 system.services.capability_resolver.resolve_and_execute(
                     capability, payload, timeout_override=timeout_override
                 )
             )
+            if cancel_event is not None and cancel_event.is_set():
+                return {"status": "cancelled", "error": "cancelled_in_flight"}
+            if deadline_mono is not None and time.monotonic() > deadline_mono:
+                return {"status": "budget_exceeded", "error": "deadline_exceeded_in_flight"}
+            return res
 
         return await asyncio.wrap_future(self._submit(tenant_id, _run))
 

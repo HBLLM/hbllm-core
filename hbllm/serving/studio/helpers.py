@@ -72,12 +72,23 @@ def get_tenant_id(request: Any) -> str:
 
 
 def get_user_id(request: Any) -> str:
-    """Extract user_id from request state (falls back to authenticated tenant_id)."""
+    """Extract authenticated user/principal ID from request state (fail closed with 401)."""
     state = getattr(request, "state", None)
-    user_id = getattr(state, "user_id", None) if state is not None else None
-    if user_id and isinstance(user_id, str):
-        return user_id
-    return get_tenant_id(request)
+    if state is not None:
+        user_id = getattr(state, "user_id", None)
+        if user_id and isinstance(user_id, str) and user_id.strip():
+            return user_id.strip()
+        principal = getattr(state, "principal", None)
+        pid = getattr(principal, "principal_id", None) if principal is not None else None
+        if pid and isinstance(pid, str) and pid.strip():
+            return pid.strip()
+        principal_id = getattr(state, "principal_id", None)
+        if principal_id and isinstance(principal_id, str) and principal_id.strip():
+            return principal_id.strip()
+    tenant_id = get_tenant_id(request)
+    from hbllm.serving.auth import resolve_authenticated_principal
+
+    return resolve_authenticated_principal(request, tenant_id)
 
 
 def ensure_studio_hubs_attached(event_bus: Any | None = None) -> bool:
@@ -101,7 +112,13 @@ def ensure_studio_hubs_attached(event_bus: Any | None = None) -> bool:
 
 
 def resolve_studio_workspace(tenant_id: str | None = None) -> HCIRWorkspaceState:
-    """Return a strictly tenant-scoped HCIR workspace (fail closed with 401 if unauthenticated)."""
+    """Return the single authoritative tenant workspace shared with Chat/Registry (CU-R02).
+
+    Never creates a parallel Studio-only CognitiveSystem silo. Resolves in order:
+    1. Mounted `brain.hcir_services.workspace` when `brain.tenant_id == tenant_id`.
+    2. Explicit test/override `_state["cognitive_system"]` when its tenant matches.
+    3. Canonical `CognitiveSystemRegistry.get_or_create(tenant_id)` workspace.
+    """
     clean_tenant = tenant_id.strip() if isinstance(tenant_id, str) else ""
     if not clean_tenant:
         raise HTTPException(status_code=401, detail="Authenticated tenant_id required")
@@ -117,52 +134,51 @@ def resolve_studio_workspace(tenant_id: str | None = None) -> HCIRWorkspaceState
         if isinstance(ws, HCIRWorkspaceState):
             return ws
 
-    workspaces = _state.setdefault("studio_workspaces", {})
-    if not isinstance(workspaces, dict):
-        workspaces = {}
-        _state["studio_workspaces"] = workspaces
-    existing = workspaces.get(clean_tenant)
-    if isinstance(existing, HCIRWorkspaceState):
-        return existing
+    override_sys = _state.get("cognitive_system")
+    if override_sys is not None:
+        sys_ws = getattr(override_sys, "workspace", None)
+        sys_tenant = getattr(override_sys, "tenant_id", None) or getattr(sys_ws, "tenant_id", None)
+        if sys_tenant == clean_tenant and isinstance(sys_ws, HCIRWorkspaceState):
+            sys_svc = getattr(override_sys, "services", None)
+            bus = getattr(sys_svc, "event_bus", None) if sys_svc is not None else None
+            if bus is not None:
+                ensure_studio_hubs_attached(bus)
+            return sys_ws
 
-    from hbllm.hcir.kernel.services import KernelServices
-    from hbllm.hcir.tier_types import WorkspaceTier
+    from hbllm.serving.cognitive_registry import get_cognitive_registry
 
-    created = HCIRWorkspaceState()
-    svc = KernelServices.create_default(created)
-    workspaces[clean_tenant] = created
-    services_map = _state.setdefault("studio_services_map", {})
-    if not isinstance(services_map, dict):
-        services_map = {}
-        _state["studio_services_map"] = services_map
-    services_map[clean_tenant] = svc
-
-    grants_map = _state.setdefault("studio_seed_grants", {})
-    if not isinstance(grants_map, dict):
-        grants_map = {}
-        _state["studio_seed_grants"] = grants_map
-    if svc.commit_authority_registry is not None:
-        grants_map[clean_tenant] = svc.commit_authority_registry.issue(
-            f"studio_seed:{clean_tenant}",
-            {WorkspaceTier.WORKING, WorkspaceTier.BRAIN, WorkspaceTier.PERSISTENT},
-            system_scope=True,
-        )
-    return created
+    registry = _state.get("cognitive_registry") or get_cognitive_registry()
+    _state.setdefault("cognitive_registry", registry)
+    system = registry.get_or_create(clean_tenant)
+    sys_svc = getattr(system, "services", None)
+    bus = getattr(sys_svc, "event_bus", None) if sys_svc is not None else None
+    if bus is not None:
+        ensure_studio_hubs_attached(bus)
+    ws = getattr(system, "workspace", None)
+    if not isinstance(ws, HCIRWorkspaceState):
+        raise HTTPException(status_code=503, detail="Canonical tenant workspace unavailable")
+    return ws
 
 
 def resolve_studio_seed_grant(ws: HCIRWorkspaceState) -> Any:
-    """Return kernel-issued system seed grant for Studio Layer-1 hydration if provisioned."""
-    workspaces = _state.get("studio_workspaces")
-    grants_map = _state.get("studio_seed_grants")
-    if isinstance(workspaces, dict) and isinstance(grants_map, dict):
-        for tid, candidate_ws in workspaces.items():
-            if candidate_ws is ws:
-                return grants_map.get(tid)
+    """Return canonical tiered_workspace.system_grant only if explicitly provisioned (CU-R02)."""
     if ws is _state.get("studio_workspace"):
         return _state.get("studio_seed_grant")
     brain = get_brain()
     tw = getattr(brain, "tiered_workspace", None) if brain is not None else None
-    return getattr(tw, "system_grant", None) if tw is not None else None
+    if tw is not None and getattr(brain, "workspace", None) is ws:
+        return getattr(tw, "system_grant", None)
+    registry = _state.get("cognitive_registry")
+    if registry is not None:
+        systems = getattr(registry, "_systems", {})
+        for rt in list(systems.values()):
+            ready = getattr(rt, "ready", None)
+            if ready is not None and ready.done() and ready.exception() is None:
+                sys_obj = ready.result()
+                if getattr(sys_obj, "workspace", None) is ws:
+                    sys_tw = getattr(sys_obj, "tiered_workspace", None)
+                    return getattr(sys_tw, "system_grant", None) if sys_tw is not None else None
+    return None
 
 
 def commit_studio_request_operations(

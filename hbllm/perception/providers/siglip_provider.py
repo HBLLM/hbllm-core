@@ -57,12 +57,25 @@ class SigLIPVisionProvider:
         self,
         model_name: str = "google/siglip-base-patch16-224",
         device: str | None = None,
+        *,
+        local_files_only: bool | None = None,
     ) -> None:
+        import os
+
         self.model_name = model_name
         self._device = device
         self._model = None
         self._processor = None
         self._dimensions: int | None = None
+        if local_files_only is None:
+            allow_dl = os.environ.get("HBLLM_ALLOW_MODEL_DOWNLOAD", "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+            self._local_files_only = not allow_dl
+        else:
+            self._local_files_only = bool(local_files_only)
 
     @property
     def modality(self) -> str:
@@ -152,8 +165,12 @@ class SigLIPVisionProvider:
             self._device,
         )
 
-        self._processor = AutoProcessor.from_pretrained(self.model_name)
-        self._model = AutoModel.from_pretrained(self.model_name).to(self._device)
+        self._processor = AutoProcessor.from_pretrained(
+            self.model_name, local_files_only=self._local_files_only
+        )
+        self._model = AutoModel.from_pretrained(
+            self.model_name, local_files_only=self._local_files_only
+        ).to(self._device)
         self._model.eval()
 
         # Determine embedding dimensions from model config

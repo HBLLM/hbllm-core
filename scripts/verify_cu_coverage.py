@@ -74,6 +74,8 @@ EXPECTED_AGKI_IDS = (
     "AGKI-R25",
     "AGKI-R26",
 )
+EXPECTED_CU_R_IDS = tuple(f"CU-R{i:02d}" for i in range(1, 14))
+UNRESOLVED_MATRIX_STATUSES = frozenset({"", "INVENTORIED", "FINDING_OPEN", "IN_REMEDIATION"})
 
 
 def _git_ls_tree_head(repo_root: Path) -> dict[str, str]:
@@ -255,7 +257,12 @@ def check_finding_register(
         if strict_release and sev in ("P0", "P1") and disp not in RESOLVED_DISPOSITIONS:
             errors.append(f"strict_release_unresolved_finding:{fid}:{sev}:{disp}")
 
-    required_ids = list(EXPECTED_CU_IDS) + list(EXPECTED_MM_IDS) + list(EXPECTED_AGKI_IDS)
+    required_ids = (
+        list(EXPECTED_CU_IDS)
+        + list(EXPECTED_MM_IDS)
+        + list(EXPECTED_AGKI_IDS)
+        + list(EXPECTED_CU_R_IDS)
+    )
     missing_ids = [rid for rid in required_ids if rid not in seen_ids]
     for rid in missing_ids:
         errors.append(f"register_missing_required_id:{rid}")
@@ -269,7 +276,11 @@ def check_finding_register(
 
 
 def check_matrix(
-    path: Path, pk_cols: tuple[str, ...], label: str
+    path: Path,
+    pk_cols: tuple[str, ...],
+    label: str,
+    *,
+    strict_release: bool = False,
 ) -> tuple[list[str], dict[str, Any]]:
     errors: list[str] = []
     if not path.is_file():
@@ -285,8 +296,14 @@ def check_matrix(
         errors.append(f"{label}_empty")
         return errors, {"row_count": 0}
 
+    status_col = next(
+        (c for c in ("review_status", "audit_status", "status", "disposition") if c in fieldnames),
+        None,
+    )
     seen_pks: set[tuple[str, ...]] = set()
     duplicates = 0
+    unresolved = 0
+    status_counts: dict[str, int] = {}
     for row in rows:
         pk = tuple(row.get(c, "").strip() for c in pk_cols)
         if not any(pk):
@@ -296,8 +313,23 @@ def check_matrix(
             duplicates += 1
             errors.append(f"{label}_duplicate_pk:{'|'.join(pk)}")
         seen_pks.add(pk)
+        if status_col is not None:
+            st = row.get(status_col, "").strip()
+            status_counts[st] = status_counts.get(st, 0) + 1
+            if strict_release and st in UNRESOLVED_MATRIX_STATUSES:
+                unresolved += 1
+                if unresolved <= 20:
+                    errors.append(f"strict_release_unresolved_{label}:{'|'.join(pk)}:{st}")
 
-    return errors, {"row_count": len(rows), "duplicates": duplicates}
+    stats: dict[str, Any] = {
+        "row_count": len(rows),
+        "duplicates": duplicates,
+        "unresolved": unresolved,
+    }
+    if status_col is not None:
+        stats["status_col"] = status_col
+        stats["status_counts"] = dict(sorted(status_counts.items()))
+    return errors, stats
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -306,6 +338,12 @@ def main(argv: list[str] | None = None) -> int:
         "--strict-release",
         action="store_true",
         help="Fail on unresolved P0/P1 findings or unreviewed in-scope files (C9 gate).",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=("local_single_writer", "full_release"),
+        default="local_single_writer",
+        help="Target deployment profile reported alongside strict-release checks.",
     )
     parser.add_argument(
         "--repo-root",
@@ -318,7 +356,10 @@ def main(argv: list[str] | None = None) -> int:
     audit_dir = repo_root / "reports" / "audit"
 
     all_errors: list[str] = []
-    summary: dict[str, Any] = {"strict_release": args.strict_release}
+    summary: dict[str, Any] = {
+        "strict_release": args.strict_release,
+        "profile": args.profile,
+    }
 
     e, s = check_file_ledger(
         repo_root,
@@ -344,7 +385,9 @@ def main(argv: list[str] | None = None) -> int:
         ("CU_ENTRYPOINT_MATRIX.csv", ("entrypoint_id",), "entrypoint_matrix"),
         ("CU_STATE_AUTHORITY_MATRIX.csv", ("store_id",), "state_authority_matrix"),
     ):
-        e, s = check_matrix(audit_dir / filename, pk_cols, label)
+        e, s = check_matrix(
+            audit_dir / filename, pk_cols, label, strict_release=args.strict_release
+        )
         all_errors.extend(e)
         summary[label] = s
 

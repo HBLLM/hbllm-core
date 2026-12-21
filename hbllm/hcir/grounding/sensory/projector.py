@@ -51,19 +51,44 @@ class SensorySynthesisVerificationResult:
     metrics: SensoryVerificationMetrics | None = None
 
 
-def _resolve_sensory_node(graph: CognitiveGraph, node: EventNode) -> SensoryNode:
+def _resolve_sensory_node(
+    graph: CognitiveGraph,
+    node: EventNode,
+    *,
+    tenant_id: str | None = None,
+    principal_id: str | None = None,
+) -> SensoryNode:
     form = node.event_data.get("sensory_form")
     if isinstance(form, dict) and "op" in form:
         base = SensoryNode.from_dict(form)
         slots = node.event_data.get("slots")
         return base.substitute_slots(slots) if isinstance(slots, dict) else base
 
+    eff_tenant = tenant_id if tenant_id is not None else node.scope.tenant_id
     for edge in graph.edges_from(node.id):
         if edge.edge_type != HCIREdgeType.INSTANCE_OF:
             continue
         for tgt_id in edge.targets:
             concept = graph.get_node(tgt_id)
             if isinstance(concept, GroundedConceptNode):
+                # Enforce prototype read grant before reading GroundedConceptNode AST (MM-044).
+                c_tenant = concept.scope.tenant_id
+                is_public = (
+                    concept.properties.get("visibility") == "public"
+                    or concept.properties.get("public_grant") is True
+                )
+                if c_tenant != eff_tenant and not is_public:
+                    continue
+                c_owner = getattr(concept.scope, "principal_id", None) or concept.properties.get(
+                    "owner_principal_id"
+                )
+                if (
+                    principal_id is not None
+                    and c_owner is not None
+                    and str(c_owner) != principal_id
+                    and not is_public
+                ):
+                    continue
                 ast_dict = concept.feature_prototype.get("sensory_ast")
                 if isinstance(ast_dict, dict) and "op" in ast_dict:
                     base = SensoryNode.from_dict(ast_dict)

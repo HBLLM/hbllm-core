@@ -756,17 +756,30 @@ _TERMINAL_TURN_STATUSES: frozenset[str] = frozenset(
 )
 
 
+def _map_openai_finish_reason(turn_status: str, pending_intv: bool) -> str:
+    if pending_intv:
+        return "stop"
+    st = (turn_status or "").lower()
+    if st in ("denied", "refused"):
+        return "content_filter"
+    if st == "budget_exceeded":
+        return "length"
+    return "stop"
+
+
 async def _try_pure_hcir_chat_result(
     tenant_id: str,
     text: str,
     *,
     session_id: str = "default_session",
     principal: Any | None = None,
+    attributed_history: list[dict[str, str]] | None = None,
 ) -> tuple[str, float | None, str | None, bool, str] | None:
     """Attempt a deterministic Pure-HCIR turn via the per-tenant `CognitiveSystemRegistry`.
 
     Returns ``(response_text, confidence, intervention_id, pending_intervention, turn_status)``
     or ``None`` only when Pure-HCIR is genuinely unavailable / non-terminal unresolved.
+    Terminal statuses are ALWAYS returned even when ``response_text`` is empty (CU-R04).
     """
     from starlette.concurrency import run_in_threadpool
 
@@ -774,6 +787,19 @@ async def _try_pure_hcir_chat_result(
 
     registry = _state.get("cognitive_registry") or get_cognitive_registry()
     _state.setdefault("cognitive_registry", registry)
+    ephemeral_hist = (
+        [
+            {
+                "source_id": f"history_{idx}",
+                "kind": "attributed_history",
+                "content": f"{m.get('role', 'user')}: {m.get('content', '')}",
+            }
+            for idx, m in enumerate(attributed_history)
+            if m.get("content")
+        ]
+        if attributed_history
+        else None
+    )
     try:
         override_system = _state.get("cognitive_system")
         if override_system is not None:
@@ -785,6 +811,8 @@ async def _try_pure_hcir_chat_result(
                 call_kw["principal"] = principal
             if accepts_var_kw or "session_id" in params:
                 call_kw["session_id"] = session_id
+            if ephemeral_hist and (accepts_var_kw or "ephemeral_evidence" in params):
+                call_kw["ephemeral_evidence"] = ephemeral_hist
             hcir_result = await run_in_threadpool(
                 lambda: override_system.process_dialogue(text, **call_kw)
             )
@@ -813,7 +841,7 @@ async def _try_pure_hcir_chat_result(
         pending_intv = bool(getattr(hcir_result, "pending_intervention", False))
         intv_id = getattr(hcir_result, "intervention_id", None)
         is_terminal = pending_intv or turn_status in _TERMINAL_TURN_STATUSES
-        if (hcir_ok or is_terminal) and hcir_text:
+        if is_terminal or (hcir_ok and hcir_text):
             conf = _normalize_confidence(getattr(hcir_result, "confidence", None))
             eff_status = "pending_intervention" if pending_intv else (turn_status or "success")
             return hcir_text, conf, (str(intv_id) if intv_id else None), pending_intv, eff_status
@@ -904,7 +932,7 @@ async def chat(api_req: Request, request: ChatRequest) -> ChatResponse | Any:
         principal=extract_principal_context(api_req),
     )
     if hcir_hit is not None:
-        resp_text, conf, intv_id, pending_intv, _turn_status = hcir_hit
+        resp_text, conf, intv_id, pending_intv, turn_status = hcir_hit
         return ChatResponse(
             tenant_id=request.tenant_id,
             user_id=request.user_id,
@@ -917,6 +945,7 @@ async def chat(api_req: Request, request: ChatRequest) -> ChatResponse | Any:
             provider_used="pure-hcir",
             intervention_id=intv_id,
             pending_intervention=pending_intv,
+            turn_status=turn_status,
             usage={
                 "prompt_tokens": len(request.text.split()),
                 "completion_tokens": len(resp_text.split()),
@@ -1144,13 +1173,24 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
     api_timeout = config.api_timeout
     stream_timeout = config.stream_timeout
     tenant_id = require_authenticated_tenant(api_req)
-    session_id = str(uuid.uuid4())
+    session_id = (
+        (request.session_id or "").strip()
+        or (api_req.headers.get("X-Session-Id") or "").strip()
+        or (request.user or "").strip()
+        or str(uuid.uuid4())
+    )
     correlation_id = str(uuid.uuid4())
 
     # ── Large-I/O & Pure-HCIR fast path (non-streaming & streaming) ──
-    last_user_msg = next(
-        (m.content for m in reversed(request.messages) if m.role == "user"),
+    last_user_idx = next(
+        (i for i in range(len(request.messages) - 1, -1, -1) if request.messages[i].role == "user"),
         None,
+    )
+    last_user_msg = request.messages[last_user_idx].content if last_user_idx is not None else None
+    prior_history = (
+        [{"role": m.role, "content": m.content} for m in request.messages[:last_user_idx]]
+        if last_user_idx is not None and last_user_idx > 0
+        else None
     )
     if last_user_msg:
         oai_principal = extract_principal_context(api_req)
@@ -1191,11 +1231,14 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
             last_user_msg,
             session_id=session_id,
             principal=oai_principal,
+            attributed_history=prior_history,
         )
         if hcir_hit is not None:
             hcir_text, _conf, _intv_id, pending_intv, turn_status = hcir_hit
+            finish_reason = _map_openai_finish_reason(turn_status, pending_intv)
             logger.info(
-                "HCIR autonomy: success for tenant=%s input_chars=%d",
+                "HCIR autonomy: status=%s for tenant=%s input_chars=%d",
+                turn_status,
                 tenant_id,
                 len(last_user_msg),
             )
@@ -1208,6 +1251,8 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
                         "object": "chat.completion",
                         "created": int(time.time()),
                         "model": "hbllm-pure-hcir",
+                        "hbllm_turn_status": turn_status,
+                        "pending_intervention": pending_intv,
                         "choices": [
                             {
                                 "index": 0,
@@ -1215,7 +1260,7 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
                                     "role": "assistant",
                                     "content": hcir_text,
                                 },
-                                "finish_reason": "stop",
+                                "finish_reason": finish_reason,
                             }
                         ],
                         "usage": {
@@ -1231,10 +1276,11 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
                 import json as _json
 
                 yield f"data: {_json.dumps({'id': f'chatcmpl-{correlation_id}', 'object': 'chat.completion.chunk', 'created': int(time.time()), 'model': 'hbllm-pure-hcir', 'choices': [{'index': 0, 'delta': {'role': 'assistant'}, 'finish_reason': None}]})}\n\n"
-                for idx, tok in enumerate(hcir_text.split(" ")):
-                    piece = tok if idx == 0 else " " + tok
-                    yield f"data: {_json.dumps({'id': f'chatcmpl-{correlation_id}', 'object': 'chat.completion.chunk', 'created': int(time.time()), 'model': 'hbllm-pure-hcir', 'choices': [{'index': 0, 'delta': {'content': piece}, 'finish_reason': None}]})}\n\n"
-                yield f"data: {_json.dumps({'id': f'chatcmpl-{correlation_id}', 'object': 'chat.completion.chunk', 'created': int(time.time()), 'model': 'hbllm-pure-hcir', 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]})}\n\n"
+                if hcir_text:
+                    for idx, tok in enumerate(hcir_text.split(" ")):
+                        piece = tok if idx == 0 else " " + tok
+                        yield f"data: {_json.dumps({'id': f'chatcmpl-{correlation_id}', 'object': 'chat.completion.chunk', 'created': int(time.time()), 'model': 'hbllm-pure-hcir', 'choices': [{'index': 0, 'delta': {'content': piece}, 'finish_reason': None}]})}\n\n"
+                yield f"data: {_json.dumps({'id': f'chatcmpl-{correlation_id}', 'object': 'chat.completion.chunk', 'created': int(time.time()), 'model': 'hbllm-pure-hcir', 'hbllm_turn_status': turn_status, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': finish_reason}]})}\n\n"
                 yield "data: [DONE]\n\n"
 
             return StreamingResponse(

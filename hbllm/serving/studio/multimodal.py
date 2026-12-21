@@ -318,8 +318,12 @@ async def learn_speech_concept_endpoint(
 async def multimodal_dialogue_endpoint(
     request: Request, body: MultimodalDialogueRequest
 ) -> dict[str, Any]:
-    """Run an LLM-free typed or spoken-WAV multimodal dialogue turn (optional voice output)."""
+    """Run an LLM-free typed or spoken-WAV multimodal dialogue turn converged on canonical HCIR (CU-R03)."""
+    from hbllm.serving.auth import extract_principal_context, resolve_authenticated_principal
+
     tenant_id = get_tenant_id(request)
+    principal = extract_principal_context(request)
+    principal_id = resolve_authenticated_principal(request, tenant_id)
     ws = resolve_studio_workspace(tenant_id)
     rt = MultimodalDialogueRuntime(workspace=ws, bridge=_bridge)
 
@@ -337,31 +341,47 @@ async def multimodal_dialogue_endpoint(
             language=body.language,
             use_native=body.use_native,
         )
+        turn_ok = bool(turn.answer.strip()) and getattr(turn, "epistemic_status", "") != "error"
+        turn_status = getattr(turn, "epistemic_status", "completed") or "completed"
     elif body.text and body.text.strip():
         turn = rt.process_text(
             body.text,
             tenant_id=tenant_id,
             scene_id=body.scene_id,
             language=body.language,
+            read_only=True,
         )
+        turn_ok = bool(turn.answer.strip()) and getattr(turn, "epistemic_status", "") not in (
+            "error",
+            "refused",
+            "denied",
+        )
+        turn_status = getattr(turn, "epistemic_status", "read_only") or "read_only"
     else:
         raise HTTPException(status_code=400, detail="Either 'text' or 'wav_b64' must be provided")
 
     audio_b64: str | None = None
+    tts_error: str | None = None
     if body.synthesize_voice and turn.answer.strip():
         try:
             sp_wav = synthesize_text_speech(turn.answer, use_native=body.use_native)
             audio_b64 = base64.b64encode(sp_wav).decode("ascii")
-        except ValueError:
-            audio_b64 = None
+        except ValueError as exc:
+            tts_error = str(exc)
 
+    turn_dict = asdict(turn)
+    turn_dict["principal_id"] = principal_id
+    turn_dict["trust_tier"] = str(principal.trust_tier.value)
     return {
-        "ok": True,
+        "ok": turn_ok and tts_error is None,
         "tenant_id": tenant_id,
+        "principal_id": principal_id,
         "scene_id": body.scene_id,
         "language": body.language,
-        "turn": asdict(turn),
+        "turn_status": turn_status,
+        "turn": turn_dict,
         "audio_wav_b64": audio_b64,
+        "tts_error": tts_error,
     }
 
 
@@ -485,8 +505,8 @@ class MultimodalStreamHub:
     ) -> None:
         self._max_payload_bytes = max(1024, int(max_payload_bytes))
         self._max_messages_per_second = max(1, int(max_messages_per_second))
-        self._subscribers: dict[tuple[str, str], set[WebSocket]] = defaultdict(set)
-        self._sessions: dict[tuple[str, str], LiveMultimodalStreamSession] = {}
+        self._subscribers: dict[tuple[str, str, str], set[WebSocket]] = defaultdict(set)
+        self._sessions: dict[tuple[str, str, str], LiveMultimodalStreamSession] = {}
         self._rate_windows: dict[int, deque[float]] = defaultdict(deque)
 
     @property
@@ -513,11 +533,15 @@ class MultimodalStreamHub:
         win.append(t)
         return True
 
-    def register(self, tenant_id: str, scene_id: str, ws: WebSocket) -> None:
-        self._subscribers[(tenant_id, scene_id)].add(ws)
+    def register(
+        self, tenant_id: str, scene_id: str, ws: WebSocket, *, principal_id: str = ""
+    ) -> None:
+        self._subscribers[(tenant_id, principal_id, scene_id)].add(ws)
 
-    def unregister(self, tenant_id: str, scene_id: str, ws: WebSocket) -> None:
-        key = (tenant_id, scene_id)
+    def unregister(
+        self, tenant_id: str, scene_id: str, ws: WebSocket, *, principal_id: str = ""
+    ) -> None:
+        key = (tenant_id, principal_id, scene_id)
         subs = self._subscribers.get(key)
         if subs is not None:
             subs.discard(ws)
@@ -526,9 +550,14 @@ class MultimodalStreamHub:
         self._rate_windows.pop(id(ws), None)
 
     def get_or_create_session(
-        self, workspace: Any, *, tenant_id: str, scene_id: str
+        self,
+        workspace: Any,
+        *,
+        tenant_id: str,
+        scene_id: str,
+        principal_id: str = "",
     ) -> LiveMultimodalStreamSession:
-        key = (tenant_id, scene_id)
+        key = (tenant_id, principal_id, scene_id)
         sess = self._sessions.get(key)
         if sess is None:
             sess = LiveMultimodalStreamSession(
@@ -542,20 +571,30 @@ class MultimodalStreamHub:
             self._sessions[key] = sess
         return sess
 
-    def list_sessions_for_tenant(self, tenant_id: str) -> list[dict[str, Any]]:
+    def list_sessions_for_tenant(
+        self, tenant_id: str, *, principal_id: str | None = None
+    ) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
-        for (t_id, s_id), sess in sorted(self._sessions.items()):
+        for (t_id, p_id, s_id), sess in sorted(self._sessions.items()):
             if t_id != tenant_id:
                 continue
+            if principal_id is not None and p_id != principal_id:
+                continue
             snap = sess.status_snapshot()
-            snap["subscriber_count"] = len(self._subscribers.get((t_id, s_id), ()))
+            snap["principal_id"] = p_id
+            snap["subscriber_count"] = len(self._subscribers.get((t_id, p_id, s_id), ()))
             out.append(snap)
         return out
 
     async def broadcast_update(
-        self, tenant_id: str, scene_id: str, payload: dict[str, Any]
+        self,
+        tenant_id: str,
+        scene_id: str,
+        payload: dict[str, Any],
+        *,
+        principal_id: str = "",
     ) -> None:
-        key = (tenant_id, scene_id)
+        key = (tenant_id, principal_id, scene_id)
         subs = list(self._subscribers.get(key, ()))
         if subs:
             text_payload = json.dumps(payload)
@@ -567,7 +606,7 @@ class MultimodalStreamHub:
                     logger.debug("Multimodal WS send failed (%s:%s): %s", tenant_id, scene_id, exc)
                     dead.append(sub_ws)
             for dead_ws in dead:
-                self.unregister(tenant_id, scene_id, dead_ws)
+                self.unregister(tenant_id, scene_id, dead_ws, principal_id=principal_id)
 
         bus = get_bus()
         if bus is not None and hasattr(bus, "publish"):
@@ -580,7 +619,7 @@ class MultimodalStreamHub:
                         topic="multimodal.stream.update",
                         tenant_id=tenant_id,
                         session_id=scene_id,
-                        payload=payload,
+                        payload={**payload, "principal_id": principal_id},
                     ),
                 )
             except Exception as exc:
@@ -602,12 +641,16 @@ def get_multimodal_stream_hub() -> MultimodalStreamHub:
 
 @router.get("/studio/multimodal/streams")
 async def list_multimodal_streams_endpoint(request: Request) -> dict[str, Any]:
-    """List live multimodal streaming sessions scoped strictly to caller's ``tenant_id``."""
+    """List live multimodal streaming sessions scoped strictly to caller's tenant & principal."""
+    from hbllm.serving.auth import resolve_authenticated_principal
+
     tenant_id = get_tenant_id(request)
-    streams = _multimodal_stream_hub.list_sessions_for_tenant(tenant_id)
+    principal_id = resolve_authenticated_principal(request, tenant_id)
+    streams = _multimodal_stream_hub.list_sessions_for_tenant(tenant_id, principal_id=principal_id)
     return {
         "ok": True,
         "tenant_id": tenant_id,
+        "principal_id": principal_id,
         "streams_count": len(streams),
         "streams": streams,
     }
@@ -638,6 +681,7 @@ async def multimodal_stream_websocket(ws: WebSocket) -> None:
         from hbllm.security.identity_resolver import resolve_sovereign_identity
 
         tenant_id, _ = resolve_sovereign_identity()
+        principal_id = tenant_id
     else:
         if not token:
             await ws.close(code=1008, reason="Missing authentication token")
@@ -663,6 +707,12 @@ async def multimodal_stream_websocket(ws: WebSocket) -> None:
                 await ws.close(code=1008, reason="Token missing tenant_id")
                 return
             tenant_id = tenant_id_raw
+            principal_id = str(
+                payload.get("principal_id")
+                or payload.get("sub")
+                or payload.get("user_id")
+                or tenant_id
+            )
             raw_exp = payload.get("exp")
             if raw_exp is not None:
                 token_exp = float(raw_exp)
@@ -685,9 +735,9 @@ async def multimodal_stream_websocket(ws: WebSocket) -> None:
     await ws.accept()
     ws_state = resolve_studio_workspace(tenant_id)
     session = _multimodal_stream_hub.get_or_create_session(
-        ws_state, tenant_id=tenant_id, scene_id=scene_id
+        ws_state, tenant_id=tenant_id, scene_id=scene_id, principal_id=principal_id
     )
-    _multimodal_stream_hub.register(tenant_id, scene_id, ws)
+    _multimodal_stream_hub.register(tenant_id, scene_id, ws, principal_id=principal_id)
 
     try:
         await ws.send_text(
@@ -797,8 +847,9 @@ async def multimodal_stream_websocket(ws: WebSocket) -> None:
                 tenant_id,
                 scene_id,
                 {"type": "multimodal.update", "update": upd.to_dict()},
+                principal_id=principal_id,
             )
     except WebSocketDisconnect:
         pass
     finally:
-        _multimodal_stream_hub.unregister(tenant_id, scene_id, ws)
+        _multimodal_stream_hub.unregister(tenant_id, scene_id, ws, principal_id=principal_id)
