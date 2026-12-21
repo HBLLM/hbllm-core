@@ -4,7 +4,7 @@
 - **Branch:** `feat/cognitive-contract-unification`
 - **Base Commit (`master`):** `a9839785c730a691b459a08a57d1381c1b402f26` (PR #111 AGKI merge)
 - **Previous Audited Commit (`5320dd44`):** `5320dd4409084f4dce412107e25231d219f2334f` (re-audit flagged unreachable OpenAI SSE regression, oracle/sandbox isolation gaps, and reopened `CU-R10`/`CU-R11`/`CU-R12` subclauses)
-- **Final Code Commit (`FINAL_CODE_SHA`):** `6a340587bdd1d118d1ad2fbc3a5d3a77408287ec`
+- **Final Code Commit (`FINAL_CODE_SHA`):** `111477fe4dafab222b579c0722ad15ebcc9d6a94`
 - **Deployment Profile:** `LOCAL_SINGLE_WRITER_ONLY`
 - **Release Recommendation:** **HOLD full unification merge** (until `--strict-release` file-review/matrix backlogs, open `PARTIAL` parents, and remote full CI pass)
 - **Independent External Certification:** `false`
@@ -21,6 +21,7 @@
 | `539ab511` | Eliminated in-process `exec()` from `IndependentExecutionVerifier`, added HMAC-SHA256 `SemanticVerificationEvidence`, live `EventBus` grant-token revocation/pruning, canonical `Scope.allows_principal`, full request digest + atomic in-flight idempotency, `MM-032`/`MM-035`/`MM-043` hardening |
 | `5320dd44` | Aligned HTTP & WS JWT claim precedence (`principal_id -> user_id -> sub`) in `hbllm/serving/auth.py` and `hbllm/serving/studio/multimodal.py` |
 | **`6a340587`** | **P0 `CU-R04`:** restored reachable canonical OpenAI SSE `StreamingResponse` (bounded chunks, zero brain fallback on canonical hit/denial), joined durable `TaskIdempotencyStore` with `mark_unknown` post-dispatch protection, full `OpenAICompletionRequest` digest (`temperature`, `max_tokens`, `user`, `stream`, `messages`), `stream=True` replay/409/403, `LargeIOService` doc owner ACL. **P0 `CU-R12`:** bounded subprocess output streaming + `_DrvBoundedOut`, nonce-isolated candidate/oracle driver blocking `sys.exit(0)` and stdout marker forgery, authority-token-gated `issue_attested` + `test_manifest_digest`, `strict_isolation=True` default (`strict_rlimits=False` on macOS). **`CU-R02..R11` & `MM-032/035`:** principal-scoped `FrozenGraphView` in `read_studio_snapshot_on_tenant`, `learn-visual`/`learn-speech` owner routing, fail-closed `Scope.allows_principal` for `USER`/`DEVICE` default `user_id` + `device_id`/`workspace_id`, single canonical `multimodal_dialogue_endpoint` authority, `commit_unknown_speech=False` default, full node+edge compensating rollback, `require_typed_receipt` proof key check, mandatory 5-field calibration manifest binding, guarded async `EventBus` dispatch + revoke task cancellation, `VoiceStreamBridge` `turn_id` + empty `is_final=True`, `PerceptionFuser` per-`clock_domain` pruning (incl. `wall_utc`). Added 4 end-to-end regression tests |
+| **`111477fe`** | **CI `5320dd44` follow-up fixes:** added `FrozenGraphView.all_nodes()` / `all_edges()` read-parity methods in `hbllm/hcir/reasoning/operators/base.py` (fixing `test_studio_canvas_ws_http_and_derender_endpoints`), and emitted `CLEAR` with `base_revision=0, target_revision=rev` in `SoundscapeSessionHub.snapshot_patch()` & `CanvasSessionHub.snapshot_patch()` (fixing `test_studio_soundscape_ws_http_derender_and_synthesize`). Verified all 4 CI failures (`test_e22`, `test_serving_and_blackbox_unified_over_cognitive_system`, soundscape, canvas) + related hub security suites (`55 passed`) |
 
 ---
 
@@ -47,7 +48,8 @@
 | Runtime diagnostics (`hbllm diagnostics`) | `0` | **PASS** — `10/10` Rust crates compiled, `4` memory tiers active, `0` divergences |
 | Kernel status (`hbllm kernel status`) | `0` | **PASS** — `ONLINE (verified=True)`, `7` verification stages, `4` tiers, `0` divergences |
 | `AGENTS.md` rule size | `0` | **PASS** — `22,379` bytes (`< 24,576`) |
-| Integrated acceptance suite (`test_cu_integrated_runtime_acceptance.py`) | `0` | **PASS** — **`20 passed, 1 warning in 41.35s`** |
+| Integrated acceptance suite (`test_cu_integrated_runtime_acceptance.py`) | `0` | **PASS** — **`20 passed, 1 warning in 41.35s`** (`6a340587`) |
+| 7 studio/hub/invariant suites on `111477fe` | `0` | **PASS** — **`55 passed, 1 warning in 170.65s`** (`test_homoiconic_invariants`, `test_bidirectional_symbolic_audio`, `test_bidirectional_symbolic_canvas`, `test_audio_v2_hub_security`, `test_visual_v2_epistemic_grounding_and_security`, `test_openworld_bidirectional_and_studio`, `test_cu_integrated_runtime_acceptance`) |
 | 15-path affected pytest sweep (`413` collected) | `0` *(after 3 fixes)* | Initial pre-commit run: `409 passed, 1 skipped (E24), 3 failed` (`wall_utc` domain, `_DrvBoundedOut`, test fixture `HCIREdge` fields); all 3 fixed and verified green individually prior to `6a340587` |
 | Rust Clippy + Workspace Tests (`539ab511`, unchanged Rust at `6a340587`) | `0` | **PASS** — `0` warnings, `10/10` crates passed (`--no-default-features`) |
 | Coverage verifier (structural) | `0` | **PASS** — `2,024/2,024` tracked rows, `0` missing, `0` extra, `0` stale SHAs *(verified after docs commit)* |

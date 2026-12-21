@@ -249,3 +249,10 @@
   - `hbllm kernel status`: **`ONLINE (verified=True)`, `7` verification stages, `4` memory tiers, `0` divergences**
   - `AGENTS.md`: **`22,379` bytes (`< 24,576`)**
   - `test_cu_e01_e41_acceptance.py::test_e22_coverage_verifier_integrity_and_iiec_confidence_kind`: verified after docs commit.
+
+### CI `5320dd44` 4-Failure Closure (`111477fe`)
+
+- **`111477fe4dafab222b579c0722ad15ebcc9d6a94`** — `fix(studio): add FrozenGraphView.all_nodes/all_edges parity & emit CLEAR on full snapshot_patch` (3 files, `+18/-4`).
+- **Pre-commit:** Ruff lint PASS, Ruff format PASS (`3 files already formatted`), `mypy .` PASS (`Success: no issues found in 1225 source files`), Bandit PASS (`0` warnings).
+- **7-suite verification (`test_homoiconic_invariants`, `test_bidirectional_symbolic_audio`, `test_bidirectional_symbolic_canvas`, `test_audio_v2_hub_security`, `test_visual_v2_epistemic_grounding_and_security`, `test_openworld_bidirectional_and_studio`, `test_cu_integrated_runtime_acceptance`):** **`55 passed, 1 warning in 170.65s (0:02:50)`**.
+- **Ledger / `test_e22`:** verified after docs commit.

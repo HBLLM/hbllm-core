@@ -3,7 +3,7 @@
   "program": "HBLLM Full Cognitive Module Unification (Consolidated v2 + Re-Audit Closure)",
   "branch": "feat/cognitive-contract-unification",
   "base_commit": "a9839785c730a691b459a08a57d1381c1b402f26",
-  "code_commit_sha": "6a340587bdd1d118d1ad2fbc3a5d3a77408287ec",
+  "code_commit_sha": "111477fe4dafab222b579c0722ad15ebcc9d6a94",
   "prior_reaudit_sha": "5320dd4409084f4dce412107e25231d219f2334f",
   "deployment_profile": "LOCAL_SINGLE_WRITER_ONLY",
   "release_recommendation": "HOLD_FULL_UNIFICATION_MERGE",
@@ -45,6 +45,7 @@
       "fix_note": "Fixed wall_utc clock_domain in perception_fuser.py, _DrvBoundedOut in output_compiler.py, and HCIREdgeType.SUPPORTS/sources/targets/KernelServices in new test; all 3 verified passing individually before committing 6a340587"
     },
     "rust_clippy_and_tests": { "commit_sha": "539ab511e09aec01b7711bfa40f5093e5ff3e80d", "crates": 10, "warnings": 0, "status": "PASS" },
+    "pytest_7_studio_hub_invariant_suites": { "commit_sha": "111477fe4dafab222b579c0722ad15ebcc9d6a94", "passed": 55, "failed": 0, "warnings": 1, "duration_s": 170.65, "status": "PASS" },
     "coverage_structural": { "tracked_count": 2024, "ledger_row_count": 2024, "stale_shas": 0, "error_count": 0, "exit_code": 0 },
     "coverage_strict_release": { "unreviewed_in_scope": 1850, "capability_unresolved": 84, "entrypoint_unresolved": 211, "state_authority_unresolved": 8, "partial_findings": 52, "blocked_env": 1, "exit_code": 1 }
   }
