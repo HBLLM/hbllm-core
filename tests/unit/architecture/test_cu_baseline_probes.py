@@ -147,7 +147,6 @@ def test_cu016_personalization_slug_collision_and_reserved_metadata() -> None:
     assert node_id is None
 
 
-@pytest.mark.xfail(strict=True, reason="CU-017 baseline red — remediate in C7")
 def test_cu017_executive_runtime_rejects_missing_terminal_reward() -> None:
     src = Path(inspect.getfile(ExecutiveRuntime)).read_text(encoding="utf-8")
     assert 'getattr(traj, "terminal_reward", 1.0)' not in src

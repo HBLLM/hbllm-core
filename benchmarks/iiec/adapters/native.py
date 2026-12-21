@@ -273,13 +273,27 @@ class NativeHCIRAdapter:
 
             ep = getattr(turn, "epistemic_state", None)
             raw_conf = getattr(ep, "confidence", None) if ep is not None else None
+            _allowed_conf_kinds = (
+                "calibrated_empirical",
+                "geometric_prior",
+                "heuristic",
+                "unavailable",
+            )
+            raw_kind = getattr(turn, "confidence_kind", None) or (
+                getattr(ep, "confidence_kind", None) if ep is not None else None
+            )
             conf: float | None = None
             conf_kind = "unavailable"
             if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool):
                 fv = float(raw_conf)
                 if math.isfinite(fv) and 0.0 <= fv <= 1.0:
                     conf = fv
-                    conf_kind = "heuristic"
+                    if isinstance(raw_kind, str) and raw_kind in _allowed_conf_kinds:
+                        conf_kind = raw_kind
+                    else:
+                        conf_kind = "heuristic"
+            elif isinstance(raw_kind, str) and raw_kind in _allowed_conf_kinds:
+                conf_kind = raw_kind
 
             resp_text = str(getattr(turn, "response_text", "") or "").strip()
             is_ok = bool(getattr(turn, "is_success", False))

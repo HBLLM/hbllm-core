@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
@@ -42,9 +43,21 @@ class TurnState(StrEnum):
     INTERRUPTED = "interrupted"  # User barged in during speech
 
 
+@dataclass
+class _TurnSessionState:
+    """Isolated per-(tenant_id, session_id) voice conversation turn state (MM-033)."""
+
+    tenant_id: str
+    session_id: str
+    state: TurnState = TurnState.IDLE
+    state_since: float = field(default_factory=time.monotonic)
+    turn_count: int = 0
+    timeout_task: asyncio.Task[Any] | None = None
+
+
 class ConversationTurnManager(Node):
     """
-    State machine that orchestrates full-duplex voice conversation.
+    State machine that orchestrates full-duplex voice conversation per (tenant, session).
 
     Subscribes to:
         - sensory.wake_word      → IDLE → LISTENING
@@ -71,6 +84,8 @@ class ConversationTurnManager(Node):
             node_type=NodeType.PERCEPTION,
             capabilities=["turn_management", "barge_in", "conversation_state"],
         )
+        self._sessions: dict[tuple[str, str], _TurnSessionState] = {}
+        self._last_key: tuple[str, str] | None = None
         self._state = TurnState.IDLE
         self._state_since = time.monotonic()
         self._current_session: str | None = None
@@ -78,9 +93,36 @@ class ConversationTurnManager(Node):
         self._timeout_task: asyncio.Task[Any] | None = None
         self._turn_count = 0
 
+    def _session_key(self, msg: Message) -> tuple[str, str]:
+        tenant_id = msg.tenant_id or "default"
+        session_id = msg.session_id or f"voice_{tenant_id}_default"
+        return (tenant_id, session_id)
+
+    def _get_session(self, key: tuple[str, str]) -> _TurnSessionState:
+        sess = self._sessions.get(key)
+        if sess is None:
+            sess = _TurnSessionState(tenant_id=key[0], session_id=key[1])
+            self._sessions[key] = sess
+        return sess
+
+    def _sync_compat_fields(self, sess: _TurnSessionState) -> None:
+        self._last_key = (sess.tenant_id, sess.session_id)
+        self._state = sess.state
+        self._state_since = sess.state_since
+        self._current_session = sess.session_id
+        self._turn_count = sess.turn_count
+        self._timeout_task = sess.timeout_task
+
     @property
     def state(self) -> TurnState:
+        if self._last_key is not None and self._last_key in self._sessions:
+            return self._sessions[self._last_key].state
         return self._state
+
+    def get_session_state(self, tenant_id: str, session_id: str) -> TurnState:
+        """Return the isolated turn state for ``(tenant_id, session_id)``."""
+        sess = self._sessions.get((tenant_id, session_id))
+        return sess.state if sess is not None else TurnState.IDLE
 
     # ── Lifecycle ────────────────────────────────────────────────────────
 
@@ -96,6 +138,9 @@ class ConversationTurnManager(Node):
 
     async def on_stop(self) -> None:
         logger.info("ConversationTurnManager stopping")
+        for sess in self._sessions.values():
+            if sess.timeout_task:
+                sess.timeout_task.cancel()
         if self._timeout_task:
             self._timeout_task.cancel()
         if self._speaking_task:
@@ -106,87 +151,101 @@ class ConversationTurnManager(Node):
 
     # ── State Transitions ────────────────────────────────────────────────
 
-    async def _transition(self, new_state: TurnState, reason: str = "") -> None:
-        """Perform a state transition with logging and notification."""
-        old = self._state
+    async def _transition(
+        self,
+        new_state: TurnState,
+        reason: str = "",
+        *,
+        session: _TurnSessionState | None = None,
+    ) -> None:
+        """Perform a scoped state transition with logging and notification."""
+        if session is None:
+            key = self._last_key or ("default", self._current_session or "default")
+            session = self._get_session(key)
+        old = session.state
         if old == new_state:
             return
 
-        self._state = new_state
-        self._state_since = time.monotonic()
+        session.state = new_state
+        session.state_since = time.monotonic()
 
         logger.info(
-            "Turn state: %s → %s (reason=%s, session=%s)",
+            "Turn state: %s → %s (reason=%s, tenant=%s, session=%s)",
             old.value,
             new_state.value,
             reason,
-            self._current_session,
+            session.tenant_id,
+            session.session_id,
         )
 
-        # Cancel any pending timeout
-        if self._timeout_task and not self._timeout_task.done():
-            self._timeout_task.cancel()
-            self._timeout_task = None
+        # Cancel any pending timeout for this session only
+        if session.timeout_task and not session.timeout_task.done():
+            session.timeout_task.cancel()
+            session.timeout_task = None
 
-        # Publish state change
+        # Publish state change scoped to tenant + session
         await self.bus.publish(
             "conversation.state_change",
             Message(
                 type=MessageType.EVENT,
                 source_node_id=self.node_id,
-                session_id=self._current_session or "",
+                tenant_id=session.tenant_id,
+                session_id=session.session_id,
                 topic="conversation.state_change",
                 payload={
                     "old_state": old.value,
                     "new_state": new_state.value,
                     "reason": reason,
-                    "turn_count": self._turn_count,
+                    "turn_count": session.turn_count,
                 },
             ),
         )
 
         # Start appropriate timeout
         if new_state == TurnState.LISTENING:
-            self._timeout_task = asyncio.create_task(self._idle_timeout())
+            session.timeout_task = asyncio.create_task(self._idle_timeout(session))
         elif new_state == TurnState.PROCESSING:
-            self._timeout_task = asyncio.create_task(self._processing_timeout())
+            session.timeout_task = asyncio.create_task(self._processing_timeout(session))
+        self._sync_compat_fields(session)
 
     # ── Event Handlers ───────────────────────────────────────────────────
 
     async def _on_wake_word(self, msg: Message) -> None:
         """Wake word detected — start listening."""
-        if self._state == TurnState.IDLE:
-            self._current_session = msg.session_id or f"voice_{int(time.time())}"
-            self._turn_count = 0
-            await self._transition(TurnState.LISTENING, "wake_word")
-        elif self._state == TurnState.SPEAKING:
+        sess = self._get_session(self._session_key(msg))
+        if sess.state == TurnState.IDLE:
+            sess.turn_count = 0
+            await self._transition(TurnState.LISTENING, "wake_word", session=sess)
+        elif sess.state == TurnState.SPEAKING:
             # Barge-in: user said wake word while we're speaking
-            await self._handle_barge_in("wake_word")
+            await self._handle_barge_in("wake_word", session=sess)
 
     async def _on_transcription(self, msg: Message) -> None:
         """Speech transcribed — send to brain for processing."""
-        if self._state != TurnState.LISTENING:
+        sess = self._get_session(self._session_key(msg))
+        if sess.state != TurnState.LISTENING:
             return
 
         text = msg.payload.get("text", "").strip()
         if not text:
             return
 
-        self._turn_count += 1
-        await self._transition(TurnState.PROCESSING, "transcription_received")
+        sess.turn_count += 1
+        await self._transition(TurnState.PROCESSING, "transcription_received", session=sess)
 
-        # Forward to brain pipeline
+        # Forward to brain pipeline preserving tenant & session scope
         await self.bus.publish(
             "router.query",
             Message(
                 type=MessageType.QUERY,
                 source_node_id=self.node_id,
-                session_id=self._current_session or "",
+                tenant_id=sess.tenant_id,
+                session_id=sess.session_id,
                 topic="router.query",
                 payload={
                     "text": text,
                     "source": "voice",
-                    "turn_number": self._turn_count,
+                    "turn_number": sess.turn_count,
                     "speaker_id": msg.payload.get("speaker_id", "unknown"),
                     "speaker_name": msg.payload.get("speaker_name", ""),
                 },
@@ -196,27 +255,29 @@ class ConversationTurnManager(Node):
 
     async def _on_brain_output(self, msg: Message) -> None:
         """Brain produced a response — speak it."""
-        if self._state != TurnState.PROCESSING:
+        sess = self._get_session(self._session_key(msg))
+        if sess.state != TurnState.PROCESSING:
             return
 
         response_text = msg.payload.get("response", "") or msg.payload.get("text", "")
         if not response_text:
             # Empty response — go back to listening
             if self.CONTINUOUS_LISTEN:
-                await self._transition(TurnState.LISTENING, "empty_response")
+                await self._transition(TurnState.LISTENING, "empty_response", session=sess)
             else:
-                await self._transition(TurnState.IDLE, "empty_response")
+                await self._transition(TurnState.IDLE, "empty_response", session=sess)
             return
 
-        await self._transition(TurnState.SPEAKING, "brain_responded")
+        await self._transition(TurnState.SPEAKING, "brain_responded", session=sess)
 
-        # Request TTS
+        # Request TTS preserving tenant & session scope
         await self.bus.publish(
             "sensory.audio.out",
             Message(
                 type=MessageType.QUERY,
                 source_node_id=self.node_id,
-                session_id=self._current_session or "",
+                tenant_id=sess.tenant_id,
+                session_id=sess.session_id,
                 topic="sensory.audio.out",
                 payload={
                     "text": response_text,
@@ -228,7 +289,8 @@ class ConversationTurnManager(Node):
 
     async def _on_tts_chunk(self, msg: Message) -> None:
         """TTS audio chunk generated — track progress."""
-        if self._state != TurnState.SPEAKING:
+        sess = self._get_session(self._session_key(msg))
+        if sess.state != TurnState.SPEAKING:
             return
 
         is_final = msg.payload.get("is_final", False)
@@ -237,23 +299,30 @@ class ConversationTurnManager(Node):
 
     async def _on_tts_done(self, msg: Message) -> None:
         """TTS finished speaking — return to listening or idle."""
-        if self._state != TurnState.SPEAKING:
+        sess = self._get_session(self._session_key(msg))
+        if sess.state != TurnState.SPEAKING:
             return
 
         if self.CONTINUOUS_LISTEN:
-            await self._transition(TurnState.LISTENING, "tts_complete")
+            await self._transition(TurnState.LISTENING, "tts_complete", session=sess)
         else:
-            await self._transition(TurnState.IDLE, "tts_complete")
+            await self._transition(TurnState.IDLE, "tts_complete", session=sess)
 
     async def _on_force_idle(self, msg: Message) -> None:
         """Force return to idle (e.g., user said 'stop' or timeout)."""
-        await self._transition(TurnState.IDLE, "forced")
+        sess = self._get_session(self._session_key(msg))
+        await self._transition(TurnState.IDLE, "forced", session=sess)
 
     # ── Barge-in ─────────────────────────────────────────────────────────
 
-    async def _handle_barge_in(self, reason: str) -> None:
+    async def _handle_barge_in(
+        self, reason: str, *, session: _TurnSessionState | None = None
+    ) -> None:
         """User interrupted during speech — cancel TTS and listen."""
-        logger.info("Barge-in detected (reason=%s)", reason)
+        if session is None:
+            key = self._last_key or ("default", self._current_session or "default")
+            session = self._get_session(key)
+        logger.info("Barge-in detected (reason=%s, tenant=%s)", reason, session.tenant_id)
 
         # Cancel TTS playback
         await self.bus.publish(
@@ -261,37 +330,42 @@ class ConversationTurnManager(Node):
             Message(
                 type=MessageType.EVENT,
                 source_node_id=self.node_id,
-                session_id=self._current_session or "",
+                tenant_id=session.tenant_id,
+                session_id=session.session_id,
                 topic="sensory.audio.interrupt",
                 payload={"reason": reason},
             ),
         )
 
-        await self._transition(TurnState.LISTENING, f"barge_in:{reason}")
+        await self._transition(TurnState.LISTENING, f"barge_in:{reason}", session=session)
 
     # ── Timeouts ─────────────────────────────────────────────────────────
 
-    async def _idle_timeout(self) -> None:
+    async def _idle_timeout(self, session: _TurnSessionState | None = None) -> None:
         """Return to IDLE if no speech detected within timeout."""
         try:
             await asyncio.sleep(self.IDLE_TIMEOUT_S)
-            if self._state == TurnState.LISTENING:
-                await self._transition(TurnState.IDLE, "silence_timeout")
+            target = session or (self._sessions.get(self._last_key) if self._last_key else None)
+            if target is not None and target.state == TurnState.LISTENING:
+                await self._transition(TurnState.IDLE, "silence_timeout", session=target)
         except asyncio.CancelledError:
             pass
 
-    async def _processing_timeout(self) -> None:
+    async def _processing_timeout(self, session: _TurnSessionState | None = None) -> None:
         """Abort processing if brain doesn't respond."""
         try:
             await asyncio.sleep(self.PROCESSING_TIMEOUT_S)
-            if self._state == TurnState.PROCESSING:
+            target = session or (self._sessions.get(self._last_key) if self._last_key else None)
+            if target is not None and target.state == TurnState.PROCESSING:
                 logger.warning(
                     "Processing timeout — brain didn't respond in %.0fs", self.PROCESSING_TIMEOUT_S
                 )
                 if self.CONTINUOUS_LISTEN:
-                    await self._transition(TurnState.LISTENING, "processing_timeout")
+                    await self._transition(
+                        TurnState.LISTENING, "processing_timeout", session=target
+                    )
                 else:
-                    await self._transition(TurnState.IDLE, "processing_timeout")
+                    await self._transition(TurnState.IDLE, "processing_timeout", session=target)
         except asyncio.CancelledError:
             pass
 
@@ -300,9 +374,10 @@ class ConversationTurnManager(Node):
     def snapshot(self) -> dict[str, Any]:
         """Current conversation state snapshot."""
         return {
-            "state": self._state.value,
+            "state": self.state.value,
             "state_duration_s": round(time.monotonic() - self._state_since, 1),
             "session_id": self._current_session,
             "turn_count": self._turn_count,
+            "active_sessions": len(self._sessions),
             "continuous_listen": self.CONTINUOUS_LISTEN,
         }

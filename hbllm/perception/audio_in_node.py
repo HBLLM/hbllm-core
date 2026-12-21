@@ -168,15 +168,21 @@ class AudioInputNode(Node):
 
             resp = message.create_response({"text": transcription})
 
-            # Forward to the brain
-            query_msg = Message(
-                type=MessageType.QUERY,
-                source_node_id=self.node_id,
-                topic="router.query",
-                payload={"text": transcription, "source": "audio"},
-                correlation_id=message.id,
-            )
-            asyncio.create_task(self.bus.publish("router.query", query_msg))
+            # Forward to the brain only when dialogue dispatch is requested and not read-only.
+            if bool(payload.get("dispatch_dialogue", True)) and not bool(
+                payload.get("read_only", False)
+            ):
+                query_msg = Message(
+                    type=MessageType.QUERY,
+                    source_node_id=self.node_id,
+                    tenant_id=message.tenant_id,
+                    session_id=message.session_id,
+                    device_id=message.device_id,
+                    topic="router.query",
+                    payload={"text": transcription, "source": "audio"},
+                    correlation_id=message.id,
+                )
+                asyncio.create_task(self.bus.publish("router.query", query_msg))
 
             return resp
 
@@ -197,15 +203,17 @@ class AudioInputNode(Node):
         """
         payload = message.payload
         session_id = message.session_id or "default"
+        tenant_id = message.tenant_id or "default"
+        buffer_key = f"{tenant_id}:{session_id}"
         chunk_hex = str(payload.get("chunk", ""))
         is_final = bool(payload.get("is_final", False))
 
         if not chunk_hex and not is_final:
             return None
 
-        # Initialize buffer for this session
-        if session_id not in self._stream_buffers:
-            self._stream_buffers[session_id] = _StreamBuffer(
+        # Initialize buffer scoped by tenant + session (MM-034)
+        if buffer_key not in self._stream_buffers:
+            self._stream_buffers[buffer_key] = _StreamBuffer(
                 sample_rate=payload.get("sample_rate", self.config.stream_sample_rate),
                 vad_threshold=self.config.vad_threshold,
                 max_silence_ms=self.config.vad_max_silence_ms,
@@ -213,7 +221,7 @@ class AudioInputNode(Node):
                 device_id=message.device_id,
             )
 
-        buf = self._stream_buffers[session_id]
+        buf = self._stream_buffers[buffer_key]
 
         # Append chunk
         if chunk_hex:
@@ -230,7 +238,7 @@ class AudioInputNode(Node):
             # (the client confirmed end-of-utterance)
             if is_final:
                 buf._speech_detected = True
-            await self._flush_stream(session_id, message, is_final=is_final)
+            await self._flush_stream(buffer_key, message, is_final=is_final)
 
         return None
 
@@ -393,33 +401,42 @@ class AudioInputNode(Node):
     # ── Transcription backends ───────────────────────────────────────────
 
     async def _transcribe_file(self, file_path: str) -> str:
-        """Transcribe an audio file using provider or configured backend."""
+        """Transcribe an audio file using provider or local-first configured backend."""
         if self._speech_provider is not None:
             res = await self._speech_provider.transcribe(file_path)
             return res.transcript
 
         import os
 
-        # Try NVIDIA Cloud first if configured
-        nvidia_api_key = os.getenv("NVIDIA_API_KEY")
-        if nvidia_api_key:
-            result = await self._transcribe_nvidia(file_path, nvidia_api_key)
-            if result:
-                return result
-
-        # Use configured backend
         backend = self.config.asr_backend
+        if backend == ASRBackend.NVIDIA:
+            nvidia_api_key = os.getenv("NVIDIA_API_KEY")
+            if nvidia_api_key:
+                result = await self._transcribe_nvidia(file_path, nvidia_api_key)
+                if result:
+                    return result
+            raise RuntimeError("NVIDIA ASR backend configured but unavailable")
 
         if backend == ASRBackend.MOONSHINE:
-            return await self._transcribe_file_moonshine(file_path)
+            text = await self._transcribe_file_moonshine(file_path)
         elif backend == ASRBackend.WHISPER:
-            return await self._transcribe_file_whisper(file_path)
+            text = await self._transcribe_file_whisper(file_path)
         else:
-            # Auto-detect: try Moonshine first, fall back to Whisper
+            # Auto-detect local backends: Moonshine first, then Whisper
             try:
-                return await self._transcribe_file_moonshine(file_path)
+                text = await self._transcribe_file_moonshine(file_path)
             except (ImportError, RuntimeError):
-                return await self._transcribe_file_whisper(file_path)
+                text = await self._transcribe_file_whisper(file_path)
+
+        if text:
+            return text
+        if getattr(self.config, "allow_cloud_fallback", False):
+            nvidia_api_key = os.getenv("NVIDIA_API_KEY")
+            if nvidia_api_key:
+                cloud_result = await self._transcribe_nvidia(file_path, nvidia_api_key)
+                if cloud_result:
+                    return cloud_result
+        return text
 
     async def _transcribe_file_spans(self, file_path: str) -> list[dict[str, Any]]:
         """Transcribe an audio file into timestamped speech spans ``{text, start_s, end_s, confidence, lang}``."""

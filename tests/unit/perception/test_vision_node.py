@@ -47,7 +47,7 @@ async def test_vision_node_rust_caching_and_embedding() -> None:
     bus = InProcessBus()
     await bus.start()
 
-    node = VisionNode(node_id="test_vision_node")
+    node = VisionNode(node_id="test_vision_node", allow_mock_provider=True)
     node._bus = bus
 
     # Load model (mock mode inside Rust engine)
@@ -107,7 +107,7 @@ async def test_vision_node_workspace_thought_projection() -> None:
     bus = InProcessBus()
     await bus.start()
 
-    node = VisionNode(node_id="test_vision_node")
+    node = VisionNode(node_id="test_vision_node", allow_mock_provider=True)
     node._bus = bus
     node._load_model()
 

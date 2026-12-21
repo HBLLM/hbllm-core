@@ -207,7 +207,20 @@ def _node_matches_scene(node: HCIRNode, tenant_id: str, scene_id: str) -> bool:
     return str(n_scene) == scene_id
 
 
-def _is_readable_concept(node: HCIRNode, tenant_id: str) -> bool:
+def _has_public_grant(node: HCIRNode) -> bool:
+    return (
+        node.properties.get("visibility") == "public"
+        or node.properties.get("public_grant") is True
+        or getattr(node.scope, "visibility", None) == "public"
+    )
+
+
+def _is_readable_concept(
+    node: HCIRNode,
+    tenant_id: str,
+    *,
+    allow_public_default_curriculum: bool = False,
+) -> bool:
     if not isinstance(node, ConceptNode) or isinstance(
         node, (GroundedConceptNode, AcousticConceptNode)
     ):
@@ -216,17 +229,30 @@ def _is_readable_concept(node: HCIRNode, tenant_id: str) -> bool:
         return False
     if node.scope.tenant_id == tenant_id:
         return True
-    return node.scope.tenant_id == "default" and node.domain == "t4_reading_curriculum"
+    return (
+        node.scope.tenant_id == "default"
+        and node.domain == "t4_reading_curriculum"
+        and (allow_public_default_curriculum or _has_public_grant(node))
+    )
 
 
-def _is_readable_belief(node: HCIRNode, tenant_id: str) -> bool:
+def _is_readable_belief(
+    node: HCIRNode,
+    tenant_id: str,
+    *,
+    allow_public_default_curriculum: bool = False,
+) -> bool:
     if not isinstance(node, BeliefNode):
         return False
     if node.lifecycle == NodeLifecycle.FORGOTTEN:
         return False
     if node.scope.tenant_id == tenant_id:
         return True
-    return node.scope.tenant_id == "default" and "t4_reading_curriculum" in (node.tags or [])
+    return (
+        node.scope.tenant_id == "default"
+        and "t4_reading_curriculum" in (node.tags or [])
+        and (allow_public_default_curriculum or _has_public_grant(node))
+    )
 
 
 def _node_words(node: HCIRNode, lexicon_by_target: Mapping[str, list[str]]) -> list[str]:

@@ -51,6 +51,7 @@ class PerceptionEvent:
     event_id: str = field(default_factory=lambda: f"evt_{uuid.uuid4().hex[:12]}")
     entity_id: str = "unknown"
     tenant_id: str = "default"
+    principal_id: str | None = None
 
     # Classification
     event_type: str = ""
@@ -115,6 +116,7 @@ class PerceptionEvent:
             "event_id": self.event_id,
             "entity_id": self.entity_id,
             "tenant_id": self.tenant_id,
+            "principal_id": self.principal_id,
             "event_type": self.event_type,
             "sub_type": self.sub_type,
             "modality": self.modality.value,
@@ -136,6 +138,7 @@ class PerceptionEvent:
             event_id=d["event_id"],
             entity_id=d.get("entity_id", "unknown"),
             tenant_id=d.get("tenant_id", "default"),
+            principal_id=d.get("principal_id"),
             event_type=d.get("event_type", ""),
             sub_type=d.get("sub_type", ""),
             modality=PerceptionModality(d.get("modality", "app")),
@@ -163,6 +166,8 @@ class RealityEventBus:
     ) -> None:
         self._subscribers: list[Callable[[PerceptionEvent], Any]] = []
         self._pre_subscribers: list[Callable[[PerceptionEvent], Any]] = []
+        self._sub_scopes: dict[Callable[[PerceptionEvent], Any], tuple[str | None, str | None]] = {}
+        self._pre_scopes: dict[Callable[[PerceptionEvent], Any], tuple[str | None, str | None]] = {}
         self._logical_clock: int = 0
         self._lock = asyncio.Lock()
         self._background_tasks: set[asyncio.Task[Any]] = set()
@@ -177,25 +182,52 @@ class RealityEventBus:
         """Advance initial logical clock after log recovery (never rewinds backward)."""
         self._logical_clock = max(self._logical_clock, int(clock))
 
-    def subscribe(self, callback: Callable[[PerceptionEvent], Any]) -> None:
-        """Subscribe to the raw reality stream."""
+    def subscribe(
+        self,
+        callback: Callable[[PerceptionEvent], Any],
+        *,
+        tenant_id: str | None = None,
+        principal_id: str | None = None,
+    ) -> None:
+        """Subscribe to the raw reality stream with optional tenant/principal scoping (MM-041)."""
         if callback not in self._subscribers:
             self._subscribers.append(callback)
+        self._sub_scopes[callback] = (tenant_id, principal_id)
 
     def unsubscribe(self, callback: Callable[[PerceptionEvent], Any]) -> None:
         """Remove a subscription."""
         if callback in self._subscribers:
             self._subscribers.remove(callback)
+        self._sub_scopes.pop(callback, None)
 
-    def subscribe_pre(self, callback: Callable[[PerceptionEvent], Any]) -> None:
-        """Subscribe to the raw reality stream synchronously before normal subscribers."""
+    def subscribe_pre(
+        self,
+        callback: Callable[[PerceptionEvent], Any],
+        *,
+        tenant_id: str | None = None,
+        principal_id: str | None = None,
+    ) -> None:
+        """Subscribe synchronously before normal subscribers with optional scope filter."""
         if callback not in self._pre_subscribers:
             self._pre_subscribers.append(callback)
+        self._pre_scopes[callback] = (tenant_id, principal_id)
 
     def unsubscribe_pre(self, callback: Callable[[PerceptionEvent], Any]) -> None:
         """Remove a pre-subscription."""
         if callback in self._pre_subscribers:
             self._pre_subscribers.remove(callback)
+        self._pre_scopes.pop(callback, None)
+
+    @staticmethod
+    def _scope_matches(event: PerceptionEvent, scope: tuple[str | None, str | None] | None) -> bool:
+        if scope is None:
+            return True
+        sub_tenant, sub_principal = scope
+        if sub_tenant is not None and event.tenant_id != sub_tenant:
+            return False
+        if sub_principal is not None and event.principal_id != sub_principal:
+            return False
+        return True
 
     def _on_task_done(self, task: asyncio.Task[Any]) -> None:
         self._background_tasks.discard(task)
@@ -243,11 +275,15 @@ class RealityEventBus:
             subs = list(self._subscribers)
 
             for pre_sub in pre_subs:
+                if not self._scope_matches(event, self._pre_scopes.get(pre_sub)):
+                    continue
                 res = pre_sub(event.snapshot())
                 if asyncio.iscoroutine(res):
                     await res
 
             for sub in subs:
+                if not self._scope_matches(event, self._sub_scopes.get(sub)):
+                    continue
                 try:
                     res = sub(event.snapshot())
                     if asyncio.iscoroutine(res):

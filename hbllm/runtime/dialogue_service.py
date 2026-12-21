@@ -847,15 +847,14 @@ class DialogueService:
             ExpositoryProseProcessor,
         )
         from hbllm.hcir.language.core.semantic_frame import (
+            FrameType,
             LanguageErrorType,
             LanguageMetadata,
             SemanticFrame,
         )
         from hbllm.hcir.language.runtime import LanguageTurnResult, MultilingualLanguageRuntime
 
-        if isinstance(dialogue, ObservationEnvelope) and self.bridge is not None:
-            if read_only:
-                raise PermissionError("read_only_observation_envelope_unsupported")
+        if isinstance(dialogue, ObservationEnvelope) and self.bridge is not None and not read_only:
             return self.bridge.process_dialogue(dialogue, speaker_id=speaker_id)
 
         if read_only:
@@ -864,11 +863,34 @@ class DialogueService:
 
         social_recorded = False
 
-        text = (
-            str(dialogue.metadata.get("text", ""))
-            if isinstance(dialogue, ObservationEnvelope)
-            else str(dialogue)
-        )
+        if isinstance(dialogue, ObservationEnvelope):
+            raw_text = dialogue.metadata.get("text")
+            if raw_text is None and isinstance(getattr(dialogue, "payload", None), dict):
+                raw_text = dialogue.payload.get("text")
+            text = str(raw_text) if raw_text is not None else ""
+            if read_only and not text.strip():
+                eff_lang = language or "en"
+                return LanguageTurnResult(
+                    raw_input="",
+                    language=eff_lang,
+                    semantic_frame=SemanticFrame(
+                        frame_type=FrameType.ERROR,
+                        metadata=LanguageMetadata(
+                            language=eff_lang,
+                            raw_text="",
+                        ),
+                        error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
+                        error_detail="read_only_non_text_observation_envelope_cannot_mutate",
+                    ),
+                    is_success=False,
+                    error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
+                    error_detail="read_only_non_text_observation_envelope_cannot_mutate",
+                    response_text="",
+                    turn_status="refused",
+                    memory_commit_status="read_only_skipped",
+                )
+        else:
+            text = str(dialogue)
         speaker = (
             str(dialogue.metadata.get("speaker_id", speaker_id))
             if isinstance(dialogue, ObservationEnvelope)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from typing import Any
 
@@ -282,7 +283,7 @@ class ExecutiveRuntime:
             logger.warning("%s error during offline consolidation: %s", label, exc)
             return False, None, str(exc)
 
-    async def run_offline_consolidation(self) -> Any | None:
+    async def run_offline_consolidation(self, *, read_only: bool = False) -> Any | None:
         """Execute an offline idle consolidation cycle with honest stage/commit accounting.
 
         Executes:
@@ -293,6 +294,10 @@ class ExecutiveRuntime:
         5. Memory hygiene & principled forgetting (decay and interference pruning)
         6. State snapshotting and persistent tier commit under author='offline_consolidation'
         """
+        if read_only or bool(getattr(self._state, "read_only", False)):
+            logger.info("Skipping offline consolidation in read_only mode (CU-017).")
+            return None
+
         from hbllm.hcir.kernel.protocols import (
             ConceptMaintainable,
             Consolidatable,
@@ -317,32 +322,50 @@ class ExecutiveRuntime:
             # terminal_reward=1.0 to arbitrary past_episodes.
             if isinstance(self._episodic_cortex, Replayable):
 
-                def _replay_step() -> int:
+                def _replay_step() -> tuple[int, int]:
                     succ_trajs = (
                         getattr(self._episodic_cortex, "successful_trajectories", None) or []
                     )
                     mpfc = getattr(self._engine, "mpfc_schema_engine", None)
                     replayed = 0
+                    rejected_unverified = 0
                     for traj in succ_trajs[-replay_window:]:
                         if not traj:
                             continue
-                        raw_reward = getattr(traj, "terminal_reward", 1.0)
-                        try:
-                            rew = float(raw_reward)
-                        except (TypeError, ValueError):
-                            rew = 0.0
-                        if rew <= 0.0:
+                        if isinstance(traj, dict):
+                            raw_reward = traj.get("terminal_reward", None)
+                            verified_flag = traj.get("verified", True)
+                            outcome_verified_flag = traj.get("outcome_verified", True)
+                        else:
+                            raw_reward = getattr(traj, "terminal_reward", None)
+                            verified_flag = getattr(traj, "verified", True)
+                            outcome_verified_flag = getattr(traj, "outcome_verified", True)
+                        if verified_flag is False or outcome_verified_flag is False:
+                            rejected_unverified += 1
+                            continue
+                        if (
+                            raw_reward is None
+                            or isinstance(raw_reward, bool)
+                            or not isinstance(raw_reward, (int, float))
+                        ):
+                            rejected_unverified += 1
+                            continue
+                        rew = float(raw_reward)
+                        if not math.isfinite(rew) or rew <= 0.0:
+                            rejected_unverified += 1
                             continue
                         self._episodic_cortex.replay_forward_and_reverse(traj, terminal_reward=rew)
                         if mpfc is not None:
                             mpfc.consolidate_replayed_trajectory(traj, terminal_reward=rew)
                         replayed += 1
-                    return replayed
+                    return replayed, rejected_unverified
 
                 ok, val, err = self._run_guarded("Hippocampal replay", _replay_step)
+                rep_cnt, rej_cnt = val if isinstance(val, tuple) and len(val) == 2 else (0, 0)
                 stage_outcomes["hippocampal_replay"] = {
                     "ok": ok,
-                    "replayed": val or 0,
+                    "replayed": rep_cnt,
+                    "rejected_unverified": rej_cnt,
                     "error": err,
                 }
                 if not ok:
@@ -442,6 +465,10 @@ class ExecutiveRuntime:
 
             tx = None
             commit_ok = True
+            batches_total = 0
+            batches_committed = 0
+            committed_tx_ids: list[str] = []
+            partial_writes_occurred = False
             if dest_ws is not None:
                 ops: list[Any] = []
                 if isinstance(self._engine, Consolidatable):
@@ -494,6 +521,7 @@ class ExecutiveRuntime:
                             ):
                                 nd["scope"] = dict(target_scope)
                 batch_size = 400
+                batches_total = (len(ops) + batch_size - 1) // batch_size if ops else 0
                 for i in range(0, len(ops), batch_size):
                     batch_tx = dest_ws.commit_operations(
                         ops[i : i + batch_size],
@@ -505,7 +533,12 @@ class ExecutiveRuntime:
                     if getattr(batch_tx, "is_committed", False) is not True:
                         commit_ok = False
                         had_failure = True
+                        partial_writes_occurred = batches_committed > 0
                         break
+                    batches_committed += 1
+                    tx_id = getattr(batch_tx, "id", "")
+                    if tx_id:
+                        committed_tx_ids.append(str(tx_id))
                 if commit_ok and tiered is not None:
                     tiered.notify_commit()
 
@@ -522,6 +555,10 @@ class ExecutiveRuntime:
                 "consolidation_count": self._consolidation_count,
                 "replay_window": replay_window,
                 "transaction_id": getattr(tx, "id", ""),
+                "committed_tx_ids": committed_tx_ids,
+                "batches_committed": batches_committed,
+                "batches_total": batches_total,
+                "partial_writes_occurred": partial_writes_occurred,
                 "commit_ok": commit_ok,
                 "stages": stage_outcomes,
             }

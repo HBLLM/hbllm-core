@@ -41,6 +41,10 @@ class AudioObservationEntry:
     embedding: np.ndarray = field(default_factory=lambda: np.array([]))
     concept_label: str | None = None
     metadata: dict[str, str] = field(default_factory=dict)
+    tenant_id: str = "default"
+    principal_id: str | None = None
+    model_name: str = ""
+    embedding_dim: int = 0
 
 
 @dataclass
@@ -59,6 +63,10 @@ class AudioConceptPrototype:
     prototype: np.ndarray = field(default_factory=lambda: np.array([]))
     observation_count: int = 0
     exemplar_refs: list[str] = field(default_factory=list)
+    tenant_id: str = "default"
+    principal_id: str | None = None
+    model_name: str = ""
+    embedding_dim: int = 0
 
 
 @dataclass
@@ -88,10 +96,27 @@ class AudioMemory:
 
     """
 
-    def __init__(self, max_exemplars_per_concept: int = 20) -> None:
+    def __init__(
+        self,
+        max_exemplars_per_concept: int = 20,
+        *,
+        max_observations: int = 10_000,
+    ) -> None:
         self._observations: dict[str, AudioObservationEntry] = {}
         self._prototypes: dict[str, AudioConceptPrototype] = {}
         self._max_exemplars = max_exemplars_per_concept
+        self._max_observations = max(1, int(max_observations))
+
+    @staticmethod
+    def _entry_model(embedding: AudioEmbedding) -> str:
+        model = str(
+            getattr(embedding, "model_id", "")
+            or getattr(embedding, "model_name", "")
+            or getattr(embedding, "model", "")
+            or ""
+        )
+        space = str(getattr(embedding, "space_id", "") or "")
+        return f"{model}::{space}" if space else model
 
     # ── Observation storage ────────────────────────────────────────────
 
@@ -101,22 +126,27 @@ class AudioMemory:
         embedding: AudioEmbedding,
         concept_label: str | None = None,
         metadata: dict[str, str] | None = None,
+        *,
+        tenant_id: str = "default",
+        principal_id: str | None = None,
     ) -> None:
-        """Store an audio observation.
-
-        Args:
-            observation_id: Unique ID for this observation.
-            embedding: Audio embedding to store.
-            concept_label: Optional concept label.
-            metadata: Optional metadata.
-
-        """
+        """Store a tenant/principal-scoped audio observation with bounded retention (MM-048)."""
         vec = np.array(embedding.vector, dtype=np.float32)
+        if (
+            observation_id not in self._observations
+            and len(self._observations) >= self._max_observations
+        ):
+            oldest_id = next(iter(self._observations))
+            self._observations.pop(oldest_id, None)
         entry = AudioObservationEntry(
             observation_id=observation_id,
             embedding=vec,
             concept_label=concept_label,
             metadata=metadata or {},
+            tenant_id=tenant_id,
+            principal_id=principal_id,
+            model_name=self._entry_model(embedding),
+            embedding_dim=int(vec.shape[0]) if vec.ndim >= 1 else 0,
         )
         self._observations[observation_id] = entry
 
@@ -125,23 +155,25 @@ class AudioMemory:
         query: AudioEmbedding,
         top_k: int = 5,
         concept_filter: str | None = None,
+        *,
+        tenant_id: str = "default",
+        principal_id: str | None = None,
     ) -> list[AudioSearchResult]:
-        """Search observations by cosine similarity.
-
-        Args:
-            query: Query embedding.
-            top_k: Number of results to return.
-            concept_filter: If set, only return observations with this label.
-
-        Returns:
-            Sorted list of search results (highest similarity first).
-
-        """
+        """Search compatible observations within tenant/principal scope by cosine similarity."""
         query_vec = np.array(query.vector, dtype=np.float32)
+        query_model = self._entry_model(query)
         results: list[AudioSearchResult] = []
 
         for entry in self._observations.values():
+            if entry.tenant_id != tenant_id:
+                continue
+            if principal_id is not None and entry.principal_id != principal_id:
+                continue
             if concept_filter and entry.concept_label != concept_filter:
+                continue
+            if query_model and entry.model_name and entry.model_name != query_model:
+                continue
+            if query_vec.shape != entry.embedding.shape:
                 continue
             sim = float(np.dot(query_vec, entry.embedding))
             results.append(
@@ -161,40 +193,49 @@ class AudioMemory:
         self,
         concept_label: str,
         embedding: AudioEmbedding,
+        *,
+        tenant_id: str = "default",
+        principal_id: str | None = None,
     ) -> None:
-        """Store or initialize a concept prototype.
-
-        Args:
-            concept_label: The concept label.
-            embedding: Initial prototype embedding.
-
-        """
+        """Store or initialize a tenant/principal-scoped concept prototype."""
         vec = np.array(embedding.vector, dtype=np.float32)
         self._prototypes[concept_label] = AudioConceptPrototype(
             concept_label=concept_label,
             prototype=vec,
             observation_count=1,
             exemplar_refs=[],
+            tenant_id=tenant_id,
+            principal_id=principal_id,
+            model_name=self._entry_model(embedding),
+            embedding_dim=int(vec.shape[0]) if vec.ndim >= 1 else 0,
         )
 
     def update_prototype(
         self,
         concept_label: str,
         new_embedding: AudioEmbedding,
+        *,
+        tenant_id: str = "default",
+        principal_id: str | None = None,
     ) -> None:
-        """Update prototype with running average.
-
-        Args:
-            concept_label: Concept to update.
-            new_embedding: New exemplar embedding.
-
-        """
+        """Update prototype with running average (preserving scope & model compatibility)."""
         if concept_label not in self._prototypes:
-            self.store_prototype(concept_label, new_embedding)
+            self.store_prototype(
+                concept_label, new_embedding, tenant_id=tenant_id, principal_id=principal_id
+            )
             return
 
         proto = self._prototypes[concept_label]
+        if proto.tenant_id != tenant_id:
+            return
+        if principal_id is not None and proto.principal_id != principal_id:
+            return
+        new_model = self._entry_model(new_embedding)
+        if new_model and proto.model_name and proto.model_name != new_model:
+            return
         new_vec = np.array(new_embedding.vector, dtype=np.float32)
+        if new_vec.shape != proto.prototype.shape:
+            return
         n = proto.observation_count
         updated = (proto.prototype * n + new_vec) / (n + 1)
         norm = np.linalg.norm(updated)
@@ -207,21 +248,24 @@ class AudioMemory:
         self,
         query: AudioEmbedding,
         top_k: int = 5,
+        *,
+        tenant_id: str = "default",
+        principal_id: str | None = None,
     ) -> list[AudioSearchResult]:
-        """Search concept prototypes by cosine similarity.
-
-        Args:
-            query: Query embedding.
-            top_k: Number of results.
-
-        Returns:
-            Sorted list of prototype matches.
-
-        """
+        """Search compatible concept prototypes within tenant/principal scope."""
         query_vec = np.array(query.vector, dtype=np.float32)
+        query_model = self._entry_model(query)
         results: list[AudioSearchResult] = []
 
         for proto in self._prototypes.values():
+            if proto.tenant_id != tenant_id:
+                continue
+            if principal_id is not None and proto.principal_id != principal_id:
+                continue
+            if query_model and proto.model_name and proto.model_name != query_model:
+                continue
+            if query_vec.shape != proto.prototype.shape:
+                continue
             sim = float(np.dot(query_vec, proto.prototype))
             results.append(
                 AudioSearchResult(

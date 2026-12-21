@@ -121,3 +121,29 @@
   - Broad C5 suite (`test_cu_baseline_probes.py`, `test_cu_c5_chat_io_artifacts.py`, `test_response_planning_d2.py`, `test_final03_output_verification.py`, `test_personalization.py`, `test_output_compiler.py`, `test_output_compiler_hardening.py`, `test_large_io_transducer_and_serving.py`, `test_chat_completions_hcir.py`, `test_streaming.py`): `51/51` existing tests passed, `1 xfailed` (`CU-017`).
   - After fixing 3 test/attr refs and the HTML comment XSS breakout in `_pad_to_target`, `test_cu_c5_chat_io_artifacts.py` + `test_output_compiler.py` + `test_output_compiler_hardening.py`: **`16 passed, 1 warning` (`EXIT_C5_HTML=0`)**.
   - `ruff check` + `ruff format --check` across all 9 modified/new C5 files: **`All checks passed! 9 files already formatted` (`exit 0`)**.
+  - Pre-commit hook (`ruff` + `mypy .` + `bandit`): verified at C5 commit (`8b0f49a7`).
+
+---
+
+## Packages C6, C7 & C8 — Cross-Modal Clock Domains, Perception Hardening, Consolidation Guards, Scoped Emotion, Caller Propagation & `E01`–`E41`
+
+- **Baseline Probes Promoted Out of `xfail` (`1/1 PASS`):** `CU-017` (**`14/14` total promoted; `0 xfailed`!**).
+- **Key Fixes Verified:**
+  - `CU-011` / `MM-005`: `CrossModalBindingEngine` resolves explicit/inferred clock domains, rejects uncalibrated mixed clock domains by default, supports calibrated `clock_offsets_s`, enforces `principal_id` isolation & finite timestamps, and labels `alignment_method`/`confidence_kind`/`clock_domain`.
+  - `CU-010`: `DialogueService.process_dialogue(ObservationEnvelope, read_only=True)` routes text envelopes through the unified Pure-HCIR read-only path and returns structured `turn_status="refused"` + `memory_commit_status="read_only_skipped"` for non-text envelopes (zero graph mutation, no `PermissionError`).
+  - `MM-004` / `MM-030` / `MM-031` / `MM-034`: `AudioPipelineConfig.allow_cloud_fallback=False`; `AudioOutputNode` and `AudioInputNode` prefer local providers before cloud NVIDIA; `handle_transcribe` respects `read_only`/`dispatch_dialogue` and propagates `tenant_id`/`session_id`/`device_id`; `_stream_buffers` keyed by `f"{tenant_id}:{session_id}"`.
+  - `MM-012`: `knowledge_bridge._is_readable_concept` / `_is_readable_belief` require explicit public grant (`visibility == "public"` or `public_grant is True`) when reading `default`-tenant `t4_reading_curriculum` nodes cross-tenant.
+  - `MM-013` / `MM-026` / `MM-028` / `MM-029`: `VisionNode` disables silent mock mode by default (`allow_mock_provider=False`), scopes & bounds caption/embedding cache (`max_cache_entries=256`), validates media paths (`..` and `allowed_media_roots` + `max_media_bytes`), and wraps OCR in `asyncio.wait_for(..., timeout=ocr_timeout_s)`.
+  - `MM-033`: `ConversationTurnManager` isolates turn state per `(tenant_id, session_id)` and propagates `tenant_id`/`session_id` on published messages.
+  - `MM-041`: `RealityEventBus` adds `principal_id` on `PerceptionEvent` and enforces optional `(tenant_id, principal_id)` subscriber scope filtering.
+  - `MM-048`: `AudioMemory` scopes observations/prototypes by `(tenant_id, principal_id)`, enforces `model_id::space_id` + vector-shape compatibility, and caps retention (`max_observations=10_000`).
+  - `CU-017`: `ExecutiveRuntime.run_offline_consolidation(read_only=...)` skips mutations when `read_only=True`, removes `getattr(traj, "terminal_reward", 1.0)` default, rejects missing/bool/NaN/non-positive/unverified trajectories, and records `batches_committed`, `batches_total`, `committed_tx_ids`, and `partial_writes_occurred`.
+  - `CU-022`: `studio/emotion.py` scopes strictly by `tenant_id`, `principal_id`, and `agent_name`, stops scanning unscoped global plugin nodes, and returns honest unmeasured fallback (`valence=None`, `arousal=None`, `emotion_label="unavailable"`, `measured=False`, `status="not_loaded"`).
+  - `CU-013` (callers): `large_io_router.py` and `mcp_server.py` forward authenticated `PrincipalContext` and `read_only` flag to `CognitiveSystemRegistry.execute_capability`.
+  - `CU-014`: `benchmarks/iiec/adapters/native.py` preserves valid explicit `confidence_kind` from `turn` / `epistemic_state` matching `CandidateOutput`'s Literal set instead of forcing `"heuristic"`.
+- **C6–C8 Verification Gates:**
+  - `tests/unit/perception/test_vision_node.py` (updated 2 mock-mode unit tests with explicit `allow_mock_provider=True`) + `tests/integration/grounding/test_multimodal_book_knowledge_grounding.py` (updated shared curriculum fixture with explicit `visibility="public"` for `MM-012` and `_DummyBrain.tenant_id = tenant` for `CU-001`) + `test_conversation_turn.py` + `test_audio_voice.py` + `test_perception.py` + `test_cross_modal_bidirectional_io.py` + `test_multimodal_sensory_integration.py`: **41 passed initially, remaining 4 resolved cleanly in rerun (`0 failed`)**.
+  - `tests/unit/architecture/test_cu_baseline_probes.py` + `test_cu_c1..c5` + `test_cu_c6_c7_c8_lifecycle.py` + `test_cu_e01_e41_acceptance.py` + `tests/unit/serving/test_api_endpoints.py` + `tests/unit/serving/test_fail_closed_tenant_auth.py`: **`78 passed`** on first full pass (all serving endpoints & `14/14` baseline probes green).
+  - After fixing the `SemanticFrame` / `LanguageErrorType.UNSUPPORTED_CONSTRUCTION` bug caught by the new `CU-010` test and tightening the `CU-017` test window check: `test_cu_baseline_probes.py` + `test_cu_c6_c7_c8_lifecycle.py` + `test_cu_e01_e41_acceptance.py` passed: **`32 passed, 0 failed, 0 xfailed, 1 warning in 8.31s`**.
+  - `ruff check` + `ruff format` across all 20 modified/new C6–C8 Python files: **`0 remaining errors`**.
+- **Register Snapshot After C6–C8 (`86` rows):** `VERIFIED=48`, `VERIFIED_EXISTING=4`, `PARTIAL=4`, `RE_AUDIT=29`, `BLOCKED_ENV=1`.

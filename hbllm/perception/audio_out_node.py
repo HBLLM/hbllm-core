@@ -205,22 +205,25 @@ class AudioOutputNode(Node):
     # ── Synthesis backends ───────────────────────────────────────────────
 
     async def _synthesize_full(self, text: str, voice: VoiceConfig, filename: str) -> str | None:
-        """Synthesize full text to a WAV file."""
-        # Try NVIDIA first
-        result = await self._synthesize_nvidia(text, filename)
-        if result:
-            return result
-
+        """Synthesize full text to a WAV file (local-first; cloud only if selected or enabled)."""
         backend = voice.backend
 
+        if backend == TTSBackend.NVIDIA:
+            return await self._synthesize_nvidia(text, filename)
         if backend == TTSBackend.KOKORO:
-            return await self._synthesize_kokoro_full(text, voice, filename)
+            result = await self._synthesize_kokoro_full(text, voice, filename)
+            if result:
+                return result
         elif backend == TTSBackend.ORPHEUS:
-            return await self._synthesize_orpheus_full(text, voice, filename)
+            result = await self._synthesize_orpheus_full(text, voice, filename)
+            if result:
+                return result
         elif backend == TTSBackend.SPEECHT5:
-            return await self._synthesize_speecht5_full(text, voice, filename)
+            result = await self._synthesize_speecht5_full(text, voice, filename)
+            if result:
+                return result
 
-        # Auto-detect: try Kokoro → Orpheus → SpeechT5
+        # Auto-detect local providers first: Kokoro → Orpheus → SpeechT5
         for method in [
             self._synthesize_kokoro_full,
             self._synthesize_orpheus_full,
@@ -234,6 +237,8 @@ class AudioOutputNode(Node):
                 logger.debug("Backend failed: %s", e)
                 continue
 
+        if getattr(self.config, "allow_cloud_fallback", False):
+            return await self._synthesize_nvidia(text, filename)
         return None
 
     async def _synthesize_streaming(self, text: str, voice: VoiceConfig, message: Message) -> None:

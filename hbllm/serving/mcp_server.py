@@ -236,6 +236,23 @@ class HBLLMMcpServer:
             "version": "1.0.0",
         }
 
+    def _build_session_principal(self, tenant_id: str) -> Any:
+        from hbllm.hcir.kernel.normative import PrincipalContext
+        from hbllm.hcir.types import TrustTier
+
+        session_principal = (
+            self._bound_principal_id.strip()
+            if isinstance(self._bound_principal_id, str) and self._bound_principal_id.strip()
+            else f"mcp_session:{tenant_id}"
+        )
+        return PrincipalContext(
+            principal_id=session_principal,
+            role_tag="mcp_client",
+            trust_tier=TrustTier.MEMBER,
+            auth_method="mcp_session",
+            auth_confidence=1.0,
+        )
+
     def _get_registry(self) -> Any:
         if self._cognitive_registry is None:
             from hbllm.serving.cognitive_registry import get_cognitive_registry
@@ -436,6 +453,8 @@ class HBLLMMcpServer:
             tenant_id,
             "memory.recall",
             {"content": str(args["query"]), "limit": int(args.get("limit", 10))},
+            principal=self._build_session_principal(tenant_id),
+            read_only=True,
         )
         return {"results": out.get("matches") or out.get("results") or [], **out}
 
@@ -468,6 +487,8 @@ class HBLLMMcpServer:
                 "metadata": args.get("metadata", {}),
                 "memory_type": memory_type,
             },
+            principal=self._build_session_principal(tenant_id),
+            read_only=False,
         )
         return {"stored": bool(res.get("ok", True)), "memory_type": memory_type, **res}
 
@@ -578,6 +599,8 @@ class HBLLMMcpServer:
             tenant_id,
             "planning.generate_candidates",
             {"goal": {"description": str(args["query"])}},
+            principal=self._build_session_principal(tenant_id),
+            read_only=True,
         )
 
     async def _tool_hbllm_feedback(self, bus: MessageBus, args: dict[str, Any]) -> dict[str, Any]:
