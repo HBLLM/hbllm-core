@@ -1,12 +1,17 @@
 claim,scope,status,evidence
-Taxonomy cache depth/revision safety & full DAG cycle rejection,component,VERIFIED,test_agki_ontology_revision.py
-Commit-gated concept registry & bounded 20-entry prediction history,component,VERIFIED,test_agki_ontology_revision.py
-Analogy rejects reversed existing directed edges,component,VERIFIED,test_agki_ontology_revision.py
-Independent curiosity sources preserved without overwrite,component,VERIFIED,test_agki_ontology_revision.py
-"Fresh nonce agki_v1 evaluation (24/24 native, 0 viol)",e2e_internal,VERIFIED,reports/iiec/agki_afebc07f_agki_v1
-E2E paired dialogue learning + cold SQLite restart (+1.0),e2e_internal,VERIFIED,reports/iiec/agki_afebc07f_dev127
-Cold-reloaded LibraryLearner ?target_0 skill transfer,component_snapshot,VERIFIED,reports/iiec/agki_afebc07f_dev127
-Independent external intelligence certification,external,FALSE,No external custodian engaged
+Taxonomy cache depth/revision safety traversal/deadline bounds & atomic DAG cycle rejection,component,VERIFIED,tests/unit/hcir/test_agki_ontology_revision.py (0273379d)
+Durable ontology revision & per-source downward weight updates,component,VERIFIED,tests/unit/hcir/test_agki_ontology_revision.py (0273379d)
+Fail-closed concept registry commit ack member check event dedup & bounded tracking,component,VERIFIED,tests/unit/hcir/test_agki_ontology_revision.py (0273379d)
+Analogy rejects reversed asymmetric edges while allowing CAUSES feedback loops,component,VERIFIED,tests/unit/hcir/test_agki_ontology_revision.py (0273379d)
+Curiosity testimony keyed by URL+SHA256 preserves distinct versions & original concept definition,component,VERIFIED,tests/unit/hcir/test_agki_ontology_revision.py & test_autonomous_curiosity.py (0273379d)
+"Multi-seed agki_v2 evaluation (3 seeds x 120 = 360 native/arm; 358/360=99.44%, 0 viol)",e2e_internal,VERIFIED,reports/iiec/agki_0273379d_agki_v2_s{101,202,303}
+"Regression agki_v1 (23/24), dev127 (125/125), legacy19 (16/17), r11_r16 (17/17), 0 native viol",e2e_internal,VERIFIED,reports/iiec/agki_0273379d_{agki_v1,dev127,legacy19,r11_r16}
+E2E paired dialogue learning + cold SQLite restart (frozen=0.0 adaptive=1.0 delta=+1.0),e2e_internal,VERIFIED,reports/iiec/agki_0273379d_dev127
+Cold-reloaded LibraryLearner ?target_0 skill transfer with _real_behavior_validator,component_snapshot,VERIFIED,reports/iiec/agki_0273379d_agki_v2_s101
+Full 146-file R26 target denominator coverage ledger,audit_governance,VERIFIED,reports/audit/AGKI_FILE_COVERAGE_LEDGER.csv
+Independent external intelligence certification,external,FALSE,No external custodian engaged (validate-claim exits 1)
 LLM parity,external,FALSE,M1/M2 not authorized or run
-Distributed multi-writer PostgreSQL readiness,deployment,FALSE,LOCAL_SINGLE_WRITER_ONLY (psql unavailable)
+Distributed multi-writer PostgreSQL readiness,deployment,FALSE,LOCAL_SINGLE_WRITER_ONLY (psql unavailable; validate-claim exits 1)
 Hard native memory enforcement,runtime,FALSE,peak_rss_bytes measured-only on Darwin
+Remote GitHub CI status at 0273379d,ci_external,BLOCKED_ENV,gh CLI unauthenticated locally
+Clean candidate Docker build at 0273379d,container_external,BLOCKED_ENV,docker command not found locally

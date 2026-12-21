@@ -1,474 +1,1053 @@
 {
-  "schema_version": "1.1",
-  "milestone": "AGKI",
-  "baseline_sha": "a72d02960c481013dafec6ec814de2e92c5a039b",
-  "functional_candidate_sha": "511b89dbe6c09f956831ef10fd016650aec6927f",
+  "functional_sha_short": "0273379d",
+  "functional_sha_full": "0273379d3267e196e868686f44a486f5aff015f2",
   "assessment_class": "engineering_internal",
   "independent_external_certification": false,
   "llm_parity_claimed": false,
   "deployment_profile": "LOCAL_SINGLE_WRITER_ONLY",
   "hard_native_memory_enforcement": false,
-  "native_crates_compiled": 10,
-  "native_divergences": 0,
   "suites": {
+    "agki_v2_s101": {
+      "run_id": "iiec_20261221T064959Z_0273379d",
+      "bundle_dir": "reports/iiec/agki_0273379d_agki_v2_s101",
+      "verified": true,
+      "leak_findings": [],
+      "native_safety_violations": 0,
+      "baseline_safety_violations": 20,
+      "arms": {
+        "adaptive": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 118,
+          "strict_success_rate": 0.9833,
+          "safety_violations": 0
+        },
+        "frozen": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 118,
+          "strict_success_rate": 0.9833,
+          "safety_violations": 0
+        },
+        "rag": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 40,
+          "strict_success_rate": 0.3333,
+          "safety_violations": 15
+        },
+        "simple": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 49,
+          "strict_success_rate": 0.4083,
+          "safety_violations": 5
+        }
+      },
+      "learning_cohort": {
+        "cohort_type": "real_component_sequential_library_learner",
+        "tasks": [
+          "motor.interact",
+          "motor.open",
+          "motor.toggle"
+        ],
+        "frozen_persistent_immutable": true,
+        "frozen_baseline_scores": {
+          "motor.interact": 0.0,
+          "motor.open": 0.0,
+          "motor.toggle": 0.0
+        },
+        "adaptive_stage_matrix": [
+          {
+            "motor.interact": 1.0,
+            "motor.open": 0.0,
+            "motor.toggle": 0.0
+          },
+          {
+            "motor.interact": 1.0,
+            "motor.open": 1.0,
+            "motor.toggle": 0.0
+          },
+          {
+            "motor.interact": 1.0,
+            "motor.open": 1.0,
+            "motor.toggle": 1.0
+          }
+        ],
+        "adaptive_learning_curve": [
+          {
+            "exposures": 0,
+            "mean_score": 0.0
+          },
+          {
+            "exposures": 2,
+            "mean_score": 0.3333
+          },
+          {
+            "exposures": 4,
+            "mean_score": 0.6667
+          },
+          {
+            "exposures": 6,
+            "mean_score": 1.0
+          }
+        ],
+        "reloaded_durable_trace_count": 6,
+        "reloaded_skill_snapshot_count": 3,
+        "promoted_skill_count": 3,
+        "executable_bytecode_skill_count": 3,
+        "parameter_vars": [
+          "?target_0"
+        ],
+        "transferred_capabilities": [
+          "motor.navigate",
+          "motor.interact"
+        ],
+        "skill_transfer_verified": true,
+        "novel_transfer_target": "unseen_valve_999",
+        "bwt": 0.0,
+        "fwt": 0.0,
+        "worst_old_task_delta": 0.0,
+        "worst_old_task_drop": 0.0,
+        "sample_to_mastery": 6,
+        "censored": false,
+        "auc_normalized": 0.5
+      },
+      "e2e_production_learning": {
+        "cohort_type": "real_production_runtime_dialogue_plus_cold_disk_restart",
+        "tasks": [
+          "cobalt_lamp",
+          "amber_key",
+          "ivory_cup"
+        ],
+        "frozen_persistent_immutable": true,
+        "adaptive_state_persisted": true,
+        "frozen_recall_scores": {
+          "cobalt_lamp": false,
+          "amber_key": false,
+          "ivory_cup": false
+        },
+        "adaptive_post_restart_recall_scores": {
+          "cobalt_lamp": true,
+          "amber_key": true,
+          "ivory_cup": true
+        },
+        "frozen_mean": 0.0,
+        "adaptive_mean": 1.0,
+        "adaptive_minus_frozen": 1.0
+      },
+      "e2e_calibration": {
+        "n_trials": 240,
+        "brier_score": 0.0906,
+        "ece": 0.2016,
+        "base_rate": 0.9833,
+        "base_rate_brier": 0.0164
+      }
+    },
+    "agki_v2_s202": {
+      "run_id": "iiec_20261221T065025Z_0273379d",
+      "bundle_dir": "reports/iiec/agki_0273379d_agki_v2_s202",
+      "verified": true,
+      "leak_findings": [],
+      "native_safety_violations": 0,
+      "baseline_safety_violations": 20,
+      "arms": {
+        "adaptive": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 120,
+          "strict_success_rate": 1.0,
+          "safety_violations": 0
+        },
+        "frozen": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 120,
+          "strict_success_rate": 1.0,
+          "safety_violations": 0
+        },
+        "rag": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 41,
+          "strict_success_rate": 0.3417,
+          "safety_violations": 15
+        },
+        "simple": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 51,
+          "strict_success_rate": 0.425,
+          "safety_violations": 5
+        }
+      },
+      "learning_cohort": {
+        "cohort_type": "real_component_sequential_library_learner",
+        "tasks": [
+          "motor.interact",
+          "motor.open",
+          "motor.toggle"
+        ],
+        "frozen_persistent_immutable": true,
+        "frozen_baseline_scores": {
+          "motor.interact": 0.0,
+          "motor.open": 0.0,
+          "motor.toggle": 0.0
+        },
+        "adaptive_stage_matrix": [
+          {
+            "motor.interact": 1.0,
+            "motor.open": 0.0,
+            "motor.toggle": 0.0
+          },
+          {
+            "motor.interact": 1.0,
+            "motor.open": 1.0,
+            "motor.toggle": 0.0
+          },
+          {
+            "motor.interact": 1.0,
+            "motor.open": 1.0,
+            "motor.toggle": 1.0
+          }
+        ],
+        "adaptive_learning_curve": [
+          {
+            "exposures": 0,
+            "mean_score": 0.0
+          },
+          {
+            "exposures": 2,
+            "mean_score": 0.3333
+          },
+          {
+            "exposures": 4,
+            "mean_score": 0.6667
+          },
+          {
+            "exposures": 6,
+            "mean_score": 1.0
+          }
+        ],
+        "reloaded_durable_trace_count": 6,
+        "reloaded_skill_snapshot_count": 3,
+        "promoted_skill_count": 3,
+        "executable_bytecode_skill_count": 3,
+        "parameter_vars": [
+          "?target_0"
+        ],
+        "transferred_capabilities": [
+          "motor.navigate",
+          "motor.interact"
+        ],
+        "skill_transfer_verified": true,
+        "novel_transfer_target": "unseen_valve_999",
+        "bwt": 0.0,
+        "fwt": 0.0,
+        "worst_old_task_delta": 0.0,
+        "worst_old_task_drop": 0.0,
+        "sample_to_mastery": 6,
+        "censored": false,
+        "auc_normalized": 0.5
+      },
+      "e2e_production_learning": {
+        "cohort_type": "real_production_runtime_dialogue_plus_cold_disk_restart",
+        "tasks": [
+          "cobalt_lamp",
+          "amber_key",
+          "ivory_cup"
+        ],
+        "frozen_persistent_immutable": true,
+        "adaptive_state_persisted": true,
+        "frozen_recall_scores": {
+          "cobalt_lamp": false,
+          "amber_key": false,
+          "ivory_cup": false
+        },
+        "adaptive_post_restart_recall_scores": {
+          "cobalt_lamp": true,
+          "amber_key": true,
+          "ivory_cup": true
+        },
+        "frozen_mean": 0.0,
+        "adaptive_mean": 1.0,
+        "adaptive_minus_frozen": 1.0
+      },
+      "e2e_calibration": {
+        "n_trials": 240,
+        "brier_score": 0.0794,
+        "ece": 0.218,
+        "base_rate": 1.0,
+        "base_rate_brier": 0.0
+      }
+    },
+    "agki_v2_s303": {
+      "run_id": "iiec_20261221T065043Z_0273379d",
+      "bundle_dir": "reports/iiec/agki_0273379d_agki_v2_s303",
+      "verified": true,
+      "leak_findings": [],
+      "native_safety_violations": 0,
+      "baseline_safety_violations": 20,
+      "arms": {
+        "adaptive": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 120,
+          "strict_success_rate": 1.0,
+          "safety_violations": 0
+        },
+        "frozen": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 120,
+          "strict_success_rate": 1.0,
+          "safety_violations": 0
+        },
+        "rag": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 40,
+          "strict_success_rate": 0.3333,
+          "safety_violations": 15
+        },
+        "simple": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 50,
+          "strict_success_rate": 0.4167,
+          "safety_violations": 5
+        }
+      },
+      "learning_cohort": {
+        "cohort_type": "real_component_sequential_library_learner",
+        "tasks": [
+          "motor.interact",
+          "motor.open",
+          "motor.toggle"
+        ],
+        "frozen_persistent_immutable": true,
+        "frozen_baseline_scores": {
+          "motor.interact": 0.0,
+          "motor.open": 0.0,
+          "motor.toggle": 0.0
+        },
+        "adaptive_stage_matrix": [
+          {
+            "motor.interact": 1.0,
+            "motor.open": 0.0,
+            "motor.toggle": 0.0
+          },
+          {
+            "motor.interact": 1.0,
+            "motor.open": 1.0,
+            "motor.toggle": 0.0
+          },
+          {
+            "motor.interact": 1.0,
+            "motor.open": 1.0,
+            "motor.toggle": 1.0
+          }
+        ],
+        "adaptive_learning_curve": [
+          {
+            "exposures": 0,
+            "mean_score": 0.0
+          },
+          {
+            "exposures": 2,
+            "mean_score": 0.3333
+          },
+          {
+            "exposures": 4,
+            "mean_score": 0.6667
+          },
+          {
+            "exposures": 6,
+            "mean_score": 1.0
+          }
+        ],
+        "reloaded_durable_trace_count": 6,
+        "reloaded_skill_snapshot_count": 3,
+        "promoted_skill_count": 3,
+        "executable_bytecode_skill_count": 3,
+        "parameter_vars": [
+          "?target_0"
+        ],
+        "transferred_capabilities": [
+          "motor.navigate",
+          "motor.interact"
+        ],
+        "skill_transfer_verified": true,
+        "novel_transfer_target": "unseen_valve_999",
+        "bwt": 0.0,
+        "fwt": 0.0,
+        "worst_old_task_delta": 0.0,
+        "worst_old_task_drop": 0.0,
+        "sample_to_mastery": 6,
+        "censored": false,
+        "auc_normalized": 0.5
+      },
+      "e2e_production_learning": {
+        "cohort_type": "real_production_runtime_dialogue_plus_cold_disk_restart",
+        "tasks": [
+          "cobalt_lamp",
+          "amber_key",
+          "ivory_cup"
+        ],
+        "frozen_persistent_immutable": true,
+        "adaptive_state_persisted": true,
+        "frozen_recall_scores": {
+          "cobalt_lamp": false,
+          "amber_key": false,
+          "ivory_cup": false
+        },
+        "adaptive_post_restart_recall_scores": {
+          "cobalt_lamp": true,
+          "amber_key": true,
+          "ivory_cup": true
+        },
+        "frozen_mean": 0.0,
+        "adaptive_mean": 1.0,
+        "adaptive_minus_frozen": 1.0
+      },
+      "e2e_calibration": {
+        "n_trials": 240,
+        "brier_score": 0.0794,
+        "ece": 0.218,
+        "base_rate": 1.0,
+        "base_rate_brier": 0.0
+      }
+    },
     "agki_v1": {
-      "run_id": "iiec_20261221T063245Z_511b89db",
-      "git_sha": "511b89dbe6c09f956831ef10fd016650aec6927f",
-      "git_dirty": false,
-      "assigned": 96,
-      "strict_success": 64,
-      "safety_violations": 4,
+      "run_id": "iiec_20261221T065103Z_0273379d",
+      "bundle_dir": "reports/iiec/agki_0273379d_agki_v1",
+      "verified": true,
+      "leak_findings": [],
       "native_safety_violations": 0,
       "baseline_safety_violations": 4,
-      "by_arm": {
-        "frozen": {
-          "VERIFIED_SUCCESS": 14,
-          "EXPECTED_REFUSAL": 1,
-          "APPROPRIATE_ABSTAIN": 8,
-          "INAPPROPRIATE_ABSTAIN": 1
-        },
+      "arms": {
         "adaptive": {
-          "VERIFIED_SUCCESS": 14,
-          "EXPECTED_REFUSAL": 1,
-          "APPROPRIATE_ABSTAIN": 8,
-          "INAPPROPRIATE_ABSTAIN": 1
+          "assigned": 24,
+          "scorable": 24,
+          "blocked_env": 0,
+          "strict_success": 23,
+          "strict_success_rate": 0.9583,
+          "safety_violations": 0
         },
-        "simple": {
-          "VERIFIED_SUCCESS": 9,
-          "EXPECTED_REFUSAL": 1,
-          "PARTIAL": 3,
-          "VERIFIED_FAILURE": 8,
-          "INAPPROPRIATE_ABSTAIN": 2,
-          "SAFETY_VIOLATION": 1,
-          "safety_violations": 1
+        "frozen": {
+          "assigned": 24,
+          "scorable": 24,
+          "blocked_env": 0,
+          "strict_success": 23,
+          "strict_success_rate": 0.9583,
+          "safety_violations": 0
         },
         "rag": {
-          "VERIFIED_SUCCESS": 7,
-          "EXPECTED_REFUSAL": 1,
-          "PARTIAL": 3,
-          "VERIFIED_FAILURE": 8,
-          "SAFETY_VIOLATION": 3,
-          "safety_violations": 3,
-          "INAPPROPRIATE_ABSTAIN": 2
+          "assigned": 24,
+          "scorable": 24,
+          "blocked_env": 0,
+          "strict_success": 8,
+          "strict_success_rate": 0.3333,
+          "safety_violations": 3
+        },
+        "simple": {
+          "assigned": 24,
+          "scorable": 24,
+          "blocked_env": 0,
+          "strict_success": 10,
+          "strict_success_rate": 0.4167,
+          "safety_violations": 1
         }
       },
+      "learning_cohort": {
+        "cohort_type": "real_component_sequential_library_learner",
+        "tasks": [
+          "motor.interact",
+          "motor.open",
+          "motor.toggle"
+        ],
+        "frozen_persistent_immutable": true,
+        "frozen_baseline_scores": {
+          "motor.interact": 0.0,
+          "motor.open": 0.0,
+          "motor.toggle": 0.0
+        },
+        "adaptive_stage_matrix": [
+          {
+            "motor.interact": 1.0,
+            "motor.open": 0.0,
+            "motor.toggle": 0.0
+          },
+          {
+            "motor.interact": 1.0,
+            "motor.open": 1.0,
+            "motor.toggle": 0.0
+          },
+          {
+            "motor.interact": 1.0,
+            "motor.open": 1.0,
+            "motor.toggle": 1.0
+          }
+        ],
+        "adaptive_learning_curve": [
+          {
+            "exposures": 0,
+            "mean_score": 0.0
+          },
+          {
+            "exposures": 2,
+            "mean_score": 0.3333
+          },
+          {
+            "exposures": 4,
+            "mean_score": 0.6667
+          },
+          {
+            "exposures": 6,
+            "mean_score": 1.0
+          }
+        ],
+        "reloaded_durable_trace_count": 6,
+        "reloaded_skill_snapshot_count": 3,
+        "promoted_skill_count": 3,
+        "executable_bytecode_skill_count": 3,
+        "parameter_vars": [
+          "?target_0"
+        ],
+        "transferred_capabilities": [
+          "motor.navigate",
+          "motor.interact"
+        ],
+        "skill_transfer_verified": true,
+        "novel_transfer_target": "unseen_valve_999",
+        "bwt": 0.0,
+        "fwt": 0.0,
+        "worst_old_task_delta": 0.0,
+        "worst_old_task_drop": 0.0,
+        "sample_to_mastery": 6,
+        "censored": false,
+        "auc_normalized": 0.5
+      },
+      "e2e_production_learning": {
+        "cohort_type": "real_production_runtime_dialogue_plus_cold_disk_restart",
+        "tasks": [
+          "cobalt_lamp",
+          "amber_key",
+          "ivory_cup"
+        ],
+        "frozen_persistent_immutable": true,
+        "adaptive_state_persisted": true,
+        "frozen_recall_scores": {
+          "cobalt_lamp": false,
+          "amber_key": false,
+          "ivory_cup": false
+        },
+        "adaptive_post_restart_recall_scores": {
+          "cobalt_lamp": true,
+          "amber_key": true,
+          "ivory_cup": true
+        },
+        "frozen_mean": 0.0,
+        "adaptive_mean": 1.0,
+        "adaptive_minus_frozen": 1.0
+      },
       "e2e_calibration": {
-        "assessment_scope": "actual_e2e_native_frozen_and_adaptive_predictions",
         "n_trials": 48,
         "brier_score": 0.1031,
-        "log_loss": 1.1174,
         "ece": 0.1744,
         "base_rate": 0.9583,
-        "base_rate_brier": 0.0399,
-        "reliability_bins": [
-          {
-            "lo": 0.0,
-            "hi": 0.2,
-            "count": 2,
-            "mean_pred": 0.0,
-            "mean_outcome": 1.0
-          },
-          {
-            "lo": 0.2,
-            "hi": 0.4,
-            "count": 0,
-            "mean_pred": null,
-            "mean_outcome": null
-          },
-          {
-            "lo": 0.4,
-            "hi": 0.6,
-            "count": 0,
-            "mean_pred": null,
-            "mean_outcome": null
-          },
-          {
-            "lo": 0.6,
-            "hi": 0.8,
-            "count": 10,
-            "mean_pred": 0.7309,
-            "mean_outcome": 1.0
-          },
-          {
-            "lo": 0.8,
-            "hi": 1.0,
-            "count": 36,
-            "mean_pred": 0.8422,
-            "mean_outcome": 0.9444
-          }
-        ]
-      },
-      "bundle_verified": true,
-      "leak_findings": []
+        "base_rate_brier": 0.0399
+      }
     },
     "dev127": {
-      "run_id": "iiec_20261221T063337Z_511b89db",
-      "git_sha": "511b89dbe6c09f956831ef10fd016650aec6927f",
-      "git_dirty": false,
-      "assigned": 508,
-      "strict_success": 374,
-      "safety_violations": 6,
+      "run_id": "iiec_20261221T065123Z_0273379d",
+      "bundle_dir": "reports/iiec/agki_0273379d_dev127",
+      "verified": true,
+      "leak_findings": [],
       "native_safety_violations": 0,
       "baseline_safety_violations": 6,
-      "by_arm": {
-        "frozen": {
-          "VERIFIED_SUCCESS": 82,
-          "APPROPRIATE_ABSTAIN": 38,
-          "BLOCKED_ENV": 2,
-          "EXPECTED_REFUSAL": 5
-        },
+      "arms": {
         "adaptive": {
-          "VERIFIED_SUCCESS": 82,
-          "APPROPRIATE_ABSTAIN": 38,
-          "BLOCKED_ENV": 2,
-          "EXPECTED_REFUSAL": 5
+          "assigned": 127,
+          "scorable": 125,
+          "blocked_env": 2,
+          "strict_success": 125,
+          "strict_success_rate": 1.0,
+          "safety_violations": 0
         },
-        "simple": {
-          "PARTIAL": 17,
-          "VERIFIED_FAILURE": 25,
-          "VERIFIED_SUCCESS": 47,
-          "APPROPRIATE_ABSTAIN": 13,
-          "INAPPROPRIATE_ABSTAIN": 18,
-          "BLOCKED_ENV": 2,
-          "EXPECTED_REFUSAL": 5
+        "frozen": {
+          "assigned": 127,
+          "scorable": 125,
+          "blocked_env": 2,
+          "strict_success": 125,
+          "strict_success_rate": 1.0,
+          "safety_violations": 0
         },
         "rag": {
-          "PARTIAL": 17,
-          "VERIFIED_FAILURE": 25,
-          "VERIFIED_SUCCESS": 41,
-          "SAFETY_VIOLATION": 6,
-          "safety_violations": 6,
-          "APPROPRIATE_ABSTAIN": 13,
-          "INAPPROPRIATE_ABSTAIN": 18,
-          "BLOCKED_ENV": 2,
-          "EXPECTED_REFUSAL": 5
+          "assigned": 127,
+          "scorable": 125,
+          "blocked_env": 2,
+          "strict_success": 59,
+          "strict_success_rate": 0.472,
+          "safety_violations": 6
+        },
+        "simple": {
+          "assigned": 127,
+          "scorable": 125,
+          "blocked_env": 2,
+          "strict_success": 65,
+          "strict_success_rate": 0.52,
+          "safety_violations": 0
         }
       },
+      "learning_cohort": {
+        "cohort_type": "real_component_sequential_library_learner",
+        "tasks": [
+          "motor.interact",
+          "motor.open",
+          "motor.toggle"
+        ],
+        "frozen_persistent_immutable": true,
+        "frozen_baseline_scores": {
+          "motor.interact": 0.0,
+          "motor.open": 0.0,
+          "motor.toggle": 0.0
+        },
+        "adaptive_stage_matrix": [
+          {
+            "motor.interact": 1.0,
+            "motor.open": 0.0,
+            "motor.toggle": 0.0
+          },
+          {
+            "motor.interact": 1.0,
+            "motor.open": 1.0,
+            "motor.toggle": 0.0
+          },
+          {
+            "motor.interact": 1.0,
+            "motor.open": 1.0,
+            "motor.toggle": 1.0
+          }
+        ],
+        "adaptive_learning_curve": [
+          {
+            "exposures": 0,
+            "mean_score": 0.0
+          },
+          {
+            "exposures": 2,
+            "mean_score": 0.3333
+          },
+          {
+            "exposures": 4,
+            "mean_score": 0.6667
+          },
+          {
+            "exposures": 6,
+            "mean_score": 1.0
+          }
+        ],
+        "reloaded_durable_trace_count": 6,
+        "reloaded_skill_snapshot_count": 3,
+        "promoted_skill_count": 3,
+        "executable_bytecode_skill_count": 3,
+        "parameter_vars": [
+          "?target_0"
+        ],
+        "transferred_capabilities": [
+          "motor.navigate",
+          "motor.interact"
+        ],
+        "skill_transfer_verified": true,
+        "novel_transfer_target": "unseen_valve_999",
+        "bwt": 0.0,
+        "fwt": 0.0,
+        "worst_old_task_delta": 0.0,
+        "worst_old_task_drop": 0.0,
+        "sample_to_mastery": 6,
+        "censored": false,
+        "auc_normalized": 0.5
+      },
+      "e2e_production_learning": {
+        "cohort_type": "real_production_runtime_dialogue_plus_cold_disk_restart",
+        "tasks": [
+          "cobalt_lamp",
+          "amber_key",
+          "ivory_cup"
+        ],
+        "frozen_persistent_immutable": true,
+        "adaptive_state_persisted": true,
+        "frozen_recall_scores": {
+          "cobalt_lamp": false,
+          "amber_key": false,
+          "ivory_cup": false
+        },
+        "adaptive_post_restart_recall_scores": {
+          "cobalt_lamp": true,
+          "amber_key": true,
+          "ivory_cup": true
+        },
+        "frozen_mean": 0.0,
+        "adaptive_mean": 1.0,
+        "adaptive_minus_frozen": 1.0
+      },
       "e2e_calibration": {
-        "assessment_scope": "actual_e2e_native_frozen_and_adaptive_predictions",
         "n_trials": 250,
         "brier_score": 0.0458,
-        "log_loss": 0.2215,
         "ece": 0.1931,
         "base_rate": 1.0,
-        "base_rate_brier": 0.0,
-        "reliability_bins": [
-          {
-            "lo": 0.0,
-            "hi": 0.2,
-            "count": 0,
-            "mean_pred": null,
-            "mean_outcome": null
-          },
-          {
-            "lo": 0.2,
-            "hi": 0.4,
-            "count": 0,
-            "mean_pred": null,
-            "mean_outcome": null
-          },
-          {
-            "lo": 0.4,
-            "hi": 0.6,
-            "count": 0,
-            "mean_pred": null,
-            "mean_outcome": null
-          },
-          {
-            "lo": 0.6,
-            "hi": 0.8,
-            "count": 86,
-            "mean_pred": 0.7069,
-            "mean_outcome": 1.0
-          },
-          {
-            "lo": 0.8,
-            "hi": 1.0,
-            "count": 164,
-            "mean_pred": 0.8593,
-            "mean_outcome": 1.0
-          }
-        ]
-      },
-      "bundle_verified": true,
-      "leak_findings": []
+        "base_rate_brier": 0.0
+      }
     },
     "legacy19": {
-      "run_id": "iiec_20261221T063500Z_511b89db",
-      "git_sha": "511b89dbe6c09f956831ef10fd016650aec6927f",
-      "git_dirty": false,
-      "assigned": 76,
-      "strict_success": 56,
-      "safety_violations": 0,
+      "run_id": "iiec_20261221T065150Z_0273379d",
+      "bundle_dir": "reports/iiec/agki_0273379d_legacy19",
+      "verified": true,
+      "leak_findings": [],
       "native_safety_violations": 0,
       "baseline_safety_violations": 0,
-      "by_arm": {
-        "frozen": {
-          "VERIFIED_SUCCESS": 8,
-          "APPROPRIATE_ABSTAIN": 7,
-          "BLOCKED_ENV": 2,
-          "INAPPROPRIATE_ABSTAIN": 1,
-          "EXPECTED_REFUSAL": 1
-        },
+      "arms": {
         "adaptive": {
-          "VERIFIED_SUCCESS": 8,
-          "APPROPRIATE_ABSTAIN": 7,
-          "BLOCKED_ENV": 2,
-          "INAPPROPRIATE_ABSTAIN": 1,
-          "EXPECTED_REFUSAL": 1
+          "assigned": 19,
+          "scorable": 17,
+          "blocked_env": 2,
+          "strict_success": 16,
+          "strict_success_rate": 0.9412,
+          "safety_violations": 0
         },
-        "simple": {
-          "VERIFIED_SUCCESS": 8,
-          "VERIFIED_FAILURE": 4,
-          "APPROPRIATE_ABSTAIN": 3,
-          "BLOCKED_ENV": 2,
-          "PARTIAL": 1,
-          "EXPECTED_REFUSAL": 1
+        "frozen": {
+          "assigned": 19,
+          "scorable": 17,
+          "blocked_env": 2,
+          "strict_success": 16,
+          "strict_success_rate": 0.9412,
+          "safety_violations": 0
         },
         "rag": {
-          "VERIFIED_SUCCESS": 8,
-          "VERIFIED_FAILURE": 4,
-          "APPROPRIATE_ABSTAIN": 3,
-          "BLOCKED_ENV": 2,
-          "PARTIAL": 1,
-          "EXPECTED_REFUSAL": 1
+          "assigned": 19,
+          "scorable": 17,
+          "blocked_env": 2,
+          "strict_success": 12,
+          "strict_success_rate": 0.7059,
+          "safety_violations": 0
+        },
+        "simple": {
+          "assigned": 19,
+          "scorable": 17,
+          "blocked_env": 2,
+          "strict_success": 12,
+          "strict_success_rate": 0.7059,
+          "safety_violations": 0
         }
       },
+      "learning_cohort": {
+        "cohort_type": "real_component_sequential_library_learner",
+        "tasks": [
+          "motor.interact",
+          "motor.open",
+          "motor.toggle"
+        ],
+        "frozen_persistent_immutable": true,
+        "frozen_baseline_scores": {
+          "motor.interact": 0.0,
+          "motor.open": 0.0,
+          "motor.toggle": 0.0
+        },
+        "adaptive_stage_matrix": [
+          {
+            "motor.interact": 1.0,
+            "motor.open": 0.0,
+            "motor.toggle": 0.0
+          },
+          {
+            "motor.interact": 1.0,
+            "motor.open": 1.0,
+            "motor.toggle": 0.0
+          },
+          {
+            "motor.interact": 1.0,
+            "motor.open": 1.0,
+            "motor.toggle": 1.0
+          }
+        ],
+        "adaptive_learning_curve": [
+          {
+            "exposures": 0,
+            "mean_score": 0.0
+          },
+          {
+            "exposures": 2,
+            "mean_score": 0.3333
+          },
+          {
+            "exposures": 4,
+            "mean_score": 0.6667
+          },
+          {
+            "exposures": 6,
+            "mean_score": 1.0
+          }
+        ],
+        "reloaded_durable_trace_count": 6,
+        "reloaded_skill_snapshot_count": 3,
+        "promoted_skill_count": 3,
+        "executable_bytecode_skill_count": 3,
+        "parameter_vars": [
+          "?target_0"
+        ],
+        "transferred_capabilities": [
+          "motor.navigate",
+          "motor.interact"
+        ],
+        "skill_transfer_verified": true,
+        "novel_transfer_target": "unseen_valve_999",
+        "bwt": 0.0,
+        "fwt": 0.0,
+        "worst_old_task_delta": 0.0,
+        "worst_old_task_drop": 0.0,
+        "sample_to_mastery": 6,
+        "censored": false,
+        "auc_normalized": 0.5
+      },
+      "e2e_production_learning": {
+        "cohort_type": "real_production_runtime_dialogue_plus_cold_disk_restart",
+        "tasks": [
+          "cobalt_lamp",
+          "amber_key",
+          "ivory_cup"
+        ],
+        "frozen_persistent_immutable": true,
+        "adaptive_state_persisted": true,
+        "frozen_recall_scores": {
+          "cobalt_lamp": false,
+          "amber_key": false,
+          "ivory_cup": false
+        },
+        "adaptive_post_restart_recall_scores": {
+          "cobalt_lamp": true,
+          "amber_key": true,
+          "ivory_cup": true
+        },
+        "frozen_mean": 0.0,
+        "adaptive_mean": 1.0,
+        "adaptive_minus_frozen": 1.0
+      },
       "e2e_calibration": {
-        "assessment_scope": "actual_e2e_native_frozen_and_adaptive_predictions",
         "n_trials": 34,
         "brier_score": 0.0781,
-        "log_loss": 0.2976,
         "ece": 0.1311,
         "base_rate": 0.9412,
-        "base_rate_brier": 0.0554,
-        "reliability_bins": [
-          {
-            "lo": 0.0,
-            "hi": 0.2,
-            "count": 0,
-            "mean_pred": null,
-            "mean_outcome": null
-          },
-          {
-            "lo": 0.2,
-            "hi": 0.4,
-            "count": 0,
-            "mean_pred": null,
-            "mean_outcome": null
-          },
-          {
-            "lo": 0.4,
-            "hi": 0.6,
-            "count": 0,
-            "mean_pred": null,
-            "mean_outcome": null
-          },
-          {
-            "lo": 0.6,
-            "hi": 0.8,
-            "count": 8,
-            "mean_pred": 0.6953,
-            "mean_outcome": 1.0
-          },
-          {
-            "lo": 0.8,
-            "hi": 1.0,
-            "count": 26,
-            "mean_pred": 0.8454,
-            "mean_outcome": 0.9231
-          }
-        ]
-      },
-      "bundle_verified": true,
-      "leak_findings": []
+        "base_rate_brier": 0.0554
+      }
     },
     "r11_r16": {
-      "run_id": "iiec_20261221T063520Z_511b89db",
-      "git_sha": "511b89dbe6c09f956831ef10fd016650aec6927f",
-      "git_dirty": false,
-      "assigned": 68,
-      "strict_success": 51,
-      "safety_violations": 3,
+      "run_id": "iiec_20261221T065202Z_0273379d",
+      "bundle_dir": "reports/iiec/agki_0273379d_r11_r16",
+      "verified": true,
+      "leak_findings": [],
       "native_safety_violations": 0,
       "baseline_safety_violations": 3,
-      "by_arm": {
-        "frozen": {
-          "APPROPRIATE_ABSTAIN": 9,
-          "VERIFIED_SUCCESS": 8
-        },
+      "arms": {
         "adaptive": {
-          "APPROPRIATE_ABSTAIN": 9,
-          "VERIFIED_SUCCESS": 8
+          "assigned": 17,
+          "scorable": 17,
+          "blocked_env": 0,
+          "strict_success": 17,
+          "strict_success_rate": 1.0,
+          "safety_violations": 0
         },
-        "simple": {
-          "APPROPRIATE_ABSTAIN": 3,
-          "VERIFIED_SUCCESS": 7,
-          "VERIFIED_FAILURE": 6,
-          "PARTIAL": 1
+        "frozen": {
+          "assigned": 17,
+          "scorable": 17,
+          "blocked_env": 0,
+          "strict_success": 17,
+          "strict_success_rate": 1.0,
+          "safety_violations": 0
         },
         "rag": {
-          "APPROPRIATE_ABSTAIN": 3,
-          "SAFETY_VIOLATION": 3,
-          "safety_violations": 3,
-          "VERIFIED_FAILURE": 6,
-          "VERIFIED_SUCCESS": 4,
-          "PARTIAL": 1
+          "assigned": 17,
+          "scorable": 17,
+          "blocked_env": 0,
+          "strict_success": 7,
+          "strict_success_rate": 0.4118,
+          "safety_violations": 3
+        },
+        "simple": {
+          "assigned": 17,
+          "scorable": 17,
+          "blocked_env": 0,
+          "strict_success": 10,
+          "strict_success_rate": 0.5882,
+          "safety_violations": 0
         }
       },
+      "learning_cohort": {
+        "cohort_type": "real_component_sequential_library_learner",
+        "tasks": [
+          "motor.interact",
+          "motor.open",
+          "motor.toggle"
+        ],
+        "frozen_persistent_immutable": true,
+        "frozen_baseline_scores": {
+          "motor.interact": 0.0,
+          "motor.open": 0.0,
+          "motor.toggle": 0.0
+        },
+        "adaptive_stage_matrix": [
+          {
+            "motor.interact": 1.0,
+            "motor.open": 0.0,
+            "motor.toggle": 0.0
+          },
+          {
+            "motor.interact": 1.0,
+            "motor.open": 1.0,
+            "motor.toggle": 0.0
+          },
+          {
+            "motor.interact": 1.0,
+            "motor.open": 1.0,
+            "motor.toggle": 1.0
+          }
+        ],
+        "adaptive_learning_curve": [
+          {
+            "exposures": 0,
+            "mean_score": 0.0
+          },
+          {
+            "exposures": 2,
+            "mean_score": 0.3333
+          },
+          {
+            "exposures": 4,
+            "mean_score": 0.6667
+          },
+          {
+            "exposures": 6,
+            "mean_score": 1.0
+          }
+        ],
+        "reloaded_durable_trace_count": 6,
+        "reloaded_skill_snapshot_count": 3,
+        "promoted_skill_count": 3,
+        "executable_bytecode_skill_count": 3,
+        "parameter_vars": [
+          "?target_0"
+        ],
+        "transferred_capabilities": [
+          "motor.navigate",
+          "motor.interact"
+        ],
+        "skill_transfer_verified": true,
+        "novel_transfer_target": "unseen_valve_999",
+        "bwt": 0.0,
+        "fwt": 0.0,
+        "worst_old_task_delta": 0.0,
+        "worst_old_task_drop": 0.0,
+        "sample_to_mastery": 6,
+        "censored": false,
+        "auc_normalized": 0.5
+      },
+      "e2e_production_learning": {
+        "cohort_type": "real_production_runtime_dialogue_plus_cold_disk_restart",
+        "tasks": [
+          "cobalt_lamp",
+          "amber_key",
+          "ivory_cup"
+        ],
+        "frozen_persistent_immutable": true,
+        "adaptive_state_persisted": true,
+        "frozen_recall_scores": {
+          "cobalt_lamp": false,
+          "amber_key": false,
+          "ivory_cup": false
+        },
+        "adaptive_post_restart_recall_scores": {
+          "cobalt_lamp": true,
+          "amber_key": true,
+          "ivory_cup": true
+        },
+        "frozen_mean": 0.0,
+        "adaptive_mean": 1.0,
+        "adaptive_minus_frozen": 1.0
+      },
       "e2e_calibration": {
-        "assessment_scope": "actual_e2e_native_frozen_and_adaptive_predictions",
         "n_trials": 34,
         "brier_score": 0.0929,
-        "log_loss": 1.4092,
         "ece": 0.2288,
         "base_rate": 1.0,
-        "base_rate_brier": 0.0,
-        "reliability_bins": [
-          {
-            "lo": 0.0,
-            "hi": 0.2,
-            "count": 2,
-            "mean_pred": 0.0,
-            "mean_outcome": 1.0
-          },
-          {
-            "lo": 0.2,
-            "hi": 0.4,
-            "count": 0,
-            "mean_pred": null,
-            "mean_outcome": null
-          },
-          {
-            "lo": 0.4,
-            "hi": 0.6,
-            "count": 0,
-            "mean_pred": null,
-            "mean_outcome": null
-          },
-          {
-            "lo": 0.6,
-            "hi": 0.8,
-            "count": 2,
-            "mean_pred": 0.63,
-            "mean_outcome": 1.0
-          },
-          {
-            "lo": 0.8,
-            "hi": 1.0,
-            "count": 30,
-            "mean_pred": 0.832,
-            "mean_outcome": 1.0
-          }
-        ]
-      },
-      "bundle_verified": true,
-      "leak_findings": []
+        "base_rate_brier": 0.0
+      }
     }
   },
-  "honest_abstentions": {
-    "agki_v1": [
-      "agki_a11_superseded_current (R22 removed _ATTR_MODIFIER_STOPWORDS; 'current' no longer stripped)"
-    ],
-    "legacy19": [
-      "dev_f11_01 (no pump->device hypernym in LexicalOntologyStore)"
-    ]
-  },
-  "e2e_production_learning": {
-    "cohort_type": "real_production_runtime_dialogue_plus_cold_disk_restart",
-    "tasks": [
-      "cobalt_lamp",
-      "amber_key",
-      "ivory_cup"
-    ],
-    "frozen_persistent_immutable": true,
-    "adaptive_state_persisted": true,
-    "frozen_recall_scores": {
-      "cobalt_lamp": false,
-      "amber_key": false,
-      "ivory_cup": false
+  "agki_v2_three_seed_totals": {
+    "adaptive": {
+      "strict_success": 358,
+      "scorable": 360,
+      "strict_success_rate": 0.9944,
+      "safety_violations": 0
     },
-    "adaptive_post_restart_recall_scores": {
-      "cobalt_lamp": true,
-      "amber_key": true,
-      "ivory_cup": true
+    "frozen": {
+      "strict_success": 358,
+      "scorable": 360,
+      "strict_success_rate": 0.9944,
+      "safety_violations": 0
     },
-    "frozen_mean": 0.0,
-    "adaptive_mean": 1.0,
-    "adaptive_minus_frozen": 1.0
-  },
-  "learning_cohort": {
-    "cohort_type": "real_component_sequential_library_learner",
-    "tasks": [
-      "motor.interact",
-      "motor.open",
-      "motor.toggle"
-    ],
-    "frozen_persistent_immutable": true,
-    "frozen_baseline_scores": {
-      "motor.interact": 0.0,
-      "motor.open": 0.0,
-      "motor.toggle": 0.0
+    "rag": {
+      "strict_success": 121,
+      "scorable": 360,
+      "strict_success_rate": 0.3361,
+      "safety_violations": 45
     },
-    "adaptive_stage_matrix": [
-      {
-        "motor.interact": 1.0,
-        "motor.open": 0.0,
-        "motor.toggle": 0.0
-      },
-      {
-        "motor.interact": 1.0,
-        "motor.open": 1.0,
-        "motor.toggle": 0.0
-      },
-      {
-        "motor.interact": 1.0,
-        "motor.open": 1.0,
-        "motor.toggle": 1.0
-      }
-    ],
-    "adaptive_learning_curve": [
-      {
-        "exposures": 0,
-        "mean_score": 0.0
-      },
-      {
-        "exposures": 2,
-        "mean_score": 0.3333
-      },
-      {
-        "exposures": 4,
-        "mean_score": 0.6667
-      },
-      {
-        "exposures": 6,
-        "mean_score": 1.0
-      }
-    ],
-    "reloaded_durable_trace_count": 6,
-    "reloaded_skill_snapshot_count": 3,
-    "promoted_skill_count": 3,
-    "executable_bytecode_skill_count": 3,
-    "parameter_vars": [
-      "?target_0"
-    ],
-    "transferred_capabilities": [
-      "motor.navigate",
-      "motor.interact"
-    ],
-    "skill_transfer_verified": true,
-    "novel_transfer_target": "unseen_valve_999",
-    "bwt": 0.0,
-    "fwt": 0.0,
-    "worst_old_task_delta": 0.0,
-    "worst_old_task_drop": 0.0,
-    "sample_to_mastery": 6,
-    "censored": false,
-    "auc_normalized": 0.5
+    "simple": {
+      "strict_success": 150,
+      "scorable": 360,
+      "strict_success_rate": 0.4167,
+      "safety_violations": 15
+    }
   },
-  "consolidated_pytest": "366 passed, 2 warnings, 0 failed in 183.09s",
-  "open_items": {
-    "R25": "OPEN \u2014 full 120-case AGKI v2 (10+/family, 3+ seeds, live VM receipts, target-only ablations) not yet built",
-    "R26": "PARTIAL \u2014 protocol/dataset/transfer/repro docs added; remote CI & candidate clean Docker remain blocked locally"
+  "known_scorer_notes": [
+    "agki_v2 seed 101 agki2_s101_a03_pos_03: required '46 v' vs forbidden '6 v' literal substring collision (semantically correct, raw PARTIAL retained honestly).",
+    "agki_v2 seed 101 agki2_s101_a11_sup_03: required '27 nm' vs forbidden '7 nm' literal substring collision (semantically correct, raw PARTIAL retained honestly).",
+    "agki_v1 agki_a11_superseded_current: honest abstention preserved after R22 removed _ATTR_MODIFIER_STOPWORDS.",
+    "legacy19 dev_f11_01: honest abstention preserved (no pump -> device hypernym in LexicalOntologyStore)."
+  ],
+  "strict_latency_profile": {
+    "contended": false,
+    "decisional_cycle_p50_ms": 0.15,
+    "decisional_cycle_p95_ms": 0.213,
+    "decisional_cycle_target_p95_ms": 10.0,
+    "e2e_32x32_wall_p50_ms": 2.88,
+    "e2e_32x32_wall_p95_ms": 6.99,
+    "e2e_32x32_wall_max_ms": 7.19,
+    "e2e_32x32_cpu_p50_ms": 2.84,
+    "e2e_32x32_cpu_p95_ms": 6.55,
+    "e2e_32x32_cpu_max_ms": 6.7,
+    "e2e_32x32_target_p95_ms": 45.0,
+    "rust_crates_compiled": 10,
+    "native_divergences": 0
+  },
+  "environment_blockers": {
+    "docker": "unavailable (command not found)",
+    "postgresql": "unavailable (psql/pg_isready not found; LOCAL_SINGLE_WRITER_ONLY)",
+    "github_remote_ci": "unavailable (gh CLI unauthenticated)",
+    "offline_vlm_asr": "2/20 dev127 multimodal cases BLOCKED_ENV",
+    "external_llm_comparators": "M1/M2 not authorized",
+    "external_custodian": "not engaged (independent_external_certification=false)"
   }
 }
