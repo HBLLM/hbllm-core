@@ -256,3 +256,10 @@
 - **Pre-commit:** Ruff lint PASS, Ruff format PASS (`3 files already formatted`), `mypy .` PASS (`Success: no issues found in 1225 source files`), Bandit PASS (`0` warnings).
 - **7-suite verification (`test_homoiconic_invariants`, `test_bidirectional_symbolic_audio`, `test_bidirectional_symbolic_canvas`, `test_audio_v2_hub_security`, `test_visual_v2_epistemic_grounding_and_security`, `test_openworld_bidirectional_and_studio`, `test_cu_integrated_runtime_acceptance`):** **`55 passed, 1 warning in 170.65s (0:02:50)`**.
 - **Ledger / `test_e22`:** verified after docs commit.
+
+### Re-Audit `6a340587` Deep P0/P1 Hardening (`663edc08`)
+
+- **`663edc08797ad5a91551cf1c425291f760eb4c56`** — `fix(cu): close 6a340587 re-audit P0/P1 boundaries (host oracle, durable LargeIO ACL, CAS rollback, edge ACL & voice/fuser)` (14 files, `+1278/-112`).
+- **Pre-commit:** Ruff lint PASS, Ruff format PASS (`14 files already formatted`), `mypy .` PASS (`Success: no issues found in 1225 source files`), Bandit PASS (`0` warnings).
+- **19-path affected pytest sweep (`446` collected):** initial run `441 passed, 1 skipped (E24), 4 failed in 409.35s` → fixed `_canonical_entity_digest` CAS (no `.version` on `ConceptNode`), `getattr(api_req, "headers", None)`, `offline_consolidation_batch_intent` assertion, `hbllm.serving.auth.JWTAuthMiddleware` import, and `edge.properties["scope"]` validation → targeted reruns **`3 passed, 1 failed in 17.29s` → `1 passed in 92.42s`** (`0` remaining failures).
+- **Post-docs-commit checks:** recorded verbatim via `verify_cu_coverage.py`, `--strict-release`, `test_e22`, `hbllm diagnostics`, `hbllm kernel status`, and `wc -c AGENTS.md`.
