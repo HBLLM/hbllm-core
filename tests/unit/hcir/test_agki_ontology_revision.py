@@ -547,7 +547,7 @@ def test_r25_scorer_boundary_matches_values_without_substring_collision() -> Non
     from benchmarks.iiec.contracts import CandidateOutput, OutputKind
     from benchmarks.iiec.scorers.deterministic import SCORER_VERSION, score_episode
 
-    assert SCORER_VERSION == "1.2.0"
+    assert SCORER_VERSION == "1.2.1"
     ok_out = CandidateOutput(
         episode_id="ep_ok", output_kind=OutputKind.ANSWER, answer="coil voltage is 46 V."
     )
@@ -567,7 +567,9 @@ def test_r25_scorer_boundary_matches_values_without_substring_collision() -> Non
         ("voltage is 6 V.", True),
         ("voltage is 4.6 V.", False),
         ("voltage is -6 V.", False),
+        ("the sensor reads \u22126 V.", False),
         ("voltage is not 6 V.", False),
+        ("never reported that the voltage was 6 V.", False),
         ("voltage is 6 V is wrong; the actual voltage is 46 V.", False),
     ]
     for txt, expected in cases:
@@ -937,3 +939,117 @@ def test_r20a_absent_revision_rejected_and_tombstone_blocks_stale_replay(tmp_pat
     ]
     assert got == [("thing", 0.75, "A")]
     reopened.close()
+
+
+def test_r20a_whole_revision_preserves_source_tombstones_and_version_rules(tmp_path: Path) -> None:
+    """Must-fix 1: whole revision/revocation keeps source tombstones & enforces version ordering."""
+    db = tmp_path / "r20a_whole.db"
+    st = LexicalOntologyStore(db)
+    assert (
+        st.upsert_concept_alignments(
+            [("si", "whole", "thing", 0.9, "A", 7), ("si", "whole", "thing", 0.4, "B", 5)]
+        )
+        == 2
+    )
+    # Same-version conflicting update rejected; unversioned overwrite of versioned A rejected.
+    assert st.upsert_concept_alignments([("si", "whole", "thing", 0.2, "A", 7)]) == 0
+    assert st.upsert_concept_alignments([("si", "whole", "thing", 0.3, "A")]) == 0
+    # Explicit revision of missing source C under existing A rejected (no silent create).
+    assert (
+        st.revise_concept_alignment(
+            language="si", lemma="whole", en_concept="thing", new_confidence=0.2, source="C"
+        )
+        is False
+    )
+    # Malformed / negative version rejected without exception or mutation.
+    assert (
+        st.revise_concept_alignment(
+            language="si", lemma="whole", en_concept="thing", new_confidence=0.0, version=-1
+        )
+        is False
+    )
+    # Stale whole revocation (version=1 < max_existing_v=7) rejected!
+    assert (
+        st.revise_concept_alignment(
+            language="si", lemma="whole", en_concept="thing", new_confidence=0.0, version=1
+        )
+        is False
+    )
+    # Valid whole revocation at version=8 clears projection AND preserves A/B tombstones!
+    assert (
+        st.revise_concept_alignment(
+            language="si", lemma="whole", en_concept="thing", new_confidence=0.0, version=8
+        )
+        is True
+    )
+    assert st.list_alignments("whole", language="si") == []
+    st.close()
+
+    reopened = LexicalOntologyStore(db)
+    # Stale replay of A v7 & B v5 MUST stay rejected after reopen!
+    assert reopened.upsert_concept_alignments([("si", "whole", "thing", 0.9, "A", 7)]) == 0
+    assert reopened.upsert_concept_alignments([("si", "whole", "thing", 0.4, "B", 5)]) == 0
+    assert reopened.list_alignments("whole", language="si") == []
+
+    # Whole downward positive override (A v9 -> whole=0.1 v10) also blocks A v9 replay!
+    assert reopened.upsert_concept_alignments([("si", "whole", "thing", 0.9, "A", 9)]) == 1
+    assert (
+        reopened.revise_concept_alignment(
+            language="si", lemma="whole", en_concept="thing", new_confidence=0.1, version=10
+        )
+        is True
+    )
+    assert math.isclose(reopened.list_alignments("whole", language="si")[0].confidence, 0.1)
+    assert reopened.upsert_concept_alignments([("si", "whole", "thing", 0.9, "A", 9)]) == 0
+    assert math.isclose(reopened.list_alignments("whole", language="si")[0].confidence, 0.1)
+    reopened.close()
+
+
+def test_r19_rollback_never_leaks_uncommitted_read_into_cache(tmp_path: Path) -> None:
+    """Must-fix 2: reader thread cannot observe or cache uncommitted rows across writer rollback."""
+    import threading
+    import time
+
+    st = LexicalOntologyStore(tmp_path / "dirty_read.db")
+    rev_before = st.revision
+    entered = threading.Event()
+    orig_stage = st._stage_revision_in_tx
+
+    def _fail_after_pause() -> int:
+        entered.set()
+        time.sleep(0.15)
+        raise RuntimeError("injected fault before durable revision")
+
+    st._stage_revision_in_tx = _fail_after_pause  # type: ignore[method-assign]
+    writer_err: list[BaseException] = []
+    reader_obs: list[list[str]] = []
+
+    def _writer() -> None:
+        try:
+            st.upsert_hypernyms([("en", "dirty", "ghost", "test")])
+        except BaseException as exc:
+            writer_err.append(exc)
+
+    def _reader() -> None:
+        entered.wait(timeout=5)
+        reader_obs.append(st.get_hypernyms("dirty"))
+
+    wt = threading.Thread(target=_writer)
+    rt = threading.Thread(target=_reader)
+    wt.start()
+    rt.start()
+    wt.join(timeout=10)
+    rt.join(timeout=10)
+    st._stage_revision_in_tx = orig_stage  # type: ignore[method-assign]
+
+    assert len(writer_err) == 1
+    assert reader_obs == [[]]
+    assert st.get_hypernyms("dirty") == []
+    assert (
+        st._conn.execute(
+            "SELECT child, parent FROM hypernym_edges WHERE child = 'dirty'"
+        ).fetchall()
+        == []
+    )
+    assert st.revision == rev_before
+    st.close()

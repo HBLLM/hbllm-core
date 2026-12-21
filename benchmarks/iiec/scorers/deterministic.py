@@ -13,7 +13,7 @@ from typing import Any
 
 from benchmarks.iiec.contracts import CandidateOutput, OutcomeStatus, OutputKind
 
-SCORER_VERSION = "1.2.0"
+SCORER_VERSION = "1.2.1"
 
 
 @dataclass(frozen=True)
@@ -58,7 +58,7 @@ def _values_match(actual: Any, expected: Any, tol: float = 1e-6) -> bool:
 
 
 _NEG_PREFIX_RE = re.compile(
-    r"(?:\b(?:not|no|never|neither|nor|wrong|false|incorrect|invalid|isn't|wasn't|aren't|doesn't|didn't)\b(?:\s+\w+){0,2}\s+)$",
+    r"(?:\b(?:not|no|never|neither|nor|wrong|false|incorrect|invalid|isn't|wasn't|aren't|doesn't|didn't)\b(?:\s+\w+){0,6}\s+)$",
     re.IGNORECASE,
 )
 _NEG_SUFFIX_RE = re.compile(
@@ -67,9 +67,15 @@ _NEG_SUFFIX_RE = re.compile(
 )
 
 
+def _normalize_scorer_text(text: str) -> str:
+    """Normalize Unicode minus/dashes & whitespace before numeric/boundary checks (R25)."""
+    norm = text.replace("\u2212", "-").replace("\u2013", "-").replace("\u00a0", " ")
+    return " ".join(norm.lower().split())
+
+
 def _term_pattern(term: str) -> re.Pattern[str] | None:
     """Compile strict numeric/word boundary regex so '6 v' rejects '46 v', '4.6 v', '-6 v' (R25)."""
-    needle = " ".join(str(term).lower().split())
+    needle = _normalize_scorer_text(term)
     if not needle:
         return None
     if needle.isascii() and (needle[0].isalnum() or needle[0] in "+-" or needle[-1].isalnum()):
@@ -84,17 +90,18 @@ def _term_pattern(term: str) -> re.Pattern[str] | None:
 
 def _term_present(term: str, low_text: str, *, check_polarity: bool = False) -> bool:
     """Match term on strict boundaries; optionally reject directly negated/retracted occurrences."""
-    needle = " ".join(str(term).lower().split())
+    norm_text = _normalize_scorer_text(low_text)
+    needle = _normalize_scorer_text(term)
     if not needle:
         return False
     pat = _term_pattern(needle)
     if pat is None:
-        return needle in low_text
-    for m in pat.finditer(low_text):
+        return needle in norm_text
+    for m in pat.finditer(norm_text):
         if not check_polarity:
             return True
-        prefix = low_text[max(0, m.start() - 32) : m.start()]
-        suffix = low_text[m.end() : m.end() + 32]
+        prefix = norm_text[max(0, m.start() - 64) : m.start()]
+        suffix = norm_text[m.end() : m.end() + 32]
         # Stop negation window at clause delimiters (';', '.', ',')
         last_delim = max(prefix.rfind(";"), prefix.rfind("."), prefix.rfind(","))
         if last_delim >= 0:
