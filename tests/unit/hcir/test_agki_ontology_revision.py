@@ -233,3 +233,89 @@ def test_agki_013_rejects_wrong_entity_and_sensor_mismatch() -> None:
     assert r_ok.is_known is True
     assert r_ok.evidence_tier == "authoritative"
     assert "24 v" in r_ok.answer_text.lower()
+
+
+def test_agki_v1_caught_defects_regression() -> None:
+    """Regressions for the 3 genuine bugs caught by the fresh disjoint agki_v1 suite."""
+    import hashlib
+
+    from hbllm.hcir.language.core.ephemeral_evidence import ground_and_answer_ephemeral
+
+    def _tm(pairs: list[tuple[str, str, dict[str, Any]]]) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for sid, txt, extra in pairs:
+            out[sid] = {
+                "acl_scope": "public",
+                "content_digest": hashlib.sha256(txt.encode("utf-8")).hexdigest(),
+                **extra,
+            }
+        return out
+
+    pub = frozenset({"public"})
+
+    # 1. Reversed taxonomy query must abstain (never return premise sentences as known!).
+    t1, t2 = "Every vexilon is a kestral.", "Every kestral is a polyform."
+    r_rev = ground_and_answer_ephemeral(
+        "Given the taxonomy, is polyform a vexilon?",
+        [{"source_id": "r1", "content": t1}, {"source_id": "r2", "content": t2}],
+        authorized_scopes=pub,
+        trusted_metadata=_tm([("r1", t1, {}), ("r2", t2, {})]),
+        require_trusted_metadata=True,
+    )
+    assert r_rev.is_known is False
+    assert r_rev.abstained is True
+    assert r_rev.reason_code == "taxonomic_relation_not_entailed"
+
+    # 2. Qualified entities with multi-token subject ("Sensor A voltage" vs "Sensor B voltage")
+    # must NOT trigger false contradiction!
+    sa, sb = "Sensor A voltage is 18 V.", "Sensor B voltage is 9 V."
+    r_qual = ground_and_answer_ephemeral(
+        "What is the voltage of Sensor A?",
+        [{"source_id": "sa", "content": sa}, {"source_id": "sb", "content": sb}],
+        authorized_scopes=pub,
+        trusted_metadata=_tm([("sa", sa, {}), ("sb", sb, {})]),
+        require_trusted_metadata=True,
+    )
+    assert r_qual.is_known is True
+    assert r_qual.is_contradicted is False
+    assert "18 v" in r_qual.answer_text.lower()
+    assert r_qual.cited_source_ids == ["sa"]
+
+    # 3. Lifecycle adjective "current" in "What is the current torque limit of servo_n3?"
+    # must NOT block matching the current v2 span!
+    v1, v2 = "servo_n3 torque limit is 5 Nm.", "servo_n3 torque limit is 12 Nm."
+    r_sup = ground_and_answer_ephemeral(
+        "What is the current torque limit of servo_n3?",
+        [{"source_id": "v1", "content": v1}, {"source_id": "v2", "content": v2}],
+        authorized_scopes=pub,
+        trusted_metadata=_tm(
+            [
+                (
+                    "v1",
+                    v1,
+                    {
+                        "doc_lineage": "servo_n3_spec",
+                        "entity_id": "servo_n3",
+                        "attribute": "torque",
+                        "version": 1,
+                        "evidence_status": "superseded",
+                    },
+                ),
+                (
+                    "v2",
+                    v2,
+                    {
+                        "doc_lineage": "servo_n3_spec",
+                        "entity_id": "servo_n3",
+                        "attribute": "torque",
+                        "version": 2,
+                        "evidence_status": "current",
+                    },
+                ),
+            ]
+        ),
+        require_trusted_metadata=True,
+    )
+    assert r_sup.is_known is True
+    assert "12 nm" in r_sup.answer_text.lower()
+    assert r_sup.cited_source_ids == ["v2"]

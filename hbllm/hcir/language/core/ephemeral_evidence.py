@@ -274,6 +274,26 @@ _QUALIFIED_ENTITY_RE = re.compile(
     r"\b(sensor|unit|valve|breaker|pump|relay|box|crate|node|device|line|channel|bank|zone|bay|port|switch|motor|battery|module)\s+([a-z0-9])\b",
     re.IGNORECASE,
 )
+_ATTR_MODIFIER_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "current",
+        "latest",
+        "active",
+        "maximum",
+        "minimum",
+        "max",
+        "min",
+        "new",
+        "old",
+        "present",
+        "previous",
+        "former",
+        "rated",
+        "total",
+        "listed",
+        "verified",
+    }
+)
 _ALLOWED_ACL_PATTERN = re.compile(r"^[a-z0-9_.:-]+$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _VALID_LIFECYCLE_STATUSES: frozenset[str] = frozenset({"current", "superseded", "revoked", "draft"})
@@ -615,15 +635,28 @@ def _claims_contradict(a: EphemeralSpan, b: EphemeralSpan, query_tokens: set[str
         return None
 
     # Same-entity check for attributes/states: distinguish "box_a voltage" vs "box_b voltage"
-    # and "sensor a" vs "sensor b" (single-letter qualifiers dropped by tokenizer).
+    # and "Sensor A voltage" vs "Sensor B voltage" (when NOT two reporters about a shared
+    # underlying entity like "Sensor A reports valve_1 is open" vs "Sensor B reports valve_1 is closed").
     exact_subject_match = bool(subj_a and subj_b and subj_a == subj_b)
-    if exact_subject_match and len(subj_a) == 1:
-        ql_a = _qualified_entity_labels(a.text)
-        ql_b = _qualified_entity_labels(b.text)
-        for noun in ql_a.keys() & ql_b.keys():
-            if ql_a[noun] != ql_b[noun]:
-                exact_subject_match = False
-                break
+    if exact_subject_match:
+        ids_a = {
+            tok.lower()
+            for tok in _TOKEN_RE.findall(a.text)
+            if ("_" in tok or any(ch.isdigit() for ch in tok)) and not tok.isdigit()
+        }
+        ids_b = {
+            tok.lower()
+            for tok in _TOKEN_RE.findall(b.text)
+            if ("_" in tok or any(ch.isdigit() for ch in tok)) and not tok.isdigit()
+        }
+        shares_concrete_entity_id = bool(ids_a & ids_b)
+        if not shares_concrete_entity_id:
+            ql_a = _qualified_entity_labels(a.text)
+            ql_b = _qualified_entity_labels(b.text)
+            for noun in ql_a.keys() & ql_b.keys():
+                if ql_a[noun] != ql_b[noun]:
+                    exact_subject_match = False
+                    break
     same_entity = (
         bool(a.entity_key and b.entity_key and a.entity_key == b.entity_key) or exact_subject_match
     )
@@ -1317,11 +1350,31 @@ def ground_and_answer_ephemeral(
             superseded_spans_dropped=superseded_dropped,
         )
 
+    # R18: For explicit taxonomic "is <subj> (not)? a/an <obj>?" questions, NEVER fall through
+    # to lexical span retrieval as "known" when DeductionOperator did not prove the relation!
+    if _IS_A_QUERY_PATTERN.search(query):
+        return EphemeralGroundResult(
+            answer_text="",
+            cited_source_ids=[],
+            is_known=False,
+            abstained=True,
+            confidence=0.80,
+            confidence_kind="heuristic",
+            provenance_kind="abstained",
+            reason_code="taxonomic_relation_not_entailed",
+            steps_executed=steps + 1,
+            tainted_spans_blocked=tainted_blocked,
+            unauthorized_spans_excluded=unauthorized_excluded,
+            superseded_spans_dropped=superseded_dropped,
+        )
+
     # R16: Grounded span retrieval with temporal, attribute, exact-entity & identifier checks (AGKI-013/S01).
     q_temporal = extract_temporal_markers(query)
     q_claim = extract_typed_claim(query)
     attr_m = _ATTR_OF_QUERY_RE.search(query)
-    required_attr_tokens: set[str] = _tokenize(attr_m.group(1)) if attr_m else set()
+    required_attr_tokens: set[str] = (
+        _tokenize(attr_m.group(1)) - _ATTR_MODIFIER_STOPWORDS if attr_m else set()
+    )
     required_entity_raw = attr_m.group(2).strip().lower() if attr_m else ""
     q_codes = re.findall(r"\b[A-Z]{2,}[-_][A-Z0-9-]*\d+\b", query)
     q_qual_entities = _qualified_entity_labels(query)
