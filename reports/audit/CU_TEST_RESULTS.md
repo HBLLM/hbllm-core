@@ -70,4 +70,20 @@
 - **C1 Verification Gates:**
   - `tests/unit/architecture/test_cu_baseline_probes.py` + `tests/unit/architecture/test_cu_c1_authority.py` + `tests/unit/serving/` + `tests/unit/network/` + `tests/unit/hcir/test_personalization.py` + `tests/unit/hcir/test_cycle2_hb001_hb017.py`: initial run `518 passed, 7 xfailed, 5 failed`; after fixing all 5 items (including moving `coordinator._send_message` inside `try:` to prevent leaked futures and explicit `math.discover` denial), targeted rerun `tests/unit/architecture/test_cu_baseline_probes.py` + `test_cu_c1_authority.py` + `test_adli_release_verification.py` + `test_multi_agent_coordination.py` + `test_text_math_and_agent_capabilities.py` + `test_event_sourced_resume.py` + `test_event_store_envelope_integrity.py` passed: **`39 passed, 7 xfailed, 2 warnings` (`EXIT_C1_RERUN=0`)**.
   - `ruff check` + `ruff format --check` across all 18 modified/new C1 files: **`All checks passed! 18 files already formatted` (`exit 0`)**.
-  - Pre-commit hook (`ruff` + `mypy .` + `bandit`): verified at C1 commit.
+  - Pre-commit hook (`ruff` + `mypy .` + `bandit`): verified at C1 commit (`226921aa`).
+
+---
+
+## Package C2 — Contracts, ABI, Pure Effect Allowlist, Atomic Proofs, Calibration & Attention
+
+- **Baseline Probes Promoted Out of `xfail` (`3/3 PASS`):** `CU-006`, `CU-009`, `CU-020` (`10/14` total promoted; `4/14` remaining for C4/C7: `CU-007`, `CU-008`, `CU-017`, `CU-019`).
+- **Key Fixes Verified:**
+  - `CU-009`: `CapabilityStatus` / `CapabilityEffectClass` enums, fail-closed `UNKNOWN` default and unique `context_id`/`receipt_id`, `normalize_capability_status` (incl. `OK`/`COMPLETED` aliases), fail-closed `_format_capability_result`.
+  - `CU-006` / `CU-013`: canonical `PURE_MATH_CAPABILITIES` (excludes `math.discover`) shared by `replay_debugger.py` and `_SpeculativeCapabilityResolver` (+ unsafe tag/permission check); `MathCapabilityExecutor` denies `math.discover` in `read_only`/`speculative` mode and blocks live handle substitution; `MathematicalCorpusEngine` commits nodes + valid edges in ONE atomic transaction.
+  - `CU-020`: `EpistemicCalibrator` strictly requires `bool` outcomes; `EvidenceRecord` rejects non-finite/negative/bool timestamps; `EvidenceCalibrator` tags invalid/unknown fallbacks honestly; `DependencyGroupEvidenceFusion` tracks independent support/refute strengths and emits `has_conflict`/`epistemic_state="conflicted"`.
+  - `CU-021`: `AttentionManager` enforces `max_focus_nodes`, reserves conflict slots for `PredictionErrorNode`s, filters by `(tenant_id, principal_id)`, and respects `read_only=True`.
+  - `CU-028` (foundation): `ClockDomain` and validated `TemporalSpan` (`comparable_with`).
+- **C2 Verification Gates:**
+  - Initial run (`test_cu_baseline_probes.py`, `test_cu_c1_authority.py`, `test_cu_c2_contracts.py`, `test_cycle2_hb001_hb017.py`, `test_r11_r16_ephemeral_architecture.py`, `test_math_corpus_and_persistent_boot.py`, `test_text_math_and_agent_capabilities.py`, `test_snapshot_replay_changes.py`, `test_epistemic_frontier_exploration.py`, `test_hcir_consensus_and_attention.py`, `test_response_planning_d2.py`, `test_final03_output_verification.py`): `91 passed, 4 xfailed, 4 failed` (caught `COMPLETED` status alias used by `agent_capabilities.py`, dummy sandbox probe registered under `math.discover` in `test_cycle2_hb001_hb017.py`, and `PredictionErrorNode` field names in new test).
+  - After fixes, targeted rerun (`test_cu_baseline_probes.py`, `test_cu_c2_contracts.py`, `test_cycle2_hb001_hb017.py`, `test_text_math_and_agent_capabilities.py`): **`42 passed, 4 xfailed, 6 warnings` (`EXIT_C2_RERUN=0`)**.
+  - `ruff check` + `ruff format --check` across all 14 modified/new C2 files: **`All checks passed! 14 files already formatted` (`exit 0`)**.

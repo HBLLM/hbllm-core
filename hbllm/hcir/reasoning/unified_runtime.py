@@ -60,7 +60,7 @@ logger = logging.getLogger(__name__)
 
 
 class _SpeculativeCapabilityResolver(CapabilityResolver):
-    """Effect-denied resolver for speculative reasoning forks (permits only pure math.* ALUs)."""
+    """Effect-denied resolver for speculative reasoning forks (canonical pure math ALUs only)."""
 
     def __init__(self, base_resolver: CapabilityResolver | None = None) -> None:
         super().__init__()
@@ -68,15 +68,34 @@ class _SpeculativeCapabilityResolver(CapabilityResolver):
 
     @staticmethod
     def _is_pure_math_alu(capability_name: str) -> bool:
-        return isinstance(capability_name, str) and capability_name.startswith("math.")
+        from hbllm.hcir.replay_debugger import _TRUSTED_PURE_MATH_CAPABILITIES
+
+        return isinstance(capability_name, str) and (
+            capability_name in _TRUSTED_PURE_MATH_CAPABILITIES
+        )
+
+    def _is_impl_safe(self, impl: CapabilityImplementation | None) -> bool:
+        if impl is None:
+            return False
+        from hbllm.hcir.replay_debugger import _UNSAFE_CAPABILITY_TAGS
+
+        perms = list(getattr(impl, "required_permissions", ()) or ())
+        if perms:
+            return False
+        tags = {str(t).lower() for t in (getattr(impl, "tags", ()) or ())}
+        return not bool(tags & _UNSAFE_CAPABILITY_TAGS)
 
     def resolve_implementation(self, capability_name: str) -> CapabilityImplementation | None:
         if self._base_resolver is not None and self._is_pure_math_alu(capability_name):
-            return self._base_resolver.resolve_implementation(capability_name)
+            impl = self._base_resolver.resolve_implementation(capability_name)
+            return impl if self._is_impl_safe(impl) else None
         return None
 
     async def resolve(self, capability_name: str) -> Any:
         if self._base_resolver is not None and self._is_pure_math_alu(capability_name):
+            impl = self._base_resolver.resolve_implementation(capability_name)
+            if impl is not None and not self._is_impl_safe(impl):
+                return None
             return await self._base_resolver.resolve(capability_name)
         return None
 
@@ -87,9 +106,10 @@ class _SpeculativeCapabilityResolver(CapabilityResolver):
         max_latency_ms: int | None = None,
     ) -> CapabilityImplementation | None:
         if self._base_resolver is not None and self._is_pure_math_alu(capability_name):
-            return await self._base_resolver.resolve_cheapest(
+            impl = await self._base_resolver.resolve_cheapest(
                 capability_name, max_cost=max_cost, max_latency_ms=max_latency_ms
             )
+            return impl if self._is_impl_safe(impl) else None
         return None
 
     async def resolve_and_execute(
@@ -101,17 +121,29 @@ class _SpeculativeCapabilityResolver(CapabilityResolver):
         timeout_override: float | None = None,
     ) -> dict[str, Any]:
         if self._base_resolver is not None and self._is_pure_math_alu(capability_name):
+            impl = self._base_resolver.resolve_implementation(capability_name)
+            if impl is not None and not self._is_impl_safe(impl):
+                return {
+                    "ok": False,
+                    "status": "DENIED",
+                    "error": (
+                        f"Capability '{capability_name}' rejected in speculative fork: unsafe descriptor"
+                    ),
+                }
+            safe_params = {**params, "speculative": True, "read_only": True}
             return await self._base_resolver.resolve_and_execute(
                 capability_name,
-                params,
+                safe_params,
                 budget=budget,
                 required_permissions=required_permissions,
                 timeout_override=timeout_override,
             )
         return {
+            "ok": False,
+            "status": "DENIED",
             "error": (
                 f"Side-effecting capability '{capability_name}' is denied in speculative reasoning fork"
-            )
+            ),
         }
 
 

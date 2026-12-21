@@ -35,6 +35,10 @@ class FusionResult:
     independent_group_count: int
     total_evidence_count: int
     group_summaries: dict[str, dict[str, float]] = field(default_factory=dict)
+    support_strength: float = 0.0
+    refute_strength: float = 0.0
+    has_conflict: bool = False
+    epistemic_state: str = "unknown"
 
 
 class DependencyGroupEvidenceFusion:
@@ -81,6 +85,8 @@ class DependencyGroupEvidenceFusion:
         lr_by_id = {id(record): validated_lrs[idx] for idx, record in enumerate(evidence_records)}
         group_summaries: dict[str, dict[str, float]] = {}
         one_minus_strength_product = 1.0
+        one_minus_support_product = 1.0
+        one_minus_refute_product = 1.0
 
         # 2. Intra-group aggregation & inter-group log-odds Bayesian updating
         for group_id, records in groups.items():
@@ -100,6 +106,10 @@ class DependencyGroupEvidenceFusion:
 
             group_strength = max(r.evidence_strength for r in records)
             one_minus_strength_product *= 1.0 - group_strength
+            if weighted_log_lr > 1e-6:
+                one_minus_support_product *= 1.0 - group_strength
+            elif weighted_log_lr < -1e-6:
+                one_minus_refute_product *= 1.0 - group_strength
 
             group_summaries[group_id] = {
                 "records_count": float(len(records)),
@@ -121,6 +131,31 @@ class DependencyGroupEvidenceFusion:
         effective_strength = (
             1.0 - one_minus_strength_product if math.isfinite(one_minus_strength_product) else 0.0
         )
+        support_strength = max(
+            0.0,
+            min(
+                1.0,
+                1.0 - one_minus_support_product
+                if math.isfinite(one_minus_support_product)
+                else 0.0,
+            ),
+        )
+        refute_strength = max(
+            0.0,
+            min(
+                1.0,
+                1.0 - one_minus_refute_product if math.isfinite(one_minus_refute_product) else 0.0,
+            ),
+        )
+        has_conflict = support_strength >= 0.3 and refute_strength >= 0.3
+        if has_conflict:
+            epistemic_state = "conflicted"
+        elif posterior > 0.55:
+            epistemic_state = "supported"
+        elif posterior < 0.45:
+            epistemic_state = "refuted"
+        else:
+            epistemic_state = "unknown"
 
         return FusionResult(
             posterior_probability=posterior,
@@ -128,4 +163,8 @@ class DependencyGroupEvidenceFusion:
             independent_group_count=len(groups),
             total_evidence_count=len(evidence_records),
             group_summaries=group_summaries,
+            support_strength=support_strength,
+            refute_strength=refute_strength,
+            has_conflict=has_conflict,
+            epistemic_state=epistemic_state,
         )

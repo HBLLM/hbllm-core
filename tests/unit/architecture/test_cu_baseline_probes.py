@@ -51,7 +51,6 @@ def test_cu004_session_turns_scoped_by_principal() -> None:
         reg.close_all()
 
 
-@pytest.mark.xfail(strict=True, reason="CU-006 baseline red — remediate in C2")
 def test_cu006_speculative_resolver_rejects_math_discover_by_effect() -> None:
     assert _SpeculativeCapabilityResolver._is_pure_math_alu("math.discover") is False
 
@@ -99,7 +98,6 @@ def test_cu008_world_capability_fails_closed_without_kernel() -> None:
     assert (sel.output or {}).get("utility_score") != 0.85
 
 
-@pytest.mark.xfail(strict=True, reason="CU-009 baseline red — remediate in C2")
 def test_cu009_cognitive_abi_has_no_optimistic_defaults() -> None:
     call = CapabilityCall(capability_name="example.op")
     res = CapabilityResult(capability_name="example.op")
@@ -168,7 +166,6 @@ def test_cu019_scheduled_task_carries_scope_and_generation() -> None:
     assert {"tenant_id", "principal_id", "generation"}.issubset(field_names)
 
 
-@pytest.mark.xfail(strict=True, reason="CU-020 baseline red — remediate in C2")
 def test_cu020_autonomy_tracker_rejects_string_false_outcome() -> None:
     cal = EpistemicCalibrator()
     with pytest.raises((TypeError, ValueError)):

@@ -65,8 +65,22 @@ class EvidenceCalibrator:
 
     def calibrate_record(self, record: EvidenceRecord) -> EvidenceRecord:
         """Returns an EvidenceRecord with calibrated posterior and likelihood ratio."""
-        calibrated_p = self.calibrate(record.perceptual_score, model_name=record.model_name)
-        profile_name = record.model_name if record.model_name in self._profiles else "default"
+        raw_score = record.perceptual_score
+        is_valid_score = (
+            not isinstance(raw_score, bool)
+            and isinstance(raw_score, (int, float))
+            and math.isfinite(float(raw_score))
+        )
+        calibrated_p = self.calibrate(raw_score, model_name=record.model_name)
+        if not is_valid_score:
+            profile_name = "uncalibrated_fallback"
+            conf_kind = "unmeasured"
+        elif record.model_name in self._profiles:
+            profile_name = record.model_name
+            conf_kind = "calibrated_posterior"
+        else:
+            profile_name = "default"
+            conf_kind = "heuristic_default"
         lr = resolve_and_validate_likelihood_ratio(calibrated_p, record.relation)
 
         return EvidenceRecord(
@@ -84,6 +98,8 @@ class EvidenceCalibrator:
             evidence_strength=record.evidence_strength,
             relation=record.relation,
             calibration_profile=profile_name,
+            confidence_kind=conf_kind,
+            clock_domain=record.clock_domain,
             provenance_hash=record.provenance_hash,
             timestamp=record.timestamp,
         )

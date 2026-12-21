@@ -62,6 +62,11 @@ MATH_CAPABILITIES: tuple[str, ...] = (
     "math.fuzzy.bipolar",
 )
 
+# Canonical pure-ALU allowlist excluding effectful/proposal discovery capabilities.
+PURE_MATH_CAPABILITIES: tuple[str, ...] = tuple(
+    cap for cap in MATH_CAPABILITIES if cap != "math.discover"
+)
+
 
 def _to_2d(grid: Any) -> np.ndarray:
     arr = np.asarray(grid)
@@ -864,14 +869,42 @@ class MathCapabilityExecutor:
                 fuel=int(params.get("fuel", 256)),
             )
         if cap == "math.discover":
+            if params.get("read_only") is True or params.get("speculative") is True:
+                return {
+                    "ok": False,
+                    "status": "DENIED",
+                    "error": "math.discover is denied in read_only/speculative mode",
+                }
+            supplied_ws = params.get("workspace")
+            if (
+                self._workspace is not None
+                and supplied_ws is not None
+                and supplied_ws is not self._workspace
+            ):
+                return {
+                    "ok": False,
+                    "status": "DENIED",
+                    "error": "Caller cannot substitute live workspace handle",
+                }
+            supplied_store = params.get("span_store")
+            if (
+                self._span_store is not None
+                and supplied_store is not None
+                and supplied_store is not self._span_store
+            ):
+                return {
+                    "ok": False,
+                    "status": "DENIED",
+                    "error": "Caller cannot substitute live span_store handle",
+                }
             return compute_math_discover(
                 str(
                     params.get("content") or params.get("expression") or params.get("target") or ""
                 ),
                 doc_id=params.get("doc_id"),
                 tenant_id=params.get("tenant_id"),
-                span_store=params.get("span_store") or self._span_store,
-                workspace=params.get("workspace") or self._workspace,
+                span_store=self._span_store if self._span_store is not None else supplied_store,
+                workspace=self._workspace if self._workspace is not None else supplied_ws,
                 discover_theories=bool(params.get("discover_theories", True)),
                 max_proofs=int(params.get("max_proofs", 12)),
                 max_vars=int(params.get("max_vars", 3)),
@@ -890,6 +923,7 @@ class MathCapabilityExecutor:
 
 __all__ = [
     "MATH_CAPABILITIES",
+    "PURE_MATH_CAPABILITIES",
     "MathCapabilityExecutor",
     "compute_bayesian_posterior_update",
     "compute_bellman_risk_backup",

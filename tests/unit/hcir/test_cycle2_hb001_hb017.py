@@ -1951,14 +1951,14 @@ async def test_r2_f04_privileged_retirement_and_replay_math_isolation() -> None:
     )
     resolver.register(
         CapabilityImplementation(
-            capability_name="math.discover",
+            capability_name="math.symmetry_score",
             implementation_id="custom_probe",
             executor=_SandboxMathProbeExec(),
         )
     )
     sb.register_policy(
         SandboxedCapabilityPolicy(
-            capability_name="math.discover",
+            capability_name="math.symmetry_score",
             provider_id="custom_probe",
             trust_level=TrustLevel.VERIFIED,
             permissions=CapabilityPermissions(),
@@ -2008,7 +2008,7 @@ async def test_r2_f04_privileged_retirement_and_replay_math_isolation() -> None:
             instructions=[
                 Instruction(
                     opcode=Opcode.EXECUTE,
-                    params={"capability": "math.discover", "params": {"x": 4}, "bind": "$r0"},
+                    params={"capability": "math.symmetry_score", "params": {"x": 4}, "bind": "$r0"},
                 ),
                 Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}),
             ]

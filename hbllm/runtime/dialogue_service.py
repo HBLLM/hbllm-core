@@ -58,17 +58,31 @@ def _load_language_question_cues(language: str) -> tuple[frozenset[str], frozens
 
 def _format_capability_result(receipt: Any) -> str:
     """Format a CapabilityDispatcher receipt safely without leaking raw Python dicts or enums."""
+    from hbllm.hcir.kernel.cognitive_abi import (
+        CapabilityStatus,
+        is_failure_capability_status,
+        normalize_capability_status,
+    )
+
+    verb = str(getattr(receipt, "verb", "command") or "command")
     if getattr(receipt, "success", True) is False:
-        verb = str(getattr(receipt, "verb", "command") or "command")
         err = str(getattr(receipt, "error", None) or "execution_failed")
         return f"Command '{verb}' failed: {err}"
     res = getattr(receipt, "result", None)
     if not isinstance(res, dict):
-        return f"Completed {getattr(receipt, 'verb', 'action')}."
+        if getattr(receipt, "success", None) is True:
+            return f"Completed {verb}."
+        return f"Command '{verb}' returned an unrecognized or incomplete result."
+    if "status" in res:
+        norm_status = normalize_capability_status(res.get("status"))
+        if is_failure_capability_status(norm_status):
+            err = str(
+                res.get("error") or res.get("stderr") or res.get("reason") or norm_status.value
+            )
+            return f"Command '{verb}' {norm_status.value.lower()}: {err}"
     if res.get("ok") is False or (
         isinstance(res.get("exit_code"), int) and int(res["exit_code"]) != 0
     ):
-        verb = str(getattr(receipt, "verb", "command") or "command")
         err = str(res.get("error") or res.get("stderr") or f"exit_code={res.get('exit_code')}")
         return f"Command '{verb}' failed: {err}"
 
@@ -148,7 +162,12 @@ def _format_capability_result(receipt: Any) -> str:
     if res.get("error"):
         return str(res["error"])
 
-    return f"Executed {getattr(receipt, 'verb', 'command')}."
+    if res.get("ok") is True or (
+        "status" in res
+        and normalize_capability_status(res.get("status")) == CapabilityStatus.SUCCESS
+    ):
+        return f"Executed {verb}."
+    return f"Command '{verb}' returned an unrecognized or incomplete result."
 
 
 class DialogueService:

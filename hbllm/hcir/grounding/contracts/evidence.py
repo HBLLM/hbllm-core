@@ -3,8 +3,53 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
+from enum import StrEnum
 
 from hbllm.hcir.grounding.contracts.enums import EvidenceRelation, ModalitySource
+
+
+class ClockDomain(StrEnum):
+    """Explicit clock basis for temporal grounding and alignment (CU-011 / CU-028)."""
+
+    WALL_UTC = "wall_utc"
+    MONOTONIC = "monotonic"
+    SIMULATION = "simulation"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class TemporalSpan:
+    """Typed finite time interval with explicit clock domain and uncertainty."""
+
+    start_s: float
+    end_s: float
+    clock_domain: ClockDomain = ClockDomain.UNKNOWN
+    uncertainty_s: float = 0.0
+
+    def __post_init__(self) -> None:
+        for name, val in (
+            ("start_s", self.start_s),
+            ("end_s", self.end_s),
+            ("uncertainty_s", self.uncertainty_s),
+        ):
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(float(val))
+            ):
+                raise ValueError(f"{name} must be a finite number, got {val!r}")
+        if float(self.end_s) < float(self.start_s):
+            raise ValueError(f"end_s ({self.end_s}) must be >= start_s ({self.start_s})")
+        if float(self.uncertainty_s) < 0.0:
+            raise ValueError(f"uncertainty_s must be >= 0, got {self.uncertainty_s!r}")
+
+    def comparable_with(self, other: TemporalSpan) -> bool:
+        """Return True only when both spans share a known, identical clock domain."""
+        return (
+            self.clock_domain != ClockDomain.UNKNOWN
+            and other.clock_domain != ClockDomain.UNKNOWN
+            and self.clock_domain == other.clock_domain
+        )
 
 
 def resolve_and_validate_likelihood_ratio(
@@ -94,6 +139,8 @@ class EvidenceRecord:
     calibrated_posterior: float | None = None
     likelihood_ratio: float | None = None
     calibration_profile: str | None = None
+    confidence_kind: str = "calibrated_posterior"
+    clock_domain: ClockDomain = ClockDomain.UNKNOWN
 
     def __post_init__(self) -> None:
         if not self.evidence_id:
@@ -131,5 +178,14 @@ class EvidenceRecord:
         )
         object.__setattr__(self, "likelihood_ratio", eff_lr)
 
-        if self.timestamp <= 0.0:
+        if (
+            isinstance(self.timestamp, bool)
+            or not isinstance(self.timestamp, (int, float))
+            or not math.isfinite(float(self.timestamp))
+            or float(self.timestamp) < 0.0
+        ):
+            raise ValueError(
+                f"timestamp must be a finite non-negative number, got {self.timestamp!r}"
+            )
+        if float(self.timestamp) == 0.0:
             object.__setattr__(self, "timestamp", time.time())
