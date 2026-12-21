@@ -260,8 +260,8 @@ class ServingTaskScheduler:
         if inspect.iscoroutine(coro):
             try:
                 coro.close()
-            except Exception:
-                pass
+            except (RuntimeError, GeneratorExit) as exc:
+                logger.debug("Failed closing rejected coroutine: %s", exc)
 
     def _record_task_state(self, task: ScheduledTask) -> None:
         self._task_states[task.id] = task

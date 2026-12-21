@@ -167,10 +167,12 @@ def _match_entity_ids(nodes: dict[str, Any], query_name: str) -> set[str]:
 
 @router.get("/memory/{session_id}")
 async def get_memory(request: Request, session_id: str, limit: int = 20) -> Any:
-    """Retrieve recent conversation history for a tenant's session."""
+    """Retrieve recent conversation history for a tenant's authenticated principal & session."""
+    from hbllm.serving.auth import extract_principal_context
     from hbllm.serving.cognitive_registry import get_cognitive_registry
 
     tenant_id = get_tenant_id(request)
+    principal = extract_principal_context(request)
     registry = _state.get("cognitive_registry") or get_cognitive_registry()
     brain = _state.get("brain")
     bus = getattr(brain, "bus", None)
@@ -178,7 +180,9 @@ async def get_memory(request: Request, session_id: str, limit: int = 20) -> Any:
         return {
             "session_id": session_id,
             "tenant_id": tenant_id,
-            "turns": registry.get_session_turns(tenant_id, session_id, limit=limit),
+            "turns": registry.get_session_turns(
+                tenant_id, session_id, limit=limit, principal=principal
+            ),
         }
 
     correlation_id = str(uuid.uuid4())
@@ -205,14 +209,18 @@ async def get_memory(request: Request, session_id: str, limit: int = 20) -> Any:
         result = await asyncio.wait_for(response_future, timeout=5.0)
         payload = dict(result.payload)
         if not payload.get("turns"):
-            local_turns = registry.get_session_turns(tenant_id, session_id, limit=limit)
+            local_turns = registry.get_session_turns(
+                tenant_id, session_id, limit=limit, principal=principal
+            )
             if local_turns:
                 payload["turns"] = local_turns
         return payload
     except (TimeoutError, asyncio.TimeoutError):
         return {
             "session_id": session_id,
-            "turns": registry.get_session_turns(tenant_id, session_id, limit=limit),
+            "turns": registry.get_session_turns(
+                tenant_id, session_id, limit=limit, principal=principal
+            ),
         }
     finally:
         await bus.unsubscribe(sub)
