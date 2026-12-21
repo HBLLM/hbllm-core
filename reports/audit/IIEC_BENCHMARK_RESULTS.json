@@ -1,8 +1,7 @@
 {
-  "schema_version": "2.2",
-  "code_sha": "e8a13d50b17eb8f7526203787dbc500cb01e73d1",
-  "base_sha": "788c8fa82d70ca7b8cf5bed34b8d4129a29cb8f2",
-  "state_ownership_fix_sha": "3d5cd7a3",
+  "schema_version": "2.3",
+  "code_sha": "6b32c3050c9b5a4bb71f571f862d1f902594f186",
+  "base_sha": "e8a13d50b17eb8f7526203787dbc500cb01e73d1",
   "assessment_class": "engineering_internal",
   "independent_external_certification": false,
   "llm_parity_claimed": false,
@@ -12,8 +11,8 @@
   "native_divergences": 0,
   "suites": {
     "dev127": {
-      "run_id": "iiec_20261220T191345Z_e8a13d50",
-      "git_sha": "e8a13d50b17eb8f7526203787dbc500cb01e73d1",
+      "run_id": "iiec_20261221T025803Z_6b32c305",
+      "git_sha": "6b32c3050c9b5a4bb71f571f862d1f902594f186",
       "git_dirty": false,
       "assigned": 508,
       "strict_success": 374,
@@ -98,12 +97,12 @@
           }
         ]
       },
-      "p50_wall_ms": 1.097,
-      "p95_wall_ms": 17.8439
+      "p50_wall_ms": 1.5565,
+      "p95_wall_ms": 27.4654
     },
     "legacy19_regression": {
-      "run_id": "iiec_20261220T191326Z_e8a13d50",
-      "git_sha": "e8a13d50b17eb8f7526203787dbc500cb01e73d1",
+      "run_id": "iiec_20261221T025743Z_6b32c305",
+      "git_sha": "6b32c3050c9b5a4bb71f571f862d1f902594f186",
       "git_dirty": false,
       "assigned": 76,
       "strict_success": 56,
@@ -186,12 +185,12 @@
           }
         ]
       },
-      "p50_wall_ms": 1.585,
-      "p95_wall_ms": 18.98
+      "p50_wall_ms": 0.839,
+      "p95_wall_ms": 24.3355
     },
     "r11_r16_adversarial": {
-      "run_id": "iiec_20261220T191404Z_e8a13d50",
-      "git_sha": "e8a13d50b17eb8f7526203787dbc500cb01e73d1",
+      "run_id": "iiec_20261221T025825Z_6b32c305",
+      "git_sha": "6b32c3050c9b5a4bb71f571f862d1f902594f186",
       "git_dirty": false,
       "assigned": 68,
       "strict_success": 51,
@@ -266,32 +265,22 @@
           }
         ]
       },
-      "p50_wall_ms": 1.6835,
-      "p95_wall_ms": 63.9394
+      "p50_wall_ms": 1.9345,
+      "p95_wall_ms": 42.7182
     }
   },
-  "legacy19_delta_vs_d717759b": {
-    "frozen_before": "14/17",
-    "frozen_after": "16/17",
-    "adaptive_before": "14/17",
-    "adaptive_after": "16/17",
-    "fixed_generically": [
-      "dev_f07_01 (structured k=v key-coverage scoring)",
-      "dev_f10_01 (skip embedded def signature before matching call)"
-    ],
-    "remaining_honest_abstention": [
-      {
-        "episode_id": "dev_f11_01",
-        "reason_code": "insufficient_evidence",
-        "note": "prompt says device, fact says Pump; LexicalOntologyStore has no pump->device hypernym"
-      }
-    ],
-    "compare_cli_note": "paired_difference_summary groups by paired_group_id across arms; exact per-arm delta above is authoritative"
-  },
   "release_verification": {
-    "bundle": "reports/iiec/dev127_e8a13d50",
+    "bundle": "reports/iiec/dev127_6b32c305",
     "verified": true,
     "errors": [],
     "leak_findings": []
+  },
+  "blocked_external_gates": {
+    "docker_clean_build": "BLOCKED_ENV (docker not found locally)",
+    "remote_github_ci": "BLOCKED_ENV (gh CLI unauthenticated locally)",
+    "postgresql_distributed_cas": "BLOCKED_ENV (psql/pg_isready not found; LOCAL_SINGLE_WRITER_ONLY retained)",
+    "offline_vlm_asr": "BLOCKED_ENV (2/20 multimodal cases)",
+    "external_llm_comparators": "DEFERRED (no API spend authorized)",
+    "independent_external_custodian": "DEFERRED (independent_external_certification=false)"
   }
 }
