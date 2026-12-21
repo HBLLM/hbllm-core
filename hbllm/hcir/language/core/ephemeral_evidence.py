@@ -1317,12 +1317,24 @@ def ground_and_answer_ephemeral(
             superseded_spans_dropped=superseded_dropped,
         )
 
-    # R16: Grounded span retrieval with temporal, attribute, & identifier checks.
+    # R16: Grounded span retrieval with temporal, attribute, exact-entity & identifier checks (AGKI-013/S01).
     q_temporal = extract_temporal_markers(query)
     q_claim = extract_typed_claim(query)
     attr_m = _ATTR_OF_QUERY_RE.search(query)
     required_attr_tokens: set[str] = _tokenize(attr_m.group(1)) if attr_m else set()
+    required_entity_raw = attr_m.group(2).strip().lower() if attr_m else ""
     q_codes = re.findall(r"\b[A-Z]{2,}[-_][A-Z0-9-]*\d+\b", query)
+    q_qual_entities = _qualified_entity_labels(query)
+    # Any identifier containing '_' or digits (e.g. box_a, valve_1, node_x) must match verbatim.
+    q_exact_ids = {
+        tok.lower()
+        for tok in _TOKEN_RE.findall(query)
+        if ("_" in tok or any(ch.isdigit() for ch in tok)) and not tok.isdigit()
+    }
+    if required_entity_raw and (
+        "_" in required_entity_raw or any(ch.isdigit() for ch in required_entity_raw)
+    ):
+        q_exact_ids.add(required_entity_raw)
 
     scored: list[tuple[float, float, EphemeralSpan]] = []
     for sp in active_spans:
@@ -1332,10 +1344,41 @@ def ground_and_answer_ephemeral(
             return b
         if not _temporal_compatible(q_temporal, sp.temporal):
             continue
+        sp_low = sp.text.lower()
         s_toks = _tokenize(sp.text) | _tokenize_raw(sp.text)
-        if required_attr_tokens and not (required_attr_tokens & s_toks):
+        # AGKI-013 / S01: Reject mismatched exact entity identifiers (e.g. box_a vs box_b).
+        if required_entity_raw and not re.search(rf"\b{re.escape(required_entity_raw)}\b", sp_low):
             continue
-        if q_codes and not any(code.lower() in sp.text.lower() for code in q_codes):
+        if q_exact_ids:
+            # Reject same-stem mismatched identifiers (e.g. box_a vs box_b, coil_x vs coil_y)
+            # without rejecting unrelated structured k=v keys like safe_detour alongside goal_cell.
+            sp_exact_ids = {
+                tok.lower()
+                for tok in _TOKEN_RE.findall(sp.text)
+                if ("_" in tok or any(ch.isdigit() for ch in tok)) and not tok.isdigit()
+            }
+            for qid in q_exact_ids:
+                if qid in sp_exact_ids:
+                    continue
+                if "_" in qid:
+                    q_stem = qid.split("_", 1)[0] + "_"
+                    if any(sid.startswith(q_stem) and sid != qid for sid in sp_exact_ids):
+                        sp_exact_ids = set()
+                        break
+            else:
+                sp_exact_ids = {"__ok__"}
+            if not sp_exact_ids:
+                continue
+        # Reject mismatched qualified single-letter/digit entities ("Sensor A" vs "Sensor B").
+        if q_qual_entities:
+            sp_qual = _qualified_entity_labels(sp.text)
+            if any(
+                q_qual_entities[n] != sp_qual[n] for n in q_qual_entities.keys() & sp_qual.keys()
+            ):
+                continue
+        if required_attr_tokens and not required_attr_tokens.issubset(s_toks):
+            continue
+        if q_codes and not any(code.lower() in sp_low for code in q_codes):
             continue
         overlap = eff_q & s_toks
         if not overlap:

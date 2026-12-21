@@ -477,6 +477,10 @@ def cmd_run(protocol_path: Path, out_dir: Path, arms: list[str], suite: str = "d
         from benchmarks.iiec.families.r11_r16_adversarial import build_r11_r16_adversarial_cases
 
         dev_cases = build_r11_r16_adversarial_cases()
+    elif suite == "agki_v1":
+        from benchmarks.iiec.families.agki_v1 import build_agki_v1_dev_cases
+
+        dev_cases = build_agki_v1_dev_cases()
     elif suite == "dev127":
         dev_cases = build_public_dev_cases()
     else:
@@ -851,7 +855,9 @@ def main(argv: list[str] | None = None) -> int:
     p_run = sub.add_parser("run")
     p_run.add_argument("--protocol", type=Path, required=True)
     p_run.add_argument("--arms", default="frozen,adaptive,simple,rag")
-    p_run.add_argument("--suite", default="dev127", choices=["dev127", "legacy19", "r11_r16"])
+    p_run.add_argument(
+        "--suite", default="dev127", choices=["dev127", "legacy19", "r11_r16", "agki_v1"]
+    )
     p_run.add_argument("--out", type=Path, required=True)
 
     p_ver = sub.add_parser("verify")

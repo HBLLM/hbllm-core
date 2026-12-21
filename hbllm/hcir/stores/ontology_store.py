@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import time
@@ -96,7 +97,7 @@ class LexicalOntologyStore:
         self._freq_cache: dict[tuple[str, str], int] = {}
         self._lookup_cache: dict[tuple[str, str], list[StoredLexicalEntry]] = {}
         self._hypernyms_cache: dict[tuple[str, str], list[str]] = {}
-        self._is_a_cache: dict[tuple[str, str, str], bool] = {}
+        self._is_a_cache: dict[tuple[str, str, str, int, int], bool] = {}
         self._relations_cache: dict[tuple[str, str, str], list[tuple[str, str, float]]] = {}
         self._antonym_cache: dict[tuple[str, str, str], bool] = {}
         self._align_cache: dict[tuple[str, str], str | None] = {}
@@ -773,6 +774,43 @@ class LexicalOntologyStore:
             self._hypernyms_cache[cache_key] = res
         return res
 
+    def is_a_detailed(
+        self,
+        child: str,
+        ancestor: str,
+        *,
+        language: str = "en",
+        max_depth: int = 8,
+    ) -> dict[str, Any]:
+        """Transitive taxonomic proof distinguishing ``true``, ``false``, and ``truncated`` (AGKI-009)."""
+        start = child.strip().lower()
+        target = ancestor.strip().lower()
+        if not start or not target:
+            return {"status": "false", "path": [], "revision": self._revision}
+        if start == target:
+            return {"status": "true", "path": [start], "revision": self._revision}
+        eff_depth = max(0, int(max_depth))
+        visited: set[str] = {start}
+        queue: deque[tuple[str, list[str], int]] = deque([(start, [start], 0)])
+        truncated = False
+        while queue:
+            curr, path, depth = queue.popleft()
+            if depth >= eff_depth:
+                if self.get_hypernyms(curr, language=language):
+                    truncated = True
+                continue
+            for parent in self.get_hypernyms(curr, language=language):
+                if parent == target:
+                    return {"status": "true", "path": [*path, parent], "revision": self._revision}
+                if parent not in visited:
+                    visited.add(parent)
+                    queue.append((parent, [*path, parent], depth + 1))
+        return {
+            "status": "truncated" if truncated else "false",
+            "path": [],
+            "revision": self._revision,
+        }
+
     def is_a(
         self,
         child: str,
@@ -788,79 +826,90 @@ class LexicalOntologyStore:
             return False
         if start == target:
             return True
-        cache_key = (language, start, target)
+        eff_depth = max(0, int(max_depth))
+        cache_key = (language, start, target, eff_depth, self._revision)
         if cache_key in self._is_a_cache:
             return self._is_a_cache[cache_key]
 
-        visited: set[str] = {start}
-        queue: deque[tuple[str, int]] = deque([(start, 0)])
-        while queue:
-            curr, depth = queue.popleft()
-            if depth >= max_depth:
-                continue
-            for parent in self.get_hypernyms(curr, language=language):
-                if parent == target:
-                    if len(self._is_a_cache) < 32768:
-                        self._is_a_cache[cache_key] = True
-                    return True
-                if parent not in visited:
-                    visited.add(parent)
-                    queue.append((parent, depth + 1))
+        res = self.is_a_detailed(start, target, language=language, max_depth=eff_depth)
+        matched = res["status"] == "true"
         if len(self._is_a_cache) < 32768:
-            self._is_a_cache[cache_key] = False
-        return False
+            self._is_a_cache[cache_key] = matched
+        return matched
 
-    def _would_create_hypernym_cycle(self, language: str, child: str, parent: str) -> bool:
-        """Return True if adding ``child -> parent`` closes an ancestor cycle."""
+    def _would_create_hypernym_cycle(
+        self,
+        language: str,
+        child: str,
+        parent: str,
+        *,
+        pending_edges: dict[tuple[str, str], set[str]] | None = None,
+        max_visited: int = 100_000,
+    ) -> bool:
+        """Return True if adding ``child -> parent`` closes a cycle (or exceeds bound; fail closed)."""
         if child == parent:
             return True
         visited: set[str] = {parent}
         queue: deque[str] = deque([parent])
-        depth = 0
-        while queue and depth < 16:
-            level_n = len(queue)
-            for _ in range(level_n):
-                cur = queue.popleft()
-                rows = self._conn.execute(
-                    "SELECT parent FROM hypernym_edges WHERE language = ? AND child = ?",
-                    (language, cur),
-                ).fetchall()
-                for (nxt,) in rows:
-                    nxt_s = str(nxt)
-                    if nxt_s == child:
-                        return True
-                    if nxt_s not in visited:
-                        visited.add(nxt_s)
-                        queue.append(nxt_s)
-            depth += 1
+        while queue:
+            if len(visited) >= max_visited:
+                # Fail closed: cannot certify acyclicity within bound.
+                return True
+            cur = queue.popleft()
+            rows = self._conn.execute(
+                "SELECT parent FROM hypernym_edges WHERE language = ? AND child = ?",
+                (language, cur),
+            ).fetchall()
+            neighbors = [str(nxt) for (nxt,) in rows]
+            if pending_edges:
+                neighbors.extend(pending_edges.get((language, cur), ()))
+            for nxt_s in neighbors:
+                if nxt_s == child:
+                    return True
+                if nxt_s not in visited:
+                    visited.add(nxt_s)
+                    queue.append(nxt_s)
         return False
 
     def upsert_hypernyms(
         self,
         edges: Iterable[tuple[str, str, str, str]],
     ) -> int:
-        """Insert ``(language, child, parent, source)`` hypernym edges enforcing DAG acyclicity."""
+        """Insert ``(language, child, parent, source)`` hypernym edges enforcing full DAG acyclicity."""
         rows: list[tuple[str, str, str, str]] = []
+        pending_edges: dict[tuple[str, str], set[str]] = {}
+        seen_batch: set[tuple[str, str, str]] = set()
         for lang, child, parent, src in edges:
             lang_c = str(lang).strip().lower() or "en"
             child_c = str(child).strip().lower()
             parent_c = str(parent).strip().lower()
             if not child_c or not parent_c or child_c == parent_c:
                 continue
-            if self._would_create_hypernym_cycle(lang_c, child_c, parent_c):
+            edge_key = (lang_c, child_c, parent_c)
+            if edge_key in seen_batch:
                 continue
+            if self._would_create_hypernym_cycle(
+                lang_c, child_c, parent_c, pending_edges=pending_edges
+            ):
+                continue
+            seen_batch.add(edge_key)
+            pending_edges.setdefault((lang_c, child_c), set()).add(parent_c)
             rows.append((lang_c, child_c, parent_c, str(src or "")))
         if not rows:
             return 0
         with self._conn:
+            before = self._conn.total_changes
             self._conn.executemany(
                 "INSERT OR IGNORE INTO hypernym_edges (language, child, parent, source) "
                 "VALUES (?, ?, ?, ?)",
                 rows,
             )
+            inserted = self._conn.total_changes - before
+        if inserted > 0:
+            self._revision += 1
         self._hypernyms_cache.clear()
         self._is_a_cache.clear()
-        return len(rows)
+        return inserted
 
     def upsert_sense(
         self,
@@ -1049,21 +1098,30 @@ class LexicalOntologyStore:
         rows: Iterable[tuple[str, str, str, str, float, str]],
     ) -> int:
         """Bulk-upsert `(language, subject, relation, object, weight, source)` commonsense edges."""
-        cleaned = [
-            (
-                str(lang).strip().lower() or "en",
-                str(subj).strip().lower(),
-                str(rel).strip(),
-                str(obj).strip().lower(),
-                float(wt),
-                str(src or ""),
+        cleaned: list[tuple[str, str, str, str, float, str]] = []
+        for lang, subj, rel, obj, wt, src in rows:
+            if not (str(subj).strip() and str(rel).strip() and str(obj).strip()):
+                continue
+            try:
+                f_wt = float(wt)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(f_wt):
+                continue
+            cleaned.append(
+                (
+                    str(lang).strip().lower() or "en",
+                    str(subj).strip().lower(),
+                    str(rel).strip(),
+                    str(obj).strip().lower(),
+                    max(0.0, f_wt),
+                    str(src or ""),
+                )
             )
-            for lang, subj, rel, obj, wt, src in rows
-            if str(subj).strip() and str(rel).strip() and str(obj).strip()
-        ]
         if not cleaned:
             return 0
         with self._conn:
+            before = self._conn.total_changes
             self._conn.executemany(
                 """
                 INSERT INTO semantic_relations (language, subject, relation, object, weight, source)
@@ -1075,9 +1133,12 @@ class LexicalOntologyStore:
                 """,
                 cleaned,
             )
+            changed = self._conn.total_changes - before
+        if changed > 0:
+            self._revision += 1
         self._relations_cache.clear()
         self._antonym_cache.clear()
-        return len(cleaned)
+        return changed
 
     def get_relations(
         self,
@@ -1157,20 +1218,29 @@ class LexicalOntologyStore:
         rows: Iterable[tuple[str, str, str, float, str]],
     ) -> int:
         """Bulk-upsert `(language, lemma, en_concept, confidence, source)` alignments."""
-        cleaned = [
-            (
-                str(lang).strip().lower(),
-                str(lemma).strip().lower(),
-                str(en).strip().lower(),
-                float(conf),
-                str(src or ""),
+        cleaned: list[tuple[str, str, str, float, str]] = []
+        for lang, lemma, en, conf, src in rows:
+            if not (str(lang).strip() and str(lemma).strip() and str(en).strip()):
+                continue
+            try:
+                f_conf = float(conf)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(f_conf):
+                continue
+            cleaned.append(
+                (
+                    str(lang).strip().lower(),
+                    str(lemma).strip().lower(),
+                    str(en).strip().lower(),
+                    max(0.0, min(1.0, f_conf)),
+                    str(src or ""),
+                )
             )
-            for lang, lemma, en, conf, src in rows
-            if str(lang).strip() and str(lemma).strip() and str(en).strip()
-        ]
         if not cleaned:
             return 0
         with self._conn:
+            before = self._conn.total_changes
             self._conn.executemany(
                 """
                 INSERT INTO concept_alignments (language, lemma, en_concept, confidence, source)
@@ -1182,8 +1252,11 @@ class LexicalOntologyStore:
                 """,
                 cleaned,
             )
+            changed = self._conn.total_changes - before
+        if changed > 0:
+            self._revision += 1
         self._align_cache.clear()
-        return len(cleaned)
+        return changed
 
     def revise_concept_alignment(
         self,
@@ -1200,8 +1273,14 @@ class LexicalOntologyStore:
         en_c = en_concept.strip().lower()
         if not lang_c or not lem_c or not en_c:
             return False
+        try:
+            f_conf = float(new_confidence)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(f_conf):
+            return False
         with self._conn:
-            if new_confidence <= 0.0:
+            if f_conf <= 0.0:
                 cur = self._conn.execute(
                     "DELETE FROM concept_alignments WHERE language = ? AND lemma = ? AND en_concept = ?",
                     (lang_c, lem_c, en_c),
@@ -1210,11 +1289,13 @@ class LexicalOntologyStore:
                 cur = self._conn.execute(
                     "UPDATE concept_alignments SET confidence = ?, source = ? "
                     "WHERE language = ? AND lemma = ? AND en_concept = ?",
-                    (max(0.0, min(1.0, float(new_confidence))), source, lang_c, lem_c, en_c),
+                    (max(0.0, min(1.0, f_conf)), source, lang_c, lem_c, en_c),
                 )
         self._align_cache.clear()
-        self._revision += 1
-        return bool(cur.rowcount and cur.rowcount > 0)
+        if cur.rowcount and cur.rowcount > 0:
+            self._revision += 1
+            return True
+        return False
 
     def list_alignments(
         self, lemma: str, *, language: str, limit: int = 10

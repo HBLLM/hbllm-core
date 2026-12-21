@@ -425,12 +425,18 @@ class AnalogyOperator:
             if already_exists:
                 continue
 
-            # Counterexample / contradiction check between mapped endpoints
+            # Counterexample / contradiction check between mapped endpoints (incl. reversed edge, AGKI-022)
             contradicted = any(
                 e.edge_type == HCIREdgeType.CONTRADICTS
                 and (mapped_tgt in e.targets or mapped_tgt in e.sources)
                 for e in (*existing_out, *view.edges_to(mapped_src))
             )
+            if not contradicted:
+                contradicted = any(
+                    str(getattr(e.edge_type, "value", e.edge_type)) == etype
+                    and mapped_src in e.targets
+                    for e in view.edges_from(mapped_tgt)
+                )
             if contradicted:
                 continue
 

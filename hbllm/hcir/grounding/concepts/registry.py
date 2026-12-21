@@ -116,7 +116,15 @@ class GroundedConceptRegistry:
                         edge_data=edge.model_dump(),
                     )
                 )
-        self._workspace.commit_operations(ops, author="grounded_concept_registry")
+        tx = self._workspace.commit_operations(ops, author="grounded_concept_registry")
+        # AGKI-017 / S06: Only activate prediction history & return concept ID after committed ack!
+        if tx is not None and not bool(getattr(tx, "is_committed", True)):
+            logger.warning(
+                "GroundedConceptRegistry: rejected concept %s (%s) — commit not acknowledged",
+                concept.id,
+                name,
+            )
+            return ""
 
         self._prediction_history[concept.id] = []
 
@@ -142,18 +150,13 @@ class GroundedConceptRegistry:
         concept_id: str,
         correct: bool,
     ) -> None:
-        """Record a prediction outcome for confidence tracking.
-
-        Confidence is derived from prediction performance:
-            confidence = f(recent_success_rate, behavioral_coherence)
-        """
-        if concept_id not in self._prediction_history:
-            self._prediction_history[concept_id] = []
-        self._prediction_history[concept_id].append(correct)
-
+        """Record a prediction outcome for confidence tracking (commit-gated & bounded, AGKI-020)."""
         concept = self.get_concept(concept_id)
         if concept is None:
             return
+
+        prior = self._prediction_history.get(concept_id, [])
+        candidate_hist = [*prior, bool(correct)][-20:]
 
         updates: dict[str, float | int] = {"prediction_count": concept.prediction_count + 1}
 
@@ -162,13 +165,12 @@ class GroundedConceptRegistry:
         outcome = 1.0 if correct else 0.0
         updates["prediction_accuracy"] = concept.prediction_accuracy * (1 - alpha) + outcome * alpha
 
-        # Update confidence from prediction performance
-        recent = self._prediction_history[concept_id][-20:]
-        if len(recent) >= 3:
-            updates["confidence"] = sum(recent) / len(recent)
+        # Update confidence from bounded recent prediction window
+        if len(candidate_hist) >= 3:
+            updates["confidence"] = sum(candidate_hist) / len(candidate_hist)
         updated = concept.model_copy(deep=True, update=updates)
 
-        self._workspace.commit_operations(
+        tx = self._workspace.commit_operations(
             [
                 TransactionOperation(
                     op=TransactionOp.UPSERT_NODE,
@@ -178,6 +180,9 @@ class GroundedConceptRegistry:
             ],
             author="grounded_concept_registry",
         )
+        if tx is not None and not bool(getattr(tx, "is_committed", True)):
+            return
+        self._prediction_history[concept_id] = candidate_hist
 
     def concept_members(self, concept_id: str) -> list[str]:
         """Get all entity IDs that are INSTANCE_OF this concept."""

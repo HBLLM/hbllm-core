@@ -211,7 +211,11 @@ class EpistemicCuriosityController:
             return False
 
         grant = self._grant or getattr(workspace, "system_grant", None)
-        cid = f"web_concept_{concept.replace(' ', '_')}"
+        import hashlib as _hashlib
+
+        src_digest = _hashlib.sha256(source_url.encode("utf-8")).hexdigest()[:12]
+        slug = concept.replace(" ", "_")
+        cid = f"web_concept_{slug}"
         prov = Provenance(
             created_by="epistemic_curiosity",
             source_type=ReliabilitySource.REPORTED.value,
@@ -227,14 +231,17 @@ class EpistemicCuriosityController:
             provenance=prov,
             tags=["web_curiosity", "autonomous_research", "unverified_testimony"],
         )
+        # Source-keyed belief ID prevents independent sources from overwriting each other (AGKI-034 / S09).
         belief = BeliefNode(
-            id=f"web_curiosity_belief_{concept.replace(' ', '_')}",
+            id=f"web_curiosity_belief_{slug}_{src_digest}",
+            claim=f"{concept}: {snippet[:260]}",
             statement=f"{concept}: {snippet[:260]}",
             confidence=0.45,
             provenance=prov,
             tags=["web_curiosity", "autonomous_research", "unverified_testimony", source_url],
             properties={
                 "source_uri": source_url,
+                "source_digest": src_digest,
                 "concept": concept,
                 "verified_evidence": False,
             },
