@@ -1197,7 +1197,7 @@ async def propose_task(api_req: Request, req: TaskProposalRequest) -> TaskPropos
             ),
         )
         resp = _enforce_output_budget(resp, req.budget.max_output_bytes)
-        store.complete(
+        completed_ok = store.complete(
             tenant_id=auth_tenant,
             site_scope=req.site_scope,
             run_id=req.run_id,
@@ -1206,9 +1206,16 @@ async def propose_task(api_req: Request, req: TaskProposalRequest) -> TaskPropos
             principal_id=principal_id,
             actor_ref=effective_actor,
         )
+        if not completed_ok:
+            raise HTTPException(
+                status_code=409,
+                detail="Task proposal completion rejected by CAS; reservation no longer in_progress",
+            )
         return resp
     except BaseException:
         cancel_event.set()
+        # /v1/tasks/propose is strictly read-only (side_effects_executed=False), so
+        # cancelling/failing it releases the incomplete reservation for safe retry (F04).
         store.release_incomplete(
             tenant_id=auth_tenant,
             site_scope=req.site_scope,

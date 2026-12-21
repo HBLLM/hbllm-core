@@ -14,6 +14,7 @@ Zero LLM dependencies in core runtime.
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import hmac
 import json
@@ -245,6 +246,7 @@ _ATTESTATION_AUTHORITY = _VerifierAttestationAuthority()
 
 
 _APPROVED_SUBSTANTIVE_PROFILES = frozenset({"os_sandbox_isolated", "container_isolated"})
+_APPROVED_SUBSTANTIVE_ORACLES = frozenset({"host_independent_oracle"})
 
 
 @dataclass(frozen=True)
@@ -429,6 +431,8 @@ class SemanticVerificationEvidence:
         )
         if self.profile not in _APPROVED_SUBSTANTIVE_PROFILES:
             return False
+        if self.oracle_kind not in _APPROVED_SUBSTANTIVE_ORACLES:
+            return False
         if not hmac.compare_digest(self.signature, expected_sig):
             return False
         return True
@@ -465,8 +469,24 @@ class IndependentExecutionVerifier:
             raise ValueError("IndependentExecutionVerifier requires non-empty test_code or cases")
         self._verifier_id = verifier_id
         self._test_code = test_code
-        self._cases = eff_cases
         if eff_cases:
+            seen_case_ids: set[str] = set()
+            pinned_cases: list[OracleTestCase] = []
+            for c in eff_cases:
+                cid = str(c.case_id or "").strip()
+                if not cid or cid in seen_case_ids:
+                    raise ValueError(f"Duplicate or empty OracleTestCase.case_id: {c.case_id!r}")
+                seen_case_ids.add(cid)
+                pinned_cases.append(
+                    OracleTestCase(
+                        case_id=cid,
+                        entrypoint=str(c.entrypoint),
+                        args=copy.deepcopy(tuple(c.args)),
+                        kwargs=copy.deepcopy(dict(c.kwargs)),
+                        expected=copy.deepcopy(c.expected),
+                    )
+                )
+            self._cases: tuple[OracleTestCase, ...] = tuple(pinned_cases)
             manifest_raw = json.dumps(
                 [
                     {
@@ -476,7 +496,7 @@ class IndependentExecutionVerifier:
                         "kwargs": c.kwargs,
                         "expected": c.expected,
                     }
-                    for c in eff_cases
+                    for c in self._cases
                 ],
                 sort_keys=True,
                 separators=(",", ":"),
@@ -488,6 +508,7 @@ class IndependentExecutionVerifier:
                 else oracle_kind
             )
         else:
+            self._cases = ()
             self._test_manifest_digest = hashlib.sha256(test_code.encode("utf-8")).hexdigest()
             self._oracle_kind = oracle_kind
         self._timeout_s = max(0.5, min(float(timeout_s), 30.0))
@@ -833,17 +854,35 @@ class IndependentExecutionVerifier:
             )
         )
         observed_by_id: dict[str, dict[str, Any]] = {}
+        expected_ids = {c.case_id for c in self._cases}
+        protocol_error = ""
         if res.success:
             for line in reversed((res.stdout or "").splitlines()):
                 if line.startswith(receipt_prefix):
                     try:
                         parsed = json.loads(line[len(receipt_prefix) :])
                         if isinstance(parsed, list):
+                            if len(parsed) != len(self._cases):
+                                protocol_error = (
+                                    f"expected {len(self._cases)} observations, got {len(parsed)}"
+                                )
+                                break
                             for item in parsed:
-                                if isinstance(item, dict) and isinstance(item.get("case_id"), str):
-                                    observed_by_id[item["case_id"]] = item
+                                if not isinstance(item, dict) or not isinstance(
+                                    item.get("case_id"), str
+                                ):
+                                    protocol_error = "malformed observation item"
+                                    observed_by_id.clear()
+                                    break
+                                cid = item["case_id"]
+                                if cid not in expected_ids or cid in observed_by_id:
+                                    protocol_error = f"unexpected or duplicate case_id={cid!r}"
+                                    observed_by_id.clear()
+                                    break
+                                observed_by_id[cid] = item
                             break
                     except json.JSONDecodeError:
+                        protocol_error = "invalid observation JSON"
                         break
 
         tests_exec = len(self._cases)
@@ -851,6 +890,8 @@ class IndependentExecutionVerifier:
         failures: list[str] = []
         if not res.success:
             failures.append(res.stderr.strip() or f"sandbox_status={res.status}")
+        elif protocol_error:
+            failures.append(protocol_error)
         else:
             for c in self._cases:
                 obs = observed_by_id.get(c.case_id)

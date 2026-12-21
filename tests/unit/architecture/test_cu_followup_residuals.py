@@ -706,12 +706,13 @@ def test_cu_r12_output_compiler_semantic_verifier_and_counts() -> None:
     assert res_noop.units["u1"].substantive_verified is False
     assert res_noop.substantive_verified_count == 0
 
-    # Genuine sandboxed IndependentExecutionVerifier fails wrong function, passes correct function
-    oracle_code = (
-        "assert f() == 42\n"
-        'print("__HBLLM_VERIFY_RESULT__=" + _hbllm_json.dumps({"tests_executed": 1, "assertions_passed": 1}))\n'
+    # Genuine two-domain host-evaluated IndependentExecutionVerifier fails wrong function, passes correct function
+    from hbllm.hcir.planning.output_compiler import OracleTestCase
+
+    ind_verifier = IndependentExecutionVerifier(
+        verifier_id="ind_f_test",
+        cases=[OracleTestCase(case_id="c_f", entrypoint="f", args=(), expected=42)],
     )
-    ind_verifier = IndependentExecutionVerifier(verifier_id="ind_f_test", test_code=oracle_code)
     res_wrong = OutputCompiler(
         synthesizer=_WrongSynth(), verifiers=(ind_verifier,)
     ).compile_blueprint(bp)

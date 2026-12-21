@@ -174,18 +174,22 @@ class TestOutputCompilerScaffoldSeparation:
         assert res_noop.units["u_real"].is_scaffold is False
         assert res_noop.units["u_real"].substantive_verified is False
 
-        # Genuine IndependentExecutionVerifier -> substantive_verified is True
-        from hbllm.hcir.planning.output_compiler import IndependentExecutionVerifier
-
-        oracle_code = (
-            "assert add(2, 3) == 5\n"
-            "assert add(-1, 4) == 3\n"
-            'print("__HBLLM_VERIFY_RESULT__=" + _hbllm_json.dumps({"tests_executed": 2, "assertions_passed": 2}))\n'
+        # Genuine two-domain host-evaluated IndependentExecutionVerifier -> substantive_verified is True
+        from hbllm.hcir.planning.output_compiler import (
+            IndependentExecutionVerifier,
+            OracleTestCase,
         )
+
         res_verified = OutputCompiler(
             synthesizer=_CustomSynthesizer(),
             verifiers=(
-                IndependentExecutionVerifier(verifier_id="add_check", test_code=oracle_code),
+                IndependentExecutionVerifier(
+                    verifier_id="add_check",
+                    cases=[
+                        OracleTestCase(case_id="a1", entrypoint="add", args=(2, 3), expected=5),
+                        OracleTestCase(case_id="a2", entrypoint="add", args=(-1, 4), expected=3),
+                    ],
+                ),
             ),
         ).compile_blueprint(bp)
         assert res_verified.units["u_real"].is_scaffold is False

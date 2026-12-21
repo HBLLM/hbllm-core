@@ -204,6 +204,11 @@ class LargeIOService:
         """Enforce durable principal ownership across restarts and concurrent handles (CU-R04)."""
         clean_pid = str(principal_id or "").strip()
         dkey = (tenant_id, doc_id)
+        if isinstance(self.span_store, PostgresSpanStore) and clean_pid:
+            raise PermissionError(
+                "Durable principal ownership requires SQLite owner store; "
+                "Postgres owner table unsupported in local_single_writer profile"
+            )
         if self._owner_db_path:
             from hbllm.persistence.sqlite_profiles import open_connection
 
@@ -225,14 +230,22 @@ class LargeIOService:
                             if allow_claim
                             else "Cross-principal document read denied"
                         )
-                    if allow_claim and not existing_owner and clean_pid:
-                        conn.execute(
-                            "INSERT INTO large_io_doc_owners "
-                            "(tenant_id, doc_id, owner_principal_id, updated_at) "
-                            "VALUES (?, ?, ?, ?)",
-                            (tenant_id, doc_id, clean_pid, time.time()),
-                        )
-                        existing_owner = clean_pid
+                    if not existing_owner and clean_pid:
+                        legacy_manifest = self.span_store.get_document_manifest(tenant_id, doc_id)
+                        if legacy_manifest is not None:
+                            conn.execute("COMMIT")
+                            raise PermissionError(
+                                "Legacy unowned document cannot be claimed or read "
+                                "by principal without explicit migration"
+                            )
+                        if allow_claim:
+                            conn.execute(
+                                "INSERT INTO large_io_doc_owners "
+                                "(tenant_id, doc_id, owner_principal_id, updated_at) "
+                                "VALUES (?, ?, ?, ?)",
+                                (tenant_id, doc_id, clean_pid, time.time()),
+                            )
+                            existing_owner = clean_pid
                     conn.execute("COMMIT")
                 except PermissionError:
                     raise
@@ -251,8 +264,15 @@ class LargeIOService:
                     if allow_claim
                     else "Cross-principal document read denied"
                 )
-            if allow_claim and not existing_owner and clean_pid:
-                self._doc_owners[dkey] = clean_pid
+            if not existing_owner and clean_pid:
+                legacy_manifest = self.span_store.get_document_manifest(tenant_id, doc_id)
+                if legacy_manifest is not None:
+                    raise PermissionError(
+                        "Legacy unowned document cannot be claimed or read "
+                        "by principal without explicit migration"
+                    )
+                if allow_claim:
+                    self._doc_owners[dkey] = clean_pid
 
     @classmethod
     def from_cognitive_system(
@@ -957,9 +977,11 @@ class LargeIOService:
         overlap_bytes: int = 256,
         authorized_project_ids: Sequence[str] | None = None,
         rebuild_collection_graph: bool = True,
+        principal_id: str = "",
     ) -> dict[str, Any]:
-        """Ingest an enterprise document into an authorized collection with immutability enforcement."""
+        """Ingest an enterprise document into an authorized collection with immutability & owner ACL."""
         self._check_project_auth(project_id, authorized_project_ids)
+        self._claim_or_verify_owner(tenant_id, doc_id, principal_id, allow_claim=True)
         existing = self.span_store.get_document_manifest(tenant_id, doc_id)
         if existing is not None and existing.is_immutable:
             raise ValueError(

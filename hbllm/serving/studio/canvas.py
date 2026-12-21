@@ -818,11 +818,11 @@ async def de_render_to_canvas(request: Request, body: CanvasDeRenderRequest) -> 
             }
         return p_out, v_info
 
-    from hbllm.serving.auth import resolve_authenticated_principal
+    from hbllm.serving.auth import extract_principal_context
 
-    caller_pid = resolve_authenticated_principal(request, tenant_id)
+    caller_principal = extract_principal_context(request)
     patch, verification_info = await read_studio_snapshot_on_tenant(
-        tenant_id, caller_pid, _project_and_verify
+        tenant_id, caller_principal, _project_and_verify
     )
     _canvas_hub.enqueue_patch(patch)
     await _canvas_hub.flush_now(tenant_id, body.scene_id)

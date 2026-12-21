@@ -295,10 +295,12 @@ def is_edge_visible(
         if allowed_acl and eff_principal not in allowed_acl:
             return False
         owner = str(props.get("owner_principal_id", "") or "").strip()
+        if owner and (not eff_principal or eff_principal != owner):
+            return False
         is_private = bool(props.get("private_to_principal")) or (
             str(props.get("visibility", "")).strip().lower() == "private"
         )
-        if is_private and ((owner and eff_principal != owner) or (not owner and not allowed_acl)):
+        if is_private and not owner and not allowed_acl:
             return False
 
     edge_scope = getattr(edge, "scope", None)
@@ -311,6 +313,8 @@ def is_edge_visible(
                 edge_scope = Scope.model_validate(raw_es)
             except Exception:
                 return False
+        else:
+            return False
     sec = getattr(edge_scope, "security_level", None) if edge_scope is not None else None
     sec_val = str(getattr(sec, "value", sec) or "").strip().lower()
     if sec_val == "system" and include_system:

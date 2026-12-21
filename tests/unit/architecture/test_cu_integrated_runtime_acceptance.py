@@ -754,6 +754,7 @@ def test_cu_r12_sandboxed_verifier_blocks_hostile_hang_and_tampered_evidence() -
         ArtifactFormat,
         ArtifactUnitSpec,
         IndependentExecutionVerifier,
+        OracleTestCase,
         OutputCompiler,
         SemanticVerificationEvidence,
         SynthesisContext,
@@ -773,12 +774,10 @@ def test_cu_r12_sandboxed_verifier_blocks_hostile_hang_and_tampered_evidence() -
                 ),
             ),
         )
-        oracle = (
-            "assert f() == 42\n"
-            'print("__HBLLM_VERIFY_RESULT__=" + _hbllm_json.dumps({"tests_executed": 1, "assertions_passed": 1}))\n'
-        )
         ver = IndependentExecutionVerifier(
-            verifier_id="sec_oracle", test_code=oracle, timeout_s=1.5
+            verifier_id="sec_oracle",
+            cases=[OracleTestCase(case_id="c_sec", entrypoint="f", args=(), expected=42)],
+            timeout_s=5.0,
         )
 
         # 1. Hostile code attempting to read process secret env var MUST NOT see it
@@ -1283,6 +1282,7 @@ def test_cu_r12_independent_oracle_blocks_forgery_early_exit_and_output_flood() 
         ArtifactFormat,
         ArtifactUnitSpec,
         IndependentExecutionVerifier,
+        OracleTestCase,
         OutputCompiler,
         SemanticVerificationEvidence,
         SynthesisContext,
@@ -1300,13 +1300,9 @@ def test_cu_r12_independent_oracle_blocks_forgery_early_exit_and_output_flood() 
             ),
         ),
     )
-    oracle = (
-        "assert f() == 42\n"
-        'print("__HBLLM_VERIFY_RESULT__=" + _hbllm_json.dumps({"tests_executed": 1, "assertions_passed": 1}))\n'
-    )
     ver = IndependentExecutionVerifier(
         verifier_id="ind_oracle",
-        test_code=oracle,
+        cases=[OracleTestCase(case_id="c_f", entrypoint="f", args=(), expected=42)],
         timeout_s=5.0,
         max_output_bytes=64 * 1024,
     )
@@ -1345,7 +1341,11 @@ def test_cu_r12_independent_oracle_blocks_forgery_early_exit_and_output_flood() 
     assert _run_code(flood_src).substantive_verified is False
 
     # 6. Infinite loop times out cleanly
-    ver_hang = IndependentExecutionVerifier(verifier_id="ind_hang", test_code=oracle, timeout_s=1.0)
+    ver_hang = IndependentExecutionVerifier(
+        verifier_id="ind_hang",
+        cases=[OracleTestCase(case_id="c_hang", entrypoint="f", args=(), expected=42)],
+        timeout_s=1.0,
+    )
     assert (
         _run_code("def f() -> int:\n    while True:\n        pass\n", ver_hang).substantive_verified
         is False
@@ -2044,6 +2044,434 @@ async def test_cu_r02_r03_r11_mm032_mm035_deep_boundaries(
             content="stale_ext",
             timestamp=100.0,
             clock_domain="external_sensor_bus",
+            received_mono=_t.monotonic() - 10.0,
+        )
+    )
+    fuser._prune_window()
+    assert len(fuser._window) == 0
+
+
+@pytest.mark.asyncio
+async def test_mm032_multi_sentence_fragment_and_single_terminal_dedup() -> None:
+    """MM-032: multi-sentence fragment preserves BOTH sentences; duplicate fragment/end dropped."""
+    from types import SimpleNamespace
+
+    pub_msgs: list[Message] = []
+
+    class _FakeBus4:
+        async def publish(self, _topic: str, msg: Message) -> None:
+            pub_msgs.append(msg)
+
+    vb = VoiceStreamBridge()
+    vb.bus = _FakeBus4()  # type: ignore[assignment]
+
+    frag = SimpleNamespace(
+        text="Hello there. How are you? ",
+        session_id="s_ms",
+        tenant_id="t_ms",
+        principal_id="alice",
+        turn_id="turn_1",
+        event_id="ev_1",
+    )
+    await vb.on_fragment(frag)
+    await vb.on_fragment(frag)  # Retransmitted fragment dropped BEFORE buffer!
+    assert len(pub_msgs) == 2
+    assert "Hello there." in pub_msgs[0].payload["text"]
+    assert "How are you?" in pub_msgs[1].payload["text"]
+
+    end_msg = Message(
+        type=MessageType.EVENT,
+        source_node_id="llm",
+        topic="sensory.stream.end",
+        tenant_id="t_ms",
+        session_id="s_ms",
+        payload={"principal_id": "alice", "turn_id": "turn_1"},
+    )
+    await vb._on_stream_end(end_msg)
+    await vb._on_stream_end(end_msg)  # Duplicate terminal suppressed!
+    finals = [m for m in pub_msgs if m.payload.get("is_final") is True]
+    assert len(finals) == 1
+    assert finals[0].payload["turn_id"] == "turn_1"
+
+
+@pytest.mark.asyncio
+async def test_cu_r04_session_replay_cas_rejection_and_collection_owner_acl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CU-R04: replay echoes server-issued session_id; CAS reject raises 409; legacy/collection ACL."""
+    import time as _t
+
+    import jwt
+    from fastapi import HTTPException
+    from fastapi.testclient import TestClient
+
+    from hbllm.hcir.stores.task_idempotency_store import TaskIdempotencyStore
+    from hbllm.serving import api as serving_api
+    from hbllm.serving.cognitive_registry import CognitiveSystemRegistry
+    from hbllm.serving.large_io_service import LargeIOService
+    from hbllm.serving.routes.tasks import set_task_idempotency_store
+
+    secret = "cu_r04_sid_replay_secret_32_bytes!"
+    monkeypatch.setenv("HBLLM_JWT_SECRET", secret)
+    monkeypatch.setenv("HBLLM_ENV", "production")
+    monkeypatch.delenv("HBLLM_UNSAFE_DEV_AUTH", raising=False)
+
+    def _hdr(tid: str, uid: str, idem: str = "", sid: str = "") -> dict[str, str]:
+        tok = jwt.encode(
+            {"tenant_id": tid, "user_id": uid, "exp": int(_t.time()) + 3600},
+            secret,
+            algorithm="HS256",
+        )
+        out = {"Authorization": f"Bearer {tok}"}
+        if idem:
+            out["X-Idempotency-Key"] = idem
+        if sid:
+            out["X-Session-Id"] = sid
+        return out
+
+    store = TaskIdempotencyStore(tmp_path / "sid_replay.db")
+    set_task_idempotency_store(store)
+    serving_api._IDEMPOTENCY_CACHE.clear()
+    serving_api._IDEMPOTENCY_INFLIGHT.clear()
+    reg = CognitiveSystemRegistry(base_memory_dir=tmp_path / "reg")
+    prev_reg = serving_api._state.get("cognitive_registry")
+    prev_sys = serving_api._state.pop("cognitive_system", None)
+    serving_api._state["cognitive_registry"] = reg
+    try:
+        client = TestClient(serving_api.app)
+        # 1. Missing session -> returns server-issued X-Session-Id; retry WITH that X-Session-Id replays!
+        r1 = client.post(
+            "/v1/chat/completions",
+            headers=_hdr("t_sr", "alice", idem="sr_k1"),
+            json={"messages": [{"role": "user", "content": "The silver key is on the mat."}]},
+        )
+        assert r1.status_code == 200
+        issued_sid = r1.headers["X-Session-Id"]
+        r2 = client.post(
+            "/v1/chat/completions",
+            headers=_hdr("t_sr", "alice", idem="sr_k1", sid=issued_sid),
+            json={"messages": [{"role": "user", "content": "The silver key is on the mat."}]},
+        )
+        assert r2.status_code == 200
+        assert r2.headers.get("X-HBLLM-Idempotent-Replay") == "true"
+        assert r2.headers["X-Session-Id"] == issued_sid
+
+        # 2. Forced CAS rejection in _finish_idempotency raises 409 and does NOT populate cache
+        is_owner, _ = await serving_api._reserve_idempotency(
+            tenant_id="t_sr",
+            principal_id="alice",
+            session_id="s_cas",
+            idempotency_key="cas_rej_k",
+            request_digest="dig_c",
+        )
+        assert is_owner is True
+        store.mark_unknown(
+            tenant_id="t_sr",
+            site_scope="oai_chat:s_cas",
+            run_id="cas_rej_k",
+            payload_digest="dig_c",
+            principal_id="alice",
+            actor_ref="alice",
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            await serving_api._finish_idempotency(
+                tenant_id="t_sr",
+                principal_id="alice",
+                session_id="s_cas",
+                idempotency_key="cas_rej_k",
+                request_digest="dig_c",
+                response_payload={"answer": "should_not_cache"},
+            )
+        assert exc_info.value.status_code == 409
+        assert (
+            "t_sr",
+            "alice",
+            "oai_chat:s_cas",
+            "cas_rej_k",
+        ) not in serving_api._IDEMPOTENCY_CACHE
+
+        # 3. LargeIOService: legacy unowned doc cannot be claimed/read; collection overwrite gated
+        lio = LargeIOService(db_path=tmp_path / "lio_leg.db")
+        try:
+            lio.ingest_document(
+                tenant_id="t_leg",
+                doc_id="legacy_unowned",
+                content="Unowned legacy data.",
+                principal_id="",
+            )
+            with pytest.raises(PermissionError):
+                lio.ingest_document(
+                    tenant_id="t_leg",
+                    doc_id="legacy_unowned",
+                    content="Hijack!",
+                    principal_id="mallory",
+                )
+            lio.ingest_collection_document(
+                tenant_id="t_leg",
+                project_id="proj_a",
+                doc_id="col_doc_1",
+                content="Alice collection doc.",
+                principal_id="alice",
+                authorized_project_ids=["proj_a"],
+            )
+            with pytest.raises(PermissionError):
+                lio.ingest_collection_document(
+                    tenant_id="t_leg",
+                    project_id="proj_a",
+                    doc_id="col_doc_1",
+                    content="Bob overwrite attempt!",
+                    principal_id="bob",
+                    authorized_project_ids=["proj_a"],
+                )
+        finally:
+            lio.close()
+    finally:
+        reg.clear()
+        set_task_idempotency_store(None)
+        if prev_reg is None:
+            serving_api._state.pop("cognitive_registry", None)
+        else:
+            serving_api._state["cognitive_registry"] = prev_reg
+        if prev_sys is not None:
+            serving_api._state["cognitive_system"] = prev_sys
+
+
+def test_cu_r08_multi_batch_same_node_rollback_and_uncertain_quarantine() -> None:
+    """CU-R08: reverse per-batch CAS restores same node across 2 batches; uncertain/deleted quarantined."""
+    from types import SimpleNamespace
+
+    from hbllm.hcir.kernel.executive_runtime import (
+        ExecutiveRuntime,
+        _canonical_entity_digest,
+    )
+    from hbllm.hcir.kernel.services import KernelServices
+
+    ws = HCIRWorkspaceState(tenant_id="t_mb_r08")
+    n0 = ConceptNode(id="n_mb", label="Init", scope=Scope(tenant_id="t_mb_r08"))
+    ws.commit_operations(
+        [TransactionOperation(op=TransactionOp.UPSERT_NODE, node=n0)],
+        author="init",
+        tenant_id="t_mb_r08",
+    )
+    d0 = ws.graph.get_node("n_mb").model_dump()  # type: ignore[union-attr]
+
+    # Batch 1: Init -> V1
+    ws.commit_operations(
+        [
+            TransactionOperation(
+                op=TransactionOp.UPSERT_NODE, node=n0.model_copy(update={"label": "V1"})
+            )
+        ],
+        author="b1",
+        tenant_id="t_mb_r08",
+    )
+    n1_obj = ws.graph.get_node("n_mb")
+    assert n1_obj is not None
+    d1 = n1_obj.model_dump()
+    dig1 = _canonical_entity_digest(n1_obj)
+
+    # Batch 2: V1 -> V2
+    ws.commit_operations(
+        [
+            TransactionOperation(
+                op=TransactionOp.UPSERT_NODE, node=n0.model_copy(update={"label": "V2"})
+            )
+        ],
+        author="b2",
+        tenant_id="t_mb_r08",
+    )
+    n2_obj = ws.graph.get_node("n_mb")
+    assert n2_obj is not None
+    dig2 = _canonical_entity_digest(n2_obj)
+
+    rt = ExecutiveRuntime(services=KernelServices.create_default(workspace=ws))
+    rt._state = SimpleNamespace(tenant_id="t_mb_r08", cycle_count=1)  # type: ignore[assignment]
+    ok = rt.reconcile_partial_consolidation(
+        ws,
+        consolidation_run_id="run_mb_ok",
+        pre_snapshot_digest="pre",
+        committed_tx_ids=["tx1", "tx2"],
+        batch_entries=[
+            {
+                "added_node_ids": [],
+                "added_edge_ids": [],
+                "prev_nodes": {"n_mb": d0},
+                "prev_edges": {},
+                "post_node_digests": {"n_mb": dig1},
+                "post_edge_digests": {},
+            },
+            {
+                "added_node_ids": [],
+                "added_edge_ids": [],
+                "prev_nodes": {"n_mb": d1},
+                "prev_edges": {},
+                "post_node_digests": {"n_mb": dig2},
+                "post_edge_digests": {},
+            },
+        ],
+    )
+    assert ok is True
+    assert ws.graph.get_node("n_mb").label == "Init"  # type: ignore[union-attr]
+
+    # Uncertain batch MUST be quarantined without touching live node
+    ok_unc = rt.reconcile_partial_consolidation(
+        ws,
+        consolidation_run_id="run_unc",
+        pre_snapshot_digest="pre",
+        committed_tx_ids=[],
+        batch_entries=[
+            {
+                "uncertain": True,
+                "added_node_ids": ["n_mb"],
+                "added_edge_ids": [],
+                "prev_nodes": {},
+                "prev_edges": {},
+            }
+        ],
+    )
+    assert ok_unc is False
+    assert ws.graph.get_node("n_mb") is not None
+
+    # Concurrently deleted node MUST be quarantined rather than silently restored
+    ok_del = rt.reconcile_partial_consolidation(
+        ws,
+        consolidation_run_id="run_del",
+        pre_snapshot_digest="pre",
+        committed_tx_ids=["tx_d"],
+        batch_entries=[
+            {
+                "added_node_ids": [],
+                "added_edge_ids": [],
+                "prev_nodes": {"n_missing": d0},
+                "prev_edges": {},
+                "post_node_digests": {"n_missing": "deadbeef"},
+                "post_edge_digests": {},
+            }
+        ],
+    )
+    assert ok_del is False
+    assert ws.graph.get_node("n_missing") is None
+
+
+def test_cu_r12_legacy_test_code_non_substantive_and_manifest_immutability() -> None:
+    """CU-R12: legacy test_code never stamps substantive_verified; duplicate/mutated cases blocked."""
+    from hbllm.hcir.planning.output_compiler import (
+        ArtifactBlueprint,
+        ArtifactFormat,
+        ArtifactUnitSpec,
+        IndependentExecutionVerifier,
+        OracleTestCase,
+        OutputCompiler,
+        SynthesisContext,
+    )
+
+    bp = ArtifactBlueprint(
+        blueprint_id="bp_leg_nc",
+        tenant_id="t_r12",
+        doc_id="doc_leg_nc",
+        title="LegNonSub",
+        target_format=ArtifactFormat.PYTHON,
+        units=(
+            ArtifactUnitSpec(
+                unit_id="u1", title="U1", ordinal=0, artifact_format=ArtifactFormat.PYTHON
+            ),
+        ),
+    )
+    legacy_ver = IndependentExecutionVerifier(
+        verifier_id="leg_v",
+        test_code=(
+            "assert f() == 42\n"
+            'print("__HBLLM_VERIFY_RESULT__=" + _hbllm_json.dumps({"tests_executed": 1, "assertions_passed": 1}))\n'
+        ),
+        timeout_s=5.0,
+    )
+
+    class _Synth42:
+        def synthesize(self, _ctx: SynthesisContext) -> str:
+            return "def f() -> int:\n    return 42\n"
+
+    u_leg = (
+        OutputCompiler(synthesizer=_Synth42(), verifiers=(legacy_ver,))
+        .compile_blueprint(bp)
+        .units["u1"]
+    )
+    assert u_leg.status.value == "verified"
+    assert u_leg.substantive_verified is False
+
+    # Duplicate case_id rejected
+    with pytest.raises(ValueError, match="Duplicate"):
+        IndependentExecutionVerifier(
+            verifier_id="dup_v",
+            cases=[
+                OracleTestCase(case_id="same", entrypoint="f", expected=1),
+                OracleTestCase(case_id="same", entrypoint="f", expected=2),
+            ],
+        )
+
+    # Mutating caller kwargs dict after construction cannot alter pinned manifest
+    kw = {"x": 2}
+    ver_mut = IndependentExecutionVerifier(
+        verifier_id="mut_v",
+        cases=[OracleTestCase(case_id="c1", entrypoint="double", kwargs=kw, expected=4)],
+        timeout_s=5.0,
+    )
+    kw["x"] = 999
+
+    class _DoubleSynth:
+        def synthesize(self, _ctx: SynthesisContext) -> str:
+            return "def double(x: int) -> int:\n    return x * 2\n"
+
+    u_mut = (
+        OutputCompiler(synthesizer=_DoubleSynth(), verifiers=(ver_mut,))
+        .compile_blueprint(bp)
+        .units["u1"]
+    )
+    assert u_mut.substantive_verified is True
+
+
+@pytest.mark.asyncio
+async def test_cu_r02_r11_mm035_production_wiring() -> None:
+    """CU-R02/R11/MM-035: owner-only edge & malformed scope fail closed; KernelServices binds bus; future wall event pruned."""
+    import time as _t
+
+    from hbllm.hcir.graph import HCIREdge, HCIREdgeType
+    from hbllm.hcir.kernel.services import KernelServices
+    from hbllm.hcir.reasoning.operators.base import is_edge_visible
+    from hbllm.perception.perception_fuser import PerceptionEvent
+
+    e_owner = HCIREdge(
+        id="e_own",
+        sources=["a"],
+        targets=["b"],
+        edge_type=HCIREdgeType.SUPPORTS,
+        properties={"owner_principal_id": "alice"},
+    )
+    assert is_edge_visible(e_owner, Scope(tenant_id="t1"), principal_id="bob") is False
+    assert is_edge_visible(e_owner, Scope(tenant_id="t1"), principal_id="alice") is True
+
+    e_bad_scope = HCIREdge(
+        id="e_bad",
+        sources=["a"],
+        targets=["b"],
+        edge_type=HCIREdgeType.SUPPORTS,
+        properties={"scope": "not-a-dict"},
+    )
+    assert is_edge_visible(e_bad_scope, Scope(tenant_id="t1"), principal_id="alice") is False
+
+    ws = HCIRWorkspaceState(tenant_id="t_kbus")
+    services = KernelServices.create_default(workspace=ws)
+    with pytest.raises(PermissionError):
+        services.event_bus.issue_admin_grant(principal_id="rogue", reason="bypass")
+    g = services.issue_event_bus_admin_grant(principal_id="kernel_ops", reason="audit")
+    assert g.principal_id == "kernel_ops"
+
+    fuser = PerceptionFuser(window_seconds=2.0)
+    fuser._window.append(
+        PerceptionEvent(
+            modality="audio",
+            content="future_pin",
+            timestamp=_t.time() + 999999.0,
+            clock_domain="wall_utc",
             received_mono=_t.monotonic() - 10.0,
         )
     )

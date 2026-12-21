@@ -775,51 +775,60 @@ class ExecutiveRuntime:
             try:
                 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 
-                comp_ops: list[TransactionOperation] = []
                 had_recorded_mutations = False
+                total_compensated_ops = 0
+                all_commits_ok = True
                 quarantined_conflicts: list[str] = []
                 get_fn = getattr(dest_ws, "get_node", None)
                 dest_graph = getattr(dest_ws, "graph", None)
                 get_edge_fn = getattr(dest_graph, "get_edge", None)
-                # Undo in reverse batch order with CAS version checks so concurrent valid writes
-                # are quarantined rather than clobbered (CU-R08).
+                # Undo in reverse batch order, committing EACH batch sequentially so multi-batch
+                # modifications to the same node/edge restore cleanly without false CAS conflicts.
                 for entry in reversed(batch_entries):
                     added_eids = list(entry.get("added_edge_ids") or ())
                     added_nids = list(entry.get("added_node_ids") or ())
                     prev_n = entry.get("prev_nodes") or {}
                     prev_e = entry.get("prev_edges") or {}
-                    post_n_digs = entry.get("post_node_digests") or {}
-                    post_e_digs = entry.get("post_edge_digests") or {}
                     if added_eids or added_nids or prev_n or prev_e:
                         had_recorded_mutations = True
+                    # CU-R08: Never blindly overwrite/delete uncertain-outcome batches!
+                    if entry.get("uncertain") is True:
+                        for eid in (*added_eids, *prev_e.keys()):
+                            quarantined_conflicts.append(f"uncertain:edge:{eid}")
+                        for nid in (*added_nids, *prev_n.keys()):
+                            quarantined_conflicts.append(f"uncertain:node:{nid}")
+                        continue
+                    post_n_digs = entry.get("post_node_digests") or {}
+                    post_e_digs = entry.get("post_edge_digests") or {}
+                    batch_comp_ops: list[TransactionOperation] = []
                     for eid in added_eids:
                         exp_d = post_e_digs.get(eid)
                         if exp_d and callable(get_edge_fn):
                             cur_e = get_edge_fn(str(eid))
-                            if cur_e is not None and _canonical_entity_digest(cur_e) != exp_d:
+                            if cur_e is None or _canonical_entity_digest(cur_e) != exp_d:
                                 quarantined_conflicts.append(f"edge:{eid}")
                                 continue
-                        comp_ops.append(
+                        batch_comp_ops.append(
                             TransactionOperation(op=TransactionOp.REMOVE_EDGE, edge_id=str(eid))
                         )
                     for nid in added_nids:
                         exp_d = post_n_digs.get(nid)
                         if exp_d and callable(get_fn):
                             cur_n = get_fn(str(nid))
-                            if cur_n is not None and _canonical_entity_digest(cur_n) != exp_d:
+                            if cur_n is None or _canonical_entity_digest(cur_n) != exp_d:
                                 quarantined_conflicts.append(f"node:{nid}")
                                 continue
-                        comp_ops.append(
+                        batch_comp_ops.append(
                             TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=str(nid))
                         )
                     for nid, prev_data in prev_n.items():
                         exp_d = post_n_digs.get(nid)
                         if exp_d and callable(get_fn):
                             cur_n = get_fn(str(nid))
-                            if cur_n is not None and _canonical_entity_digest(cur_n) != exp_d:
+                            if cur_n is None or _canonical_entity_digest(cur_n) != exp_d:
                                 quarantined_conflicts.append(f"node:{nid}")
                                 continue
-                        comp_ops.append(
+                        batch_comp_ops.append(
                             TransactionOperation(
                                 op=TransactionOp.UPSERT_NODE,
                                 node_id=str(nid),
@@ -830,38 +839,39 @@ class ExecutiveRuntime:
                         exp_d = post_e_digs.get(eid)
                         if exp_d and callable(get_edge_fn):
                             cur_e = get_edge_fn(str(eid))
-                            if cur_e is not None and _canonical_entity_digest(cur_e) != exp_d:
+                            if cur_e is None or _canonical_entity_digest(cur_e) != exp_d:
                                 quarantined_conflicts.append(f"edge:{eid}")
                                 continue
-                        comp_ops.append(
+                        batch_comp_ops.append(
                             TransactionOperation(
                                 op=TransactionOp.UPSERT_EDGE,
                                 edge_id=str(eid),
                                 edge_data=dict(prev_edata),
                             )
                         )
-                if comp_ops:
-                    comp_tx = dest_ws.commit_operations(
-                        comp_ops,
-                        author="offline_consolidation_reconcile",
-                        grant=grant,
-                        tenant_id=self._state.tenant_id,
-                    )
-                    ok = (
-                        getattr(comp_tx, "is_committed", False) is True
-                        and not quarantined_conflicts
-                    )
-                elif quarantined_conflicts or had_recorded_mutations:
-                    ok = False
-                else:
-                    ok = True
+                    if batch_comp_ops:
+                        comp_tx = dest_ws.commit_operations(
+                            batch_comp_ops,
+                            author="offline_consolidation_reconcile",
+                            grant=grant,
+                            tenant_id=self._state.tenant_id,
+                        )
+                        total_compensated_ops += len(batch_comp_ops)
+                        if getattr(comp_tx, "is_committed", False) is not True:
+                            all_commits_ok = False
+                            break
+                ok = (
+                    all_commits_ok
+                    and not quarantined_conflicts
+                    and (total_compensated_ops > 0 or not had_recorded_mutations)
+                )
                 self._record_journal_event(
                     author="offline_consolidation",
                     session_id=self._session_id,
                     data={
                         "event": "offline_consolidation_reconciled",
                         "consolidation_run_id": consolidation_run_id,
-                        "compensated_ops": len(comp_ops),
+                        "compensated_ops": total_compensated_ops,
                         "quarantined_conflicts": quarantined_conflicts,
                         "ok": ok,
                     },

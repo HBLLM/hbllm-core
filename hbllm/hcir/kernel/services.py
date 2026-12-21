@@ -8,6 +8,7 @@ this container through the ABI ``execute()`` contract.
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Iterator, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -232,6 +233,24 @@ class KernelServices:
     durable_learning_required: bool = False
     durable_learning_available: bool = False
     receipt_ledger: ExecutionReceiptLedger = field(default_factory=ExecutionReceiptLedger)
+    _event_bus_authority_token: str | None = field(default=None, repr=False)
+
+    def issue_event_bus_admin_grant(
+        self,
+        *,
+        principal_id: str = "system_kernel",
+        reason: str = "internal",
+        ttl_s: float | None = None,
+    ) -> Any:
+        """Issue an admin EventBus grant using this kernel's bound authority token (CU-R11)."""
+        if not self._event_bus_authority_token:
+            raise PermissionError("KernelServices event_bus authority token not bound")
+        return self.event_bus.issue_admin_grant(
+            principal_id=principal_id,
+            reason=reason,
+            ttl_s=ttl_s,
+            authority_token=self._event_bus_authority_token,
+        )
 
     @property
     def receipt_lookup(self) -> ExecutionReceiptLookup:
@@ -364,7 +383,8 @@ class KernelServices:
         for stage in pipeline:
             if isinstance(stage, (ScopeVerifier, ConstitutionalVerifier)):
                 stage.authority_registry = registry
-        event_bus = KernelEventBus()
+        eb_authority_token = secrets.token_urlsafe(24)
+        event_bus = KernelEventBus(authority_token=eb_authority_token)
         receipt_ledger = ExecutionReceiptLedger()
         tx_mgr = TransactionManager(
             workspace,
@@ -779,6 +799,7 @@ class KernelServices:
             durable_learning_required=eff_durable_required,
             durable_learning_available=eff_durable_avail,
             receipt_ledger=receipt_ledger,
+            _event_bus_authority_token=eb_authority_token,
         )
         if planning_executors:
             from hbllm.hcir.counterfactual_planner import CounterfactualPlanner

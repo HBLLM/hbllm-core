@@ -278,6 +278,8 @@ class PerceptionFuser:
         kept: deque[PerceptionEvent] = deque()
         for ev in win:
             dom = ev.clock_domain
+            if (now_mono - ev.received_mono) > self.window_seconds:
+                continue
             if dom == "monotonic":
                 if ev.timestamp >= mono_cutoff:
                     kept.append(ev)
@@ -285,10 +287,7 @@ class PerceptionFuser:
                 if ev.timestamp >= wall_cutoff:
                     kept.append(ev)
             else:
-                if (
-                    ev.timestamp >= domain_max[dom] - self.window_seconds
-                    and (now_mono - ev.received_mono) <= self.window_seconds
-                ):
+                if ev.timestamp >= domain_max[dom] - self.window_seconds:
                     kept.append(ev)
         return kept
 

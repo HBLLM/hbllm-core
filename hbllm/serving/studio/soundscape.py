@@ -756,7 +756,7 @@ async def de_render_audio(request: Request, body: AudioDeRenderRequest) -> dict[
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Audio de-render failed: {exc}") from exc
 
-    from hbllm.serving.auth import resolve_authenticated_principal
+    from hbllm.serving.auth import extract_principal_context
     from hbllm.serving.studio.helpers import (
         commit_studio_request_operations_async,
         read_studio_snapshot_on_tenant,
@@ -796,9 +796,9 @@ async def de_render_audio(request: Request, body: AudioDeRenderRequest) -> dict[
             }
         return p_out, v_info
 
-    caller_pid = resolve_authenticated_principal(request, tenant_id)
+    caller_principal = extract_principal_context(request)
     patch, verification_info = await read_studio_snapshot_on_tenant(
-        tenant_id, caller_pid, _project_and_verify
+        tenant_id, caller_principal, _project_and_verify
     )
     _audio_hub.enqueue_patch(patch)
     await _audio_hub.flush_now(tenant_id, body.scene_id)
