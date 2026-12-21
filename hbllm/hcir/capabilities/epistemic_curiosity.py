@@ -213,7 +213,8 @@ class EpistemicCuriosityController:
         grant = self._grant or getattr(workspace, "system_grant", None)
         import hashlib as _hashlib
 
-        src_digest = _hashlib.sha256(source_url.encode("utf-8")).hexdigest()[:12]
+        url_digest = _hashlib.sha256(source_url.encode("utf-8")).hexdigest()[:12]
+        content_digest = _hashlib.sha256(snippet.strip().encode("utf-8")).hexdigest()[:12]
         slug = concept.replace(" ", "_")
         cid = f"web_concept_{slug}"
         prov = Provenance(
@@ -223,17 +224,28 @@ class EpistemicCuriosityController:
             non_executable=True,
             reason=f"Reported external snippet from {source_url}",
         )
-        cnode = ConceptNode(
-            id=cid,
-            label=concept,
-            definition=snippet[:300],
-            domain="web_curiosity",
-            provenance=prov,
-            tags=["web_curiosity", "autonomous_research", "unverified_testimony"],
-        )
-        # Source-keyed belief ID prevents independent sources from overwriting each other (AGKI-034 / S09).
+        # Preserve existing canonical ConceptNode definition instead of overwriting across sources (R23).
+        ops: list[TransactionOperation] = []
+        ws_graph = getattr(workspace, "graph", None)
+        if ws_graph is None or ws_graph.get_node(cid) is None:
+            cnode = ConceptNode(
+                id=cid,
+                label=concept,
+                definition=snippet[:300],
+                domain="web_curiosity",
+                provenance=prov,
+                tags=["web_curiosity", "autonomous_research", "unverified_testimony"],
+            )
+            ops.append(
+                TransactionOperation(
+                    op=TransactionOp.UPSERT_NODE,
+                    node_id=cnode.id,
+                    node_data=cnode.model_dump(),
+                )
+            )
+        # Source+content-digest-keyed belief ID preserves distinct versions of the same URL (R23 / AGKI-006).
         belief = BeliefNode(
-            id=f"web_curiosity_belief_{slug}_{src_digest}",
+            id=f"web_curiosity_belief_{slug}_{url_digest}_{content_digest}",
             claim=f"{concept}: {snippet[:260]}",
             statement=f"{concept}: {snippet[:260]}",
             confidence=0.45,
@@ -241,27 +253,22 @@ class EpistemicCuriosityController:
             tags=["web_curiosity", "autonomous_research", "unverified_testimony", source_url],
             properties={
                 "source_uri": source_url,
-                "source_digest": src_digest,
+                "source_digest": url_digest,
+                "content_digest": content_digest,
                 "concept": concept,
                 "verified_evidence": False,
             },
         )
-
-        ops = [
-            TransactionOperation(
-                op=TransactionOp.UPSERT_NODE,
-                node_id=cnode.id,
-                node_data=cnode.model_dump(),
-            ),
+        ops.append(
             TransactionOperation(
                 op=TransactionOp.UPSERT_NODE,
                 node_id=belief.id,
                 node_data=belief.model_dump(),
-            ),
-        ]
+            )
+        )
         try:
             tx = workspace.commit_operations(ops, author="epistemic_curiosity", grant=grant)
-            return bool(getattr(tx, "is_committed", False))
+            return tx is not None and getattr(tx, "is_committed", None) is True
         except Exception as exc:
             logger.warning("EpistemicCuriosity: failed to commit summary belief: %s", exc)
             return False

@@ -56,8 +56,11 @@ class GroundedConceptRegistry:
                 workspace = HCIRWorkspaceState(graph=graph)
             self._workspace = workspace
         self._concept_counter = 0
-        # Prediction tracking: concept_id → list of (correct: bool)
+        # Prediction tracking: concept_id → bounded recent outcomes (max 20)
         self._prediction_history: dict[str, list[bool]] = {}
+        # Deduplication tracking: concept_id → bounded recent event IDs (max 64)
+        self._seen_prediction_events: dict[str, list[str]] = {}
+        self._max_tracked_concepts: int = 4096
 
     def register(
         self,
@@ -81,6 +84,17 @@ class GroundedConceptRegistry:
         self._concept_counter += 1
         name = concept_name or f"C-{self._concept_counter:05d}"
 
+        # Only count verified in-graph members; fail closed if caller supplied invalid/foreign IDs (R21).
+        valid_member_ids = [
+            mid for mid in dict.fromkeys(member_ids) if self._graph.get_node(mid) is not None
+        ]
+        if member_ids and not valid_member_ids:
+            logger.warning(
+                "GroundedConceptRegistry: rejecting concept '%s' — no valid in-graph members",
+                name,
+            )
+            return ""
+
         concept = GroundedConceptNode(
             concept_name=name,
             feature_prototype=feature_prototype,
@@ -89,7 +103,7 @@ class GroundedConceptRegistry:
             prediction_accuracy=0.5,
             confidence=0.5 + min(utility_delta, 0.3),  # Initial from utility
             formation_score=formation_score or {},
-            exemplar_count=len(member_ids),
+            exemplar_count=len(valid_member_ids),
             domain=domain,
             formation_source=formation_source,
             utility_delta=utility_delta,
@@ -102,37 +116,41 @@ class GroundedConceptRegistry:
                 node_data=concept.model_dump(),
             )
         ]
-        for member_id in member_ids:
-            if self._graph.get_node(member_id) is not None:
-                edge = HCIREdge(
-                    edge_type=HCIREdgeType.INSTANCE_OF,
-                    sources=[member_id],
-                    targets=[concept.id],
+        for member_id in valid_member_ids:
+            edge = HCIREdge(
+                edge_type=HCIREdgeType.INSTANCE_OF,
+                sources=[member_id],
+                targets=[concept.id],
+            )
+            ops.append(
+                TransactionOperation(
+                    op=TransactionOp.ADD_EDGE,
+                    edge_id=edge.id,
+                    edge_data=edge.model_dump(),
                 )
-                ops.append(
-                    TransactionOperation(
-                        op=TransactionOp.ADD_EDGE,
-                        edge_id=edge.id,
-                        edge_data=edge.model_dump(),
-                    )
-                )
+            )
         tx = self._workspace.commit_operations(ops, author="grounded_concept_registry")
-        # AGKI-017 / S06: Only activate prediction history & return concept ID after committed ack!
-        if tx is not None and not bool(getattr(tx, "is_committed", True)):
+        # R21 / AGKI-017: FAIL CLOSED on None, missing is_committed, or False!
+        if tx is None or getattr(tx, "is_committed", None) is not True:
             logger.warning(
-                "GroundedConceptRegistry: rejected concept %s (%s) — commit not acknowledged",
+                "GroundedConceptRegistry: rejected concept %s (%s) — missing/false commit ack",
                 concept.id,
                 name,
             )
             return ""
 
+        if len(self._prediction_history) >= self._max_tracked_concepts:
+            oldest = next(iter(self._prediction_history))
+            self._prediction_history.pop(oldest, None)
+            self._seen_prediction_events.pop(oldest, None)
         self._prediction_history[concept.id] = []
+        self._seen_prediction_events[concept.id] = []
 
         logger.debug(
             "GroundedConceptRegistry: registered concept %s (%s, %d members, Δ=%.3f)",
             concept.id,
             name,
-            len(member_ids),
+            len(valid_member_ids),
             utility_delta,
         )
 
@@ -149,10 +167,18 @@ class GroundedConceptRegistry:
         self,
         concept_id: str,
         correct: bool,
+        *,
+        event_id: str = "",
     ) -> None:
-        """Record a prediction outcome for confidence tracking (commit-gated & bounded, AGKI-020)."""
+        """Record a deduplicated, commit-gated prediction outcome with bounded window (R21)."""
         concept = self.get_concept(concept_id)
         if concept is None:
+            return
+
+        seen_events = self._seen_prediction_events.get(concept_id, [])
+        clean_eid = str(event_id or "").strip()
+        if clean_eid and clean_eid in seen_events:
+            # Duplicate event replay must never inflate prediction_count!
             return
 
         prior = self._prediction_history.get(concept_id, [])
@@ -180,9 +206,19 @@ class GroundedConceptRegistry:
             ],
             author="grounded_concept_registry",
         )
-        if tx is not None and not bool(getattr(tx, "is_committed", True)):
+        # R21 / AGKI-020: FAIL CLOSED on None, missing is_committed, or False!
+        if tx is None or getattr(tx, "is_committed", None) is not True:
             return
+        if (
+            concept_id not in self._prediction_history
+            and len(self._prediction_history) >= self._max_tracked_concepts
+        ):
+            oldest = next(iter(self._prediction_history))
+            self._prediction_history.pop(oldest, None)
+            self._seen_prediction_events.pop(oldest, None)
         self._prediction_history[concept_id] = candidate_hist
+        if clean_eid:
+            self._seen_prediction_events[concept_id] = [*seen_events, clean_eid][-64:]
 
     def concept_members(self, concept_id: str) -> list[str]:
         """Get all entity IDs that are INSTANCE_OF this concept."""

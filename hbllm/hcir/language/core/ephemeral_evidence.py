@@ -274,26 +274,6 @@ _QUALIFIED_ENTITY_RE = re.compile(
     r"\b(sensor|unit|valve|breaker|pump|relay|box|crate|node|device|line|channel|bank|zone|bay|port|switch|motor|battery|module)\s+([a-z0-9])\b",
     re.IGNORECASE,
 )
-_ATTR_MODIFIER_STOPWORDS: frozenset[str] = frozenset(
-    {
-        "current",
-        "latest",
-        "active",
-        "maximum",
-        "minimum",
-        "max",
-        "min",
-        "new",
-        "old",
-        "present",
-        "previous",
-        "former",
-        "rated",
-        "total",
-        "listed",
-        "verified",
-    }
-)
 _ALLOWED_ACL_PATTERN = re.compile(r"^[a-z0-9_.:-]+$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _VALID_LIFECYCLE_STATUSES: frozenset[str] = frozenset({"current", "superseded", "revoked", "draft"})
@@ -1368,13 +1348,13 @@ def ground_and_answer_ephemeral(
             superseded_spans_dropped=superseded_dropped,
         )
 
-    # R16: Grounded span retrieval with temporal, attribute, exact-entity & identifier checks (AGKI-013/S01).
+    # R16 / R22: Grounded span retrieval with temporal, FULL attribute qualifier preservation
+    # (never stripping meaningful qualifiers like maximum/minimum/rated/total/current!),
+    # exact-entity & identifier checks.
     q_temporal = extract_temporal_markers(query)
     q_claim = extract_typed_claim(query)
     attr_m = _ATTR_OF_QUERY_RE.search(query)
-    required_attr_tokens: set[str] = (
-        _tokenize(attr_m.group(1)) - _ATTR_MODIFIER_STOPWORDS if attr_m else set()
-    )
+    required_attr_tokens: set[str] = _tokenize(attr_m.group(1)) if attr_m else set()
     required_entity_raw = attr_m.group(2).strip().lower() if attr_m else ""
     q_codes = re.findall(r"\b[A-Z]{2,}[-_][A-Z0-9-]*\d+\b", query)
     q_qual_entities = _qualified_entity_labels(query)
@@ -1403,25 +1383,29 @@ def ground_and_answer_ephemeral(
         if required_entity_raw and not re.search(rf"\b{re.escape(required_entity_raw)}\b", sp_low):
             continue
         if q_exact_ids:
-            # Reject same-stem mismatched identifiers (e.g. box_a vs box_b, coil_x vs coil_y)
-            # without rejecting unrelated structured k=v keys like safe_detour alongside goal_cell.
+            # R22: Reject mismatched exact identifiers (both same-stem e.g. coil_x vs coil_y
+            # AND distinct non-matching stems e.g. alpha_1 vs beta_2).
             sp_exact_ids = {
                 tok.lower()
                 for tok in _TOKEN_RE.findall(sp.text)
                 if ("_" in tok or any(ch.isdigit() for ch in tok)) and not tok.isdigit()
             }
-            for qid in q_exact_ids:
-                if qid in sp_exact_ids:
+            # Allow structured key=value record spans that explicitly share >=2 query keys.
+            kv_keys_here = {m.group(1).lower() for m in _KV_PAIR_RE.finditer(sp.text)}
+            is_kv_match = len(kv_keys_here) >= 2 and len(eff_q & kv_keys_here) >= 2
+            if not is_kv_match:
+                if not any(qid in sp_exact_ids for qid in q_exact_ids):
                     continue
-                if "_" in qid:
-                    q_stem = qid.split("_", 1)[0] + "_"
-                    if any(sid.startswith(q_stem) and sid != qid for sid in sp_exact_ids):
-                        sp_exact_ids = set()
-                        break
-            else:
-                sp_exact_ids = {"__ok__"}
-            if not sp_exact_ids:
-                continue
+                for qid in q_exact_ids:
+                    if qid in sp_exact_ids:
+                        continue
+                    if "_" in qid:
+                        q_stem = qid.split("_", 1)[0] + "_"
+                        if any(sid.startswith(q_stem) and sid != qid for sid in sp_exact_ids):
+                            sp_exact_ids = set()
+                            break
+                if not sp_exact_ids:
+                    continue
         # Reject mismatched qualified single-letter/digit entities ("Sensor A" vs "Sensor B").
         if q_qual_entities:
             sp_qual = _qualified_entity_labels(sp.text)
