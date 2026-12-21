@@ -250,8 +250,8 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
             request.state.tenant_id = tenant_id
             request.state.user_id = str(
                 payload.get("principal_id")
-                or payload.get("sub")
                 or payload.get("user_id")
+                or payload.get("sub")
                 or "default"
             )
             request.state.device_id = payload.get("device_id", "default")

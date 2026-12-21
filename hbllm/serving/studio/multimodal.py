@@ -913,7 +913,7 @@ async def multimodal_stream_websocket(ws: WebSocket) -> None:
                 return
             tenant_id = tenant_id_raw
             raw_pid = str(
-                payload.get("principal_id") or payload.get("sub") or payload.get("user_id") or ""
+                payload.get("principal_id") or payload.get("user_id") or payload.get("sub") or ""
             ).strip()
             if not raw_pid:
                 await ws.close(code=1008, reason="Token missing principal_id/sub/user_id")
