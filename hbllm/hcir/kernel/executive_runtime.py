@@ -552,30 +552,58 @@ class ExecutiveRuntime:
                 for batch_idx, i in enumerate(range(0, len(ops), batch_size)):
                     batch_ops = ops[i : i + batch_size]
                     added_ids: list[str] = []
+                    added_edge_ids: list[str] = []
                     prev_nodes: dict[str, dict[str, Any]] = {}
                     prev_edges: dict[str, dict[str, Any]] = {}
                     get_fn = getattr(dest_ws, "get_node", None)
                     dest_graph = getattr(dest_ws, "graph", None)
+                    get_edge_fn = getattr(dest_graph, "get_edge", None)
                     edges_from_fn = getattr(dest_graph, "edges_from", None)
+                    edges_to_fn = getattr(dest_graph, "edges_to", None)
                     for op in batch_ops:
+                        raw_op = getattr(op, "op", "")
+                        op_name = str(getattr(raw_op, "value", raw_op) or "").lower()
+                        eid = str(getattr(op, "edge_id", "") or "")
+                        if not eid and isinstance(getattr(op, "edge_data", None), dict):
+                            eid = str(op.edge_data.get("id") or "")
+                        if op_name in ("add_edge", "upsert_edge", "remove_edge", "update_edge"):
+                            if eid:
+                                existing_edge = get_edge_fn(eid) if callable(get_edge_fn) else None
+                                if existing_edge is None:
+                                    if (
+                                        op_name in ("add_edge", "upsert_edge")
+                                        and eid not in added_edge_ids
+                                    ):
+                                        added_edge_ids.append(eid)
+                                else:
+                                    edump = getattr(existing_edge, "model_dump", None)
+                                    if callable(edump):
+                                        prev_edges[eid] = edump()
+                                    elif isinstance(existing_edge, dict):
+                                        prev_edges[eid] = dict(existing_edge)
+                            continue
                         nid = str(getattr(op, "node_id", "") or "")
+                        if not nid and isinstance(getattr(op, "node_data", None), dict):
+                            nid = str(op.node_data.get("id") or "")
                         if not nid:
                             continue
                         existing_node = get_fn(nid) if callable(get_fn) else None
                         if existing_node is None:
-                            added_ids.append(nid)
+                            if nid not in added_ids:
+                                added_ids.append(nid)
                         else:
                             dump_fn = getattr(existing_node, "model_dump", None)
                             if callable(dump_fn):
                                 prev_nodes[nid] = dump_fn()
                             elif isinstance(existing_node, dict):
                                 prev_nodes[nid] = dict(existing_node)
-                            if callable(edges_from_fn):
-                                for edge in edges_from_fn(nid):
-                                    eid = str(getattr(edge, "id", "") or "")
-                                    edump = getattr(edge, "model_dump", None)
-                                    if eid and callable(edump):
-                                        prev_edges[eid] = edump()
+                            for inc_fn in (edges_from_fn, edges_to_fn):
+                                if callable(inc_fn):
+                                    for edge in inc_fn(nid):
+                                        inc_eid = str(getattr(edge, "id", "") or "")
+                                        edump = getattr(edge, "model_dump", None)
+                                        if inc_eid and callable(edump):
+                                            prev_edges[inc_eid] = edump()
                     try:
                         batch_tx = dest_ws.commit_operations(
                             batch_ops,
@@ -606,6 +634,7 @@ class ExecutiveRuntime:
                         "batch_index": batch_idx,
                         "tx_id": str(tx_id),
                         "added_node_ids": added_ids,
+                        "added_edge_ids": added_edge_ids,
                         "prev_nodes": prev_nodes,
                         "prev_edges": prev_edges,
                     }
@@ -696,18 +725,37 @@ class ExecutiveRuntime:
                 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 
                 comp_ops: list[TransactionOperation] = []
-                # Undo in reverse batch order to restore exact pre-run state for touched nodes only.
+                had_recorded_mutations = False
+                # Undo in reverse batch order: remove added edges/nodes, then restore prev nodes/edges.
                 for entry in reversed(batch_entries):
-                    for nid in entry.get("added_node_ids") or ():
+                    added_eids = list(entry.get("added_edge_ids") or ())
+                    added_nids = list(entry.get("added_node_ids") or ())
+                    prev_n = entry.get("prev_nodes") or {}
+                    prev_e = entry.get("prev_edges") or {}
+                    if added_eids or added_nids or prev_n or prev_e:
+                        had_recorded_mutations = True
+                    for eid in added_eids:
+                        comp_ops.append(
+                            TransactionOperation(op=TransactionOp.REMOVE_EDGE, edge_id=str(eid))
+                        )
+                    for nid in added_nids:
                         comp_ops.append(
                             TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=str(nid))
                         )
-                    for nid, prev_data in (entry.get("prev_nodes") or {}).items():
+                    for nid, prev_data in prev_n.items():
                         comp_ops.append(
                             TransactionOperation(
                                 op=TransactionOp.UPSERT_NODE,
                                 node_id=str(nid),
                                 node_data=dict(prev_data),
+                            )
+                        )
+                    for eid, prev_edata in prev_e.items():
+                        comp_ops.append(
+                            TransactionOperation(
+                                op=TransactionOp.UPSERT_EDGE,
+                                edge_id=str(eid),
+                                edge_data=dict(prev_edata),
                             )
                         )
                 if comp_ops:
@@ -718,6 +766,8 @@ class ExecutiveRuntime:
                         tenant_id=self._state.tenant_id,
                     )
                     ok = getattr(comp_tx, "is_committed", False) is True
+                elif had_recorded_mutations:
+                    ok = False
                 else:
                     ok = True
                 self._record_journal_event(

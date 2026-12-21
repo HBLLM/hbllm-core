@@ -102,6 +102,63 @@ def _maybe_wrap_darwin_net(cmd: list[str], allow_network: bool) -> list[str]:
     return ["sandbox-exec", "-p", _SANDBOX_EXEC_DENY_NET, *cmd]
 
 
+async def _read_bounded_streams(
+    proc: asyncio.subprocess.Process,
+    *,
+    max_bytes: int,
+    timeout: float,
+) -> tuple[bytes, bytes, bool, bool]:
+    """Read stdout/stderr with hard per-stream byte caps and wall-clock timeout (CU-R12).
+
+    Returns ``(stdout_bytes, stderr_bytes, timed_out, output_exceeded)``.
+    """
+    cap = max(1024, int(max_bytes))
+    exceeded = False
+
+    async def _drain(stream: asyncio.StreamReader | None) -> bytes:
+        nonlocal exceeded
+        if stream is None:
+            return b""
+        buf = bytearray()
+        while True:
+            chunk = await stream.read(8192)
+            if not chunk:
+                break
+            remaining = cap - len(buf)
+            if len(chunk) > remaining:
+                if remaining > 0:
+                    buf.extend(chunk[:remaining])
+                exceeded = True
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, OSError):
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                break
+            buf.extend(chunk)
+        return bytes(buf)
+
+    try:
+        out_b, err_b = await asyncio.wait_for(
+            asyncio.gather(_drain(proc.stdout), _drain(proc.stderr)),
+            timeout=timeout,
+        )
+        await proc.wait()
+        return out_b, err_b, False, exceeded
+    except (TimeoutError, asyncio.TimeoutError):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, OSError):
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        await proc.wait()
+        return b"", b"", True, False
+
+
 async def run_sandboxed_python(
     code: str,
     *,
@@ -109,6 +166,7 @@ async def run_sandboxed_python(
     max_memory_mb: int = 256,
     max_cpu_seconds: int = 10,
     max_file_bytes: int = 10 * 1024 * 1024,
+    max_output_bytes: int = 256 * 1024,
     allow_network: bool = False,
     allow_filesystem: bool = False,
     allow_subprocess: bool = False,
@@ -289,22 +347,24 @@ async def run_sandboxed_python(
             start_new_session=True,  # Own process group so we can killpg on timeout
         )
 
-        try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        except (TimeoutError, asyncio.TimeoutError):
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, OSError):
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-            await proc.wait()
+        stdout_bytes, stderr_bytes, timed_out, output_exceeded = await _read_bounded_streams(
+            proc, max_bytes=max_output_bytes, timeout=timeout
+        )
+        if timed_out:
             return SandboxResult(
                 success=False,
                 stdout="",
                 stderr=f"Execution timed out after {timeout}s",
                 timed_out=True,
+                killed_by_limit=True,
+                exit_code=-9,
+            )
+        if output_exceeded:
+            return SandboxResult(
+                success=False,
+                stdout=stdout_bytes.decode("utf-8", errors="replace").strip(),
+                stderr=f"Sandbox output limit exceeded ({max_output_bytes} bytes)",
+                timed_out=False,
                 killed_by_limit=True,
                 exit_code=-9,
             )
@@ -385,6 +445,7 @@ async def run_sandboxed_command(
     max_memory_mb: int = 512,
     max_cpu_seconds: int = 30,
     max_file_bytes: int = 32 * 1024 * 1024,
+    max_output_bytes: int = 256 * 1024,
     allow_network: bool = False,
     allowed_env_keys: tuple[str, ...] = ("PATH", "LANG", "LC_ALL"),
     strict_isolation: bool = False,
@@ -441,22 +502,24 @@ async def run_sandboxed_command(
         env=clean_env,
         start_new_session=True,
     )
-    try:
-        stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except (TimeoutError, asyncio.TimeoutError):
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, OSError):
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-        await proc.wait()
+    stdout_bytes, stderr_bytes, timed_out, output_exceeded = await _read_bounded_streams(
+        proc, max_bytes=max_output_bytes, timeout=timeout
+    )
+    if timed_out:
         return SandboxResult(
             success=False,
             stdout="",
             stderr=f"Execution timed out after {timeout}s",
             timed_out=True,
+            killed_by_limit=True,
+            exit_code=-9,
+        )
+    if output_exceeded:
+        return SandboxResult(
+            success=False,
+            stdout=stdout_bytes.decode("utf-8", errors="replace").strip(),
+            stderr=f"Sandbox output limit exceeded ({max_output_bytes} bytes)",
+            timed_out=False,
             killed_by_limit=True,
             exit_code=-9,
         )

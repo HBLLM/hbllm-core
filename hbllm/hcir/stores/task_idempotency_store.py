@@ -157,6 +157,9 @@ class TaskIdempotencyStore:
                         return "conflict", None
                     if prev_status == "completed" and resp_json:
                         return "completed", dict(json.loads(resp_json))
+                    if prev_status == "unknown":
+                        payload = dict(json.loads(resp_json)) if resp_json else None
+                        return "unknown", payload
                     return "in_progress", None
                 conn.execute(
                     "INSERT INTO task_proposal_runs "
@@ -206,6 +209,46 @@ class TaskIdempotencyStore:
                     "AND payload_digest = ? AND principal_id = ? AND actor_ref = ?",
                     (
                         json.dumps(response, sort_keys=True, separators=(",", ":")),
+                        now_ts,
+                        tenant_id,
+                        site_scope,
+                        run_id,
+                        payload_digest,
+                        clean_principal,
+                        clean_actor,
+                    ),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def mark_unknown(
+        self,
+        *,
+        tenant_id: str,
+        site_scope: str,
+        run_id: str,
+        payload_digest: str,
+        detail: dict[str, Any] | None = None,
+        principal_id: str = "",
+        actor_ref: str = "",
+    ) -> None:
+        """Mark an in-flight run as ``unknown`` after a post-dispatch failure (never release)."""
+        clean_principal = str(principal_id or "").strip()
+        clean_actor = str(actor_ref or "").strip()
+        now_ts = time.time()
+        encoded = json.dumps(detail, sort_keys=True, separators=(",", ":")) if detail else ""
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "UPDATE task_proposal_runs SET status = 'unknown', response_json = ?, updated_at = ? "
+                    "WHERE tenant_id = ? AND site_scope = ? AND run_id = ? "
+                    "AND payload_digest = ? AND principal_id = ? AND actor_ref = ? "
+                    "AND status = 'in_progress'",
+                    (
+                        encoded,
                         now_ts,
                         tenant_id,
                         site_scope,

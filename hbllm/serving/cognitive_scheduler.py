@@ -632,7 +632,20 @@ class ServingTaskScheduler:
                         st = str(task.result.get("status") or "").strip().lower()
                         err_msg = str(task.result.get("error") or st or "unknown_status")
                         if st in ("ok", "success", "completed", "committed", "verified"):
-                            task.state = TaskState.COMPLETED
+                            if self._require_typed_receipt:
+                                has_receipt_proof = (
+                                    bool(task.result.get("receipt_id"))
+                                    or bool(task.result.get("transaction_id"))
+                                    or task.result.get("verified") is True
+                                    or task.result.get("goal_verified") is True
+                                )
+                                if not has_receipt_proof:
+                                    task.state = TaskState.UNKNOWN
+                                    task.error = "unverified_status_without_receipt"
+                                else:
+                                    task.state = TaskState.COMPLETED
+                            else:
+                                task.state = TaskState.COMPLETED
                         elif st in ("failed", "error", "denied", "rejected"):
                             task.state = TaskState.FAILED
                             task.error = err_msg

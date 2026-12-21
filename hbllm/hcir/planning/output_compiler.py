@@ -17,8 +17,11 @@ import asyncio
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
+import shutil
+import sys
 import threading
 import uuid
 from collections import deque
@@ -180,9 +183,65 @@ def _format_bounded_prompt_context(ctx: SynthesisContext, *, max_chars: int = 40
     return "\n\n".join(parts)[:max_chars]
 
 
-_VERIFIER_ATTESTATION_KEY_ID = "output_compiler_ephemeral_v1"
-_VERIFIER_ATTESTATION_KEY: bytes = secrets.token_bytes(32)
+_VERIFIER_ATTESTATION_KEY_ID = "output_compiler_authority_v2"
+_AUTHORITY_CAP = object()
 _VERIFY_RESULT_MARKER = "__HBLLM_VERIFY_RESULT__="
+_ORACLE_RECEIPT_PREFIX = "__HBLLM_ORACLE_RECEIPT__"
+
+
+def _derive_attestation_key() -> tuple[str, bytes]:
+    """Use configured durable signing key when set; otherwise ephemeral local secret."""
+    raw = os.environ.get("HBLLM_VERIFIER_ATTESTATION_KEY", "").strip()
+    if raw:
+        digest = hashlib.sha256(raw.encode("utf-8")).digest()
+        return f"{_VERIFIER_ATTESTATION_KEY_ID}_env", digest
+    return _VERIFIER_ATTESTATION_KEY_ID, _EPHEMERAL_ATTESTATION_KEY
+
+
+_EPHEMERAL_ATTESTATION_KEY: bytes = secrets.token_bytes(32)
+
+
+class _VerifierAttestationAuthority:
+    """Internal signing authority tracking authorized independent verification runs (CU-R12)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._authorized_runs: dict[str, tuple[str, str, str, str]] = {}
+
+    def authorize_run(
+        self,
+        *,
+        verifier_id: str,
+        artifact_digest: str,
+        spec_digest: str,
+        test_manifest_digest: str,
+    ) -> str:
+        run_id = f"vrun_{uuid.uuid4().hex[:12]}"
+        with self._lock:
+            self._authorized_runs[run_id] = (
+                verifier_id,
+                artifact_digest,
+                spec_digest,
+                test_manifest_digest,
+            )
+        return run_id
+
+    def consume_run(
+        self,
+        *,
+        run_id: str,
+        verifier_id: str,
+        artifact_digest: str,
+        spec_digest: str,
+        test_manifest_digest: str,
+    ) -> bool:
+        expected = (verifier_id, artifact_digest, spec_digest, test_manifest_digest)
+        with self._lock:
+            recorded = self._authorized_runs.pop(run_id, None)
+        return recorded == expected
+
+
+_ATTESTATION_AUTHORITY = _VerifierAttestationAuthority()
 
 
 def _run_coro_sync(coro: Any) -> Any:
@@ -203,16 +262,18 @@ def _sign_verification_evidence(
     oracle_kind: str,
     artifact_digest: str,
     spec_digest: str,
+    test_manifest_digest: str,
     tests_executed: int,
     assertions_passed: int,
     passed: bool,
     evidence_digest: str,
-) -> str:
+) -> tuple[str, str]:
+    key_id, key = _derive_attestation_key()
     msg = (
         f"{run_id}|{verifier_id}|{profile}|{oracle_kind}|{artifact_digest}|{spec_digest}|"
-        f"{tests_executed}|{assertions_passed}|{int(passed)}|{evidence_digest}"
+        f"{test_manifest_digest}|{tests_executed}|{assertions_passed}|{int(passed)}|{evidence_digest}"
     ).encode()
-    return hmac.new(_VERIFIER_ATTESTATION_KEY, msg, hashlib.sha256).hexdigest()
+    return key_id, hmac.new(key, msg, hashlib.sha256).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -228,6 +289,7 @@ class SemanticVerificationEvidence:
     passed: bool
     run_id: str = ""
     profile: str = "sandbox_subprocess"
+    test_manifest_digest: str = ""
     attestation_key_id: str = ""
     signature: str = ""
     evidence_digest: str = ""
@@ -236,7 +298,8 @@ class SemanticVerificationEvidence:
         if not self.evidence_digest:
             raw = (
                 f"{self.verifier_id}:{self.artifact_digest}:{self.spec_digest}:"
-                f"{self.tests_executed}:{self.assertions_passed}:{self.oracle_kind}:{self.passed}"
+                f"{self.test_manifest_digest}:{self.tests_executed}:{self.assertions_passed}:"
+                f"{self.oracle_kind}:{self.passed}"
             )
             object.__setattr__(
                 self, "evidence_digest", hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -254,20 +317,31 @@ class SemanticVerificationEvidence:
         oracle_kind: str,
         passed: bool,
         profile: str = "sandbox_subprocess",
+        test_manifest_digest: str = "",
+        run_id: str = "",
+        _authority_token: object | None = None,
     ) -> SemanticVerificationEvidence:
-        run_id = f"vrun_{uuid.uuid4().hex[:12]}"
+        if _authority_token is not _AUTHORITY_CAP:
+            raise PermissionError("Unauthorized SemanticVerificationEvidence attestation attempt")
+        eff_run_id = run_id or _ATTESTATION_AUTHORITY.authorize_run(
+            verifier_id=verifier_id,
+            artifact_digest=artifact_digest,
+            spec_digest=spec_digest,
+            test_manifest_digest=test_manifest_digest,
+        )
         raw = (
             f"{verifier_id}:{artifact_digest}:{spec_digest}:"
-            f"{tests_executed}:{assertions_passed}:{oracle_kind}:{passed}"
+            f"{test_manifest_digest}:{tests_executed}:{assertions_passed}:{oracle_kind}:{passed}"
         )
         ev_digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-        sig = _sign_verification_evidence(
-            run_id=run_id,
+        key_id, sig = _sign_verification_evidence(
+            run_id=eff_run_id,
             verifier_id=verifier_id,
             profile=profile,
             oracle_kind=oracle_kind,
             artifact_digest=artifact_digest,
             spec_digest=spec_digest,
+            test_manifest_digest=test_manifest_digest,
             tests_executed=tests_executed,
             assertions_passed=assertions_passed,
             passed=passed,
@@ -281,9 +355,10 @@ class SemanticVerificationEvidence:
             assertions_passed=assertions_passed,
             oracle_kind=oracle_kind,
             passed=passed,
-            run_id=run_id,
+            run_id=eff_run_id,
             profile=profile,
-            attestation_key_id=_VERIFIER_ATTESTATION_KEY_ID,
+            test_manifest_digest=test_manifest_digest,
+            attestation_key_id=key_id,
             signature=sig,
             evidence_digest=ev_digest,
         )
@@ -292,6 +367,8 @@ class SemanticVerificationEvidence:
         if self.passed is not True:
             return False
         if not self.verifier_id.strip() or not self.run_id.strip():
+            return False
+        if not self.test_manifest_digest.strip():
             return False
         if self.oracle_kind in ("", "self_declared_noop"):
             return False
@@ -309,20 +386,23 @@ class SemanticVerificationEvidence:
         expected_ev_digest = hashlib.sha256(
             (
                 f"{self.verifier_id}:{self.artifact_digest}:{self.spec_digest}:"
-                f"{self.tests_executed}:{self.assertions_passed}:{self.oracle_kind}:{self.passed}"
+                f"{self.test_manifest_digest}:{self.tests_executed}:{self.assertions_passed}:"
+                f"{self.oracle_kind}:{self.passed}"
             ).encode()
         ).hexdigest()
         if not hmac.compare_digest(self.evidence_digest, expected_ev_digest):
             return False
-        if self.attestation_key_id != _VERIFIER_ATTESTATION_KEY_ID or not self.signature:
+        active_key_id, _ = _derive_attestation_key()
+        if self.attestation_key_id != active_key_id or not self.signature:
             return False
-        expected_sig = _sign_verification_evidence(
+        _, expected_sig = _sign_verification_evidence(
             run_id=self.run_id,
             verifier_id=self.verifier_id,
             profile=self.profile,
             oracle_kind=self.oracle_kind,
             artifact_digest=self.artifact_digest,
             spec_digest=self.spec_digest,
+            test_manifest_digest=self.test_manifest_digest,
             tests_executed=self.tests_executed,
             assertions_passed=self.assertions_passed,
             passed=self.passed,
@@ -332,10 +412,12 @@ class SemanticVerificationEvidence:
 
 
 class IndependentExecutionVerifier:
-    """Runs independent oracle test assertions strictly inside subprocess sandbox (CU-R12).
+    """Runs isolated candidate code + separate oracle driver inside OS subprocess sandbox (CU-R12).
 
-    NEVER executes synthesized code in-process. Fails closed if the OS sandbox
-    is unavailable, times out, violates limits, or raises any exception.
+    NEVER executes synthesized code in-process. Isolates candidate stdout/exit
+    from the host oracle receipt channel using an unpredictable per-run nonce
+    and fails closed if the OS sandbox is unavailable unless explicitly opted
+    into ``allow_local_dev_profile=True``.
     """
 
     verifies_semantics = True
@@ -349,18 +431,27 @@ class IndependentExecutionVerifier:
         timeout_s: float = 5.0,
         max_memory_mb: int = 128,
         max_cpu_seconds: int = 3,
-        strict_isolation: bool = False,
+        max_output_bytes: int = 256 * 1024,
+        strict_isolation: bool = True,
+        allow_local_dev_profile: bool = False,
     ) -> None:
         if not isinstance(test_code, str) or not test_code.strip():
             raise ValueError("IndependentExecutionVerifier requires non-empty test_code string")
         self._verifier_id = verifier_id
         self._test_code = test_code
+        self._test_manifest_digest = hashlib.sha256(test_code.encode("utf-8")).hexdigest()
         self._oracle_kind = oracle_kind
         self._timeout_s = max(0.5, min(float(timeout_s), 30.0))
         self._max_memory_mb = max(32, min(int(max_memory_mb), 512))
         self._max_cpu_seconds = max(1, min(int(max_cpu_seconds), 15))
+        self._max_output_bytes = max(1024, min(int(max_output_bytes), 4 * 1024 * 1024))
         self._strict_isolation = bool(strict_isolation)
+        self._allow_local_dev_profile = bool(allow_local_dev_profile)
         self.last_evidence: SemanticVerificationEvidence | None = None
+
+    @property
+    def test_manifest_digest(self) -> str:
+        return self._test_manifest_digest
 
     def verify(
         self, spec: ArtifactUnitSpec, content: str, context: SynthesisContext
@@ -369,29 +460,130 @@ class IndependentExecutionVerifier:
         self.last_evidence = None
         content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
         spec_dig = spec.spec_digest()
-        from hbllm.hcir.kernel.subprocess_sandbox import run_sandboxed_python
+        from hbllm.hcir.kernel.subprocess_sandbox import _has_unshare, run_sandboxed_python
 
-        combined = (
-            content
-            + "\n\n# --- Independent Oracle (CU-R12) ---\n"
-            + "import json as _hbllm_json\n"
-            + self._test_code
-            + "\n"
+        has_os_jail = (
+            _has_unshare()
+            if sys.platform != "darwin"
+            else (shutil.which("sandbox-exec") is not None)
+        )
+        if self._strict_isolation and not has_os_jail and not self._allow_local_dev_profile:
+            return [
+                ContractViolation(
+                    contract_id=self._verifier_id,
+                    kind=ContractKind.INVARIANT,
+                    unit_id=spec.unit_id,
+                    severity="HARD",
+                    reason="Approved OS sandbox unavailable for untrusted verification",
+                    repair_hint="Run in an environment with unshare/sandbox-exec or enable trusted profile.",
+                )
+            ]
+
+        eff_strict = self._strict_isolation and has_os_jail
+        profile_name = "os_sandbox_isolated" if eff_strict else "local_dev_audit_hook"
+        run_id = _ATTESTATION_AUTHORITY.authorize_run(
+            verifier_id=self._verifier_id,
+            artifact_digest=content_hash,
+            spec_digest=spec_dig,
+            test_manifest_digest=self._test_manifest_digest,
+        )
+        run_nonce = secrets.token_hex(16)
+        receipt_prefix = f"{_ORACLE_RECEIPT_PREFIX}_{run_nonce}="
+
+        # Driver isolates candidate stdout & sys.exit() from the oracle receipt channel.
+        driver = (
+            "import io as _drv_io, json as _drv_json, sys as _drv_sys, traceback as _drv_tb\n"
+            f"_drv_max_out = {int(self._max_output_bytes)}\n"
+            "class _DrvBoundedOut(_drv_io.StringIO):\n"
+            "    def __init__(self, cap):\n"
+            "        super().__init__()\n"
+            "        self._cap = cap\n"
+            "        self._used = 0\n"
+            "    def write(self, s):\n"
+            "        n = len(str(s).encode('utf-8', errors='replace'))\n"
+            "        self._used += n\n"
+            "        if self._used > self._cap:\n"
+            "            raise BufferError(f'Sandbox output limit exceeded ({self._cap} bytes)')\n"
+            "        return super().write(s)\n"
+            "_drv_real_out = _drv_sys.stdout\n"
+            "_drv_real_sys_out = _drv_sys.__stdout__\n"
+            "_drv_cand_out = _DrvBoundedOut(_drv_max_out)\n"
+            "_drv_sys.stdout = _drv_cand_out\n"
+            "_drv_sys.__stdout__ = _drv_cand_out\n"
+            f"_drv_cand_src = {content!r}\n"
+            f"_drv_oracle_src = {self._test_code!r}\n"
+            f"_drv_manifest = {self._test_manifest_digest!r}\n"
+            f"_drv_receipt_prefix = {receipt_prefix!r}\n"
+            "_drv_cand_ns = {'__name__': '__hbllm_candidate__'}\n"
+            "try:\n"
+            "    exec(compile(_drv_cand_src, '<candidate>', 'exec'), _drv_cand_ns)\n"
+            "except BaseException as _drv_cex:\n"
+            "    _drv_sys.stdout = _drv_real_out\n"
+            "    _drv_sys.__stdout__ = _drv_real_sys_out\n"
+            "    _drv_sys.stderr.write(f'Candidate failed or exited early: {type(_drv_cex).__name__}: {_drv_cex}\\n')\n"
+            "    _drv_sys.exit(2)\n"
+            "_drv_oracle_out = _DrvBoundedOut(_drv_max_out)\n"
+            "_drv_sys.stdout = _drv_oracle_out\n"
+            "_drv_sys.__stdout__ = _drv_oracle_out\n"
+            "_drv_oracle_ns = {\n"
+            "    k: v for k, v in _drv_cand_ns.items()\n"
+            "    if not (k.startswith('__') and k.endswith('__'))\n"
+            "}\n"
+            "_drv_oracle_ns['__name__'] = '__hbllm_oracle__'\n"
+            "_drv_oracle_ns['_hbllm_json'] = _drv_json\n"
+            "try:\n"
+            "    exec(compile(_drv_oracle_src, '<oracle>', 'exec'), _drv_oracle_ns)\n"
+            "except BaseException as _drv_oex:\n"
+            "    _drv_sys.stdout = _drv_real_out\n"
+            "    _drv_sys.__stdout__ = _drv_real_sys_out\n"
+            "    _drv_tb.print_exc(file=_drv_sys.stderr)\n"
+            "    _drv_sys.exit(3)\n"
+            "_drv_raw_out = _drv_oracle_out.getvalue()\n"
+            "_drv_marker = None\n"
+            "for _drv_line in reversed(_drv_raw_out.splitlines()):\n"
+            f"    if _drv_line.startswith({_VERIFY_RESULT_MARKER!r}):\n"
+            "        try:\n"
+            f"            _drv_parsed = _drv_json.loads(_drv_line[{len(_VERIFY_RESULT_MARKER)}: ])\n"
+            "            if isinstance(_drv_parsed, dict):\n"
+            "                _drv_marker = _drv_parsed\n"
+            "                break\n"
+            "        except Exception:\n"
+            "            break\n"
+            "_drv_sys.stdout = _drv_real_out\n"
+            "_drv_sys.__stdout__ = _drv_real_sys_out\n"
+            "_drv_real_out.write(\n"
+            "    _drv_receipt_prefix + _drv_json.dumps({\n"
+            "        'cand_exit': 'ok',\n"
+            "        'oracle_exit': 'ok',\n"
+            "        'manifest_digest': _drv_manifest,\n"
+            "        'marker': _drv_marker,\n"
+            "    }) + '\\n'\n"
+            ")\n"
+            "_drv_real_out.flush()\n"
         )
         res = _run_coro_sync(
             run_sandboxed_python(
-                combined,
+                driver,
                 timeout=self._timeout_s,
                 max_memory_mb=self._max_memory_mb,
                 max_cpu_seconds=self._max_cpu_seconds,
+                max_output_bytes=self._max_output_bytes,
                 allow_network=False,
                 allow_filesystem=False,
                 allow_subprocess=False,
-                strict_isolation=self._strict_isolation,
+                strict_isolation=eff_strict,
+                strict_rlimits=False if sys.platform == "darwin" else None,
             )
         )
         if not res.success:
             err_detail = res.stderr.strip() or f"sandbox_status={res.status}"
+            _ATTESTATION_AUTHORITY.consume_run(
+                run_id=run_id,
+                verifier_id=self._verifier_id,
+                artifact_digest=content_hash,
+                spec_digest=spec_dig,
+                test_manifest_digest=self._test_manifest_digest,
+            )
             self.last_evidence = SemanticVerificationEvidence.issue_attested(
                 verifier_id=self._verifier_id,
                 artifact_digest=content_hash,
@@ -400,6 +592,10 @@ class IndependentExecutionVerifier:
                 assertions_passed=0,
                 oracle_kind=self._oracle_kind,
                 passed=False,
+                profile=profile_name,
+                test_manifest_digest=self._test_manifest_digest,
+                run_id=run_id,
+                _authority_token=_AUTHORITY_CAP,
             )
             return [
                 ContractViolation(
@@ -412,17 +608,26 @@ class IndependentExecutionVerifier:
                 )
             ]
 
-        marker_payload: dict[str, Any] | None = None
+        receipt_payload: dict[str, Any] | None = None
         for line in reversed((res.stdout or "").splitlines()):
-            if line.startswith(_VERIFY_RESULT_MARKER):
+            if line.startswith(receipt_prefix):
                 try:
-                    parsed = json.loads(line[len(_VERIFY_RESULT_MARKER) :])
+                    parsed = json.loads(line[len(receipt_prefix) :])
                     if isinstance(parsed, dict):
-                        marker_payload = parsed
+                        receipt_payload = parsed
                         break
                 except json.JSONDecodeError:
                     break
 
+        marker_payload = (
+            receipt_payload.get("marker")
+            if receipt_payload
+            and receipt_payload.get("cand_exit") == "ok"
+            and receipt_payload.get("oracle_exit") == "ok"
+            and receipt_payload.get("manifest_digest") == self._test_manifest_digest
+            and isinstance(receipt_payload.get("marker"), dict)
+            else None
+        )
         tests_exec = marker_payload.get("tests_executed") if marker_payload else None
         asserts_ok = marker_payload.get("assertions_passed") if marker_payload else None
         valid_counts = (
@@ -433,7 +638,14 @@ class IndependentExecutionVerifier:
             and tests_exec >= 1
             and asserts_ok == tests_exec
         )
-        if not valid_counts:
+        authorized_ok = _ATTESTATION_AUTHORITY.consume_run(
+            run_id=run_id,
+            verifier_id=self._verifier_id,
+            artifact_digest=content_hash,
+            spec_digest=spec_dig,
+            test_manifest_digest=self._test_manifest_digest,
+        )
+        if not valid_counts or not authorized_ok:
             self.last_evidence = SemanticVerificationEvidence.issue_attested(
                 verifier_id=self._verifier_id,
                 artifact_digest=content_hash,
@@ -442,6 +654,10 @@ class IndependentExecutionVerifier:
                 assertions_passed=0,
                 oracle_kind=self._oracle_kind,
                 passed=False,
+                profile=profile_name,
+                test_manifest_digest=self._test_manifest_digest,
+                run_id=run_id,
+                _authority_token=_AUTHORITY_CAP,
             )
             return [
                 ContractViolation(
@@ -449,8 +665,8 @@ class IndependentExecutionVerifier:
                     kind=ContractKind.INVARIANT,
                     unit_id=spec.unit_id,
                     severity="HARD",
-                    reason="Sandboxed oracle did not emit valid __HBLLM_VERIFY_RESULT__ counts",
-                    repair_hint="Emit __HBLLM_VERIFY_RESULT__ JSON with positive tests_executed == assertions_passed.",
+                    reason="Isolated oracle did not emit valid nonce-bound receipt",
+                    repair_hint="Ensure candidate completes cleanly and oracle emits positive __HBLLM_VERIFY_RESULT__ counts.",
                 )
             ]
 
@@ -463,6 +679,10 @@ class IndependentExecutionVerifier:
             assertions_passed=asserts_ok,
             oracle_kind=self._oracle_kind,
             passed=True,
+            profile=profile_name,
+            test_manifest_digest=self._test_manifest_digest,
+            run_id=run_id,
+            _authority_token=_AUTHORITY_CAP,
         )
         return []
 

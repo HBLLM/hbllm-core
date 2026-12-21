@@ -223,6 +223,12 @@ class VoiceStreamBridge(Node):
         session_id = getattr(fragment, "session_id", "default")
         tenant_id = str(getattr(fragment, "tenant_id", "") or "")
         principal_id = str(getattr(fragment, "principal_id", "") or "")
+        turn_id = str(
+            getattr(fragment, "turn_id", "")
+            or getattr(fragment, "correlation_id", "")
+            or getattr(fragment, "message_id", "")
+            or ""
+        )
         skey = self._session_key(session_id, tenant_id, principal_id)
 
         # Check if session was interrupted
@@ -239,7 +245,12 @@ class VoiceStreamBridge(Node):
 
         for sentence in sentences:
             await self._dispatch_sentence(
-                session_id, sentence, is_final=False, tenant_id=tenant_id, principal_id=principal_id
+                session_id,
+                sentence,
+                is_final=False,
+                tenant_id=tenant_id,
+                principal_id=principal_id,
+                turn_id=turn_id,
             )
 
     # ── Bus Event Handlers ───────────────────────────────────────────────
@@ -315,13 +326,14 @@ class VoiceStreamBridge(Node):
         """
         skey = self._session_key(session_id, tenant_id, principal_id)
         norm = " ".join(sentence.strip().split())
-        if not norm:
+        if not norm and not is_final:
             return
         dedup_key = f"{turn_id}:{norm}" if turn_id else norm
         if not is_final and self._last_dispatched.get(skey) == dedup_key:
             self._deduplicated_sentences += 1
             return
-        self._last_dispatched[skey] = dedup_key
+        if norm:
+            self._last_dispatched[skey] = dedup_key
         self._total_sentences += 1
 
         await self.bus.publish(
@@ -339,6 +351,7 @@ class VoiceStreamBridge(Node):
                     "speed": self.config.speed,
                     "sentence_index": self._total_sentences,
                     "principal_id": principal_id,
+                    "turn_id": turn_id,
                 },
             ),
         )

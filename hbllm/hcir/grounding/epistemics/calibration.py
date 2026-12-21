@@ -47,27 +47,43 @@ class CalibrationFitArtifact:
             return False
         if not isinstance(manifest, dict):
             return False
+        if (
+            not self.model_name.strip()
+            or not self.fit_dataset.strip()
+            or self.slope is None
+            or self.intercept is None
+            or self.prior_prob is None
+        ):
+            return False
+
+        def _finite_non_bool(val: object) -> float | None:
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                return None
+            fv = float(val)
+            return fv if math.isfinite(fv) else None
+
+        m_n = manifest.get("n")
+        if isinstance(m_n, bool) or not isinstance(m_n, int) or m_n != int(self.sample_size):
+            return False
+        m_ece = _finite_non_bool(manifest.get("ece"))
+        m_slope = _finite_non_bool(manifest.get("slope"))
+        m_intercept = _finite_non_bool(manifest.get("intercept"))
+        m_prior = _finite_non_bool(manifest.get("prior_prob"))
+        if m_ece is None or m_slope is None or m_intercept is None or m_prior is None:
+            return False
         if str(manifest.get("split") or "") != self.eval_split:
             return False
-        if int(manifest.get("n", -1)) != int(self.sample_size):
+        if not math.isclose(m_ece, float(self.eval_ece), abs_tol=1e-9):
             return False
-        if not math.isclose(float(manifest.get("ece", -1.0)), float(self.eval_ece), abs_tol=1e-9):
+        if str(manifest.get("model_name") or "") != self.model_name:
             return False
-        if self.model_name and str(manifest.get("model_name") or "") != self.model_name:
+        if str(manifest.get("dataset") or "") != self.fit_dataset:
             return False
-        if self.fit_dataset and str(manifest.get("dataset") or "") != self.fit_dataset:
+        if not math.isclose(m_slope, float(self.slope), abs_tol=1e-6):
             return False
-        if self.slope is not None and not math.isclose(
-            float(manifest.get("slope", float("nan"))), float(self.slope), abs_tol=1e-6
-        ):
+        if not math.isclose(m_intercept, float(self.intercept), abs_tol=1e-6):
             return False
-        if self.intercept is not None and not math.isclose(
-            float(manifest.get("intercept", float("nan"))), float(self.intercept), abs_tol=1e-6
-        ):
-            return False
-        if self.prior_prob is not None and not math.isclose(
-            float(manifest.get("prior_prob", float("nan"))), float(self.prior_prob), abs_tol=1e-6
-        ):
+        if not math.isclose(m_prior, float(self.prior_prob), abs_tol=1e-6):
             return False
         return True
 
@@ -170,20 +186,16 @@ class EvidenceCalibrator:
             and math.isclose(float(eval_ece), float(verified_art.eval_ece), abs_tol=1e-9)
             and verified_art.eval_split in _ALLOWED_EVAL_SPLITS
             and (not eval_split or eval_split == verified_art.eval_split)
-            and (not verified_art.model_name or verified_art.model_name == model_name)
-            and (not verified_art.fit_dataset or verified_art.fit_dataset == fit_dataset)
-            and (
-                verified_art.slope is None
-                or math.isclose(float(slope), float(verified_art.slope), abs_tol=1e-6)
-            )
-            and (
-                verified_art.intercept is None
-                or math.isclose(float(intercept), float(verified_art.intercept), abs_tol=1e-6)
-            )
-            and (
-                verified_art.prior_prob is None
-                or math.isclose(float(prior_prob), float(verified_art.prior_prob), abs_tol=1e-6)
-            )
+            and bool(verified_art.model_name.strip())
+            and verified_art.model_name == model_name
+            and bool(verified_art.fit_dataset.strip())
+            and verified_art.fit_dataset == fit_dataset
+            and verified_art.slope is not None
+            and math.isclose(float(slope), float(verified_art.slope), abs_tol=1e-6)
+            and verified_art.intercept is not None
+            and math.isclose(float(intercept), float(verified_art.intercept), abs_tol=1e-6)
+            and verified_art.prior_prob is not None
+            and math.isclose(float(prior_prob), float(verified_art.prior_prob), abs_tol=1e-6)
         )
         self._profiles[model_name] = PlattProfile(
             slope=slope,

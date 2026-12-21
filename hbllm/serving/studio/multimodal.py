@@ -271,17 +271,20 @@ async def recall_percept_knowledge_endpoint(
 async def learn_visual_concept_endpoint(
     request: Request, body: LearnVisualConceptRequest
 ) -> dict[str, Any]:
-    """Learn or refine a ``GroundedConceptNode`` visual prototype from an uploaded image."""
+    """Learn or refine a ``GroundedConceptNode`` visual prototype on the tenant owner thread."""
     tenant_id = get_tenant_id(request)
-    ws = resolve_studio_workspace(tenant_id)
     img_bytes = _decode_b64_bytes(body.image_b64, field_name="image_b64")
     bbox = (
         (float(body.bbox[0]), float(body.bbox[1]), float(body.bbox[2]), float(body.bbox[3]))
         if body.bbox is not None and len(body.bbox) >= 4
         else None
     )
-    try:
-        node = _vis_concepts.learn_concept_from_image(
+
+    def _op(system: Any) -> tuple[Any, dict[str, Any] | None]:
+        ws = getattr(system, "workspace", None)
+        if ws is None:
+            raise HTTPException(status_code=503, detail="Canonical tenant workspace unavailable")
+        node_out = _vis_concepts.learn_concept_from_image(
             ws,
             img_bytes,
             concept_label=body.concept_label,
@@ -289,19 +292,26 @@ async def learn_visual_concept_endpoint(
             bbox=bbox,
             use_native=body.use_native,
         )
+        rec_out: dict[str, Any] | None = None
+        if body.recognize_scene:
+            rec = _vis_concepts.recognize_and_ground(
+                ws,
+                img_bytes,
+                tenant_id=tenant_id,
+                scene_id=body.scene_id,
+                use_native=body.use_native,
+            )
+            rec_out = {
+                "observation_id": rec.observation_id,
+                "entity_ids": list(rec.entity_ids),
+                "matches": [asdict(m) for m in rec.matches],
+            }
+        return node_out, rec_out
+
+    try:
+        node, rec_payload = await run_studio_on_tenant(tenant_id, _op)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    rec_payload: dict[str, Any] | None = None
-    if body.recognize_scene:
-        rec = _vis_concepts.recognize_and_ground(
-            ws, img_bytes, tenant_id=tenant_id, scene_id=body.scene_id, use_native=body.use_native
-        )
-        rec_payload = {
-            "observation_id": rec.observation_id,
-            "entity_ids": list(rec.entity_ids),
-            "matches": [asdict(m) for m in rec.matches],
-        }
     return {
         "ok": True,
         "tenant_id": tenant_id,
@@ -316,15 +326,18 @@ async def learn_visual_concept_endpoint(
 async def learn_speech_concept_endpoint(
     request: Request, body: LearnSpokenWordRequest
 ) -> dict[str, Any]:
-    """Learn or refine a speaker-normalized ``AcousticConceptNode`` spoken-word prototype."""
+    """Learn or refine a speaker-normalized ``AcousticConceptNode`` on the tenant owner thread."""
     tenant_id = get_tenant_id(request)
-    ws = resolve_studio_workspace(tenant_id)
     wav_bytes = _decode_b64_bytes(body.wav_b64, field_name="wav_b64")
-    _speech_engine.seed_phonetic_priors(
-        ws, tenant_id=tenant_id, grant=resolve_studio_seed_grant(ws)
-    )
-    try:
-        node = _speech_engine.learn_spoken_word(
+
+    def _op(system: Any) -> Any:
+        ws = getattr(system, "workspace", None)
+        if ws is None:
+            raise HTTPException(status_code=503, detail="Canonical tenant workspace unavailable")
+        _speech_engine.seed_phonetic_priors(
+            ws, tenant_id=tenant_id, grant=resolve_studio_seed_grant(ws)
+        )
+        return _speech_engine.learn_spoken_word(
             ws,
             wav_bytes,
             word=body.word,
@@ -333,6 +346,9 @@ async def learn_speech_concept_endpoint(
             lang=body.lang,
             use_native=body.use_native,
         )
+
+    try:
+        node = await run_studio_on_tenant(tenant_id, _op)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
@@ -383,7 +399,7 @@ async def multimodal_dialogue_endpoint(
             used_wav_canon = False
             decoded_q = str(getattr(mm_turn, "query", "") or "").strip()
             canon_fn = getattr(system, "process_dialogue", None)
-            if decoded_q and not getattr(mm_turn, "cited_node_ids", ()) and callable(canon_fn):
+            if decoded_q and callable(canon_fn):
                 try:
                     c_res = canon_fn(
                         decoded_q,
@@ -397,9 +413,31 @@ async def multimodal_dialogue_endpoint(
                     except TypeError:
                         c_res = None
                 if c_res is not None:
+                    c_status = str(getattr(c_res, "turn_status", "") or "").lower()
+                    if c_status in ("denied", "refused", "invalid"):
+                        from hbllm.hcir.grounding.multimodal_dialogue import (
+                            MultimodalDialogueTurn,
+                        )
+
+                        denied_wav = MultimodalDialogueTurn(
+                            query=decoded_q,
+                            language=body.language,
+                            intent="query",
+                            answer=str(
+                                getattr(c_res, "response_text", "")
+                                or "Request denied by canonical authority."
+                            ),
+                            confidence=0.0,
+                            uncertainty=1.0,
+                            is_known=False,
+                            source_language=body.language,
+                            epistemic_status=c_status,
+                            confidence_kind="canonical_denied",
+                            proposal_only=True,
+                        )
+                        return denied_wav, False, c_status, True
                     c_ok = bool(getattr(c_res, "is_success", False))
                     c_text = str(getattr(c_res, "response_text", "") or "").strip()
-                    c_status = str(getattr(c_res, "turn_status", "") or "")
                     if c_ok and c_text:
                         from dataclasses import replace as _dc_replace
 
@@ -418,7 +456,7 @@ async def multimodal_dialogue_endpoint(
             return mm_turn, mm_ok, mm_status, used_wav_canon
 
         assert body.text is not None
-        # CU-R03: Canonical CognitiveSystem runs FIRST; denials/invalid statuses are NEVER overridden.
+        # CU-R03: Single canonical owner authority — never overlay canonical result with a second engine.
         canon_fn = getattr(system, "process_dialogue", None)
         canon_res = None
         if callable(canon_fn):
@@ -454,6 +492,27 @@ async def multimodal_dialogue_endpoint(
                     proposal_only=True,
                 )
                 return denied_turn, False, c_status, True
+            c_ok = bool(getattr(canon_res, "is_success", False))
+            c_text = str(getattr(canon_res, "response_text", "") or "").strip()
+            if c_ok and c_text:
+                from hbllm.hcir.grounding.multimodal_dialogue import MultimodalDialogueTurn
+
+                canon_turn = MultimodalDialogueTurn(
+                    query=body.text,
+                    language=body.language,
+                    intent="query",
+                    answer=c_text,
+                    confidence=float(getattr(canon_res, "confidence", 1.0) or 1.0),
+                    uncertainty=max(0.0, 1.0 - float(getattr(canon_res, "confidence", 1.0) or 1.0)),
+                    is_known=True,
+                    source_language=body.language,
+                    epistemic_status=c_status or "read_only_evaluated",
+                    confidence_kind=str(
+                        getattr(canon_res, "confidence_kind", "") or "canonical_hcir"
+                    ),
+                    proposal_only=True,
+                )
+                return canon_turn, True, canon_turn.epistemic_status, True
 
         mm_turn = rt.process_text(
             body.text,
@@ -463,28 +522,9 @@ async def multimodal_dialogue_endpoint(
             read_only=True,
             principal_id=principal_id,
         )
-        used_canon = False
-        if canon_res is not None:
-            c_ok = bool(getattr(canon_res, "is_success", False))
-            c_text = str(getattr(canon_res, "response_text", "") or "").strip()
-            c_status = str(getattr(canon_res, "turn_status", "") or "")
-            if c_ok and c_text and not getattr(mm_turn, "cited_node_ids", ()):
-                from dataclasses import replace as _dc_replace
-
-                mm_turn = _dc_replace(
-                    mm_turn,
-                    answer=c_text,
-                    is_known=True,
-                    epistemic_status=c_status or "read_only_evaluated",
-                    confidence_kind=str(
-                        getattr(canon_res, "confidence_kind", "") or "canonical_hcir"
-                    ),
-                )
-                used_canon = True
-
         turn_status = getattr(mm_turn, "epistemic_status", "read_only") or "read_only"
         turn_ok = bool(mm_turn.answer.strip()) and turn_status not in ("error", "refused", "denied")
-        return mm_turn, turn_ok, turn_status, used_canon
+        return mm_turn, turn_ok, turn_status, False
 
     turn, turn_ok, turn_status, used_canonical = await run_studio_on_tenant(tenant_id, _run_turn)
 

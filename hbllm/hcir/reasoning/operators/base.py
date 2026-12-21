@@ -206,19 +206,48 @@ def is_node_visible(
         if is_private and ((owner and eff_principal != owner) or (not owner and not allowed_acl)):
             return False
 
-    # 3. Tenant / Scope check
+    # 3. Tenant / Scope / canonical principal ACL check (CU-R02/CU-R03)
+    node_scope = getattr(node, "scope", None)
+    sec = getattr(node_scope, "security_level", None) if node_scope is not None else None
+    sec_val = str(getattr(sec, "value", sec) or "").strip().lower()
+    if sec_val == "system" and include_system:
+        return True
     if scope is not None:
         req_tenant = str(getattr(scope, "tenant_id", "") or "").strip()
-        if req_tenant:
-            node_scope = getattr(node, "scope", None)
+        if req_tenant and node_scope is not None:
             node_tenant = str(getattr(node_scope, "tenant_id", "") or "default").strip()
-            sec = getattr(node_scope, "security_level", None)
-            sec_val = str(getattr(sec, "value", sec) or "").strip().lower()
-            if sec_val == "system" and include_system:
-                return True
-            if node_tenant != req_tenant:
+            eff_tenant_for_acl = (
+                "default" if (include_default_tenant and node_tenant == "default") else req_tenant
+            )
+            allows_fn = getattr(node_scope, "allows_principal", None)
+            if callable(allows_fn):
+                if not allows_fn(
+                    tenant_id=eff_tenant_for_acl,
+                    principal_id=eff_principal or None,
+                    properties=props if isinstance(props, dict) else None,
+                    device_id=(
+                        str(getattr(scope, "device_id", "") or "").strip() or None
+                        if getattr(scope, "device_id", "default") not in ("", "default")
+                        else None
+                    ),
+                    workspace_id=(
+                        str(getattr(scope, "workspace_id", "") or "").strip() or None
+                        if getattr(scope, "workspace_id", "default") not in ("", "default")
+                        else None
+                    ),
+                ):
+                    return False
+            elif node_tenant != req_tenant:
                 if not (include_default_tenant and node_tenant == "default"):
                     return False
+    elif eff_principal and node_scope is not None:
+        allows_fn = getattr(node_scope, "allows_principal", None)
+        if callable(allows_fn) and not allows_fn(
+            tenant_id="",
+            principal_id=eff_principal,
+            properties=props if isinstance(props, dict) else None,
+        ):
+            return False
 
     return True
 

@@ -319,17 +319,36 @@ class Scope(BaseModel):
         tenant_id: str,
         principal_id: str | None,
         properties: dict[str, object] | None = None,
+        device_id: str | None = None,
+        workspace_id: str | None = None,
     ) -> bool:
-        """Canonical Scope ACL check (CU-R03/CU-R05/MM-042).
+        """Canonical fail-closed Scope ACL check (CU-R03/CU-R05/MM-042).
 
-        Enforces ``tenant_id``, canonical ``user_id`` + ``security_level``,
-        and legacy ``properties["owner_principal_id"]`` when present.
+        Enforces ``tenant_id``, ``workspace_id``, ``device_id``, canonical
+        ``user_id`` + ``security_level``, and legacy ``owner_principal_id`` /
+        ``acl_principals`` properties.
         """
         if tenant_id and self.tenant_id != tenant_id:
             return False
+        scope_ws = str(self.workspace_id or "").strip()
+        if scope_ws and scope_ws != "default" and workspace_id is not None:
+            if workspace_id.strip() != scope_ws:
+                return False
         eff_pid = (
             principal_id.strip() if isinstance(principal_id, str) and principal_id.strip() else ""
         )
+        # Extract optional explicit owner/ACL grants from properties.
+        legacy_owner = str(properties.get("owner_principal_id") or "").strip() if properties else ""
+        allowed_acl: set[str] = set()
+        if properties:
+            raw_acl = (
+                properties.get("acl_principals")
+                or properties.get("acl")
+                or properties.get("allowed_principals")
+            )
+            if isinstance(raw_acl, (list, tuple, set)):
+                allowed_acl = {str(p).strip() for p in raw_acl if str(p).strip()}
+
         # Canonical Scope.user_id enforcement (protected regardless of extra properties)
         scope_uid = str(self.user_id or "").strip()
         if scope_uid and scope_uid not in ("default", "system"):
@@ -338,11 +357,21 @@ class Scope(BaseModel):
         elif self.security_level in (SecurityLevel.USER, SecurityLevel.DEVICE):
             if not eff_pid:
                 return False
-        # Legacy owner_principal_id property compatibility (never bypasses canonical user_id above)
-        if properties:
-            legacy_owner = str(properties.get("owner_principal_id") or "").strip()
-            if legacy_owner and (not eff_pid or eff_pid != legacy_owner):
+            # Fail closed on USER/DEVICE nodes lacking concrete user_id unless explicitly granted.
+            if eff_pid != legacy_owner and eff_pid not in allowed_acl:
                 return False
+
+        if self.security_level == SecurityLevel.DEVICE:
+            scope_dev = str(self.device_id or "").strip()
+            if scope_dev and scope_dev != "default":
+                if not device_id or device_id.strip() != scope_dev:
+                    return False
+
+        # Legacy owner_principal_id / ACL compatibility (never bypasses canonical user_id above)
+        if legacy_owner and (not eff_pid or eff_pid != legacy_owner):
+            return False
+        if allowed_acl and eff_pid not in allowed_acl:
+            return False
         return True
 
 

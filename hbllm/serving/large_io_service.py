@@ -138,6 +138,7 @@ class LargeIOService:
         )
         self._workspace = workspace
         self._lock = threading.RLock()
+        self._doc_owners: dict[tuple[str, str], str] = {}
         self.navigator = ContextNavigatorOperator(
             span_store=self.span_store,
             hybrid_index=self.hybrid_index,
@@ -354,8 +355,17 @@ class LargeIOService:
         max_spans_per_section: int = 12,
         workspace: Any | None = None,
         candidate_extractor: CandidateClaimExtractor | None = None,
+        principal_id: str = "",
     ) -> dict[str, Any]:
         """Stream input into P0 VerbatimSpanStore + HybridSpanIndex + P1 HierarchicalCorpusIndex."""
+        clean_pid = str(principal_id or "").strip()
+        dkey = (tenant_id, doc_id)
+        with self._lock:
+            existing_owner = self._doc_owners.get(dkey, "")
+            if existing_owner and clean_pid != existing_owner:
+                raise PermissionError("Cross-principal document overwrite denied")
+            if clean_pid:
+                self._doc_owners[dkey] = clean_pid
         resolved_ws = workspace if workspace is not None else self._workspace
         # Reset existing doc index entries deterministically on re-ingest
         self.hybrid_index.remove_document(tenant_id, doc_id)
@@ -425,8 +435,14 @@ class LargeIOService:
         audit_rules: Sequence[tuple[str, str]] = (),
         seed_symbols: Sequence[str] = (),
         use_transducer: bool = False,
+        principal_id: str = "",
     ) -> dict[str, Any]:
         """Navigate *doc_id* via P2 ContextNavigatorOperator and optionally realize via provider."""
+        clean_pid = str(principal_id or "").strip()
+        with self._lock:
+            existing_owner = self._doc_owners.get((tenant_id, doc_id), "")
+        if existing_owner and clean_pid != existing_owner:
+            raise PermissionError("Cross-principal document read denied")
         nav_mode = (
             mode if isinstance(mode, NavigatorTaskMode) else NavigatorTaskMode(str(mode).lower())
         )
@@ -565,6 +581,7 @@ class LargeIOService:
             tenant_id=tenant_id,
             doc_id=resolved_doc_id,
             content=eff_body,
+            principal_id=principal_id or "",
         )
         ingest_info["principal_id"] = principal_id
         ingest_info["original_content_sha256"] = full_sha256
@@ -575,6 +592,7 @@ class LargeIOService:
             query=eff_query,
             mode=mode,
             use_transducer=use_transducer,
+            principal_id=principal_id or "",
         )
         query_res["ingest"] = ingest_info
         query_res["content_sha256"] = full_sha256

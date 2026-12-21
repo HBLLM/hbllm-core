@@ -193,6 +193,7 @@ class KernelEventBus:
         self._active_admin_grants: dict[str, EventBusAdminGrant] = {}
         # Strong refs to spawned handler tasks so they are never GC'd mid-flight.
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._grant_tasks: dict[str, set[asyncio.Task[Any]]] = defaultdict(set)
 
     def issue_admin_grant(
         self,
@@ -239,6 +240,9 @@ class KernelEventBus:
                     prefix_dirty = True
             if prefix_dirty:
                 self._rebuild_prefix_cache()
+        for task in list(self._grant_tasks.pop(tok, set())):
+            if not task.done():
+                task.cancel()
         return removed
 
     def _validate_admin_grant_token(self, token: str | None) -> bool:
@@ -372,7 +376,7 @@ class KernelEventBus:
             ):
                 continue
             matched.add(hid)
-            self._safe_call(handler, event)
+            self._safe_call(handler, event, grant_tok=grant_tok)
 
         # 2. Prefix match (e.g., "transaction.*") via pre-cached index
         for prefix, handlers in list(self._prefix_handlers.items()):
@@ -397,7 +401,7 @@ class KernelEventBus:
                     ):
                         continue
                     matched.add(hid)
-                    self._safe_call(handler, event)
+                    self._safe_call(handler, event, grant_tok=grant_tok)
 
         # 3. Wildcard
         for handler in list(self._handlers.get("*", [])):
@@ -419,25 +423,73 @@ class KernelEventBus:
             ):
                 continue
             matched.add(hid)
-            self._safe_call(handler, event)
+            self._safe_call(handler, event, grant_tok=grant_tok)
 
     def publish_many(self, events: list[KernelEvent]) -> None:
         """Publish a batch of events efficiently."""
         for event in events:
             self.publish(event)
 
-    def _safe_call(self, handler: KernelEventHandler, event: KernelEvent) -> None:
-        """Call a handler, catching exceptions and safely scheduling async coroutines."""
+    def _safe_call(
+        self,
+        handler: KernelEventHandler,
+        event: KernelEvent,
+        *,
+        grant_tok: str | None = None,
+    ) -> None:
+        """Call a handler, revalidating admin grant immediately before async delivery (CU-R11)."""
         try:
+            if grant_tok is not None and inspect.iscoroutinefunction(handler):
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    if self._validate_admin_grant_token(grant_tok):
+                        asyncio.run(handler(event))
+                    return
+
+                async def _guarded() -> Any:
+                    if not self._validate_admin_grant_token(grant_tok):
+                        return None
+                    return await handler(event)
+
+                task = loop.create_task(_guarded())
+                self._tasks.add(task)
+                self._grant_tasks[grant_tok].add(task)
+                task.add_done_callback(
+                    lambda t, gt=grant_tok: (
+                        self._grant_tasks[gt].discard(t) if gt in self._grant_tasks else None
+                    )
+                )
+                task.add_done_callback(self._task_done)
+                return
+
             res = handler(event)
             if inspect.iscoroutine(res):
                 try:
                     loop = asyncio.get_running_loop()
-                    task = loop.create_task(res)
-                    self._tasks.add(task)
-                    task.add_done_callback(self._task_done)
                 except RuntimeError:
+                    if grant_tok is not None and not self._validate_admin_grant_token(grant_tok):
+                        res.close()
+                        return
                     asyncio.run(res)
+                    return
+
+                async def _guarded_coro(coro: Any = res) -> Any:
+                    if grant_tok is not None and not self._validate_admin_grant_token(grant_tok):
+                        coro.close()
+                        return None
+                    return await coro
+
+                task = loop.create_task(_guarded_coro())
+                self._tasks.add(task)
+                if grant_tok is not None:
+                    self._grant_tasks[grant_tok].add(task)
+                    task.add_done_callback(
+                        lambda t, gt=grant_tok: (
+                            self._grant_tasks[gt].discard(t) if gt in self._grant_tasks else None
+                        )
+                    )
+                task.add_done_callback(self._task_done)
         except Exception as exc:
             logger.error(
                 "Kernel event handler error for %s: %s",

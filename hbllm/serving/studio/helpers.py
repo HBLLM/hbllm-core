@@ -287,15 +287,22 @@ async def read_studio_snapshot_on_tenant(
     principal: Any,
     reader_fn: Callable[[Any, Any, Any], Any],
 ) -> Any:
-    """Execute a read-only Studio query against an immutable FrozenGraphView on the owner thread (CU-R02)."""
+    """Execute a read-only Studio query against a principal-scoped FrozenGraphView on the owner thread (CU-R02)."""
     from hbllm.hcir.reasoning.operators.base import FrozenGraphView
+    from hbllm.hcir.types import Scope
+
+    eff_pid = str(getattr(principal, "principal_id", principal) or "").strip() or None
 
     def _read(system: Any) -> Any:
         ws = getattr(system, "workspace", None)
         if not isinstance(ws, HCIRWorkspaceState):
             raise HTTPException(status_code=503, detail="Canonical tenant workspace unavailable")
-        frozen = FrozenGraphView.from_graph(ws.graph)
-        return reader_fn(system, frozen, principal)
+        frozen = FrozenGraphView.from_graph(
+            ws.graph,
+            scope=Scope(tenant_id=tenant_id),
+            principal_id=eff_pid,
+        )
+        return reader_fn(system, frozen, eff_pid or principal)
 
     return await run_studio_on_tenant(tenant_id, _read)
 

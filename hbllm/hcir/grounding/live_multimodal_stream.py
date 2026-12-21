@@ -349,6 +349,7 @@ class LiveStreamConfig:
     auto_correlate: bool = True
     auto_self_teach: bool = True
     auto_dialogue_on_speech: bool = True
+    commit_unknown_speech: bool = False
     synthesize_voice_reply: bool = True
     use_native: bool = True
     clock_domain: str = "monotonic"
@@ -626,7 +627,7 @@ class LiveMultimodalStreamSession:
                 wav_b,
                 tenant_id=self.tenant_id,
                 scene_id=self.scene_id,
-                commit_unknowns=True,
+                commit_unknowns=bool(self.config.commit_unknown_speech),
                 use_native=self.config.use_native,
             )
             for hit in rec.hits:

@@ -890,41 +890,48 @@ def test_cu_r03_canonical_scope_user_id_and_r05_forged_hash_kind() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cu_r04_concurrent_idempotency_single_execution() -> None:
+async def test_cu_r04_concurrent_idempotency_single_execution(tmp_path: Path) -> None:
     """CU-R04: concurrent requests with identical key execute owner reservation ONCE."""
+    from hbllm.hcir.stores.task_idempotency_store import TaskIdempotencyStore
     from hbllm.serving import api as serving_api
+    from hbllm.serving.routes.tasks import set_task_idempotency_store
 
+    set_task_idempotency_store(TaskIdempotencyStore(tmp_path / "idem_conc.db"))
     serving_api._IDEMPOTENCY_CACHE.clear()
     serving_api._IDEMPOTENCY_INFLIGHT.clear()
     calls = 0
 
-    async def _do_work() -> dict[str, Any]:
-        nonlocal calls
-        is_owner, cached = await serving_api._reserve_idempotency(
-            tenant_id="t_c4",
-            principal_id="alice",
-            session_id="s1",
-            idempotency_key="dup_key",
-            request_digest="dig_same",
-        )
-        if not is_owner and cached is not None:
-            return cached
-        calls += 1
-        await asyncio.sleep(0.05)
-        res = {"answer": "once"}
-        await serving_api._finish_idempotency(
-            tenant_id="t_c4",
-            principal_id="alice",
-            session_id="s1",
-            idempotency_key="dup_key",
-            request_digest="dig_same",
-            response_payload=res,
-        )
-        return res
+    try:
 
-    r1, r2 = await asyncio.gather(_do_work(), _do_work())
-    assert calls == 1
-    assert r1 == r2 == {"answer": "once"}
+        async def _do_work() -> dict[str, Any]:
+            nonlocal calls
+            is_owner, cached = await serving_api._reserve_idempotency(
+                tenant_id="t_c4",
+                principal_id="alice",
+                session_id="s1",
+                idempotency_key="dup_key",
+                request_digest="dig_same",
+            )
+            if not is_owner and cached is not None:
+                return cached
+            calls += 1
+            await asyncio.sleep(0.05)
+            res = {"answer": "once"}
+            await serving_api._finish_idempotency(
+                tenant_id="t_c4",
+                principal_id="alice",
+                session_id="s1",
+                idempotency_key="dup_key",
+                request_digest="dig_same",
+                response_payload=res,
+            )
+            return res
+
+        r1, r2 = await asyncio.gather(_do_work(), _do_work())
+        assert calls == 1
+        assert r1 == r2 == {"answer": "once"}
+    finally:
+        set_task_idempotency_store(None)
 
 
 @pytest.mark.asyncio
@@ -1080,3 +1087,468 @@ async def test_mm032_mm035_mm043_edge_hardening() -> None:
                 ),
             )
         )
+
+
+def test_cu_r04_openai_canonical_sse_and_durable_idempotency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0 CU-R04: canonical SSE reachable with no brain bus; durable idempotency + replay + 409/403."""
+    import json as _json
+    import time as _time
+
+    import jwt
+    from fastapi.testclient import TestClient
+
+    from hbllm.hcir.stores.task_idempotency_store import TaskIdempotencyStore
+    from hbllm.serving import api as serving_api
+    from hbllm.serving.cognitive_registry import CognitiveSystemRegistry
+    from hbllm.serving.routes.tasks import set_task_idempotency_store
+
+    secret = "cu_r04_sse_durable_test_secret_32b"
+    monkeypatch.setenv("HBLLM_JWT_SECRET", secret)
+    monkeypatch.setenv("HBLLM_ENV", "production")
+    monkeypatch.delenv("HBLLM_UNSAFE_DEV_AUTH", raising=False)
+
+    def _hdr(tid: str, uid: str, idem: str = "") -> dict[str, str]:
+        tok = jwt.encode(
+            {"tenant_id": tid, "user_id": uid, "exp": int(_time.time()) + 3600},
+            secret,
+            algorithm="HS256",
+        )
+        out = {"Authorization": f"Bearer {tok}"}
+        if idem:
+            out["X-Idempotency-Key"] = idem
+        return out
+
+    db_path = tmp_path / "oai_idem.db"
+    set_task_idempotency_store(TaskIdempotencyStore(db_path))
+    serving_api._IDEMPOTENCY_CACHE.clear()
+    serving_api._IDEMPOTENCY_INFLIGHT.clear()
+    registry = CognitiveSystemRegistry(base_memory_dir=tmp_path / "reg")
+    prev_reg = serving_api._state.get("cognitive_registry")
+    prev_sys = serving_api._state.pop("cognitive_system", None)
+    prev_brain = serving_api._state.pop("brain", None)
+    bus_calls = 0
+
+    class _SpyBus:
+        async def subscribe(self, *_args: Any, **_kwargs: Any) -> object:
+            return object()
+
+        async def publish(self, *_args: Any, **_kwargs: Any) -> None:
+            nonlocal bus_calls
+            bus_calls += 1
+
+    class _SpyBrain:
+        bus = _SpyBus()
+
+    serving_api._state["cognitive_registry"] = registry
+    try:
+        client = TestClient(serving_api.app)
+
+        # 1. stream=True with NO brain mounted MUST return 200 SSE + [DONE], never 503!
+        sse_resp = client.post(
+            "/v1/chat/completions",
+            headers=_hdr("t_sse", "alice", idem="sse_k1"),
+            json={
+                "stream": True,
+                "session_id": "s_sse",
+                "messages": [{"role": "user", "content": "The blue cube is on the desk."}],
+            },
+        )
+        assert sse_resp.status_code == 200
+        assert "text/event-stream" in sse_resp.headers.get("content-type", "")
+        assert sse_resp.headers.get("X-HBLLM-Engine") == "pure-hcir"
+        assert "data: [DONE]" in sse_resp.text
+        data_events = [
+            _json.loads(line[6:])
+            for line in sse_resp.text.splitlines()
+            if line.startswith("data: {")
+        ]
+        assert any("hbllm_turn_status" in ev for ev in data_events)
+
+        # 2. Replay stream=True with same key -> X-HBLLM-Idempotent-Replay: true
+        sse_replay = client.post(
+            "/v1/chat/completions",
+            headers=_hdr("t_sse", "alice", idem="sse_k1"),
+            json={
+                "stream": True,
+                "session_id": "s_sse",
+                "messages": [{"role": "user", "content": "The blue cube is on the desk."}],
+            },
+        )
+        assert sse_replay.status_code == 200
+        assert sse_replay.headers.get("X-HBLLM-Idempotent-Replay") == "true"
+        assert "data: [DONE]" in sse_replay.text
+
+        # 3. Conflicting temperature with same key -> 409
+        sse_conflict = client.post(
+            "/v1/chat/completions",
+            headers=_hdr("t_sse", "alice", idem="sse_k1"),
+            json={
+                "stream": True,
+                "temperature": 0.7,
+                "session_id": "s_sse",
+                "messages": [{"role": "user", "content": "The blue cube is on the desk."}],
+            },
+        )
+        assert sse_conflict.status_code == 409
+
+        # 4. Different principal reusing same key -> 403
+        sse_forbid = client.post(
+            "/v1/chat/completions",
+            headers=_hdr("t_sse", "bob", idem="sse_k1"),
+            json={
+                "stream": True,
+                "session_id": "s_sse",
+                "messages": [{"role": "user", "content": "The blue cube is on the desk."}],
+            },
+        )
+        assert sse_forbid.status_code == 403
+
+        # 5. Cold reload of TaskIdempotencyStore still replays SSE receipt
+        serving_api._IDEMPOTENCY_CACHE.clear()
+        set_task_idempotency_store(TaskIdempotencyStore(db_path))
+        sse_cold = client.post(
+            "/v1/chat/completions",
+            headers=_hdr("t_sse", "alice", idem="sse_k1"),
+            json={
+                "stream": True,
+                "session_id": "s_sse",
+                "messages": [{"role": "user", "content": "The blue cube is on the desk."}],
+            },
+        )
+        assert sse_cold.status_code == 200
+        assert sse_cold.headers.get("X-HBLLM-Idempotent-Replay") == "true"
+
+        # 6. Post-dispatch unknown state NEVER releases or re-executes (409)
+        cold_store = TaskIdempotencyStore(db_path)
+        st, _ = cold_store.reserve_or_get(
+            tenant_id="t_sse",
+            site_scope="oai_chat:s_sse",
+            run_id="unk_k1",
+            payload_digest="dig_unk",
+            principal_id="alice",
+            actor_ref="alice",
+        )
+        assert st == "reserved"
+        cold_store.mark_unknown(
+            tenant_id="t_sse",
+            site_scope="oai_chat:s_sse",
+            run_id="unk_k1",
+            payload_digest="dig_unk",
+            principal_id="alice",
+            actor_ref="alice",
+        )
+        st2, _ = cold_store.reserve_or_get(
+            tenant_id="t_sse",
+            site_scope="oai_chat:s_sse",
+            run_id="unk_k1",
+            payload_digest="dig_unk",
+            principal_id="alice",
+            actor_ref="alice",
+        )
+        assert st2 == "unknown"
+
+        # 7. With spy brain bus mounted, canonical SSE invokes ZERO secondary bus calls
+        serving_api._state["brain"] = _SpyBrain()
+        sse_spy = client.post(
+            "/v1/chat/completions",
+            headers=_hdr("t_sse", "alice"),
+            json={
+                "stream": True,
+                "session_id": "s_sse",
+                "messages": [{"role": "user", "content": "Where is the blue cube?"}],
+            },
+        )
+        assert sse_spy.status_code == 200
+        assert sse_spy.headers.get("X-HBLLM-Engine") == "pure-hcir"
+        assert bus_calls == 0
+    finally:
+        registry.clear()
+        set_task_idempotency_store(None)
+        if prev_reg is None:
+            serving_api._state.pop("cognitive_registry", None)
+        else:
+            serving_api._state["cognitive_registry"] = prev_reg
+        if prev_sys is not None:
+            serving_api._state["cognitive_system"] = prev_sys
+        if prev_brain is not None:
+            serving_api._state["brain"] = prev_brain
+
+
+def test_cu_r12_independent_oracle_blocks_forgery_early_exit_and_output_flood() -> None:
+    """P0 CU-R12: candidate cannot forge marker, sys.exit(0) past oracle, flood stdout, or sign evidence."""
+    from hbllm.hcir.planning.output_compiler import (
+        ArtifactBlueprint,
+        ArtifactFormat,
+        ArtifactUnitSpec,
+        IndependentExecutionVerifier,
+        OutputCompiler,
+        SemanticVerificationEvidence,
+        SynthesisContext,
+    )
+
+    bp = ArtifactBlueprint(
+        blueprint_id="bp_r12_oracle",
+        tenant_id="t_r12",
+        doc_id="doc_r12_o",
+        title="Oracle",
+        target_format=ArtifactFormat.PYTHON,
+        units=(
+            ArtifactUnitSpec(
+                unit_id="u1", title="U1", ordinal=0, artifact_format=ArtifactFormat.PYTHON
+            ),
+        ),
+    )
+    oracle = (
+        "assert f() == 42\n"
+        'print("__HBLLM_VERIFY_RESULT__=" + _hbllm_json.dumps({"tests_executed": 1, "assertions_passed": 1}))\n'
+    )
+    ver = IndependentExecutionVerifier(
+        verifier_id="ind_oracle",
+        test_code=oracle,
+        timeout_s=5.0,
+        max_output_bytes=64 * 1024,
+    )
+
+    def _run_code(src: str, v: IndependentExecutionVerifier = ver) -> Any:
+        class _S:
+            def synthesize(self, _ctx: SynthesisContext) -> str:
+                return src
+
+        return OutputCompiler(synthesizer=_S(), verifiers=(v,)).compile_blueprint(bp).units["u1"]
+
+    # 1. Valid implementation passes with test_manifest_digest bound
+    u_ok = _run_code("def f() -> int:\n    return 42\n")
+    assert u_ok.substantive_verified is True
+    assert u_ok.semantic_evidence[0].test_manifest_digest == ver.test_manifest_digest
+
+    # 2. Wrong implementation fails
+    assert _run_code("def f() -> int:\n    return 0\n").substantive_verified is False
+
+    # 3. Early sys.exit(0) in candidate MUST NOT skip oracle / succeed
+    assert (
+        _run_code("import sys\nsys.exit(0)\ndef f() -> int:\n    return 42\n").substantive_verified
+        is False
+    )
+
+    # 4. Candidate printing forged __HBLLM_VERIFY_RESULT__ while failing assertion MUST fail
+    forged_src = (
+        'print(\'__HBLLM_VERIFY_RESULT__={"tests_executed": 1, "assertions_passed": 1}\')\n'
+        "def f() -> int:\n"
+        "    return 999\n"
+    )
+    assert _run_code(forged_src).substantive_verified is False
+
+    # 5. Candidate stdout flood (>64 KB) killed/bounded cleanly and fails
+    flood_src = "print('X' * (200 * 1024))\ndef f() -> int:\n    return 42\n"
+    assert _run_code(flood_src).substantive_verified is False
+
+    # 6. Infinite loop times out cleanly
+    ver_hang = IndependentExecutionVerifier(verifier_id="ind_hang", test_code=oracle, timeout_s=1.0)
+    assert (
+        _run_code("def f() -> int:\n    while True:\n        pass\n", ver_hang).substantive_verified
+        is False
+    )
+
+    # 7. External caller calling issue_attested without internal authority MUST raise PermissionError
+    with pytest.raises(PermissionError):
+        SemanticVerificationEvidence.issue_attested(
+            verifier_id="evil",
+            artifact_digest="a",
+            spec_digest="b",
+            tests_executed=1,
+            assertions_passed=1,
+            oracle_kind="sandboxed_python_oracle",
+            passed=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_cu_r11_async_subscriber_blocked_after_immediate_revoke() -> None:
+    """CU-R11: queued async admin subscriber MUST NOT run after immediate grant revoke."""
+    bus = KernelEventBus()
+    called = False
+
+    async def _async_handler(_ev: KernelEvent) -> None:
+        nonlocal called
+        called = True
+
+    grant = bus.issue_admin_grant(principal_id="ops", reason="async_revoke", ttl_s=60.0)
+    bus.subscribe("*", _async_handler, admin_grant=grant)
+
+    bus.publish(KernelEvent(event_type="priv.secret", tenant_id="t1", principal_id="alice"))
+    assert bus.revoke_admin_grant(grant) is True
+    await asyncio.sleep(0.05)
+    assert called is False
+
+
+@pytest.mark.asyncio
+async def test_cu_r02_r03_r08_r09_r10_mm032_mm035_end_to_end(tmp_path: Path) -> None:
+    """End-to-end checks for scoped snapshots, Scope fail-closed, edge rollback, scheduler receipts, calibration, monotonic fuser, voice turn_id."""
+    from hbllm.hcir.graph import HCIREdge, HCIREdgeType
+    from hbllm.hcir.grounding.epistemics.calibration import CalibrationFitArtifact
+    from hbllm.hcir.kernel.executive_runtime import ExecutiveRuntime
+    from hbllm.hcir.reasoning.operators.base import FrozenGraphView
+    from hbllm.hcir.types import SecurityLevel
+
+    # CU-R03: USER scope with default user_id MUST fail closed for arbitrary principal
+    assert (
+        Scope(
+            tenant_id="t1", security_level=SecurityLevel.USER, user_id="default"
+        ).allows_principal(tenant_id="t1", principal_id="stranger")
+        is False
+    )
+
+    # CU-R02: FrozenGraphView with scope+principal hides private node AND incident edge
+    ws = HCIRWorkspaceState(tenant_id="t_r02")
+    n_pub = ConceptNode(
+        id="n_pub",
+        label="Public",
+        scope=Scope(tenant_id="t_r02", security_level=SecurityLevel.TENANT),
+    )
+    n_priv = ConceptNode(
+        id="n_priv",
+        label="Private",
+        scope=Scope(tenant_id="t_r02", user_id="alice", security_level=SecurityLevel.USER),
+    )
+    e_priv = HCIREdge(
+        id="e_pub_priv",
+        sources=["n_pub"],
+        targets=["n_priv"],
+        edge_type=HCIREdgeType.SUPPORTS,
+        scope=Scope(tenant_id="t_r02"),
+    )
+    ws.commit_operations(
+        [
+            TransactionOperation(op=TransactionOp.UPSERT_NODE, node=n_pub),
+            TransactionOperation(op=TransactionOp.UPSERT_NODE, node=n_priv),
+            TransactionOperation(
+                op=TransactionOp.ADD_EDGE, edge_id=e_priv.id, edge_data=e_priv.model_dump()
+            ),
+        ],
+        author="test",
+        tenant_id="t_r02",
+    )
+    bob_view = FrozenGraphView.from_graph(
+        ws.graph, scope=Scope(tenant_id="t_r02"), principal_id="bob"
+    )
+    assert bob_view.get_node("n_pub") is not None
+    assert bob_view.get_node("n_priv") is None
+    assert bob_view.get_edge("e_pub_priv") is None
+
+    # CU-R08: reconcile_partial_consolidation removes added_edge_ids AND restores prev_edges
+    from types import SimpleNamespace
+
+    from hbllm.hcir.kernel.services import KernelServices
+
+    exec_rt = ExecutiveRuntime(services=KernelServices.create_default(workspace=ws))
+    exec_rt._state = SimpleNamespace(tenant_id="t_r02", cycle_count=1)  # type: ignore[assignment]
+    e_new = HCIREdge(
+        id="e_new_batch",
+        sources=["n_pub"],
+        targets=["n_priv"],
+        edge_type=HCIREdgeType.SUPPORTS,
+        scope=Scope(tenant_id="t_r02"),
+    )
+    ws.commit_operations(
+        [
+            TransactionOperation(
+                op=TransactionOp.ADD_EDGE, edge_id=e_new.id, edge_data=e_new.model_dump()
+            ),
+            TransactionOperation(op=TransactionOp.REMOVE_EDGE, edge_id=e_priv.id),
+        ],
+        author="test",
+        tenant_id="t_r02",
+    )
+    assert ws.graph.get_edge("e_new_batch") is not None
+    assert ws.graph.get_edge("e_pub_priv") is None
+    ok_rec = exec_rt.reconcile_partial_consolidation(
+        ws,
+        consolidation_run_id="run_edge_undo",
+        pre_snapshot_digest="pre",
+        committed_tx_ids=["tx_1"],
+        batch_entries=[
+            {
+                "added_node_ids": [],
+                "added_edge_ids": ["e_new_batch"],
+                "prev_nodes": {},
+                "prev_edges": {"e_pub_priv": e_priv.model_dump()},
+            }
+        ],
+    )
+    assert ok_rec is True
+    assert ws.graph.get_edge("e_new_batch") is None
+    assert ws.graph.get_edge("e_pub_priv") is not None
+
+    # CU-R09: require_typed_receipt rejects bare {"status": "ok"} without receipt/verified proof
+    sched = ServingTaskScheduler(
+        persistence_path=str(tmp_path / "rcpt_sched.json"), require_typed_receipt=True
+    )
+    await sched.start(num_workers=1)
+    try:
+
+        async def _bare_ok() -> dict[str, str]:
+            return {"status": "ok"}
+
+        async def _verified_ok() -> dict[str, object]:
+            return {"status": "ok", "receipt_id": "rcpt_1"}
+
+        t_bare = await sched.submit_background(_bare_ok(), name="bare_ok")
+        t_ver = await sched.submit_background(_verified_ok(), name="verified_ok")
+        await asyncio.sleep(0.2)
+        assert sched._task_states[t_bare].state == TaskState.UNKNOWN
+        assert sched._task_states[t_ver].state == TaskState.COMPLETED
+    finally:
+        await sched.stop()
+
+    # CU-R10: CalibrationFitArtifact missing mandatory binding fields fails closed
+    incomplete_bytes = b'{"split":"heldout","n":100,"ece":0.04}'
+    incomplete_art = CalibrationFitArtifact(
+        artifact_id="art_inc",
+        eval_split="heldout",
+        sample_size=100,
+        eval_ece=0.04,
+        artifact_digest=hashlib.sha256(incomplete_bytes).hexdigest(),
+    )
+    assert incomplete_art.verify_bytes(incomplete_bytes) is False
+
+    # MM-035: monotonic clock_domain events are NOT pruned against Unix wall time
+    import time as _t
+
+    fuser = PerceptionFuser(window_seconds=5.0)
+    await fuser.on_perception_event(
+        Message(
+            type=MessageType.EVENT,
+            source_node_id="mic",
+            topic="perception.audio",
+            tenant_id="t1",
+            session_id="s1",
+            payload={
+                "text": "beep",
+                "timestamp": _t.monotonic(),
+                "clock_domain": "monotonic",
+                "principal_id": "alice",
+            },
+        )
+    )
+    if fuser._fusion_task is not None:
+        fuser._fusion_task.cancel()
+    fuser._prune_window()
+    assert len(fuser._window) == 1
+
+    # MM-032: VoiceStreamBridge forwards turn_id and publishes empty is_final=True marker
+    pub_msgs: list[Message] = []
+
+    class _FakeBus2:
+        async def publish(self, _topic: str, msg: Message) -> None:
+            pub_msgs.append(msg)
+
+    vb = VoiceStreamBridge()
+    vb.bus = _FakeBus2()  # type: ignore[assignment]
+    await vb._dispatch_sentence(
+        "s1", "", True, tenant_id="t1", principal_id="alice", turn_id="turn_99"
+    )
+    assert len(pub_msgs) == 1
+    assert pub_msgs[0].payload["is_final"] is True
+    assert pub_msgs[0].payload["turn_id"] == "turn_99"

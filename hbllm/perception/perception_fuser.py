@@ -259,17 +259,44 @@ class PerceptionFuser:
         self._total_correlations += len(candidates)
         return candidates
 
+    def _filter_domain_window(self, win: deque[PerceptionEvent]) -> deque[PerceptionEvent]:
+        """Prune events per clock_domain so monotonic/custom clocks never compare against wall time (MM-035)."""
+        if not win:
+            return win
+        wall_cutoff = time.time() - self.window_seconds
+        mono_cutoff = time.monotonic() - self.window_seconds
+        domain_max: dict[str, float] = {}
+        wall_domains = ("", "wall", "utc", "wall_utc", "system")
+        for ev in win:
+            dom = ev.clock_domain
+            if dom not in (*wall_domains, "monotonic"):
+                prev = domain_max.get(dom)
+                if prev is None or ev.timestamp > prev:
+                    domain_max[dom] = ev.timestamp
+        kept: deque[PerceptionEvent] = deque()
+        for ev in win:
+            dom = ev.clock_domain
+            if dom == "monotonic":
+                if ev.timestamp >= mono_cutoff:
+                    kept.append(ev)
+            elif dom in wall_domains:
+                if ev.timestamp >= wall_cutoff:
+                    kept.append(ev)
+            else:
+                if ev.timestamp >= domain_max[dom] - self.window_seconds:
+                    kept.append(ev)
+        return kept
+
     def _prune_window(self) -> None:
-        """Remove events older than the window across global and scoped deques."""
-        cutoff = time.time() - self.window_seconds
-        while self._window and self._window[0].timestamp < cutoff:
-            self._window.popleft()
+        """Remove events older than the window per clock domain across global and scoped deques."""
+        self._window = self._filter_domain_window(self._window)
         empty_keys: list[tuple[str, str, str]] = []
-        for skey, win in self._scoped_windows.items():
-            while win and win[0].timestamp < cutoff:
-                win.popleft()
-            if not win:
+        for skey, win in list(self._scoped_windows.items()):
+            kept = self._filter_domain_window(win)
+            if not kept:
                 empty_keys.append(skey)
+            else:
+                self._scoped_windows[skey] = kept
         for skey in empty_keys:
             self._scoped_windows.pop(skey, None)
 
