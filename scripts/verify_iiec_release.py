@@ -8,7 +8,11 @@ import json
 import sys
 from pathlib import Path
 
-from benchmarks.iiec.evidence import scan_for_redaction_leaks, verify_run_bundle
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from benchmarks.iiec.evidence import scan_for_redaction_leaks, verify_run_bundle  # noqa: E402
 
 
 def main() -> int:
