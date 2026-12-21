@@ -310,7 +310,12 @@ class TestCheckpointResumeAnd500kScale:
             target_format=ArtifactFormat.MARKDOWN,
             units=tuple(specs),
         )
-        compiler = OutputCompiler(contract_registry=reg, max_workers=4, max_repairs_per_unit=1)
+        compiler = OutputCompiler(
+            contract_registry=reg,
+            synthesizer=DeterministicArtifactSynthesizer(enable_token_padding=True),
+            max_workers=4,
+            max_repairs_per_unit=1,
+        )
 
         # Phase A: Build wave 0 (first 14 chapters) cleanly and stop as checkpoint
         partial = compiler.compile_blueprint(

@@ -199,6 +199,8 @@ class CompiledArtifactUnit:
     file_path: str = ""
     repair_traces: tuple[RepairAttemptRecord, ...] = ()
     synthesis_prompt_context: str = ""
+    is_scaffold: bool = True
+    substantive_verified: bool = False
 
     def to_concept_node(self, *, tenant_id: str, blueprint_id: str) -> ConceptNode:
         return ConceptNode(
@@ -230,6 +232,8 @@ class CompiledArtifactUnit:
                 "exported_symbols": list(self.exported_symbols[:32]),
                 "span_doc_id": self.span_doc_id,
                 "file_path": self.file_path,
+                "is_scaffold": self.is_scaffold,
+                "substantive_verified": self.substantive_verified,
             },
         )
 
@@ -284,7 +288,21 @@ class UnitVerifier(Protocol):
 
 
 class DeterministicArtifactSynthesizer:
-    """Zero-LLM synthesizer & violation-guided repair engine across Markdown/Python/JSON/HTML/Text."""
+    """Zero-LLM scaffold synthesizer & violation-guided repair engine.
+
+    Produces explicitly labeled structural scaffolds without repetitive padding by default
+    (``enable_token_padding=False``). Padding for synthetic scale benchmarks must be opted
+    into explicitly and is bounded by ``max_target_chars``.
+    """
+
+    def __init__(
+        self,
+        *,
+        enable_token_padding: bool = False,
+        max_target_chars: int = 131_072,
+    ) -> None:
+        self._enable_token_padding = bool(enable_token_padding)
+        self._max_target_chars = max(0, int(max_target_chars))
 
     def synthesize(self, context: SynthesisContext) -> str:
         unit = context.unit
@@ -304,15 +322,17 @@ class DeterministicArtifactSynthesizer:
             content = self._apply_targeted_repairs(content, context)
         return content
 
-    @staticmethod
     def _pad_to_target(
+        self,
         lines: list[str],
         unit: ArtifactUnitSpec,
         comment_prefix: str = "",
         comment_suffix: str = "",
     ) -> str:
         text = "\n".join(lines).rstrip() + "\n"
-        target_chars = max(0, int(unit.target_tokens_est) * 4)
+        if not self._enable_token_padding:
+            return text
+        target_chars = min(max(0, int(unit.target_tokens_est) * 4), self._max_target_chars)
         if len(text) < target_chars and target_chars > 256:
             # Pad deterministically using grounded spec notes without invalidating syntax
             safe_uid = str(unit.unit_id)
@@ -365,6 +385,8 @@ class DeterministicArtifactSynthesizer:
             f'"""Auto-compiled module {unit.unit_id}: {unit.title}."""',
             "",
             "from __future__ import annotations",
+            "",
+            "# ARTIFACT_STATUS: SCAFFOLD (not substantively verified executable)",
             "",
         ]
         # Reference upstream exports safely via documented symbol tuple + optional import comment
@@ -1035,6 +1057,9 @@ class OutputCompiler:
                         commit_batch_size=32,
                     )
 
+            is_scaffold = isinstance(self._synthesizer, DeterministicArtifactSynthesizer)
+            substantive_verified = unit_passed and not is_scaffold and bool(self._verifiers)
+
             cunit = CompiledArtifactUnit(
                 unit_id=spec.unit_id,
                 ordinal=spec.ordinal,
@@ -1055,6 +1080,8 @@ class OutputCompiler:
                 file_path=spec.file_path,
                 repair_traces=tuple(repair_records),
                 synthesis_prompt_context=prompt_ctx_snapshot,
+                is_scaffold=is_scaffold,
+                substantive_verified=substantive_verified,
             )
 
             # Commit unit ConceptNode + PART_OF / DEPENDS_ON edges transactionally

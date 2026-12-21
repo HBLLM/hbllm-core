@@ -32,6 +32,7 @@ class VisionNode(Node):
         provider: VisionProvider | None = None,
         *,
         allow_mock_provider: bool = False,
+        allow_hash_embedding_fallback: bool = False,
         allowed_media_roots: tuple[str, ...] | None = None,
         ocr_timeout_s: float = 15.0,
         max_media_bytes: int = 20 * 1024 * 1024,
@@ -50,8 +51,10 @@ class VisionNode(Node):
         self.projector = MultimodalProjector(llm_dim=4096)
         self._last_caption_cache: dict[str, str] = {}
         self._last_embedding_cache: dict[str, list[float]] = {}
+        self._last_embedding_kind_cache: dict[str, str] = {}
         self._vision_provider = provider  # Optional typed VisionProvider
         self._allow_mock_provider = bool(allow_mock_provider)
+        self._allow_hash_embedding_fallback = bool(allow_hash_embedding_fallback)
         self._allowed_media_roots = allowed_media_roots
         self._ocr_timeout_s = max(0.1, float(ocr_timeout_s))
         self._max_media_bytes = max(1024, int(max_media_bytes))
@@ -149,31 +152,38 @@ class VisionNode(Node):
                 logger.info("Frame unchanged for %s. Returning cached result.", cache_key)
                 caption = self._last_caption_cache[cache_key]
                 embedding = self._last_embedding_cache.get(cache_key, [])
+                embedding_kind = self._last_embedding_kind_cache.get(cache_key, "unavailable")
                 return message.create_response(
                     {
                         "text": caption,
                         "domain": "vision",
                         "embedding": embedding,
+                        "embedding_kind": embedding_kind,
                         "cached": True,
                     }
                 )
 
             # If changed (or first run), process image and get embedding
             caption = await asyncio.to_thread(self._process_image, str(image_data))
-            embedding = await asyncio.to_thread(self._embed_image, str(image_data))
+            embedding, embedding_kind = await asyncio.to_thread(
+                self._embed_image_with_kind, str(image_data)
+            )
 
             if len(self._last_caption_cache) >= self._max_cache_entries:
                 oldest = next(iter(self._last_caption_cache))
                 self._last_caption_cache.pop(oldest, None)
                 self._last_embedding_cache.pop(oldest, None)
+                self._last_embedding_kind_cache.pop(oldest, None)
             self._last_caption_cache[cache_key] = caption
             self._last_embedding_cache[cache_key] = embedding
+            self._last_embedding_kind_cache[cache_key] = embedding_kind
 
             return message.create_response(
                 {
                     "text": caption,
                     "domain": "vision",
                     "embedding": embedding,
+                    "embedding_kind": embedding_kind,
                     "cached": False,
                 }
             )
@@ -269,7 +279,7 @@ class VisionNode(Node):
             return str(res[0]["generated_text"])
         raise RuntimeError("No vision model pipeline is available.")
 
-    def _embed_image(self, path_or_hex: str) -> list[float]:
+    def _embed_image_with_kind(self, path_or_hex: str) -> tuple[list[float], str]:
         # Delegate to typed VisionProvider if available
         if self._vision_provider is not None:
             try:
@@ -283,8 +293,12 @@ class VisionNode(Node):
 
                     image_input = pathlib.Path(path_or_hex)
 
-                loop = asyncio.get_event_loop()
-                if loop.is_running():
+                try:
+                    asyncio.get_running_loop()
+                    in_running_loop = True
+                except RuntimeError:
+                    in_running_loop = False
+                if in_running_loop:
                     import concurrent.futures
 
                     with concurrent.futures.ThreadPoolExecutor() as pool:
@@ -293,18 +307,25 @@ class VisionNode(Node):
                         ).result()
                 else:
                     embedding = asyncio.run(self._vision_provider.encode(image_input))
-                return embedding.vector
+                return list(embedding.vector), "semantic"
             except Exception as e:
                 logger.error("VisionProvider embedding failed: %s, falling back", e)
 
         if self.rust_engine:
             try:
                 image_bytes = self._get_image_bytes(path_or_hex)
-                return [float(v) for v in self.rust_engine.embed(image_bytes)]
+                return [float(v) for v in self.rust_engine.embed(image_bytes)], "semantic"
             except Exception as e:
                 logger.error("Rust embedding extraction failed: %s", e)
 
-        # Fallback pseudo-random deterministic embedding
+        if not self._allow_hash_embedding_fallback:
+            logger.debug(
+                "No real vision embedding provider available; returning empty vector "
+                "(allow_hash_embedding_fallback=False)."
+            )
+            return [], "unavailable"
+
+        # Explicit opt-in pseudo-random deterministic hash fallback (never silent in production)
         import hashlib
 
         h = hashlib.sha256(path_or_hex.encode()).digest()
@@ -312,7 +333,11 @@ class VisionNode(Node):
         for i in range(768):
             val = ((h[i % 32] + i) % 256) / 255.0 * 2.0 - 1.0
             emb.append(val)
-        return emb
+        return emb, "hash_fallback"
+
+    def _embed_image(self, path_or_hex: str) -> list[float]:
+        vec, _ = self._embed_image_with_kind(path_or_hex)
+        return vec
 
     def _extract_text_ocr_regions(self, path_or_hex: str) -> list[dict[str, Any]]:
         """Extract spatially grounded OCR regions ``{text, bbox, confidence, polygon, lang}``."""
@@ -500,7 +525,9 @@ class VisionNode(Node):
             except (RuntimeError, ValueError, TypeError, OSError, KeyError, ConnectionError):
                 pass
 
-            raw_embedding = await asyncio.to_thread(self._embed_image, data_str)
+            raw_embedding, embedding_kind = await asyncio.to_thread(
+                self._embed_image_with_kind, data_str
+            )
             projected_embedding = self.projector.project_vision(raw_embedding)
 
             content = f"[Visual Analysis] {caption}"
@@ -520,6 +547,7 @@ class VisionNode(Node):
                     "content": content,
                     "modality": "image",
                     "embedding": projected_embedding,
+                    "embedding_kind": embedding_kind,
                 },
                 correlation_id=message.correlation_id,
             )
