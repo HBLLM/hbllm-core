@@ -362,10 +362,13 @@ class CanvasSessionHub:
             tenant_id=tenant_id,
             scene_id=scene_id,
             seq=self._seq.get(key, 0),
-            ops=tuple(sorted(mat.values(), key=lambda o: (o.z, o.id))),
+            ops=(
+                ScenePatchOp(op=ScenePatchOpType.CLEAR),
+                *sorted(mat.values(), key=lambda o: (o.z, o.id)),
+            ),
             viewport=self._viewports.get(key, SceneViewport()),
             sim_branch=self._branches.get(key, "main"),
-            base_revision=rev,
+            base_revision=0,
             target_revision=rev,
             event_origin=CanvasEventOrigin.HCIR_PROJECTION,
         )

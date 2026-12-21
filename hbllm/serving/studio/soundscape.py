@@ -348,11 +348,14 @@ class SoundscapeSessionHub:
             tenant_id=tenant_id,
             scene_id=scene_id,
             seq=self._seq.get(key, 0),
-            ops=tuple(sorted(mat.values(), key=lambda o: (o.track, o.id))),
+            ops=(
+                AudioPatchOp(op=AudioPatchOpType.CLEAR),
+                *sorted(mat.values(), key=lambda o: (o.track, o.id)),
+            ),
             sample_rate=self._sample_rates.get(key, 16000),
             duration_s=self._durations.get(key, 0.0),
             sim_branch=self._branches.get(key, "main"),
-            base_revision=rev,
+            base_revision=0,
             target_revision=rev,
             event_origin=AudioEventOrigin.HCIR_PROJECTION,
         )

@@ -519,6 +519,14 @@ class FrozenGraphView:
     def all_edge_ids(self) -> frozenset[str]:
         return frozenset(self._edges.keys())
 
+    def all_nodes(self) -> list[HCIRNode]:
+        """Return deep-copied snapshots of all visible nodes (CognitiveGraph read parity)."""
+        return [n.model_copy(deep=True) for n in self._nodes.values()]
+
+    def all_edges(self) -> list[HCIREdge]:
+        """Return deep-copied snapshots of all visible edges (CognitiveGraph read parity)."""
+        return [e.model_copy(deep=True) for e in self._edges.values()]
+
     def count_by_type(self, node_type: HCIRNodeType) -> int:
         """Count nodes of the given type without deep-copying."""
         return sum(1 for n in self._nodes.values() if n.node_type == node_type)
