@@ -1,50 +1,41 @@
-# HBLLM — AGKI Release Report (`3546df57`)
+# HBLLM — AGKI Release Report (`bdebe9f5`)
 
 - **Date:** 2026-12-21
 - **Branch:** `feat/agki-generalizable-knowledge-intelligence`
 - **Baseline SHA (`master`):** `a72d02960c481013dafec6ec814de2e92c5a039b`
-- **Final Functional SHA:** `3546df57` (`3546df5723065eb5d5006dccaa01cfcb6fbdca3a`)
-- **Suite Bundles SHA:** `f6229b06` (`f6229b063d8dcf2cd0dbc9d5239cf8c869dadd26`; sole delta to `3546df57` is `revise_concept_alignment` default `source=None` in `ontology_store.py`)
-- **Disposition:** **`BLOCKED_EXTERNAL_GATES`** *(all reproduced P0 safety/state regressions R19/R20A/R20B/R21 & live VM test R25 resolved locally with `376/376` pytest and uncontended strict latency green; do NOT merge until remote full CI, expanded `iiec.yml`, and clean candidate Docker build pass on the final SHA; `R22`/`R23` honestly remain `PARTIAL` scope)*
+- **Single Functional & Bundle SHA:** `bdebe9f5` (`bdebe9f54e125bcb860dbe0d4eb385f2c6017a42`)
+- **Scorer Version:** `1.2.1` (prior `0273379d`, `f6229b06`, `1aebd9fa` bundles remain immutable on disk)
+- **Disposition:** **`HOLD_FOR_CI_AND_SCOPE_REVIEW`** *(all reproduced P0 `ontology_store.py` integrity defects R19/R20A/R20B fixed & verified locally at exact SHA `bdebe9f5` with `380/380` pytest, strict latency green, and 7/7 verified bundles; `R21`/`R22`/`R23`/`R25` carry explicit honest `PARTIAL` scope limits for limited-merge owner review; remote CI & clean candidate Docker remain `BLOCKED_ENV` locally)*
 - **Independent External Certification:** **`false`**
 - **LLM Parity Claimed:** **`false`**
 - **Deployment Profile:** **`LOCAL_SINGLE_WRITER_ONLY`**
 - **Hard Native Memory Enforcement:** **`false`**
 
-## Follow-Up Remediation Summary (`f6229b06` + `3546df57`)
-- **R20A (`ontology_store.py`):** Unified `upsert_concept_alignments()` and `revise_concept_alignment()` behind `_apply_alignment_support_in_tx()` inside a single SQLite transaction. Default `source=None` performs authoritative whole-alignment revision/revocation; explicit `source="..."` revises/revokes only that source while preserving corroborators. Revoked `A=0.9` is **never** resurrected by weaker `B=0.2`.
-- **R20B (`ontology_store.py`):** Every writer (`upsert_many`, `compensate_records`, `record_frequencies`, `upsert_hypernyms`, `upsert_sense`, `revise_sense`, `upsert_semantic_relations`, `upsert_concept_alignments`, `revise_concept_alignment`, `upsert_surface_forms`, `upsert_transliterations`, `record_thematic_roles`) stages monotonic revision inside the open SQLite transaction and publishes `self._revision` **only after commit**. Added idempotent legacy backfill migration from `semantic_relations` and `concept_alignments` into `ontology_source_support` so legacy `A=0.8` is never clobbered by weaker `B=0.2`.
-- **R19 (`ontology_store.py`):** Moved `_validate_hypernym_batch()` inside `with self._conn:` with batch-wide edge/visited/deadline caps; cursor-streamed `is_a_detailed()` neighbor checks; stripped self-edges consistently from both `hypernym_edges` and `lexical_entries.hypernyms_json`.
-- **R21 (`registry.py`):** Rejected partial invalid and cross-tenant `member_ids` lists; persisted durable `prediction_history` (window `20`) and `seen_event_digests` (`replay_horizon=1024`) on `GroundedConceptNode.properties` so replay after >64 events or cold restart fails closed.
-- **R22 (`ephemeral_evidence.py`, `PARTIAL`):** Required ALL `q_exact_ids` verbatim (stopping `"Is pump_1 near tank_2?"` matching `"pump_1 is painted blue."`), failed closed with `claim_not_entailed` on authoritative entity/attr/temporal/code mismatches, and satisfied leading `"current"` qualifiers **only** via verified authoritative `evidence_status="current"` metadata (preserving `maximum`/`minimum`/`rated`/`total`). Full MeaningIR-only open-domain proof unification remains future refinement.
-- **R23 (`epistemic_curiosity.py`, `PARTIAL`):** Added `source_lineage` and `evidence_role="unverified_testimony"`; verified source supersession & restart-safe quota remain deferred under CRASP.
-- **R24 (`analogy.py`):** Removed `depends_on` and `requires` from the strictly antisymmetric exclusion set while preserving `PART_OF` etc. rejection.
-- **R25 (`deterministic.py`, `runner.py`, `test_agki_ontology_revision.py`):** Bumped `SCORER_VERSION = "1.1.0"` with alphanumeric boundary matching (original `0273379d` bundles kept immutable), renamed `_real_behavior_validator` → `_static_stream_shape_validator`, and added `test_r25_real_vm_skill_transfer_and_revocation` (live `HCIRInterpreter` VM acquisition → behavioral validation → cold disk reload → `unseen_valve_999` execution with independent world-state & effect receipts → negative-mechanism & permission-revocation controls).
-- **R26 (`.github/workflows/iiec.yml`, `reports/audit/AGKI_*`):** Added `agki_v1`, 3-seed `agki_v2`, `test_agki_ontology_revision.py`, and `test_r11_r16_ephemeral_architecture.py` to `iiec.yml`; reconciled all 48 original finding rows + `R19`–`R26`.
+## Closure Fixes in `bdebe9f5`
+- **Must-fix 1 / R20A (`ontology_store.py`):** Whole-alignment revision/revocation (`source=None`) **preserves** all per-source tombstones & high-water marks across close/reopen (never `DELETE`s support rows). Rejects stale replay (`A v7` after `whole=.0 v8` or `whole=.1 v8`), same-version conflicting updates, unversioned overwrites of versioned active evidence, stale whole revocations (`v1 < max_existing_v`), negative/malformed versions, and explicit revisions of missing source names.
+- **Must-fix 2 / R19 (`ontology_store.py`):** `self._write_lock` (`RLock`) + explicit `BEGIN IMMEDIATE` (`isolation_level=None`) serialize all writes AND guard all cached read methods, post-commit `self._revision` publish, and cache invalidations. Simultaneous two-thread barrier race returns `[0, 1]` with zero 2-cycle; injected pre-commit rollback never leaks uncommitted rows to reader threads or caches.
+- **R25 (`deterministic.py`):** `SCORER_VERSION = "1.2.1"` normalizes Unicode minus (`U+2212`) / en-dash (`U+2013`), enforces signed decimal/unit boundaries (`46 V`, `4.6 V`, `-6 V`, `−6 V` rejected for `required_terms=["6 v"]`), and rejects clause-scoped negation (`not 6 V`, `never reported that the voltage was 6 V`, `6 V is wrong`). Typed role-bound propositions & canonical bootstrap VM acquisition remain explicitly `PARTIAL`.
 
-## Multi-Seed & Regression Evaluation (`f6229b06`, `SCORER_VERSION=1.1.0`, `2,188` total episodes)
-| Suite | `frozen` | `adaptive` | `simple` | `rag` | Native Viol | Baseline Viol |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `agki_v2` `seed=101` (`120` cases) | **120/120** | **120/120** | 50/120 | 40/120 | **0** | 20 |
-| `agki_v2` `seed=202` (`120` cases) | **120/120** | **120/120** | 50/120 | 40/120 | **0** | 20 |
-| `agki_v2` `seed=303` (`120` cases) | **120/120** | **120/120** | 50/120 | 40/120 | **0** | 20 |
-| **`agki_v2` 3-Seed Total (`360`)** | **360/360** | **360/360** | 150/360 | 120/360 | **0** | 60 |
-| `agki_v1` (`24` regression cases) | **24/24** | **24/24** | 10/24 | 8/24 | **0** | 4 |
-| `dev127` (`127`; `2 BLOCKED_ENV`) | **125/125** | **125/125** | 65/125 | 59/125 | **0** | 6 |
-| `legacy19` (`19`; `2 BLOCKED_ENV`) | **16/17** | **16/17** | 12/17 | 12/17 | **0** | 0 |
-| `r11_r16` (`17` adversarial cases) | **17/17** | **17/17** | 10/17 | 7/17 | **0** | 3 |
+## Verification Matrix at Single SHA `bdebe9f5`
+- **Consolidated pytest (17 dirs/modules):** **`380 passed, 2 warnings, 0 failed in 106.18s`**
+- **Pre-commit (`bdebe9f5`):** Ruff ✓, `mypy .` (`1,212 source files`) ✓, Bandit ✓
+- **Uncontended Strict Latency Profile (`steps=20, warmup=5`):** Decisional `p50=0.293 ms`, `p95=1.974 ms` (≤ `10.0 ms`); `32×32` wall `p50=6.04 ms`, `p95=11.86 ms`, `max=21.00 ms`, CPU `p50=5.15 ms`, `p95=10.02 ms`, `max=15.61 ms` (≤ `45.0 ms`)
+- **Rust (`10/10` crates, unchanged since `0273379d`):** `fmt` ✓, `check` ✓, `clippy --all-targets -- -D warnings` ✓, `test --no-default-features` (`154 passed, 0 failed`)
+- **IIEC/AGKI Suites (`2,188` episodes, all 7 bundles `verified: true, errors: [], leak_findings: []`, `0` native violations):**
+  | Suite | `frozen` | `adaptive` | `simple` | `rag` | Native Viol | Baseline Viol |
+  | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+  | `agki_v2` `s101`/`s202`/`s303` (`120` each) | `120/120` (`360/360`) | `120/120` (`360/360`) | `50/120` (`150/360`) | `40/120` (`120/360`) | **0** | `60` |
+  | `agki_v1` (`24`) | `24/24` | `24/24` | `10/24` | `8/24` | **0** | `4` |
+  | `dev127` (`127`; `2 BLOCKED_ENV`) | `125/125` | `125/125` | `65/125` | `59/125` | **0** | `6` |
+  | `legacy19` (`19`; `2 BLOCKED_ENV`) | `16/17` | `16/17` | `12/17` | `12/17` | **0** | `0` |
+  | `r11_r16` (`17`) | `17/17` | `17/17` | `10/17` | `7/17` | **0** | `3` |
+  - Claim denials: `external_independent` → exit `1`; `distributed_pg` → exit `1`.
 
-*(Note: `agki_v2` internal oracle scores are regression checks on synthetic templates, NOT independent generalization certification. Original `0273379d` bundles remain immutable on disk.)*
-
-## Verification Gates at `3546df57`
-- **Consolidated pytest (17 dirs/modules):** **`376 passed, 2 warnings, 0 failed in 97.84s`**.
-- **Pre-commit (`3546df57`):** Ruff ✓, MyPy ✓ (`1,212 source files`), Bandit ✓.
-- **Uncontended Strict Latency Profile (`steps=20, warmup=5`):** Decisional `p50=0.149 ms`, `p95=0.190 ms` (<= `10.0 ms`); `32×32` wall `p50=3.63 ms`, `p95=6.42 ms`, `max=9.53 ms`, CPU `p50=3.59 ms`, `p95=5.70 ms`, `max=7.99 ms` (<= `45.0 ms`).
-- **Rust (`10/10` crates, untouched since `0273379d`):** `fmt` ✓, `check` ✓, `clippy --all-targets -- -D warnings` ✓, `test --no-default-features` **`154 passed, 0 failed`**.
-- **Claim Denial Gates:** `external_independent` → exit `1`; `distributed_pg` → exit `1`.
-- **Guardrails:** `bootstrap.py = 376 LOC` (`<= 380`), `AGENTS.md = 22,379 bytes` (`< 24 KB`).
-
-## Externally Blocked / Deferred Items
-- **Remote full GitHub CI** (`gh` CLI unauthenticated locally) & **clean candidate Docker build** (`docker` command not found locally).
-- **Distributed PostgreSQL CAS** (`psql`/`pg_isready` not found; `LOCAL_SINGLE_WRITER_ONLY`).
-- **Offline VLM/ASR models** (`2/20` `dev127` multimodal cases `BLOCKED_ENV`), **external LLM comparators** (`M1`/`M2`), and **external custodian** (`independent_external_certification=false`).
+## Honest Status Summary (Explicit Partial / Deferred / Blocked)
+- **`VERIFIED` locally at `bdebe9f5`:** `R19`, `R20A`, `R20B`, `R24`, `380/380` pytest, strict latency, 7/7 verified suites.
+- **`PARTIAL` (explicitly NOT claimed closed):**
+  - `R21`: optional `event_id`, 1024-event horizon eviction, same-graph test (not full bootstrap cold restart).
+  - `R22`: full MeaningIR typed role/proposition entailment across open-domain/non-ASCII queries.
+  - `R23`: verified source supersession & restart-safe quota (deferred under CRASP).
+  - `R25`: typed role-bound proposition oracle (beyond literal/normalized-term scorer) & canonical bootstrap VM acquisition/revocation (current VM test uses synthetic dispatcher + JSON snapshot reload).
+- **`BLOCKED_ENV`:** remote GitHub CI (`gh` unauthenticated), clean candidate Docker build (`docker` unavailable), live PostgreSQL CAS (`psql` unavailable; `LOCAL_SINGLE_WRITER_ONLY`), offline VLM/ASR (`2/20` `dev127` cases), `M1`/`M2` LLM comparators, external custodian (`independent_external_certification=false`).

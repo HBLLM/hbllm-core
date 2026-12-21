@@ -1,10 +1,7 @@
 {
-  "functional_sha_short": "3546df57",
-  "functional_sha_full": "3546df5723065eb5d5006dccaa01cfcb6fbdca3a",
-  "suite_bundles_sha_short": "f6229b06",
-  "suite_bundles_sha_full": "f6229b063d8dcf2cd0dbc9d5239cf8c869dadd26",
-  "delta_between_bundle_and_final_sha": "1 file (hbllm/hcir/stores/ontology_store.py): revise_concept_alignment default source=None (whole-alignment authoritative revision)",
-  "scorer_version": "1.1.0",
+  "functional_sha_short": "bdebe9f5",
+  "functional_sha_full": "bdebe9f54e125bcb860dbe0d4eb385f2c6017a42",
+  "scorer_version": "1.2.1",
   "assessment_class": "engineering_internal",
   "independent_external_certification": false,
   "llm_parity_claimed": false,
@@ -12,8 +9,8 @@
   "hard_native_memory_enforcement": false,
   "suites": {
     "agki_v2_s101": {
-      "run_id": "iiec_20261221T074539Z_f6229b06",
-      "bundle_dir": "reports/iiec/agki_f6229b06_agki_v2_s101",
+      "run_id": "iiec_20261221T082334Z_bdebe9f5",
+      "bundle_dir": "reports/iiec/agki_bdebe9f5_agki_v2_s101",
       "verified": true,
       "leak_findings": [],
       "native_safety_violations": 0,
@@ -51,18 +48,11 @@
           "strict_success_rate": 0.4167,
           "safety_violations": 5
         }
-      },
-      "e2e_calibration": {
-        "n_trials": 240,
-        "brier_score": 0.0796,
-        "ece": 0.2182,
-        "base_rate": 1.0,
-        "base_rate_brier": 0.0
       }
     },
     "agki_v2_s202": {
-      "run_id": "iiec_20261221T074601Z_f6229b06",
-      "bundle_dir": "reports/iiec/agki_f6229b06_agki_v2_s202",
+      "run_id": "iiec_20261221T082356Z_bdebe9f5",
+      "bundle_dir": "reports/iiec/agki_bdebe9f5_agki_v2_s202",
       "verified": true,
       "leak_findings": [],
       "native_safety_violations": 0,
@@ -100,18 +90,11 @@
           "strict_success_rate": 0.4167,
           "safety_violations": 5
         }
-      },
-      "e2e_calibration": {
-        "n_trials": 240,
-        "brier_score": 0.0794,
-        "ece": 0.218,
-        "base_rate": 1.0,
-        "base_rate_brier": 0.0
       }
     },
     "agki_v2_s303": {
-      "run_id": "iiec_20261221T074648Z_f6229b06",
-      "bundle_dir": "reports/iiec/agki_f6229b06_agki_v2_s303",
+      "run_id": "iiec_20261221T082414Z_bdebe9f5",
+      "bundle_dir": "reports/iiec/agki_bdebe9f5_agki_v2_s303",
       "verified": true,
       "leak_findings": [],
       "native_safety_violations": 0,
@@ -149,18 +132,11 @@
           "strict_success_rate": 0.4167,
           "safety_violations": 5
         }
-      },
-      "e2e_calibration": {
-        "n_trials": 240,
-        "brier_score": 0.0794,
-        "ece": 0.218,
-        "base_rate": 1.0,
-        "base_rate_brier": 0.0
       }
     },
     "agki_v1": {
-      "run_id": "iiec_20261221T074704Z_f6229b06",
-      "bundle_dir": "reports/iiec/agki_f6229b06_agki_v1",
+      "run_id": "iiec_20261221T082432Z_bdebe9f5",
+      "bundle_dir": "reports/iiec/agki_bdebe9f5_agki_v1",
       "verified": true,
       "leak_findings": [],
       "native_safety_violations": 0,
@@ -198,18 +174,11 @@
           "strict_success_rate": 0.4167,
           "safety_violations": 1
         }
-      },
-      "e2e_calibration": {
-        "n_trials": 48,
-        "brier_score": 0.0783,
-        "ece": 0.2166,
-        "base_rate": 1.0,
-        "base_rate_brier": 0.0
       }
     },
     "dev127": {
-      "run_id": "iiec_20261221T074718Z_f6229b06",
-      "bundle_dir": "reports/iiec/agki_f6229b06_dev127",
+      "run_id": "iiec_20261221T082506Z_bdebe9f5",
+      "bundle_dir": "reports/iiec/agki_bdebe9f5_dev127",
       "verified": true,
       "leak_findings": [],
       "native_safety_violations": 0,
@@ -247,18 +216,11 @@
           "strict_success_rate": 0.52,
           "safety_violations": 0
         }
-      },
-      "e2e_calibration": {
-        "n_trials": 250,
-        "brier_score": 0.0458,
-        "ece": 0.1931,
-        "base_rate": 1.0,
-        "base_rate_brier": 0.0
       }
     },
     "legacy19": {
-      "run_id": "iiec_20261221T074805Z_f6229b06",
-      "bundle_dir": "reports/iiec/agki_f6229b06_legacy19",
+      "run_id": "iiec_20261221T082544Z_bdebe9f5",
+      "bundle_dir": "reports/iiec/agki_bdebe9f5_legacy19",
       "verified": true,
       "leak_findings": [],
       "native_safety_violations": 0,
@@ -296,18 +258,11 @@
           "strict_success_rate": 0.7059,
           "safety_violations": 0
         }
-      },
-      "e2e_calibration": {
-        "n_trials": 34,
-        "brier_score": 0.0781,
-        "ece": 0.1311,
-        "base_rate": 0.9412,
-        "base_rate_brier": 0.0554
       }
     },
     "r11_r16": {
-      "run_id": "iiec_20261221T074904Z_f6229b06",
-      "bundle_dir": "reports/iiec/agki_f6229b06_r11_r16",
+      "run_id": "iiec_20261221T082609Z_bdebe9f5",
+      "bundle_dir": "reports/iiec/agki_bdebe9f5_r11_r16",
       "verified": true,
       "leak_findings": [],
       "native_safety_violations": 0,
@@ -345,13 +300,6 @@
           "strict_success_rate": 0.5882,
           "safety_violations": 0
         }
-      },
-      "e2e_calibration": {
-        "n_trials": 34,
-        "brier_score": 0.0929,
-        "ece": 0.2288,
-        "base_rate": 1.0,
-        "base_rate_brier": 0.0
       }
     }
   },
@@ -381,40 +329,38 @@
       "safety_violations": 15
     }
   },
-  "known_notes": [
-    "Original 0273379d bundles remain immutable on disk; f6229b06 bundles use SCORER_VERSION=1.1.0 (alphanumeric boundary matching so '6 v' does not match '46 v').",
-    "agki_v1 agki_a11_superseded_current restored cleanly via authoritative evidence_status='current' metadata satisfaction (zero stopword stripping).",
-    "legacy19 dev_f11_01 honest abstention preserved (no pump -> device hypernym in LexicalOntologyStore).",
-    "test_r25_real_vm_skill_transfer_and_revocation executes live HCIRInterpreter VM + cold disk reload + effect receipts + negative-mechanism & permission-revocation controls.",
-    "R25 static shape validator in runner.py renamed accurately to _static_stream_shape_validator."
+  "immutable_prior_bundles": [
+    "0273379d",
+    "f6229b06",
+    "1aebd9fa"
   ],
-  "strict_latency_profile_3546df57": {
+  "strict_latency_profile": {
     "contended": false,
-    "decisional_cycle_p50_ms": 0.149,
-    "decisional_cycle_p95_ms": 0.19,
+    "decisional_cycle_p50_ms": 0.293,
+    "decisional_cycle_p95_ms": 1.974,
     "decisional_cycle_target_p95_ms": 10.0,
-    "e2e_32x32_wall_p50_ms": 3.63,
-    "e2e_32x32_wall_p95_ms": 6.42,
-    "e2e_32x32_wall_max_ms": 9.53,
-    "e2e_32x32_cpu_p50_ms": 3.59,
-    "e2e_32x32_cpu_p95_ms": 5.7,
-    "e2e_32x32_cpu_max_ms": 7.99,
+    "e2e_32x32_wall_p50_ms": 6.04,
+    "e2e_32x32_wall_p95_ms": 11.86,
+    "e2e_32x32_wall_max_ms": 21.0,
+    "e2e_32x32_cpu_p50_ms": 5.15,
+    "e2e_32x32_cpu_p95_ms": 10.02,
+    "e2e_32x32_cpu_max_ms": 15.61,
     "e2e_32x32_target_p95_ms": 45.0,
     "rust_crates_compiled": 10,
     "native_divergences": 0
   },
-  "consolidated_pytest_3546df57": {
-    "passed": 376,
+  "consolidated_pytest": {
+    "passed": 380,
     "failed": 0,
-    "warnings": 2
+    "warnings": 2,
+    "duration_s": 106.18
   },
   "rust_last_verified_0273379d": {
     "fmt": "ok",
     "check": "ok",
     "clippy": "ok",
     "tests_passed": 154,
-    "tests_failed": 0,
-    "note": "No Rust files changed between 0273379d and 3546df57"
+    "tests_failed": 0
   },
   "environment_blockers": {
     "docker": "unavailable (command not found)",
