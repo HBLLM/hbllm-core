@@ -107,7 +107,9 @@ class _Proposition:
 
 
 def _normalize_category_token(text: str) -> str:
-    clean = text.strip().lower()
+    clean = text.strip().lower().rstrip(".")
+    if clean.startswith(("a ", "an ")):
+        clean = clean.split(" ", 1)[1].strip()
     for suffix in (" objects", " object", " entities", " entity", " items", " item", " things"):
         if clean.endswith(suffix) and len(clean) > len(suffix):
             return clean[: -len(suffix)].strip()
@@ -974,28 +976,67 @@ class DeductionOperator:
             (r.universal_category, _normalize_category_token(r.consequent)) for r in universal_rules
         }
         extended_rules = list(sorted_rules)
-        for r1 in universal_rules:
-            mid = _normalize_category_token(r1.consequent)
-            for r2 in universal_rules:
-                if r1.source_id == r2.source_id:
-                    continue
-                if r2.universal_category == mid:
-                    target_norm = _normalize_category_token(r2.consequent)
-                    pair = (r1.universal_category, target_norm)
-                    if pair not in seen_univ_pairs and r1.universal_category != target_norm:
-                        seen_univ_pairs.add(pair)
-                        extended_rules.append(
-                            _Rule(
-                                antecedents=r1.antecedents,
-                                consequent=r2.consequent,
-                                confidence=min(r1.confidence, r2.confidence),
-                                source_id=f"{r1.source_id}+{r2.source_id}",
-                                semantic_degree=prof.t_norm(r1.semantic_degree, r2.semantic_degree),
-                                rule_kind="universal",
-                                universal_category=r1.universal_category,
-                                universal_polarity=True,
-                            )
+        # Direct universal rule opposition ("all X are Y" vs "no X are Y")
+        neg_universal_rules = [
+            r for r in sorted_rules if r.rule_kind == "universal" and not r.universal_polarity
+        ]
+        for rp in universal_rules:
+            rp_target = _normalize_category_token(rp.consequent)
+            for rn in neg_universal_rules:
+                rn_raw = (
+                    rn.consequent[4:].strip() if rn.consequent.startswith("not ") else rn.consequent
+                )
+                rn_target = _normalize_category_token(rn_raw)
+                if rp.universal_category == rn.universal_category and rp_target == rn_target:
+                    ckey = (rp.universal_category, "universal_is", rp_target, rp.consequent)
+                    if ckey not in conflict_keys:
+                        conflict_keys.add(ckey)
+                        conflicts.append(
+                            {
+                                "type": "universal_contradiction",
+                                "subject": rp.universal_category,
+                                "predicate": "is",
+                                "object_value": rp_target,
+                                "existing_claim": f"all {rp.universal_category} are {rp_target}",
+                                "derived_claim": f"no {rn.universal_category} are {rn_target}",
+                                "derived_polarity": False,
+                                "evidence_ids": [rp.source_id, rn.source_id],
+                            }
                         )
+
+        # Bounded transitive closure over positive universal rules
+        for _ in range(max(1, max_iterations)):
+            added_univ = False
+            cur_univ = [
+                r for r in extended_rules if r.rule_kind == "universal" and r.universal_polarity
+            ]
+            for r1 in cur_univ:
+                mid = _normalize_category_token(r1.consequent)
+                for r2 in universal_rules:
+                    if r1.source_id == r2.source_id:
+                        continue
+                    if r2.universal_category == mid:
+                        target_norm = _normalize_category_token(r2.consequent)
+                        pair = (r1.universal_category, target_norm)
+                        if pair not in seen_univ_pairs and r1.universal_category != target_norm:
+                            seen_univ_pairs.add(pair)
+                            added_univ = True
+                            extended_rules.append(
+                                _Rule(
+                                    antecedents=r1.antecedents,
+                                    consequent=r2.consequent,
+                                    confidence=min(r1.confidence, r2.confidence),
+                                    source_id=f"{r1.source_id}+{r2.source_id}",
+                                    semantic_degree=prof.t_norm(
+                                        r1.semantic_degree, r2.semantic_degree
+                                    ),
+                                    rule_kind="universal",
+                                    universal_category=r1.universal_category,
+                                    universal_polarity=True,
+                                )
+                            )
+            if not added_univ:
+                break
 
         for iteration in range(max_iterations):
             if len(new_conclusions) >= max_derivations:

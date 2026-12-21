@@ -815,6 +815,9 @@ class DialogueService:
         deadline_mono: float | None = None,
         max_steps: int | None = None,
         cancel_event: Any | None = None,
+        ephemeral_evidence: Any | None = None,
+        authorized_evidence_scopes: frozenset[str] | None = None,
+        trusted_evidence_metadata: dict[str, dict[str, Any]] | None = None,
     ) -> Any:
         """Process natural language dialogue via Pure-HCIR multi-clause & single-turn pipeline."""
         import time as _time
@@ -919,6 +922,100 @@ class DialogueService:
                 response_text="Permission denied for principal tenant scope.",
             )
 
+        # Governed zero-persistence ephemeral evidence grounding (strictly turn-scoped, R11-R16).
+        if ephemeral_evidence is not None:
+            from hbllm.hcir.language.core.ephemeral_evidence import (
+                ground_and_answer_ephemeral,
+                resolve_authorized_evidence_scopes,
+            )
+            from hbllm.hcir.language.core.epistemic_policy import (
+                CognitiveEpistemicState,
+                TruthState,
+            )
+            from hbllm.hcir.types import TrustTier as _TrustTier
+
+            eff_world = str(getattr(self.config, "world_id", "") or "").strip()
+            eff_pid = str(getattr(principal, "principal_id", "") or "").strip()
+            try:
+                eff_is_admin = int(getattr(principal, "trust_tier", _TrustTier.UNTRUSTED)) >= int(
+                    _TrustTier.ADMIN
+                )
+            except (TypeError, ValueError):
+                eff_is_admin = False
+            eff_scopes = resolve_authorized_evidence_scopes(
+                principal,
+                tenant_id=eff_tenant,
+                requested_scopes=authorized_evidence_scopes,
+            )
+            ev_res = ground_and_answer_ephemeral(
+                text,
+                ephemeral_evidence,
+                authorized_scopes=eff_scopes,
+                tenant_id=eff_tenant,
+                world_id=eff_world,
+                principal_id=eff_pid,
+                is_admin=eff_is_admin,
+                trusted_metadata=trusted_evidence_metadata,
+                require_trusted_metadata=trusted_evidence_metadata is not None,
+                max_steps=max_steps if max_steps is not None else 128,
+                deadline_mono=deadline_mono,
+                cancel_event=cancel_event,
+            )
+            t_state = (
+                TruthState.CONFLICTED
+                if ev_res.is_contradicted
+                else (TruthState.TRUE if ev_res.is_known else TruthState.UNKNOWN)
+            )
+            if ev_res.partial_aborted:
+                ev_turn_status = (
+                    "cancelled" if ev_res.reason_code == "cancelled" else "budget_exceeded"
+                )
+            elif ev_res.refused:
+                ev_turn_status = "refused"
+            else:
+                ev_turn_status = "read_only" if read_only else "ephemeral_grounded"
+            return LanguageTurnResult(
+                raw_input=text,
+                language=language,
+                semantic_frame=SemanticFrame(
+                    frame_type=FrameType.QUERY,
+                    predicate="ephemeral_evidence_grounding",
+                    query_target=ev_res.reason_code,
+                    metadata=LanguageMetadata(language=language, raw_text=text),
+                ),
+                epistemic_state=CognitiveEpistemicState(
+                    target_predicate="ephemeral_evidence_grounding",
+                    target_subject=text.strip(),
+                    confidence=ev_res.confidence,
+                    uncertainty=round(max(0.0, 1.0 - ev_res.confidence), 4),
+                    support_count=len(ev_res.cited_source_ids),
+                    contradiction_count=1 if ev_res.is_contradicted else 0,
+                    freshness=1.0,
+                    truth_state=t_state,
+                    conflict=1.0 if ev_res.is_contradicted else 0.0,
+                    is_known=ev_res.is_known,
+                    raw_belief_value=ev_res.answer_text or None,
+                    provenance=ev_res.provenance_kind or "ephemeral_acl_grounded",
+                ),
+                response_text=ev_res.answer_text,
+                is_success=(
+                    ev_res.is_known
+                    and not ev_res.abstained
+                    and not ev_res.refused
+                    and not ev_res.partial_aborted
+                ),
+                pending_intervention=(
+                    ev_res.is_contradicted or ev_res.refused or ev_res.partial_aborted
+                ),
+                turn_status=ev_turn_status,
+                memory_commit_status="skipped_read_only" if read_only else "skipped_ephemeral",
+                steps_executed=ev_res.steps_executed,
+                cited_source_ids=ev_res.cited_source_ids,
+                provenance_kind=ev_res.provenance_kind,
+                confidence_kind=ev_res.confidence_kind,
+                derivation=list(ev_res.derivation),
+            )
+
         if read_only:
             ro_steps = 1  # segmentation & language detection
 
@@ -975,7 +1072,165 @@ class DialogueService:
             if aborted is not None:
                 return aborted
 
+            def _ro_graph_recall() -> LanguageTurnResult | None:
+                import json as _json
+
+                from hbllm.hcir.graph import HCIRNodeType
+                from hbllm.hcir.language.core.meaning_reasoning import (
+                    _is_node_acl_visible,
+                    _is_node_blocked_lifecycle,
+                )
+                from hbllm.hcir.types import SecurityLevel, TrustTier
+
+                nonlocal ro_steps
+                eff_world = str(getattr(self.config, "world_id", "") or "").strip()
+                eff_pid = str(getattr(principal, "principal_id", "") or speaker or "").strip()
+                tier_raw = getattr(principal, "trust_tier", TrustTier.UNTRUSTED)
+                try:
+                    eff_tier = int(tier_raw)
+                except (TypeError, ValueError):
+                    eff_tier = int(TrustTier.UNTRUSTED)
+                is_admin = eff_tier >= int(TrustTier.ADMIN)
+
+                q_toks = {
+                    t
+                    for t in text.lower().replace("?", "").replace(".", "").split()
+                    if len(t) >= 3
+                    and t
+                    not in {"what", "where", "when", "which", "who", "the", "are", "was", "is"}
+                }
+                if not q_toks:
+                    return None
+                best_claim = ""
+                best_hits = 0
+                best_id = ""
+                graphs = []
+                if self.tiered_workspace is not None:
+                    for tier_name in ("working_state", "brain", "persistent"):
+                        ws = getattr(self.tiered_workspace, tier_name, None)
+                        g = getattr(ws, "graph", None) if ws is not None else None
+                        if g is not None:
+                            graphs.append(g)
+                elif self.workspace is not None:
+                    graphs.append(self.workspace.graph)
+                for g in graphs:
+                    for ntype in (
+                        HCIRNodeType.BELIEF,
+                        HCIRNodeType.FACT,
+                        HCIRNodeType.EVIDENCE,
+                        HCIRNodeType.EPISODE,
+                    ):
+                        for node in g.nodes_by_type(ntype):
+                            ro_steps += 1
+                            ro_abort = _ro_check()
+                            if ro_abort is not None:
+                                return ro_abort
+                            n_scope = getattr(node, "scope", None)
+                            n_tenant = str(getattr(n_scope, "tenant_id", "") or "").strip()
+                            # R12: Strict tenant isolation (reject missing/foreign tenant).
+                            if eff_tenant != "default":
+                                if n_tenant != eff_tenant:
+                                    continue
+                            elif n_tenant and n_tenant != "default":
+                                continue
+                            # R12: Strict lifecycle check (never resurrect archived/superseded/retracted).
+                            if _is_node_blocked_lifecycle(node):
+                                continue
+                            n_props = getattr(node, "properties", None) or {}
+                            # R12: Strict world isolation when world_id is attached to node.
+                            n_world = str(n_props.get("world_id", "") or "").strip()
+                            if eff_world and n_world and n_world != eff_world:
+                                continue
+                            # R12: Strict principal / private scope isolation.
+                            n_sec = getattr(n_scope, "security_level", None)
+                            n_owner = str(
+                                getattr(n_scope, "user_id", "")
+                                or n_props.get("owner_principal_id", "")
+                                or ""
+                            ).strip()
+                            is_priv_node = bool(n_props.get("private_to_principal")) or (
+                                n_sec == SecurityLevel.USER
+                            )
+                            if is_priv_node and not is_admin:
+                                if not eff_pid or n_owner != eff_pid:
+                                    continue
+                            if not is_admin and not _is_node_acl_visible(node, eff_pid):
+                                continue
+                            if ntype == HCIRNodeType.EPISODE:
+                                if bool(n_props.get("retracted", False)):
+                                    continue
+                                if str(n_props.get("turn_type", "")) != "assertion":
+                                    continue
+                            txt = str(
+                                getattr(node, "claim", "")
+                                or getattr(node, "statement", "")
+                                or getattr(node, "content", "")
+                                or getattr(node, "description", "")
+                                or n_props.get("utterance", "")
+                                or ""
+                            ).strip()
+                            if not txt and n_props.get("meaning_ir_json"):
+                                try:
+                                    txt = str(
+                                        _json.loads(str(n_props["meaning_ir_json"])).get(
+                                            "raw_text", ""
+                                        )
+                                        or ""
+                                    ).strip()
+                                except Exception:
+                                    txt = ""
+                            if not txt:
+                                continue
+                            low_toks = set(txt.lower().replace(".", "").replace(",", "").split())
+                            hits = len(q_toks & low_toks)
+                            if hits >= 2 and hits > best_hits:
+                                best_hits = hits
+                                best_claim = txt
+                                best_id = str(getattr(node, "id", ""))
+                if not best_claim:
+                    return None
+                from hbllm.hcir.language.core.epistemic_policy import (
+                    CognitiveEpistemicState,
+                    TruthState,
+                )
+
+                return LanguageTurnResult(
+                    raw_input=text,
+                    language=language,
+                    semantic_frame=SemanticFrame(
+                        frame_type=FrameType.QUERY,
+                        predicate="hcir_graph_recall",
+                        query_target=best_id,
+                        metadata=LanguageMetadata(language=language, raw_text=text),
+                    ),
+                    epistemic_state=CognitiveEpistemicState(
+                        target_predicate="hcir_graph_recall",
+                        target_subject=text.strip(),
+                        confidence=round(min(0.9, 0.5 + 0.1 * best_hits), 4),
+                        uncertainty=0.2,
+                        support_count=1,
+                        freshness=1.0,
+                        truth_state=TruthState.TRUE,
+                        is_known=True,
+                        raw_belief_value=best_claim,
+                        provenance="hcir_graph_read_only",
+                    ),
+                    response_text=best_claim,
+                    is_success=True,
+                    turn_status="read_only",
+                    memory_commit_status="skipped_read_only",
+                    steps_executed=ro_steps + 1,
+                    cited_source_ids=[best_id] if best_id else [],
+                    provenance_kind="retrieved_evidence",
+                    confidence_kind="heuristic",
+                    derivation=[f"ro_graph_recall({best_id})"] if best_id else [],
+                )
+
             if preflight_fail is not None:
+                if self._is_natural_question(text, language=language):
+                    recalled = _ro_graph_recall()
+                    if recalled is not None:
+                        return recalled
                 preflight_fail.turn_status = "read_only"
                 preflight_fail.memory_commit_status = "skipped_read_only"
                 preflight_fail.pending_social_plan = None
@@ -1033,6 +1288,10 @@ class DialogueService:
                         memory_commit_status="skipped_read_only",
                         steps_executed=ro_steps,
                     )
+
+                recalled = _ro_graph_recall()
+                if recalled is not None:
+                    return recalled
 
             first_plan = frozen_plans[0] if frozen_plans else {}
             early = first_plan.get("early")

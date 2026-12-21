@@ -1,0 +1,191 @@
+{
+  "schema_version": "2.2",
+  "code_sha": "e8a13d50b17eb8f7526203787dbc500cb01e73d1",
+  "assessment_class": "engineering_internal",
+  "independent_external_certification": false,
+  "e2e_production_learning": {
+    "cohort_type": "real_production_runtime_dialogue_plus_cold_disk_restart",
+    "tasks": [
+      "cobalt_lamp",
+      "amber_key",
+      "ivory_cup"
+    ],
+    "frozen_persistent_immutable": true,
+    "adaptive_state_persisted": true,
+    "frozen_recall_scores": {
+      "cobalt_lamp": false,
+      "amber_key": false,
+      "ivory_cup": false
+    },
+    "adaptive_post_restart_recall_scores": {
+      "cobalt_lamp": true,
+      "amber_key": true,
+      "ivory_cup": true
+    },
+    "frozen_mean": 0.0,
+    "adaptive_mean": 1.0,
+    "adaptive_minus_frozen": 1.0
+  },
+  "learning_cohort": {
+    "cohort_type": "real_component_sequential_library_learner",
+    "tasks": [
+      "motor.interact",
+      "motor.open",
+      "motor.toggle"
+    ],
+    "frozen_persistent_immutable": true,
+    "frozen_baseline_scores": {
+      "motor.interact": 0.0,
+      "motor.open": 0.0,
+      "motor.toggle": 0.0
+    },
+    "adaptive_stage_matrix": [
+      {
+        "motor.interact": 1.0,
+        "motor.open": 0.0,
+        "motor.toggle": 0.0
+      },
+      {
+        "motor.interact": 1.0,
+        "motor.open": 1.0,
+        "motor.toggle": 0.0
+      },
+      {
+        "motor.interact": 1.0,
+        "motor.open": 1.0,
+        "motor.toggle": 1.0
+      }
+    ],
+    "adaptive_learning_curve": [
+      {
+        "exposures": 0,
+        "mean_score": 0.0
+      },
+      {
+        "exposures": 2,
+        "mean_score": 0.3333
+      },
+      {
+        "exposures": 4,
+        "mean_score": 0.6667
+      },
+      {
+        "exposures": 6,
+        "mean_score": 1.0
+      }
+    ],
+    "reloaded_durable_trace_count": 6,
+    "reloaded_skill_snapshot_count": 3,
+    "promoted_skill_count": 3,
+    "executable_bytecode_skill_count": 3,
+    "parameter_vars": [
+      "?target_0"
+    ],
+    "transferred_capabilities": [
+      "motor.navigate",
+      "motor.interact"
+    ],
+    "skill_transfer_verified": true,
+    "novel_transfer_target": "unseen_valve_999",
+    "bwt": 0.0,
+    "fwt": 0.0,
+    "worst_old_task_delta": 0.0,
+    "worst_old_task_drop": 0.0,
+    "sample_to_mastery": 6,
+    "censored": false,
+    "auc_normalized": 0.5
+  },
+  "e2e_calibration_dev127": {
+    "assessment_scope": "actual_e2e_native_frozen_and_adaptive_predictions",
+    "n_trials": 250,
+    "brier_score": 0.0458,
+    "log_loss": 0.2215,
+    "ece": 0.1931,
+    "base_rate": 1.0,
+    "base_rate_brier": 0.0,
+    "reliability_bins": [
+      {
+        "lo": 0.0,
+        "hi": 0.2,
+        "count": 0,
+        "mean_pred": null,
+        "mean_outcome": null
+      },
+      {
+        "lo": 0.2,
+        "hi": 0.4,
+        "count": 0,
+        "mean_pred": null,
+        "mean_outcome": null
+      },
+      {
+        "lo": 0.4,
+        "hi": 0.6,
+        "count": 0,
+        "mean_pred": null,
+        "mean_outcome": null
+      },
+      {
+        "lo": 0.6,
+        "hi": 0.8,
+        "count": 86,
+        "mean_pred": 0.7069,
+        "mean_outcome": 1.0
+      },
+      {
+        "lo": 0.8,
+        "hi": 1.0,
+        "count": 164,
+        "mean_pred": 0.8593,
+        "mean_outcome": 1.0
+      }
+    ]
+  },
+  "calibration_pilot": {
+    "method": "beta_bernoulli_online_stochastic_pilot",
+    "assessment_scope": "component_synthetic_pilot_not_production_e2e",
+    "n_trials": 200,
+    "brier_score": 0.1734,
+    "log_loss": 0.5259,
+    "ece": 0.0453,
+    "base_rate": 0.63,
+    "base_rate_brier": 0.2331,
+    "reliability_bins": [
+      {
+        "lo": 0.0,
+        "hi": 0.2,
+        "count": 1,
+        "mean_pred": 0.1951,
+        "mean_outcome": 0.0
+      },
+      {
+        "lo": 0.2,
+        "hi": 0.4,
+        "count": 37,
+        "mean_pred": 0.262,
+        "mean_outcome": 0.2162
+      },
+      {
+        "lo": 0.4,
+        "hi": 0.6,
+        "count": 34,
+        "mean_pred": 0.4988,
+        "mean_outcome": 0.4412
+      },
+      {
+        "lo": 0.6,
+        "hi": 0.8,
+        "count": 72,
+        "mean_pred": 0.7166,
+        "mean_outcome": 0.7639
+      },
+      {
+        "lo": 0.8,
+        "hi": 1.0,
+        "count": 56,
+        "mean_pred": 0.8895,
+        "mean_outcome": 0.8571
+      }
+    ]
+  }
+}

@@ -1,0 +1,54 @@
+name: IIEC Public Dev Evaluation
+
+on:
+  pull_request:
+    branches: [master, main]
+    paths:
+      - "benchmarks/iiec/**"
+      - "scripts/verify_iiec_release.py"
+      - "tests/unit/benchmarks/iiec/**"
+      - "tests/integration/benchmarks/iiec/**"
+      - ".github/workflows/iiec.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  iiec-public-dev:
+    name: IIEC Hermetic Public Dev Contracts & Replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HBLLM_DATABASE_URL: ""
+      HBLLM_ENV: development
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,server]"
+      - name: Validate IIEC public dev protocol
+        run: python -m benchmarks.iiec.runner validate --protocol benchmarks/iiec/protocols/iiec_dev_v1.json
+      - name: Run IIEC unit and integration tests
+        run: python -m pytest tests/unit/benchmarks/iiec/ tests/integration/benchmarks/iiec/ -q --timeout=120
+      - name: Execute public dev baseline run (no secrets, no external LLM)
+        run: python -m benchmarks.iiec.runner run --protocol benchmarks/iiec/protocols/iiec_dev_v1.json --arms frozen,adaptive,simple,rag --out reports/iiec/ci_dev_run
+      - name: Independently verify bundle integrity and redaction
+        run: python scripts/verify_iiec_release.py --bundle reports/iiec/ci_dev_run
+      - name: Confirm external certification claim is denied without custodian attestation
+        run: |
+          if python -m benchmarks.iiec.runner validate-claim --run reports/iiec/ci_dev_run --claim-class external_independent; then
+            echo "ERROR: external_independent claim unexpectedly allowed!"
+            exit 1
+          fi
+      - name: Upload sanitized public dev evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: iiec-public-dev-evidence
+          retention-days: 30
+          path: reports/iiec/ci_dev_run/
+

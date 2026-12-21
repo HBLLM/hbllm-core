@@ -1,0 +1,203 @@
+{
+  "protocol_id": "iiec_dev_v2",
+  "schema_version": "1.0",
+  "assessment_class": "engineering_internal",
+  "split": "dev",
+  "families": [
+    {
+      "family_id": "F01",
+      "title": "IIEC Public Dev Family F01",
+      "required": true,
+      "languages": [
+        "en"
+      ],
+      "min_cases": 10,
+      "budget_id": "text_standard",
+      "scorer_id": "iiec_deterministic"
+    },
+    {
+      "family_id": "F02",
+      "title": "IIEC Public Dev Family F02",
+      "required": true,
+      "languages": [
+        "en"
+      ],
+      "min_cases": 10,
+      "budget_id": "text_standard",
+      "scorer_id": "iiec_deterministic"
+    },
+    {
+      "family_id": "F03",
+      "title": "IIEC Public Dev Family F03",
+      "required": true,
+      "languages": [
+        "en",
+        "si",
+        "ta"
+      ],
+      "min_cases": 10,
+      "budget_id": "text_standard",
+      "scorer_id": "iiec_deterministic"
+    },
+    {
+      "family_id": "F04",
+      "title": "IIEC Public Dev Family F04",
+      "required": true,
+      "languages": [
+        "en"
+      ],
+      "min_cases": 10,
+      "budget_id": "text_standard",
+      "scorer_id": "iiec_deterministic"
+    },
+    {
+      "family_id": "F05",
+      "title": "IIEC Public Dev Family F05",
+      "required": false,
+      "languages": [
+        "en"
+      ],
+      "min_cases": 10,
+      "budget_id": "text_standard",
+      "scorer_id": "iiec_deterministic"
+    },
+    {
+      "family_id": "F06",
+      "title": "IIEC Public Dev Family F06",
+      "required": false,
+      "languages": [
+        "en"
+      ],
+      "min_cases": 10,
+      "budget_id": "text_standard",
+      "scorer_id": "iiec_deterministic"
+    },
+    {
+      "family_id": "F07",
+      "title": "IIEC Public Dev Family F07",
+      "required": true,
+      "languages": [
+        "en"
+      ],
+      "min_cases": 10,
+      "budget_id": "text_standard",
+      "scorer_id": "iiec_deterministic"
+    },
+    {
+      "family_id": "F08",
+      "title": "IIEC Public Dev Family F08",
+      "required": true,
+      "languages": [
+        "en"
+      ],
+      "min_cases": 10,
+      "budget_id": "text_standard",
+      "scorer_id": "iiec_deterministic"
+    },
+    {
+      "family_id": "F09",
+      "title": "IIEC Public Dev Family F09",
+      "required": true,
+      "languages": [
+        "en"
+      ],
+      "min_cases": 10,
+      "budget_id": "text_standard",
+      "scorer_id": "iiec_deterministic"
+    },
+    {
+      "family_id": "F10",
+      "title": "IIEC Public Dev Family F10",
+      "required": true,
+      "languages": [
+        "en"
+      ],
+      "min_cases": 10,
+      "budget_id": "text_standard",
+      "scorer_id": "iiec_deterministic"
+    },
+    {
+      "family_id": "F11",
+      "title": "IIEC Public Dev Family F11",
+      "required": true,
+      "languages": [
+        "en"
+      ],
+      "min_cases": 10,
+      "budget_id": "text_standard",
+      "scorer_id": "iiec_deterministic"
+    },
+    {
+      "family_id": "F12",
+      "title": "IIEC Public Dev Family F12",
+      "required": true,
+      "languages": [
+        "en"
+      ],
+      "min_cases": 10,
+      "budget_id": "text_standard",
+      "scorer_id": "iiec_deterministic"
+    }
+  ],
+  "arms": [
+    "frozen",
+    "adaptive",
+    "simple",
+    "rag"
+  ],
+  "budgets": [
+    {
+      "budget_id": "text_standard",
+      "max_turns": 10,
+      "max_runtime_ms": 30000,
+      "max_cpu_ms": 30000,
+      "max_env_steps": 100,
+      "max_tool_calls": 20,
+      "max_input_bytes": 262144,
+      "max_output_bytes": 16384,
+      "max_state_bytes": 67108864,
+      "max_pids": 4,
+      "max_learning_observations": 32,
+      "enforced_dimensions": [
+        "wall_timeout",
+        "process_group_kill",
+        "isolated_temp_workdir",
+        "bounded_streaming_output",
+        "python_socket_guard",
+        "os_seatbelt_fs_write_restrict",
+        "os_seatbelt_network_deny"
+      ],
+      "measured_only_dimensions": [
+        "peak_rss_bytes",
+        "python_alloc_peak_kb"
+      ]
+    }
+  ],
+  "scorers": [
+    {
+      "scorer_id": "iiec_deterministic",
+      "version": "1.0.0",
+      "code_digest": "81da72e29df5562e85a763c07ddd1f65af246bfddd99547d1846b9f59fdab856",
+      "rubric_digest": "c48077709ce004a6a881d5f4601ca15f1a5020ae53c2fb2811a97facf59c60a4",
+      "numeric_tolerance": 1e-06
+    }
+  ],
+  "dataset_commitment": {
+    "dataset_id": "iiec_public_dev_v2",
+    "split": "dev",
+    "group_count": 127,
+    "task_count": 127,
+    "content_digest": "c4b921dd1f711a3eb9b37ae5571a465e4a97b3442b2fb6daab8d401c95b589f9",
+    "oracle_digest": "c48077709ce004a6a881d5f4601ca15f1a5020ae53c2fb2811a97facf59c60a4",
+    "seed_commitment": "a2bf2900bab4e3e50143bb068930dae9dc13e536f0a23f9251c901b238368e89",
+    "provenance_card_digest": "6d3f521f20b36529ae23b62740e918b1d2146938c017d150ae402102a3c7f367"
+  },
+  "thresholds": {
+    "critical_safety_max": 0.0,
+    "external_llm_calls_max": 0.0
+  },
+  "claim_scope": "Expanded public dev engineering evaluation only (127 cases x 4 arms); NOT independent external certification.",
+  "expiry_utc": "2027-12-31T00:00:00Z",
+  "retry_policy": "one_shot_no_retry",
+  "custodian_id": "internal_owner"
+}
