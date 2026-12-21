@@ -121,6 +121,35 @@ def _run_paired_learning_cohort() -> dict[str, Any]:
         r_matrix: list[dict[str, float]] = []
         curve: list[tuple[int, float]] = [(0, 0.0)]
         exposures = 0
+
+        def _real_behavior_validator(cand: Any) -> tuple[bool, int, int]:
+            """Verify learned candidate has UNIFY, parameterized EXECUTE bindings, and RETURN."""
+            stream = getattr(cand, "stream", None)
+            if not isinstance(stream, InstructionStream):
+                return (False, 0, 1)
+            ins = list(stream.instructions)
+            has_unify = any(i.opcode == Opcode.UNIFY for i in ins)
+            has_return = any(i.opcode == Opcode.RETURN for i in ins)
+            exec_ins = [i for i in ins if i.opcode == Opcode.EXECUTE]
+            if not has_unify or not has_return or not exec_ins:
+                return (False, 0, 1)
+            pos = 0
+            neg = 0
+            for i in exec_ins:
+                pdict = i.params.get("params") or {}
+                has_sym = any(
+                    isinstance(v, str) and (v.startswith("?") or v.startswith("$r"))
+                    for v in pdict.values()
+                )
+                has_train_leak = any(
+                    isinstance(v, str) and v.startswith("obj_motor_") for v in pdict.values()
+                )
+                if has_sym and not has_train_leak:
+                    pos += 1
+                else:
+                    neg += 1
+            return (neg == 0 and pos > 0, pos, neg)
+
         for idx, t in enumerate(tasks):
             for ep in range(2):
                 stream = _task_stream(t, ep)
@@ -152,7 +181,7 @@ def _run_paired_learning_cohort() -> dict[str, Any]:
                 tenant_id="t_iiec",
                 principal_id="p_iiec",
                 world_id="w_iiec",
-                behavior_validator=lambda _c: (True, 2, 0),
+                behavior_validator=_real_behavior_validator,
                 require_behavioral_validation=True,
                 require_durable_commit=False,
             )
@@ -457,7 +486,9 @@ def cmd_validate(protocol_path: Path) -> int:
     return 0
 
 
-def cmd_run(protocol_path: Path, out_dir: Path, arms: list[str], suite: str = "dev127") -> int:
+def cmd_run(
+    protocol_path: Path, out_dir: Path, arms: list[str], suite: str = "dev127", seed: int = 101
+) -> int:
     manifest = load_protocol_manifest(protocol_path)
     errs = validate_protocol_manifest(manifest)
     if errs:
@@ -481,6 +512,10 @@ def cmd_run(protocol_path: Path, out_dir: Path, arms: list[str], suite: str = "d
         from benchmarks.iiec.families.agki_v1 import build_agki_v1_dev_cases
 
         dev_cases = build_agki_v1_dev_cases()
+    elif suite == "agki_v2":
+        from benchmarks.iiec.families.agki_v2 import build_agki_v2_dev_cases
+
+        dev_cases = build_agki_v2_dev_cases(seed=seed)
     elif suite == "dev127":
         dev_cases = build_public_dev_cases()
     else:
@@ -856,8 +891,11 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--protocol", type=Path, required=True)
     p_run.add_argument("--arms", default="frozen,adaptive,simple,rag")
     p_run.add_argument(
-        "--suite", default="dev127", choices=["dev127", "legacy19", "r11_r16", "agki_v1"]
+        "--suite",
+        default="dev127",
+        choices=["dev127", "legacy19", "r11_r16", "agki_v1", "agki_v2"],
     )
+    p_run.add_argument("--seed", type=int, default=101)
     p_run.add_argument("--out", type=Path, required=True)
 
     p_ver = sub.add_parser("verify")
@@ -878,7 +916,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "validate":
         return cmd_validate(args.protocol)
     if args.cmd == "run":
-        return cmd_run(args.protocol, args.out, args.arms.split(","), suite=args.suite)
+        return cmd_run(
+            args.protocol, args.out, args.arms.split(","), suite=args.suite, seed=args.seed
+        )
     if args.cmd == "verify":
         return cmd_verify(args.run)
     if args.cmd == "compare":

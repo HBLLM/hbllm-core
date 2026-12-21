@@ -272,3 +272,43 @@ def test_r24_analogy_asymmetric_vs_feedback_relations() -> None:
         )
         == 1
     )
+
+
+def test_r19_is_a_detailed_enforces_traversal_and_deadline_bounds(tmp_path: Path) -> None:
+    st = LexicalOntologyStore(tmp_path / "bounds.db")
+    # Build a wide fanout + deep chain without cycles.
+    edges = [
+        ("en", "root", "b1", "s"),
+        ("en", "root", "b2", "s"),
+        ("en", "b1", "b1_1", "s"),
+        ("en", "b1", "b1_2", "s"),
+        ("en", "b2", "b2_1", "s"),
+        ("en", "b2_1", "leaf", "s"),
+    ]
+    assert st.upsert_hypernyms(edges) == len(edges)
+    assert st.is_a_detailed("root", "leaf", max_edges=1)["status"] == "truncated"
+    assert st.is_a_detailed("root", "leaf", max_visited=2)["status"] == "truncated"
+    assert st.is_a_detailed("root", "leaf", deadline_mono=0.0)["status"] == "truncated"
+    assert st.is_a_detailed("root", "leaf", max_depth=8)["status"] == "true"
+
+
+def test_r25_agki_v2_suite_size_and_seed_disjointness() -> None:
+    from benchmarks.iiec.families.agki_v2 import build_agki_v2_dev_cases
+
+    c101 = build_agki_v2_dev_cases(seed=101)
+    c202 = build_agki_v2_dev_cases(seed=202)
+    assert len(c101) == 120
+    assert len(c202) == 120
+    ids101 = {c.task.episode_id for c in c101}
+    ids202 = {c.task.episode_id for c in c202}
+    assert len(ids101) == 120
+    assert len(ids202) == 120
+    assert ids101.isdisjoint(ids202)
+    # At least 105/120 full (family, goal, observation) tuples differ across seeds.
+    pairs101 = {
+        (c.task.family_id, c.task.goal, str([o.content for o in c.task.observations])) for c in c101
+    }
+    pairs202 = {
+        (c.task.family_id, c.task.goal, str([o.content for o in c.task.observations])) for c in c202
+    }
+    assert len(pairs101 & pairs202) <= 15

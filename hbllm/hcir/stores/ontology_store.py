@@ -806,8 +806,11 @@ class LexicalOntologyStore:
         *,
         language: str = "en",
         max_depth: int = 8,
+        max_visited: int = 10_000,
+        max_edges: int = 50_000,
+        deadline_mono: float | None = None,
     ) -> dict[str, Any]:
-        """Transitive taxonomic proof distinguishing ``true``, ``false``, and ``truncated`` (AGKI-009)."""
+        """Transitive taxonomic proof distinguishing ``true``, ``false``, and ``truncated`` (R19/AGKI-009)."""
         start = child.strip().lower()
         target = ancestor.strip().lower()
         if not start or not target:
@@ -818,16 +821,24 @@ class LexicalOntologyStore:
         visited: set[str] = {start}
         queue: deque[tuple[str, list[str], int]] = deque([(start, [start], 0)])
         truncated = False
+        edges_examined = 0
         while queue:
+            if deadline_mono is not None and time.monotonic() > deadline_mono:
+                return {"status": "truncated", "path": [], "revision": self._revision}
             curr, path, depth = queue.popleft()
             if depth >= eff_depth:
                 if self.get_hypernyms(curr, language=language):
                     truncated = True
                 continue
             for parent in self.get_hypernyms(curr, language=language):
+                edges_examined += 1
+                if edges_examined > max_edges:
+                    return {"status": "truncated", "path": [], "revision": self._revision}
                 if parent == target:
                     return {"status": "true", "path": [*path, parent], "revision": self._revision}
                 if parent not in visited:
+                    if len(visited) >= max_visited:
+                        return {"status": "truncated", "path": [], "revision": self._revision}
                     visited.add(parent)
                     queue.append((parent, [*path, parent], depth + 1))
         return {
