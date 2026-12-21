@@ -1,0 +1,16 @@
+path,status,source_refs,note
+hbllm/hcir/stores/ontology_store.py,AUDITED,S03/S04/S05,AGKI-009/012/043 fixed & tested
+hbllm/hcir/grounding/concepts/registry.py,AUDITED,S06/S07,AGKI-017/020/044 fixed & tested
+hbllm/hcir/reasoning/operators/analogy.py,AUDITED,S10/S11,AGKI-022 reversed-edge check fixed & tested
+hbllm/hcir/capabilities/epistemic_curiosity.py,AUDITED,S08/S09,AGKI-006/034 source-keyed belief IDs fixed & tested
+hbllm/hcir/language/core/ephemeral_evidence.py,AUDITED,S01,AGKI-013/R18 fixes verified across 4 suites
+benchmarks/iiec/families/agki_v1.py,AUDITED,S19,24 fresh nonce cases A01-A12 added
+benchmarks/iiec/runner.py,AUDITED,S19,Registered --suite agki_v1; native exit-code gating
+tests/unit/hcir/test_agki_ontology_revision.py,AUDITED,S01/S03/S05/S06/S07/S09/S11,9 regression tests passing
+hbllm/runtime/dialogue_service.py,AUDITED,S02,Existing R12/R15/R17 wiring verified
+hbllm/runtime/bootstrap.py,AUDITED,S17,376 LOC (<=380); untouched
+hbllm/hcir/skills/library_learner.py,VERIFIED_EXISTING,S15,Cold-reloaded ?target_0 transfer verified
+hbllm/hcir/world/causal/transition_kb.py,VERIFIED_EXISTING,S16,Existing causal tests verified
+hbllm/hcir/language/reading_curriculum.py,VERIFIED_EXISTING,S12,Existing ingest tests passing
+hbllm/hcir/grounding/knowledge_bridge.py,VERIFIED_EXISTING,S13,Phase-locked under CRASP ADR 011
+plugins/developmental_adapter/concept_abstraction.py,VERIFIED_EXISTING,S18,Plugin tests pass

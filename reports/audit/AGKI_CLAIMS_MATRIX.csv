@@ -1,0 +1,12 @@
+claim,scope,status,evidence
+Taxonomy cache depth/revision safety & full DAG cycle rejection,component,VERIFIED,test_agki_ontology_revision.py
+Commit-gated concept registry & bounded 20-entry prediction history,component,VERIFIED,test_agki_ontology_revision.py
+Analogy rejects reversed existing directed edges,component,VERIFIED,test_agki_ontology_revision.py
+Independent curiosity sources preserved without overwrite,component,VERIFIED,test_agki_ontology_revision.py
+"Fresh nonce agki_v1 evaluation (24/24 native, 0 viol)",e2e_internal,VERIFIED,reports/iiec/agki_afebc07f_agki_v1
+E2E paired dialogue learning + cold SQLite restart (+1.0),e2e_internal,VERIFIED,reports/iiec/agki_afebc07f_dev127
+Cold-reloaded LibraryLearner ?target_0 skill transfer,component_snapshot,VERIFIED,reports/iiec/agki_afebc07f_dev127
+Independent external intelligence certification,external,FALSE,No external custodian engaged
+LLM parity,external,FALSE,M1/M2 not authorized or run
+Distributed multi-writer PostgreSQL readiness,deployment,FALSE,LOCAL_SINGLE_WRITER_ONLY (psql unavailable)
+Hard native memory enforcement,runtime,FALSE,peak_rss_bytes measured-only on Darwin
