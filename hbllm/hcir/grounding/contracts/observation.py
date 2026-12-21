@@ -246,15 +246,29 @@ class ObservationEnvelope:
     reference_frame: ReferenceFrame | None = None
 
     def __post_init__(self) -> None:
+        import math
+
         if not self.observation_id:
             raise ValueError("ObservationEnvelope observation_id must be non-empty")
         if self.sequence_number < 0:
             raise ValueError(f"sequence_number must be non-negative, got {self.sequence_number}")
-        if self.wall_timestamp <= 0:
-            raise ValueError(f"wall_timestamp must be positive, got {self.wall_timestamp}")
-        if self.monotonic_timestamp < 0:
+        if (
+            isinstance(self.wall_timestamp, bool)
+            or not isinstance(self.wall_timestamp, (int, float))
+            or not math.isfinite(float(self.wall_timestamp))
+            or float(self.wall_timestamp) <= 0
+        ):
             raise ValueError(
-                f"monotonic_timestamp must be non-negative, got {self.monotonic_timestamp}"
+                f"wall_timestamp must be finite and positive, got {self.wall_timestamp!r}"
+            )
+        if (
+            isinstance(self.monotonic_timestamp, bool)
+            or not isinstance(self.monotonic_timestamp, (int, float))
+            or not math.isfinite(float(self.monotonic_timestamp))
+            or float(self.monotonic_timestamp) < 0
+        ):
+            raise ValueError(
+                f"monotonic_timestamp must be finite and non-negative, got {self.monotonic_timestamp!r}"
             )
 
         # Synchronize payload_ref and raw_payload_ref
@@ -264,18 +278,20 @@ class ObservationEnvelope:
         object.__setattr__(self, "payload_ref", effective_payload_ref)
         object.__setattr__(self, "raw_payload_ref", effective_payload_ref)
 
-        # Synchronize payload_hash and provenance_hash
-        effective_hash = self.payload_hash or self.provenance_hash
-        if not effective_hash:
-            seed = (
+        # Preserve distinct content identity (payload_hash) vs event identity (provenance_hash) (MM-023/MM-040)
+        eff_payload_hash = (
+            self.payload_hash or hashlib.sha256(effective_payload_ref.encode("utf-8")).hexdigest()
+        )
+        eff_prov_hash = (
+            self.provenance_hash
+            or hashlib.sha256(
                 f"{self.observation_id}:{self.source_channel_id}:"
-                f"{self.sequence_number}:{self.wall_timestamp}:{effective_payload_ref}"
-            )
-            digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()
-            effective_hash = digest
+                f"{self.sequence_number}:{self.wall_timestamp}:{eff_payload_hash}".encode()
+            ).hexdigest()
+        )
 
-        object.__setattr__(self, "payload_hash", effective_hash)
-        object.__setattr__(self, "provenance_hash", effective_hash)
+        object.__setattr__(self, "payload_hash", eff_payload_hash)
+        object.__setattr__(self, "provenance_hash", eff_prov_hash)
 
         # Reference frame auto-inference if omitted
         if self.reference_frame is None:

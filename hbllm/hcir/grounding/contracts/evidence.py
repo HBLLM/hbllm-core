@@ -150,19 +150,23 @@ class EvidenceRecord:
         if not self.dependency_group:
             raise ValueError("dependency_group must be non-empty")
 
-        # Synchronize calibrated_posterior and calibrated_likelihood
+        # Preserve distinct likelihood P(E|H) vs posterior P(H|E) when both are supplied (CU-R10).
         eff_posterior = (
             self.calibrated_posterior
             if self.calibrated_posterior is not None
             else self.calibrated_likelihood
         )
+        eff_likelihood = (
+            self.calibrated_likelihood if self.calibrated_likelihood is not None else eff_posterior
+        )
         object.__setattr__(self, "calibrated_posterior", eff_posterior)
-        object.__setattr__(self, "calibrated_likelihood", eff_posterior)
+        object.__setattr__(self, "calibrated_likelihood", eff_likelihood)
 
         # Validate score bounds [0.0, 1.0]
         for name, val in [
             ("perceptual_score", self.perceptual_score),
             ("calibrated_likelihood", self.calibrated_likelihood),
+            ("calibrated_posterior", self.calibrated_posterior),
             ("evidence_strength", self.evidence_strength),
         ]:
             if (
@@ -174,7 +178,7 @@ class EvidenceRecord:
                 raise ValueError(f"{name} must be in range [0.0, 1.0] (finite), got {val!r}")
 
         eff_lr = resolve_and_validate_likelihood_ratio(
-            eff_posterior, self.relation, self.likelihood_ratio
+            eff_likelihood, self.relation, self.likelihood_ratio
         )
         object.__setattr__(self, "likelihood_ratio", eff_lr)
 

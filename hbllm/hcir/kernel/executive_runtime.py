@@ -11,6 +11,7 @@ import asyncio
 import logging
 import math
 import time
+import uuid
 from typing import Any
 
 from hbllm.hcir.kernel.cognitive_kernel import CognitiveKernel
@@ -334,13 +335,14 @@ class ExecutiveRuntime:
                             continue
                         if isinstance(traj, dict):
                             raw_reward = traj.get("terminal_reward", None)
-                            verified_flag = traj.get("verified", True)
-                            outcome_verified_flag = traj.get("outcome_verified", True)
+                            verified_flag = traj.get("verified", None)
+                            outcome_verified_flag = traj.get("outcome_verified", None)
                         else:
                             raw_reward = getattr(traj, "terminal_reward", None)
-                            verified_flag = getattr(traj, "verified", True)
-                            outcome_verified_flag = getattr(traj, "outcome_verified", True)
-                        if verified_flag is False or outcome_verified_flag is False:
+                            verified_flag = getattr(traj, "verified", None)
+                            outcome_verified_flag = getattr(traj, "outcome_verified", None)
+                        # CU-R08: Require explicit boolean True for BOTH verification flags (never default True!).
+                        if verified_flag is not True or outcome_verified_flag is not True:
                             rejected_unverified += 1
                             continue
                         if (
@@ -465,11 +467,20 @@ class ExecutiveRuntime:
 
             tx = None
             commit_ok = True
+            consolidation_run_id = f"cons_{uuid.uuid4().hex[:12]}"
+            pre_snapshot_digest = ""
+            failed_batch_index: int | None = None
             batches_total = 0
             batches_committed = 0
             committed_tx_ids: list[str] = []
             partial_writes_occurred = False
             if dest_ws is not None:
+                hash_fn = getattr(getattr(dest_ws, "graph", None), "canonical_hash", None)
+                if callable(hash_fn):
+                    try:
+                        pre_snapshot_digest = str(hash_fn())
+                    except Exception:
+                        pre_snapshot_digest = ""
                 ops: list[Any] = []
                 if isinstance(self._engine, Consolidatable):
                     ops = self._engine.to_transaction_operations()
@@ -512,17 +523,19 @@ class ExecutiveRuntime:
                 if self._state.tenant_id and self._state.tenant_id != "default":
                     target_scope = Scope(tenant_id=self._state.tenant_id).model_dump()
                     for op in ops:
+                        nid = str(getattr(op, "node_id", "") or "")
                         nd = getattr(op, "node_data", None)
                         if isinstance(nd, dict):
                             sc = nd.get("scope")
-                            if (
+                            # CU-R08: Only assign tenant scope to consolidation markers; never rewrite foreign/default nodes!
+                            if nid.startswith("consolidation_marker_") and (
                                 not isinstance(sc, dict)
                                 or sc.get("tenant_id", "default") == "default"
                             ):
                                 nd["scope"] = dict(target_scope)
                 batch_size = 400
                 batches_total = (len(ops) + batch_size - 1) // batch_size if ops else 0
-                for i in range(0, len(ops), batch_size):
+                for batch_idx, i in enumerate(range(0, len(ops), batch_size)):
                     batch_tx = dest_ws.commit_operations(
                         ops[i : i + batch_size],
                         author="offline_consolidation",
@@ -533,6 +546,7 @@ class ExecutiveRuntime:
                     if getattr(batch_tx, "is_committed", False) is not True:
                         commit_ok = False
                         had_failure = True
+                        failed_batch_index = batch_idx
                         partial_writes_occurred = batches_committed > 0
                         break
                     batches_committed += 1
@@ -552,13 +566,17 @@ class ExecutiveRuntime:
 
             journal_data: dict[str, Any] = {
                 "event": event_name,
+                "consolidation_run_id": consolidation_run_id,
+                "pre_snapshot_digest": pre_snapshot_digest,
                 "consolidation_count": self._consolidation_count,
                 "replay_window": replay_window,
                 "transaction_id": getattr(tx, "id", ""),
                 "committed_tx_ids": committed_tx_ids,
                 "batches_committed": batches_committed,
                 "batches_total": batches_total,
+                "failed_batch_index": failed_batch_index,
                 "partial_writes_occurred": partial_writes_occurred,
+                "requires_reconciliation": partial_writes_occurred,
                 "commit_ok": commit_ok,
                 "stages": stage_outcomes,
             }

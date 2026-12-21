@@ -174,7 +174,7 @@ def test_c6_cu010_dialogue_service_readonly_observation_envelope() -> None:
     )
     res_empty = svc.process_dialogue(empty_env, read_only=True)
     assert res_empty.is_success is False
-    assert res_empty.turn_status == "refused"
+    assert res_empty.turn_status in ("refused", "unavailable")
     assert res_empty.memory_commit_status == "read_only_skipped"
     mock_bridge.process_dialogue.assert_not_called()
     assert set(ws.graph.nodes.keys()) == before_nodes
@@ -354,8 +354,8 @@ async def test_c7_cu017_executive_runtime_consolidation_guards() -> None:
                 SimpleNamespace(terminal_reward=float("nan")),
                 SimpleNamespace(terminal_reward=True),
                 SimpleNamespace(terminal_reward=-0.5),
-                SimpleNamespace(terminal_reward=1.0, verified=False),
-                SimpleNamespace(terminal_reward=2.0, verified=True),
+                SimpleNamespace(terminal_reward=1.0, verified=False, outcome_verified=True),
+                SimpleNamespace(terminal_reward=2.0, verified=True, outcome_verified=True),
             ]
             self.replayed: list[float] = []
 

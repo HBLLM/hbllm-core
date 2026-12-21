@@ -864,12 +864,44 @@ class DialogueService:
         social_recorded = False
 
         if isinstance(dialogue, ObservationEnvelope):
-            raw_text = dialogue.metadata.get("text")
+            meta = dialogue.metadata or {}
+            raw_text = meta.get("text") or meta.get("transcript") or meta.get("ocr_text")
             if raw_text is None and isinstance(getattr(dialogue, "payload", None), dict):
                 raw_text = dialogue.payload.get("text")
             text = str(raw_text) if raw_text is not None else ""
             if read_only and not text.strip():
                 eff_lang = language or "en"
+                # Admit structured sensory observations into ephemeral read-only evaluation (CU-R05 / CU-010).
+                has_sensory_data = any(
+                    k in meta for k in ("value", "unit", "channel_id", "label", "readings", "query")
+                )
+                if has_sensory_data:
+                    summary_parts = [f"modality={dialogue.source_modality.value}"]
+                    if "channel_id" in meta:
+                        summary_parts.append(f"channel={meta['channel_id']}")
+                    if "label" in meta:
+                        summary_parts.append(f"label={meta['label']}")
+                    if "value" in meta:
+                        unit_s = f" {meta['unit']}" if meta.get("unit") else ""
+                        summary_parts.append(f"value={meta['value']}{unit_s}")
+                    if "readings" in meta:
+                        summary_parts.append(f"readings={meta['readings']}")
+                    obs_summary = (
+                        f"Read-only observation admitted ({', '.join(summary_parts)}; "
+                        f"obs_id={dialogue.observation_id}; zero mutations)."
+                    )
+                    return LanguageTurnResult(
+                        raw_input=str(meta.get("query") or ""),
+                        language=eff_lang,
+                        semantic_frame=SemanticFrame(
+                            frame_type=FrameType.ASSERTION,
+                            metadata=LanguageMetadata(language=eff_lang, raw_text=obs_summary),
+                        ),
+                        is_success=True,
+                        response_text=obs_summary,
+                        turn_status="read_only_evaluated",
+                        memory_commit_status="read_only_skipped",
+                    )
                 return LanguageTurnResult(
                     raw_input="",
                     language=eff_lang,
@@ -880,13 +912,13 @@ class DialogueService:
                             raw_text="",
                         ),
                         error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
-                        error_detail="read_only_non_text_observation_envelope_cannot_mutate",
+                        error_detail="read_only_observation_payload_unavailable",
                     ),
                     is_success=False,
                     error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
-                    error_detail="read_only_non_text_observation_envelope_cannot_mutate",
+                    error_detail="read_only_observation_payload_unavailable",
                     response_text="",
-                    turn_status="refused",
+                    turn_status="unavailable",
                     memory_commit_status="read_only_skipped",
                 )
         else:

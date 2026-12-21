@@ -286,7 +286,6 @@ async def test_cu_r11_event_bus_blocks_private_events_from_unscoped_exact_wait_a
         await waiter
 
 
-@pytest.mark.xfail(strict=True, reason="CU-R10 residual — remediate in Phase Q2")
 def test_cu_r10_builtin_platt_profile_must_not_claim_calibrated_posterior() -> None:
     cal = EvidenceCalibrator()
     rec = EvidenceRecord(
@@ -308,7 +307,6 @@ def test_cu_r10_builtin_platt_profile_must_not_claim_calibrated_posterior() -> N
     assert out.confidence_kind != "calibrated_posterior"
 
 
-@pytest.mark.xfail(strict=True, reason="CU-R08 residual — remediate in Phase Q2")
 def test_cu_r08_executive_runtime_requires_explicit_verified_flags() -> None:
     import inspect
     from pathlib import Path

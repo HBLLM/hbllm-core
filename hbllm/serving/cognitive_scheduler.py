@@ -183,8 +183,10 @@ class ServingTaskScheduler:
             asyncio.PriorityQueue(maxsize=max_queue_size)
         )
 
-        # Active tasks
+        # Active tasks (including in-flight asyncio.Task handles for real cancellation, CU-R09)
         self._active: dict[str, ScheduledTask] = {}
+        self._active_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._active_by_recurring: dict[str, set[str]] = {}
         self._completed: list[ScheduledTask] = []  # Ring buffer of last 50
 
         # Background workers & generation-fenced recurring tasks
@@ -386,14 +388,22 @@ class ServingTaskScheduler:
         return task_id
 
     def cancel_recurring(self, task_id: str) -> bool:
-        """Cancel a recurring task and fence any already-queued ticks."""
+        """Cancel a recurring task, fence queued ticks, and cancel in-flight worker tasks (CU-R09)."""
+        if len(self._cancelled_recurring) > 2048:
+            self._cancelled_recurring.pop()
         self._cancelled_recurring.add(task_id)
         had_gen = self._recurring_generations.pop(task_id, None) is not None
         task = self._recurring.pop(task_id, None)
         if task:
             task.cancel()
-            return True
-        return had_gen
+        in_flight_ids = list(self._active_by_recurring.pop(task_id, ()))
+        cancelled_active = False
+        for aid in in_flight_ids:
+            atask = self._active_tasks.pop(aid, None)
+            if atask is not None and not atask.done():
+                atask.cancel()
+                cancelled_active = True
+        return bool(task) or had_gen or cancelled_active
 
     # ── Worker Loop ──────────────────────────────────────────────────────
 
@@ -444,30 +454,114 @@ class ServingTaskScheduler:
             task.started_at = time.time()
             self._active[task.id] = task
 
-            eff_timeout = task.timeout_s
-            if task.deadline_mono is not None:
-                eff_timeout = min(eff_timeout, max(0.001, task.deadline_mono - time.monotonic()))
-
+            # Acquire resource slot with deadline awareness, then recheck fence & deadline (CU-R09).
+            acquired = False
+            run_task: asyncio.Task[Any] | None = None
             try:
-                async with self._resources.llm:
-                    task.result = await asyncio.wait_for(task.coro, timeout=eff_timeout)
-                task.state = TaskState.COMPLETED
+                if task.deadline_mono is not None:
+                    wait_rem = task.deadline_mono - time.monotonic()
+                    if wait_rem <= 0.0:
+                        self._close_coro(task.coro)
+                        task.coro = None
+                        task.state = TaskState.EXPIRED
+                        task.error = "deadline_exceeded_before_slot"
+                        continue
+                    await asyncio.wait_for(self._resources.llm.acquire(), timeout=wait_rem)
+                else:
+                    await self._resources.llm.acquire()
+                acquired = True
+
+                # Recheck recurring fence & deadline AFTER semaphore wait!
+                if task.recurring_id is not None and (
+                    task.recurring_id in self._cancelled_recurring
+                    or self._recurring_generations.get(task.recurring_id) != task.generation
+                ):
+                    self._close_coro(task.coro)
+                    task.coro = None
+                    task.state = TaskState.CANCELLED
+                    task.error = "recurring_fenced_after_slot"
+                    continue
+                if task.deadline_mono is not None and time.monotonic() > task.deadline_mono:
+                    self._close_coro(task.coro)
+                    task.coro = None
+                    task.state = TaskState.EXPIRED
+                    task.error = "deadline_exceeded_during_slot_wait"
+                    continue
+
+                eff_timeout = task.timeout_s
+                if task.deadline_mono is not None:
+                    eff_timeout = min(
+                        eff_timeout, max(0.001, task.deadline_mono - time.monotonic())
+                    )
+
+                run_task = asyncio.create_task(task.coro)
+                task.coro = None
+                self._active_tasks[task.id] = run_task
+                if task.recurring_id is not None:
+                    self._active_by_recurring.setdefault(task.recurring_id, set()).add(task.id)
+
+                task.result = await asyncio.wait_for(run_task, timeout=eff_timeout)
+                if isinstance(task.result, dict):
+                    st = str(task.result.get("status", "")).strip().lower()
+                    if st in ("failed", "error", "denied", "rejected"):
+                        task.state = TaskState.FAILED
+                        task.error = str(task.result.get("error") or st)
+                    elif st == "cancelled":
+                        task.state = TaskState.CANCELLED
+                        task.error = str(task.result.get("error") or "cancelled")
+                    elif st in ("expired", "budget_exceeded"):
+                        task.state = TaskState.EXPIRED
+                        task.error = str(task.result.get("error") or st)
+                    else:
+                        task.state = TaskState.COMPLETED
+                else:
+                    task.state = TaskState.COMPLETED
             except asyncio.TimeoutError:
-                task.state = TaskState.FAILED
-                task.error = f"Timed out after {eff_timeout:.3f}s"
-                logger.warning("Task '%s' timed out", task.name)
+                if run_task is not None and not run_task.done():
+                    run_task.cancel()
+                if task.coro is not None:
+                    self._close_coro(task.coro)
+                    task.coro = None
+                task.state = (
+                    TaskState.EXPIRED
+                    if (task.deadline_mono is not None and time.monotonic() >= task.deadline_mono)
+                    else TaskState.FAILED
+                )
+                task.error = (
+                    "deadline_exceeded"
+                    if task.state == TaskState.EXPIRED
+                    else f"Timed out after {task.timeout_s:.3f}s"
+                )
+                logger.warning("Task '%s' timed out/expired (%s)", task.name, task.state)
             except asyncio.CancelledError:
+                if run_task is not None and not run_task.done():
+                    run_task.cancel()
+                if task.coro is not None:
+                    self._close_coro(task.coro)
+                    task.coro = None
                 task.state = TaskState.CANCELLED
-                return
+                if not self._started:
+                    return
             except Exception as e:
+                if task.coro is not None:
+                    self._close_coro(task.coro)
+                    task.coro = None
                 task.state = TaskState.FAILED
                 task.error = str(e)
                 logger.exception("Task '%s' failed", task.name)
             finally:
+                if acquired:
+                    self._resources.llm.release()
+                self._active_tasks.pop(task.id, None)
+                if task.recurring_id is not None:
+                    rec_set = self._active_by_recurring.get(task.recurring_id)
+                    if rec_set is not None:
+                        rec_set.discard(task.id)
+                        if not rec_set:
+                            self._active_by_recurring.pop(task.recurring_id, None)
                 task.completed_at = time.time()
                 self._active.pop(task.id, None)
                 self._completed.append(task)
-                # Keep only last 50
                 if len(self._completed) > 50:
                     self._completed = self._completed[-50:]
 

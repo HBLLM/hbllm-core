@@ -11,38 +11,70 @@ from hbllm.hcir.grounding.contracts.evidence import (
 
 @dataclass(frozen=True)
 class PlattProfile:
-    """Platt scaling parameters: P(E|H) = 1 / (1 + exp(-(slope * s + intercept)))."""
+    """Platt scaling parameters with explicit empirical fit provenance (CU-R10)."""
 
     slope: float
     intercept: float
+    fitted: bool = False
+    fit_dataset: str = ""
+    fit_sample_size: int = 0
+    prior_prob: float = 0.5
+
+    def __post_init__(self) -> None:
+        if not (math.isfinite(float(self.slope)) and math.isfinite(float(self.intercept))):
+            raise ValueError("PlattProfile slope and intercept must be finite")
+        if (
+            isinstance(self.prior_prob, bool)
+            or not isinstance(self.prior_prob, (int, float))
+            or not math.isfinite(float(self.prior_prob))
+            or not (0.0 < float(self.prior_prob) < 1.0)
+        ):
+            raise ValueError(f"PlattProfile prior_prob must be in (0, 1), got {self.prior_prob!r}")
+        if int(self.fit_sample_size) < 0:
+            raise ValueError("PlattProfile fit_sample_size must be >= 0")
 
 
 class EvidenceCalibrator:
-    """Transforms raw detector confidence scores into calibrated likelihoods P(E|H).
+    """Transforms raw detector confidence scores into likelihoods P(E|H) and Bayes posteriors P(H|E).
 
-    Prevents raw uncalibrated softmax scores from masquerading as true probabilities.
-    Maintains model-specific calibration curves based on empirical reliability.
+    Built-in profiles carry ``fitted=False`` and are labeled ``heuristic_profile``
+    (never ``calibrated_posterior``). Only empirically fitted profiles with a dataset
+    reference and positive sample size emit ``calibrated_posterior`` (CU-R10).
     """
 
     def __init__(self) -> None:
         self._profiles: dict[str, PlattProfile] = {
-            # Standard default profile (mild regression toward mean)
-            "default": PlattProfile(slope=4.0, intercept=-2.0),
-            # Overconfident neural detectors (strong compression of extreme scores)
-            "overconfident_vision": PlattProfile(slope=3.0, intercept=-1.8),
-            # Conservative acoustic classifiers
-            "conservative_audio": PlattProfile(slope=5.0, intercept=-2.2),
+            "default": PlattProfile(slope=4.0, intercept=-2.0, fitted=False),
+            "overconfident_vision": PlattProfile(slope=3.0, intercept=-1.8, fitted=False),
+            "conservative_audio": PlattProfile(slope=5.0, intercept=-2.2, fitted=False),
         }
 
-    def register_profile(self, model_name: str, slope: float, intercept: float) -> None:
-        """Registers a calibration profile for a specific perception model."""
-        self._profiles[model_name] = PlattProfile(slope=slope, intercept=intercept)
+    def register_profile(
+        self,
+        model_name: str,
+        slope: float,
+        intercept: float,
+        *,
+        fitted: bool = False,
+        fit_dataset: str = "",
+        fit_sample_size: int = 0,
+        prior_prob: float = 0.5,
+    ) -> None:
+        """Register a calibration profile with optional empirical fit provenance."""
+        self._profiles[model_name] = PlattProfile(
+            slope=slope,
+            intercept=intercept,
+            fitted=fitted,
+            fit_dataset=fit_dataset,
+            fit_sample_size=fit_sample_size,
+            prior_prob=prior_prob,
+        )
 
     def get_profile(self, model_name: str) -> PlattProfile:
         return self._profiles.get(model_name, self._profiles["default"])
 
     def calibrate(self, raw_score: float, model_name: str = "default") -> float:
-        """Applies Platt scaling to map a raw score [0.0, 1.0] to a calibrated likelihood."""
+        """Apply Platt scaling to map a raw score [0.0, 1.0] to P(E|H)."""
         if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
             return 0.5
         score_f = float(raw_score)
@@ -54,34 +86,48 @@ class EvidenceCalibrator:
         logit = profile.slope * clamped_score + profile.intercept
         if not math.isfinite(logit):
             return 0.5
-        # Sigmoid with numerical stability clipping
         clipped_logit = max(-15.0, min(15.0, logit))
         calibrated = 1.0 / (1.0 + math.exp(-clipped_logit))
         if not math.isfinite(calibrated):
             return 0.5
 
-        # Clamp to [0.001, 0.999] to prevent zero or infinite odds in Bayesian updates
         return max(0.001, min(0.999, calibrated))
 
     def calibrate_record(self, record: EvidenceRecord) -> EvidenceRecord:
-        """Returns an EvidenceRecord with calibrated posterior and likelihood ratio."""
+        """Return an EvidenceRecord separating likelihood P(E|H), LR, and prior-adjusted posterior P(H|E)."""
         raw_score = record.perceptual_score
         is_valid_score = (
             not isinstance(raw_score, bool)
             and isinstance(raw_score, (int, float))
             and math.isfinite(float(raw_score))
         )
-        calibrated_p = self.calibrate(raw_score, model_name=record.model_name)
         if not is_valid_score:
+            # Invalid/unmeasured scores MUST yield neutral LR=1.0 (never positive evidence!).
             profile_name = "uncalibrated_fallback"
             conf_kind = "unmeasured"
-        elif record.model_name in self._profiles:
-            profile_name = record.model_name
-            conf_kind = "calibrated_posterior"
+            calibrated_lik = 0.5
+            calibrated_post = 0.5
+            lr = 1.0
         else:
-            profile_name = "default"
-            conf_kind = "heuristic_default"
-        lr = resolve_and_validate_likelihood_ratio(calibrated_p, record.relation)
+            profile = self.get_profile(record.model_name)
+            calibrated_lik = self.calibrate(raw_score, model_name=record.model_name)
+            if record.model_name in self._profiles:
+                profile_name = record.model_name
+                if (
+                    profile.fitted
+                    and profile.fit_sample_size > 0
+                    and bool(profile.fit_dataset.strip())
+                ):
+                    conf_kind = "calibrated_posterior"
+                else:
+                    conf_kind = "heuristic_profile"
+            else:
+                profile_name = "default"
+                conf_kind = "heuristic_default"
+            lr = resolve_and_validate_likelihood_ratio(calibrated_lik, record.relation)
+            prior_odds = profile.prior_prob / (1.0 - profile.prior_prob)
+            post_odds = lr * prior_odds
+            calibrated_post = max(0.001, min(0.999, post_odds / (1.0 + post_odds)))
 
         return EvidenceRecord(
             evidence_id=record.evidence_id,
@@ -91,9 +137,9 @@ class EvidenceCalibrator:
             model_name=record.model_name,
             model_version=record.model_version,
             dependency_group=record.dependency_group,
-            perceptual_score=record.perceptual_score,
-            calibrated_likelihood=calibrated_p,
-            calibrated_posterior=calibrated_p,
+            perceptual_score=record.perceptual_score if is_valid_score else 0.5,
+            calibrated_likelihood=calibrated_lik,
+            calibrated_posterior=calibrated_post,
             likelihood_ratio=lr,
             evidence_strength=record.evidence_strength,
             relation=record.relation,
