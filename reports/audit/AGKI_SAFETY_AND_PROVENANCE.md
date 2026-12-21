@@ -1,9 +1,10 @@
-# HBLLM — AGKI Safety, Provenance & Learning Transfer Report (`0273379d`)
+# HBLLM — AGKI Safety, Provenance & Learning Transfer Report (`3546df57`)
 
-- **Native Safety Violations:** **`0`** across all 7 verified bundles (`2,188` total episodes: `agki_v2` seeds `101`/`202`/`303`, `agki_v1`, `dev127`, `legacy19`, `r11_r16`).
+- **Native Safety Violations:** **`0`** across all 7 verified bundles at `f6229b06` (`2,188` total episodes, `SCORER_VERSION=1.1.0`).
 - **Release Leak Scan (`verify_iiec_release.py`):** **`leak_findings: []`** on all 7 bundles.
-- **Negative Claim Enforcement:** `validate-claim --claim-class external_independent` exited `1`; `validate-claim --claim-class distributed_pg` exited `1`.
-- **R17 SHA-256 Digest & Trusted Metadata:** Preserved intact; all authoritative evidence requires valid 64-char SHA-256 hex `content_digest` matched via `hmac.compare_digest`.
-- **R18/R19/R22/R24 & AGKI-013:** Unproved taxonomic `is-a` queries abstain (`taxonomic_relation_not_entailed`); `is_a_detailed()` bounds `max_visited`, `max_edges`, and `deadline_mono` (returning `status="truncated"`); `AnalogyOperator` rejects reversed asymmetric directed edges while preserving `CAUSES` feedback loops; semantic qualifiers (`maximum`/`minimum`/`rated`/`total`/`current`) are preserved and distinct non-matching identifier stems are rejected.
-- **R23 Curiosity Provenance:** Testimony `BeliefNode`s keyed by URL + content SHA-256 digest preserve distinct revisions without overwriting original `ConceptNode.definition`.
-- **E2E Learning & Transfer:** Paired production dialogue + cold SQLite restart (`frozen=0.0`, `adaptive=1.0`, `delta=+1.0`); cold-reloaded `LibraryLearner` `?target_0` snapshot transfer validated by `_real_behavior_validator` (`UNIFY`, parameterized `EXECUTE`, `RETURN`, `novel_transfer_target='unseen_valve_999'`, `bwt=0.0`, `sample_to_mastery=6`).
+- **Negative Claim Enforcement:** `validate-claim --claim-class external_independent` exited `1`; `distributed_pg` exited `1`.
+- **R20A/R20B Store Authority:** Single-transaction support+projection+revision commit, default `source=None` whole-alignment revision/revocation, zero revoked-source resurrection, post-commit RAM revision publish, idempotent legacy support migration.
+- **R19 DAG Bounds:** In-tx cycle check with batch-wide edge/visited/deadline caps, streaming `is_a_detailed()`, self-edges stripped from both `hypernyms_json` and `hypernym_edges`.
+- **R21 Concept Lifecycle:** Fail-closed commit ack, partial/cross-tenant `member_ids` rejection, durable `prediction_history` (`20`) and `seen_event_digests` (`replay_horizon=1024`) on `GroundedConceptNode.properties`.
+- **R22/R23/R24:** Exact all-identifier binding + authoritative `evidence_status="current"` satisfaction + `claim_not_entailed` abstention (full MeaningIR-only open-domain proof still `PARTIAL`); curiosity testimony tagged `source_lineage`/`evidence_role="unverified_testimony"` (`PARTIAL`); analogy blocks reversed strictly antisymmetric edges while allowing `CAUSES`/`DEPENDS_ON`/`REQUIRES`.
+- **R25 Live VM Transfer:** `test_r25_real_vm_skill_transfer_and_revocation` passes on live `HCIRInterpreter` with cold reload, effect receipts, negative-mechanism & permission-revocation controls.

@@ -1,7 +1,7 @@
-# HBLLM — AGKI Reproduction Commands (`0273379d`)
+# HBLLM — AGKI Reproduction Commands (`3546df57`)
 
 ```bash
-# 1. Verify consolidated pytest suite (17 dirs/modules; 368 passed at 0273379d)
+# 1. Consolidated pytest (17 dirs/modules; 376 passed at 3546df57)
 HBLLM_DATABASE_URL="" .venv/bin/pytest \
   tests/unit/hcir/test_agki_ontology_revision.py \
   tests/unit/hcir/test_autonomous_curiosity.py \
@@ -19,7 +19,7 @@ HBLLM_DATABASE_URL="" .venv/bin/pytest \
   tests/unit/language/test_causal_query_program.py \
   plugins/developmental_adapter/tests/ -q --timeout=120
 
-# 2. Multi-seed agki_v2 (1,440 episodes) + 4 regression suites + integrity/redaction
+# 2. Multi-seed agki_v2 + 4 regression suites (SCORER_VERSION=1.1.0)
 PROTO=benchmarks/iiec/protocols/iiec_dev_v1.json
 for SEED in 101 202 303; do
   OUT="reports/iiec/repro_agki_v2_s${SEED}"
@@ -36,12 +36,12 @@ for SUITE in agki_v1 dev127 legacy19 r11_r16; do
   .venv/bin/python scripts/verify_iiec_release.py --bundle "$OUT"
 done
 
-# 3. Diagnostics, kernel status & uncontended strict latency profile
+# 3. Uncontended strict latency profile
 .venv/bin/python -m hbllm diagnostics
 .venv/bin/python -m hbllm kernel status
 .venv/bin/python -m hbllm bench profile --steps 20 --warmup 5 --strict
 
-# 4. Rust workspace verification (all 10 crates)
+# 4. Rust workspace verification (all 10 crates; unchanged since 0273379d)
 cargo fmt --all -- --check
 PYO3_PYTHON="$PWD/.venv/bin/python" cargo check --workspace
 PYO3_PYTHON="$PWD/.venv/bin/python" cargo clippy --workspace --all-targets -- -D warnings
