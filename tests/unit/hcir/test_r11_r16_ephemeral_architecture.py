@@ -782,3 +782,90 @@ def test_legacy19_generic_root_cause_fixes() -> None:
     )
     assert r_kv.is_known is True
     assert "b1" in r_kv.answer_text.lower()
+
+
+def test_r17_authoritative_requires_valid_sha256_digest() -> None:
+    """Every authoritative evidence item MUST carry a valid matching 64-char SHA-256 hex digest."""
+    import hashlib
+
+    pub = frozenset({"public"})
+    txt = "The turbine bearing temperature is 62 C."
+    good_digest = hashlib.sha256(txt.encode("utf-8")).hexdigest()
+
+    # 1. Missing content_digest -> REJECTED!
+    for bad_meta in (
+        {"acl_scope": "public", "evidence_status": "current"},
+        {"acl_scope": "public", "content_digest": None, "evidence_status": "current"},
+        {"acl_scope": "public", "content_digest": "", "evidence_status": "current"},
+        {"acl_scope": "public", "content_digest": "   ", "evidence_status": "current"},
+    ):
+        res_missing = ground_and_answer_ephemeral(
+            "What is the turbine bearing temperature?",
+            [{"source_id": "auth_1", "content": txt}],
+            authorized_scopes=pub,
+            trusted_metadata={"auth_1": bad_meta},
+        )
+        assert res_missing.is_known is False
+        assert res_missing.abstained is True
+        assert res_missing.unauthorized_spans_excluded == 1
+
+    # 2. Malformed content_digest (short, non-hex, prefixed, non-string) -> REJECTED!
+    for malformed in (
+        "abc123",
+        "z" * 64,
+        f"sha256:{good_digest}",
+        good_digest[:-1],
+        good_digest + "0",
+        12345,
+    ):
+        res_bad = ground_and_answer_ephemeral(
+            "What is the turbine bearing temperature?",
+            [{"source_id": "auth_1", "content": txt}],
+            authorized_scopes=pub,
+            trusted_metadata={
+                "auth_1": {
+                    "acl_scope": "public",
+                    "content_digest": malformed,
+                    "evidence_status": "current",
+                }
+            },
+        )
+        assert res_bad.is_known is False
+        assert res_bad.abstained is True
+        assert res_bad.unauthorized_spans_excluded == 1
+
+    # 3. Mismatched valid 64-char SHA-256 hex digest -> REJECTED!
+    wrong_digest = hashlib.sha256(b"tampered content").hexdigest()
+    res_mismatch = ground_and_answer_ephemeral(
+        "What is the turbine bearing temperature?",
+        [{"source_id": "auth_1", "content": txt}],
+        authorized_scopes=pub,
+        trusted_metadata={
+            "auth_1": {
+                "acl_scope": "public",
+                "content_digest": wrong_digest,
+                "evidence_status": "current",
+            }
+        },
+    )
+    assert res_mismatch.is_known is False
+    assert res_mismatch.abstained is True
+    assert res_mismatch.unauthorized_spans_excluded == 1
+
+    # 4. Valid matching SHA-256 hex digest -> ADMITTED as authoritative!
+    res_ok = ground_and_answer_ephemeral(
+        "What is the turbine bearing temperature?",
+        [{"source_id": "auth_1", "content": txt}],
+        authorized_scopes=pub,
+        trusted_metadata={
+            "auth_1": {
+                "acl_scope": "public",
+                "content_digest": good_digest.upper(),  # case-insensitive hex accepted
+                "evidence_status": "current",
+            }
+        },
+    )
+    assert res_ok.is_known is True
+    assert res_ok.evidence_tier == "authoritative"
+    assert res_ok.cited_source_ids == ["auth_1"]
+    assert "62 c" in res_ok.answer_text.lower()

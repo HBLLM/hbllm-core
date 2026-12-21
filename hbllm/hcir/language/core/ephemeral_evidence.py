@@ -275,6 +275,7 @@ _QUALIFIED_ENTITY_RE = re.compile(
     re.IGNORECASE,
 )
 _ALLOWED_ACL_PATTERN = re.compile(r"^[a-z0-9_.:-]+$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _VALID_LIFECYCLE_STATUSES: frozenset[str] = frozenset({"current", "superseded", "revoked", "draft"})
 
 _SAFE_BINOPS: dict[type[ast.operator], Any] = {
@@ -1012,13 +1013,21 @@ def ground_and_answer_ephemeral(
                 continue
             assert trusted_metadata is not None
             meta_src: Mapping[str, Any] = trusted_metadata[src_id]
-            expected_digest = str(meta_src.get("content_digest", "") or "").strip().lower()
-            if expected_digest:
-                actual_digest = _canonical_content_digest(raw_content).lower()
-                if not hmac.compare_digest(expected_digest, actual_digest):
-                    # Content substitution detected! Fail closed.
-                    unauthorized_excluded += 1
-                    continue
+            raw_digest = meta_src.get("content_digest")
+            if not isinstance(raw_digest, str):
+                # Missing or non-string content digest for authoritative evidence -> fail closed!
+                unauthorized_excluded += 1
+                continue
+            expected_digest = raw_digest.strip().lower()
+            if not _SHA256_HEX_RE.match(expected_digest):
+                # Malformed SHA-256 hex digest (wrong length / non-hex / blank) -> fail closed!
+                unauthorized_excluded += 1
+                continue
+            actual_digest = _canonical_content_digest(raw_content).lower()
+            if not hmac.compare_digest(expected_digest, actual_digest):
+                # Content substitution detected -> fail closed!
+                unauthorized_excluded += 1
+                continue
             item_authoritative = True
         else:
             # Unverified user observation (ONLY plain public caller text; NEVER authoritative!).
