@@ -386,11 +386,16 @@ async def test_cu_r07_sanitize_kernel_keys_and_cancelled_after_dispatch() -> Non
 
     cancel = threading.Event()
     seen_payload: dict[str, object] = {}
+    seen_ctx: list[object] = []
 
     async def _mutating_resolve(
-        _cap: str, payload: dict[str, object], timeout_override: float | None = None
+        _cap: str,
+        payload: dict[str, object],
+        timeout_override: float | None = None,
+        execution_context: object = None,
     ) -> dict[str, object]:
         seen_payload.update(payload)
+        seen_ctx.append(execution_context)
         cancel.set()
         return {"status": "committed", "tx_id": "tx_99"}
 
@@ -411,8 +416,11 @@ async def test_cu_r07_sanitize_kernel_keys_and_cancelled_after_dispatch() -> Non
             read_only=False,
             cancel_event=cancel,
         )
-        assert seen_payload["_kernel_effect_mode"] == "live"
-        assert seen_payload["_kernel_cancel_event"] is cancel
+        assert "_kernel_effect_mode" not in seen_payload
+        assert "_kernel_cancel_event" not in seen_payload
+        assert len(seen_ctx) == 1
+        assert getattr(seen_ctx[0], "mode", None) == "live"
+        assert getattr(seen_ctx[0], "cancel_event", None) is cancel
         assert res["status"] == "cancelled_after_dispatch"
         assert res["reconciliation_required"] is True
         assert res["dispatched_result"] == {"status": "committed", "tx_id": "tx_99"}
@@ -436,8 +444,10 @@ async def test_cu_r08_intent_journal_before_batch_and_reconcile_on_partial() -> 
         def get_node(self, _nid: str) -> None:
             return None
 
-        def commit_operations(self, _ops: list[object], **_kw: object) -> SimpleNamespace:
+        def commit_operations(self, _ops: list[object], **kw: object) -> SimpleNamespace:
             nonlocal commit_calls
+            if kw.get("author") == "offline_consolidation_reconcile":
+                return SimpleNamespace(is_committed=True, id="tx_reconcile")
             commit_calls += 1
             if commit_calls == 1:
                 assert any(e.get("event") == "offline_consolidation_intent" for e in events)
@@ -467,7 +477,18 @@ async def test_cu_r08_intent_journal_before_batch_and_reconcile_on_partial() -> 
     rt._services.workspace = _FakeWs()  # type: ignore[assignment]
     await rt.run_offline_consolidation()
     assert events[0]["event"] == "offline_consolidation_intent"
+    assert any(e.get("event") == "offline_consolidation_reconciled" for e in events)
     assert events[-1]["event"] == "offline_consolidation_partial_or_failed"
+    assert events[-1]["reconciled"] is True
+    assert (
+        rt.reconcile_partial_consolidation(
+            _FakeWs(),
+            consolidation_run_id="run_fb",
+            pre_snapshot_digest="snap_abc123def456",
+            committed_tx_ids=["tx_1"],
+        )
+        is True
+    )
     assert rolled_back == ["snap_abc123def456"]
     assert events[-1]["reconciled"] is True
     assert events[-1]["requires_reconciliation"] is False
@@ -529,7 +550,51 @@ def test_cu_r10_calibration_requires_digest_ece_and_rejects_out_of_range() -> No
     )
     assert cal.calibrate_record(rec).confidence_kind == "heuristic_profile"
 
-    # Full held-out metadata -> calibrated_posterior
+    # Self-declared digest / high ECE MUST stay heuristic_profile (CU-R10)
+    cal.register_profile(
+        "forged_fit",
+        slope=4.0,
+        intercept=-1.5,
+        fitted=True,
+        fit_dataset="ds_v1",
+        fit_sample_size=100,
+        prior_prob=0.2,
+        fit_artifact_digest="sha256:invented_not_verified",
+        eval_ece=1.0,
+        eval_split="heldout",
+    )
+    rec_forged = EvidenceRecord(
+        evidence_id="e_r10_forged",
+        observation_id="o2",
+        source_channel_id="c1",
+        modality=ModalitySource.VISION,
+        model_name="forged_fit",
+        model_version="1.0",
+        dependency_group="g1",
+        perceptual_score=0.8,
+        calibrated_likelihood=0.8,
+        calibrated_posterior=0.8,
+        likelihood_ratio=4.0,
+        evidence_strength=0.8,
+        relation=EvidenceRelation.SUPPORTS,
+    )
+    assert cal.calibrate_record(rec_forged).confidence_kind == "heuristic_profile"
+
+    # Genuine verified CalibrationFitArtifact (SHA-256 of actual bytes + heldout + low ECE)
+    import hashlib as _hashlib
+
+    from hbllm.hcir.grounding.epistemics.calibration import CalibrationFitArtifact
+
+    eval_bytes = b'{"split":"heldout","n":100,"ece":0.04}'
+    real_digest = _hashlib.sha256(eval_bytes).hexdigest()
+    art = CalibrationFitArtifact(
+        artifact_id="art_v1",
+        eval_split="heldout",
+        sample_size=100,
+        eval_ece=0.04,
+        artifact_digest=real_digest,
+    )
+    assert cal.register_verified_artifact(art, eval_bytes) is True
     cal.register_profile(
         "full_fit",
         slope=4.0,
@@ -538,8 +603,9 @@ def test_cu_r10_calibration_requires_digest_ece_and_rejects_out_of_range() -> No
         fit_dataset="ds_v1",
         fit_sample_size=100,
         prior_prob=0.2,
-        fit_artifact_digest="sha256:abcdef0123456789",
+        fit_artifact_digest=real_digest,
         eval_ece=0.04,
+        eval_split="heldout",
     )
     rec_full = EvidenceRecord(
         evidence_id="e_r10_f",
@@ -558,11 +624,12 @@ def test_cu_r10_calibration_requires_digest_ece_and_rejects_out_of_range() -> No
     )
     assert cal.calibrate_record(rec_full).confidence_kind == "calibrated_posterior"
 
-    # Out-of-range raw score -> unmeasured with neutral LR == 1.0
+    # Out-of-range raw score -> unmeasured with neutral LR == 1.0 AND retains prior (0.2, NOT 0.5!)
     object.__setattr__(rec_full, "perceptual_score", 1.5)
     out_oor = cal.calibrate_record(rec_full)
     assert out_oor.confidence_kind == "unmeasured"
     assert out_oor.likelihood_ratio == 1.0
+    assert abs(out_oor.calibrated_posterior - 0.2) < 1e-6
 
 
 def test_cu_r11_event_bus_cross_tenant_same_principal_isolation() -> None:
@@ -585,9 +652,15 @@ def test_cu_r11_event_bus_cross_tenant_same_principal_isolation() -> None:
 
 
 def test_cu_r12_output_compiler_semantic_verifier_and_counts() -> None:
+    from hbllm.hcir.planning.output_compiler import IndependentExecutionVerifier
+
     class _CustomSynth:
         def synthesize(self, _ctx: SynthesisContext) -> str:
             return "def f() -> int:\n    return 42\n"
+
+    class _WrongSynth:
+        def synthesize(self, _ctx: SynthesisContext) -> str:
+            return "def f() -> int:\n    return 0\n"
 
     class _FormatOnlyVerifier:
         def verify(
@@ -595,7 +668,7 @@ def test_cu_r12_output_compiler_semantic_verifier_and_counts() -> None:
         ) -> Sequence[ContractViolation]:
             return ()
 
-    class _SemanticVerifier:
+    class _NoopSemanticVerifier:
         verifies_semantics = True
 
         def verify(
@@ -621,9 +694,31 @@ def test_cu_r12_output_compiler_semantic_verifier_and_counts() -> None:
     assert res_fmt.units["u1"].substantive_verified is False
     assert res_fmt.substantive_verified_count == 0
 
+    # No-op hook with verifies_semantics=True MUST be rejected (no SemanticVerificationEvidence!)
+    res_noop = OutputCompiler(
+        synthesizer=_CustomSynth(), verifiers=(_NoopSemanticVerifier(),)
+    ).compile_blueprint(bp)
+    assert res_noop.units["u1"].substantive_verified is False
+    assert res_noop.substantive_verified_count == 0
+
+    # Genuine IndependentExecutionVerifier fails wrong function, passes correct function
+    def _check_f(ns: dict[str, object]) -> int:
+        fn = ns["f"]
+        assert callable(fn)
+        assert fn() == 42
+        return 1
+
+    ind_verifier = IndependentExecutionVerifier(verifier_id="ind_f_test", test_fn=_check_f)
+    res_wrong = OutputCompiler(
+        synthesizer=_WrongSynth(), verifiers=(ind_verifier,)
+    ).compile_blueprint(bp)
+    assert res_wrong.passed is False
+    assert res_wrong.units["u1"].substantive_verified is False
+
     res_sem = OutputCompiler(
-        synthesizer=_CustomSynth(), verifiers=(_SemanticVerifier(),)
+        synthesizer=_CustomSynth(), verifiers=(ind_verifier,)
     ).compile_blueprint(bp)
     assert res_sem.units["u1"].substantive_verified is True
     assert res_sem.substantive_verified_count == 1
     assert res_sem.scaffold_count == 0
+    assert len(res_sem.units["u1"].semantic_evidence) == 1

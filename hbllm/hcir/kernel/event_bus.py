@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import secrets
 import time
 from collections import defaultdict, deque
 from collections.abc import Callable
@@ -38,6 +39,21 @@ from enum import StrEnum
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class EventBusAdminGrant:
+    """Opaque, bus-issued, revocable admin capability token (CU-R11).
+
+    Replaces raw boolean ``admin_wildcard`` / ``admin_export`` elevation flags
+    so unprivileged callers cannot self-authorize cross-tenant reads.
+    """
+
+    token: str
+    principal_id: str
+    reason: str
+    issued_at: float
+    bus_id: int
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -173,8 +189,37 @@ class KernelEventBus:
         self._history: deque[KernelEvent] = deque(maxlen=history_size)
         self._history_size = history_size
         self._event_count = 0
+        self._active_admin_grants: dict[str, EventBusAdminGrant] = {}
         # Strong refs to spawned handler tasks so they are never GC'd mid-flight.
         self._tasks: set[asyncio.Task[Any]] = set()
+
+    def issue_admin_grant(
+        self, *, principal_id: str = "system_kernel", reason: str = "internal"
+    ) -> EventBusAdminGrant:
+        """Issue an opaque, revocable admin grant bound to this bus instance (CU-R11)."""
+        grant = EventBusAdminGrant(
+            token=secrets.token_urlsafe(24),
+            principal_id=principal_id,
+            reason=reason,
+            issued_at=time.time(),
+            bus_id=id(self),
+        )
+        self._active_admin_grants[grant.token] = grant
+        return grant
+
+    def revoke_admin_grant(self, grant: EventBusAdminGrant | str) -> bool:
+        """Revoke a previously issued admin grant token (CU-R11)."""
+        tok = grant.token if isinstance(grant, EventBusAdminGrant) else str(grant)
+        return self._active_admin_grants.pop(tok, None) is not None
+
+    def _validate_admin_grant(self, admin_grant: EventBusAdminGrant | None) -> bool:
+        """Return True only when *admin_grant* is an active token issued by this bus."""
+        if not isinstance(admin_grant, EventBusAdminGrant):
+            return False
+        if admin_grant.bus_id != id(self):
+            return False
+        stored = self._active_admin_grants.get(admin_grant.token)
+        return stored is not None and secrets.compare_digest(stored.token, admin_grant.token)
 
     @staticmethod
     def _scope_allows(
@@ -217,6 +262,7 @@ class KernelEventBus:
         tenant_id: str | None = None,
         principal_id: str | None = None,
         admin_wildcard: bool = False,
+        admin_grant: EventBusAdminGrant | None = None,
     ) -> None:
         """Subscribe a handler to a topic with optional tenant/principal scoping.
 
@@ -224,10 +270,19 @@ class KernelEventBus:
             "transaction.committed"  — exact match
             "transaction.*"         — prefix match
             "*"                     — all events (private principal events require
-                                      matching scope or ``admin_wildcard=True``)
+                                      matching scope or a valid bus-issued ``admin_grant``)
         """
+        eff_admin = False
+        if admin_grant is not None:
+            if not self._validate_admin_grant(admin_grant):
+                raise PermissionError("Invalid or revoked EventBusAdminGrant")
+            eff_admin = True
+        elif admin_wildcard:
+            raise PermissionError(
+                "Raw admin_wildcard=True forbidden without a valid bus-issued EventBusAdminGrant (CU-R11)"
+            )
         self._handlers[topic].append(handler)
-        self._handler_scopes[(topic, id(handler))] = (tenant_id, principal_id, admin_wildcard)
+        self._handler_scopes[(topic, id(handler))] = (tenant_id, principal_id, eff_admin)
         if topic.endswith(".*"):
             self._rebuild_prefix_cache()
 
@@ -356,6 +411,7 @@ class KernelEventBus:
         tenant_id: str | None = None,
         principal_id: str | None = None,
         admin_wildcard: bool = False,
+        admin_grant: EventBusAdminGrant | None = None,
     ) -> KernelEvent:
         """Asynchronously wait for a scoped kernel event (CU-R11)."""
         loop = asyncio.get_running_loop()
@@ -372,6 +428,7 @@ class KernelEventBus:
             tenant_id=tenant_id,
             principal_id=principal_id,
             admin_wildcard=admin_wildcard,
+            admin_grant=admin_grant,
         )
         try:
             return await asyncio.wait_for(future, timeout=timeout_ms / 1000.0)
@@ -386,12 +443,22 @@ class KernelEventBus:
         tenant_id: str | None = None,
         principal_id: str | None = None,
         admin_export: bool = False,
+        admin_grant: EventBusAdminGrant | None = None,
     ) -> list[KernelEvent]:
         """Retrieve recent events with strict tenant/principal scoping (CU-R11)."""
+        eff_admin = False
+        if admin_grant is not None:
+            if not self._validate_admin_grant(admin_grant):
+                raise PermissionError("Invalid or revoked EventBusAdminGrant")
+            eff_admin = True
+        elif admin_export:
+            raise PermissionError(
+                "Raw admin_export=True forbidden without a valid bus-issued EventBusAdminGrant (CU-R11)"
+            )
         events = list(self._history)
         if event_type:
             events = [e for e in events if e.event_type == event_type]
-        if not admin_export:
+        if not eff_admin:
             if tenant_id is not None:
                 events = [e for e in events if e.tenant_id == tenant_id]
                 if principal_id is not None:

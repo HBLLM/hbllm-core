@@ -535,6 +535,7 @@ class ExecutiveRuntime:
                                 nd["scope"] = dict(target_scope)
                 batch_size = 400
                 batches_total = (len(ops) + batch_size - 1) // batch_size if ops else 0
+                batch_journal_entries: list[dict[str, Any]] = []
                 if batches_total > 0:
                     self._record_journal_event(
                         author="offline_consolidation",
@@ -549,12 +550,36 @@ class ExecutiveRuntime:
                         },
                     )
                 for batch_idx, i in enumerate(range(0, len(ops), batch_size)):
-                    batch_tx = dest_ws.commit_operations(
-                        ops[i : i + batch_size],
-                        author="offline_consolidation",
-                        grant=grant,
-                        tenant_id=self._state.tenant_id,
-                    )
+                    batch_ops = ops[i : i + batch_size]
+                    added_ids: list[str] = []
+                    prev_nodes: dict[str, dict[str, Any]] = {}
+                    get_fn = getattr(dest_ws, "get_node", None)
+                    for op in batch_ops:
+                        nid = str(getattr(op, "node_id", "") or "")
+                        if not nid:
+                            continue
+                        existing_node = get_fn(nid) if callable(get_fn) else None
+                        if existing_node is None:
+                            added_ids.append(nid)
+                        else:
+                            dump_fn = getattr(existing_node, "model_dump", None)
+                            if callable(dump_fn):
+                                prev_nodes[nid] = dump_fn()
+                            elif isinstance(existing_node, dict):
+                                prev_nodes[nid] = dict(existing_node)
+                    try:
+                        batch_tx = dest_ws.commit_operations(
+                            batch_ops,
+                            author="offline_consolidation",
+                            grant=grant,
+                            tenant_id=self._state.tenant_id,
+                        )
+                    except Exception:
+                        commit_ok = False
+                        had_failure = True
+                        failed_batch_index = batch_idx
+                        partial_writes_occurred = batches_committed > 0
+                        break
                     tx = batch_tx
                     if getattr(batch_tx, "is_committed", False) is not True:
                         commit_ok = False
@@ -566,6 +591,19 @@ class ExecutiveRuntime:
                     tx_id = getattr(batch_tx, "id", "")
                     if tx_id:
                         committed_tx_ids.append(str(tx_id))
+                    entry = {
+                        "consolidation_run_id": consolidation_run_id,
+                        "batch_index": batch_idx,
+                        "tx_id": str(tx_id),
+                        "added_node_ids": added_ids,
+                        "prev_nodes": prev_nodes,
+                    }
+                    batch_journal_entries.append(entry)
+                    self._record_journal_event(
+                        author="offline_consolidation",
+                        session_id=self._session_id,
+                        data={"event": "offline_consolidation_batch_committed", **entry},
+                    )
                 if commit_ok and tiered is not None:
                     tiered.notify_commit()
 
@@ -576,6 +614,8 @@ class ExecutiveRuntime:
                     consolidation_run_id=consolidation_run_id,
                     pre_snapshot_digest=pre_snapshot_digest,
                     committed_tx_ids=committed_tx_ids,
+                    batch_entries=batch_journal_entries,
+                    grant=grant,
                 )
 
             if commit_ok and not had_failure:
@@ -630,8 +670,64 @@ class ExecutiveRuntime:
         consolidation_run_id: str,
         pre_snapshot_digest: str,
         committed_tx_ids: list[str],
+        batch_entries: list[dict[str, Any]] | None = None,
+        grant: Any | None = None,
     ) -> bool:
-        """Attempt rollback/reconciliation after a mid-batch consolidation failure (CU-R08)."""
+        """Apply run-scoped compensating rollback preserving unrelated writes (CU-R08).
+
+        Prefers exact compensating TransactionOperations derived from recorded
+        ``batch_entries`` (retracting only nodes added by this run and restoring
+        only nodes modified by this run). Falls back to ``rollback_to_snapshot``
+        only if no batch entries are present and the workspace exposes it.
+        """
+        if batch_entries:
+            try:
+                from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+
+                comp_ops: list[TransactionOperation] = []
+                # Undo in reverse batch order to restore exact pre-run state for touched nodes only.
+                for entry in reversed(batch_entries):
+                    for nid in entry.get("added_node_ids") or ():
+                        comp_ops.append(
+                            TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=str(nid))
+                        )
+                    for nid, prev_data in (entry.get("prev_nodes") or {}).items():
+                        comp_ops.append(
+                            TransactionOperation(
+                                op=TransactionOp.UPSERT_NODE,
+                                node_id=str(nid),
+                                node_data=dict(prev_data),
+                            )
+                        )
+                if comp_ops:
+                    comp_tx = dest_ws.commit_operations(
+                        comp_ops,
+                        author="offline_consolidation_reconcile",
+                        grant=grant,
+                        tenant_id=self._state.tenant_id,
+                    )
+                    ok = getattr(comp_tx, "is_committed", False) is True
+                else:
+                    ok = True
+                self._record_journal_event(
+                    author="offline_consolidation",
+                    session_id=self._session_id,
+                    data={
+                        "event": "offline_consolidation_reconciled",
+                        "consolidation_run_id": consolidation_run_id,
+                        "compensated_ops": len(comp_ops),
+                        "ok": ok,
+                    },
+                )
+                return ok
+            except Exception as exc:
+                logger.error(
+                    "Failed compensating reconciliation for %s: %s",
+                    consolidation_run_id,
+                    exc,
+                )
+                return False
+
         rollback_fn = getattr(dest_ws, "rollback_to_snapshot", None)
         if not callable(rollback_fn) or not pre_snapshot_digest:
             logger.warning(

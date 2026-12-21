@@ -393,10 +393,18 @@ class ActiveMultimodalLearner:
         tenant_id: str,
         scene_id: str = "default",
         max_spatial_dist_px: float = 160.0,
+        min_confidence: float = 0.0,
+        min_cooccurrences: int = 1,
     ) -> SelfTeachingOutcome:
-        """Autonomously learn new visual/speech concepts from co-occurring OCR or book labels."""
+        """Autonomously learn new visual/speech concepts from co-occurring OCR or book labels.
+
+        Enforces optional ``min_confidence`` / ``min_cooccurrences`` promotion thresholds (MM-010)
+        so weak associations remain staged in ``NodeLifecycle.OBSERVED`` until reinforced.
+        """
         if not tenant_id:
             raise ValueError("tenant_id must be non-empty")
+        eff_min_conf = max(0.0, min(1.0, float(min_confidence)))
+        eff_min_cooc = max(1, int(min_cooccurrences))
 
         ocr_items, vis_labels = self._collect_scene_candidates(
             workspace, tenant_id=tenant_id, scene_id=scene_id
@@ -417,6 +425,10 @@ class ActiveMultimodalLearner:
             if node.scope.tenant_id != tenant_id or node.lifecycle != NodeLifecycle.OBSERVED:
                 continue
             if str(node.properties.get("scene_id") or "default") != scene_id:
+                continue
+            hyp_cooc = int(node.properties.get("cooccurrence_count", 1) or 1)
+            hyp_conf = float(node.properties.get("association_confidence", node.confidence) or 0.0)
+            if hyp_cooc < eff_min_cooc or hyp_conf < eff_min_conf:
                 continue
             kind = str(node.properties.get("kind") or "")
 

@@ -385,8 +385,11 @@ async def test_c7_cu017_executive_runtime_consolidation_guards() -> None:
     # and replays ONLY verified finite positive reward trajectory within replay_window
     await rt.run_offline_consolidation(read_only=False)
     assert cortex.replayed == [2.0]
-    assert len(journal) == 2
-    assert journal[0]["event"] == "offline_consolidation_intent"
+    assert [e["event"] for e in journal] == [
+        "offline_consolidation_intent",
+        "offline_consolidation_batch_committed",
+        "offline_consolidation_completed",
+    ]
     assert journal[-1]["stages"]["hippocampal_replay"]["replayed"] == 1  # type: ignore[index]
     assert journal[-1]["stages"]["hippocampal_replay"]["rejected_unverified"] >= 2  # type: ignore[index]
     assert journal[-1]["partial_writes_occurred"] is False

@@ -92,11 +92,20 @@ def get_user_id(request: Any) -> str:
     return resolve_authenticated_principal(request, tenant_id)
 
 
-def ensure_studio_hubs_attached(event_bus: Any | None = None, *, force: bool = False) -> bool:
+_tenant_buses: dict[str, Any] = {}
+
+
+def ensure_studio_hubs_attached(
+    event_bus: Any | None = None,
+    *,
+    tenant_id: str | None = None,
+    force: bool = False,
+) -> bool:
     """Attach all 4 Studio WS hubs (canvas, audio, sensory, motion) to the active KernelEventBus.
 
-    Guards against silently clobbering an already-attached bus from a different tenant
-    unless ``force=True`` is explicitly passed (CU-R02).
+    Tracks tenant→bus bindings so eviction/rebind works safely instead of permanently
+    sticking to the first bus, and guards against silently clobbering another tenant's
+    active bus unless ``force=True`` is explicitly passed (CU-R02).
     """
     bus = event_bus
     if bus is None:
@@ -105,6 +114,13 @@ def ensure_studio_hubs_attached(event_bus: Any | None = None, *, force: bool = F
         bus = getattr(services, "event_bus", None) if services is not None else None
     if bus is None:
         return False
+
+    clean_tenant = tenant_id.strip() if isinstance(tenant_id, str) else ""
+    if clean_tenant:
+        prev_bus = _tenant_buses.get(clean_tenant)
+        if prev_bus is not None and prev_bus is not bus and not force:
+            return False
+        _tenant_buses[clean_tenant] = bus
 
     from hbllm.serving.studio.canvas import get_canvas_hub
     from hbllm.serving.studio.motion import get_motion_hub
@@ -115,34 +131,48 @@ def ensure_studio_hubs_attached(event_bus: Any | None = None, *, force: bool = F
     for hub in (get_canvas_hub(), get_soundscape_hub(), get_sensory_hub(), get_motion_hub()):
         current_bus = getattr(hub, "_kernel_event_bus", None)
         if not force and current_bus is not None and current_bus is not bus:
+            if not clean_tenant:
+                continue
+            # Per-tenant bus mapping updated; avoid clobbering another active tenant's hub binding
             continue
         hub.attach_kernel_event_bus(bus)
         attached_any = True
     return attached_any
 
 
+def detach_studio_hubs_for_tenant(tenant_id: str) -> None:
+    """Clear tracked Studio hub bus binding for *tenant_id* on eviction/close (CU-R02)."""
+    clean_tenant = tenant_id.strip() if isinstance(tenant_id, str) else ""
+    if not clean_tenant:
+        return
+    bus = _tenant_buses.pop(clean_tenant, None)
+    if bus is None:
+        return
+    from hbllm.serving.studio.canvas import get_canvas_hub
+    from hbllm.serving.studio.motion import get_motion_hub
+    from hbllm.serving.studio.sensory import get_sensory_hub
+    from hbllm.serving.studio.soundscape import get_soundscape_hub
+
+    for hub in (get_canvas_hub(), get_soundscape_hub(), get_sensory_hub(), get_motion_hub()):
+        if getattr(hub, "_kernel_event_bus", None) is bus:
+            detach_fn = getattr(hub, "detach_kernel_event_bus", None)
+            if callable(detach_fn):
+                detach_fn()
+            else:
+                hub._kernel_event_bus = None
+
+
 def resolve_studio_workspace(tenant_id: str | None = None) -> HCIRWorkspaceState:
     """Return the single authoritative tenant workspace shared with Chat/Registry (CU-R02).
 
     Never creates a parallel Studio-only CognitiveSystem silo. Resolves in order:
-    1. Mounted `brain.hcir_services.workspace` when `brain.tenant_id == tenant_id`.
-    2. Explicit test/override `_state["cognitive_system"]` when its tenant matches.
+    1. Explicit test/override `_state["cognitive_system"]` when its tenant matches.
+    2. Mounted `brain.hcir_services.workspace` when `brain.tenant_id == tenant_id`.
     3. Canonical `CognitiveSystemRegistry.get_or_create(tenant_id)` workspace.
     """
     clean_tenant = tenant_id.strip() if isinstance(tenant_id, str) else ""
     if not clean_tenant:
         raise HTTPException(status_code=401, detail="Authenticated tenant_id required")
-
-    brain = get_brain()
-    services = getattr(brain, "hcir_services", None) if brain is not None else None
-    brain_tenant = getattr(brain, "tenant_id", None) if brain is not None else None
-    if services is not None and brain_tenant == clean_tenant:
-        bus = getattr(services, "event_bus", None)
-        if bus is not None:
-            ensure_studio_hubs_attached(bus)
-        ws = getattr(services, "workspace", None)
-        if isinstance(ws, HCIRWorkspaceState):
-            return ws
 
     override_sys = _state.get("cognitive_system")
     if override_sys is not None:
@@ -152,8 +182,19 @@ def resolve_studio_workspace(tenant_id: str | None = None) -> HCIRWorkspaceState
             sys_svc = getattr(override_sys, "services", None)
             bus = getattr(sys_svc, "event_bus", None) if sys_svc is not None else None
             if bus is not None:
-                ensure_studio_hubs_attached(bus)
+                ensure_studio_hubs_attached(bus, tenant_id=clean_tenant)
             return sys_ws
+
+    brain = get_brain()
+    services = getattr(brain, "hcir_services", None) if brain is not None else None
+    brain_tenant = getattr(brain, "tenant_id", None) if brain is not None else None
+    if services is not None and brain_tenant == clean_tenant:
+        bus = getattr(services, "event_bus", None)
+        if bus is not None:
+            ensure_studio_hubs_attached(bus, tenant_id=clean_tenant)
+        ws = getattr(services, "workspace", None)
+        if isinstance(ws, HCIRWorkspaceState):
+            return ws
 
     from hbllm.serving.cognitive_registry import get_cognitive_registry
 
@@ -163,7 +204,7 @@ def resolve_studio_workspace(tenant_id: str | None = None) -> HCIRWorkspaceState
     sys_svc = getattr(system, "services", None)
     bus = getattr(sys_svc, "event_bus", None) if sys_svc is not None else None
     if bus is not None:
-        ensure_studio_hubs_attached(bus)
+        ensure_studio_hubs_attached(bus, tenant_id=clean_tenant)
     ws = getattr(system, "workspace", None)
     if not isinstance(ws, HCIRWorkspaceState):
         raise HTTPException(status_code=503, detail="Canonical tenant workspace unavailable")
@@ -207,11 +248,56 @@ async def run_studio_on_tenant(
         if sys_tenant == clean_tenant:
             return operation(override_sys)
 
+    brain = get_brain()
+    services = getattr(brain, "hcir_services", None) if brain is not None else None
+    brain_tenant = getattr(brain, "tenant_id", None) if brain is not None else None
+    if services is not None and brain_tenant == clean_tenant:
+        ws = getattr(services, "workspace", None)
+        if isinstance(ws, HCIRWorkspaceState):
+            bus = getattr(services, "event_bus", None)
+            if bus is not None:
+                ensure_studio_hubs_attached(bus, tenant_id=clean_tenant)
+
+            class _MountedBrainAdapter:
+                tenant_id = clean_tenant
+                workspace = ws
+                tiered_workspace = getattr(brain, "tiered_workspace", None)
+                dialogue_service = getattr(brain, "dialogue_service", None)
+
+                def __init__(self) -> None:
+                    self.services = services
+
+                def process_dialogue(self, text: str, **kwargs: Any) -> Any:
+                    ds = self.dialogue_service
+                    if ds is not None and hasattr(ds, "process_dialogue"):
+                        return ds.process_dialogue(text, **kwargs)
+                    return None
+
+            return operation(_MountedBrainAdapter())
+
     from hbllm.serving.cognitive_registry import get_cognitive_registry
 
     registry = _state.get("cognitive_registry") or get_cognitive_registry()
     _state.setdefault("cognitive_registry", registry)
     return await registry.run_on_tenant(clean_tenant, operation)
+
+
+async def read_studio_snapshot_on_tenant(
+    tenant_id: str,
+    principal: Any,
+    reader_fn: Callable[[Any, Any, Any], Any],
+) -> Any:
+    """Execute a read-only Studio query against an immutable FrozenGraphView on the owner thread (CU-R02)."""
+    from hbllm.hcir.reasoning.operators.base import FrozenGraphView
+
+    def _read(system: Any) -> Any:
+        ws = getattr(system, "workspace", None)
+        if not isinstance(ws, HCIRWorkspaceState):
+            raise HTTPException(status_code=503, detail="Canonical tenant workspace unavailable")
+        frozen = FrozenGraphView.from_graph(ws.graph)
+        return reader_fn(system, frozen, principal)
+
+    return await run_studio_on_tenant(tenant_id, _read)
 
 
 def commit_studio_request_operations(

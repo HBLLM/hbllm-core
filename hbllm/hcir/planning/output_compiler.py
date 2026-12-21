@@ -18,7 +18,7 @@ import json
 import re
 import threading
 from collections import deque
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -177,6 +177,101 @@ def _format_bounded_prompt_context(ctx: SynthesisContext, *, max_chars: int = 40
 
 
 @dataclass(frozen=True)
+class SemanticVerificationEvidence:
+    """Traceable independent verification evidence required for ``substantive_verified=True`` (CU-R12)."""
+
+    verifier_id: str
+    artifact_digest: str
+    spec_digest: str
+    tests_executed: int
+    assertions_passed: int
+    oracle_kind: str
+    passed: bool
+    evidence_digest: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.evidence_digest:
+            raw = (
+                f"{self.verifier_id}:{self.artifact_digest}:{self.spec_digest}:"
+                f"{self.tests_executed}:{self.assertions_passed}:{self.oracle_kind}:{self.passed}"
+            )
+            object.__setattr__(
+                self, "evidence_digest", hashlib.sha256(raw.encode("utf-8")).hexdigest()
+            )
+
+    def is_valid_for(self, *, content_hash: str, spec_digest: str) -> bool:
+        return (
+            bool(self.passed)
+            and bool(self.verifier_id.strip())
+            and self.oracle_kind != "self_declared_noop"
+            and int(self.tests_executed) >= 1
+            and int(self.assertions_passed) >= 1
+            and self.artifact_digest == content_hash
+            and self.spec_digest == spec_digest
+        )
+
+
+class IndependentExecutionVerifier:
+    """Runs independent test assertions against compiled Python artifacts (CU-R12)."""
+
+    verifies_semantics = True
+
+    def __init__(
+        self,
+        *,
+        verifier_id: str,
+        test_fn: Callable[[dict[str, Any]], int],
+        oracle_kind: str = "independent_python_test",
+    ) -> None:
+        self._verifier_id = verifier_id
+        self._test_fn = test_fn
+        self._oracle_kind = oracle_kind
+        self.last_evidence: SemanticVerificationEvidence | None = None
+
+    def verify(
+        self, spec: ArtifactUnitSpec, content: str, context: SynthesisContext
+    ) -> list[ContractViolation]:
+        del context
+        content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        ns: dict[str, Any] = {"__builtins__": __builtins__}
+        try:
+            exec(compile(content, f"<verify:{spec.unit_id}>", "exec"), ns, ns)  # nosec B102
+            passed_cnt = int(self._test_fn(ns))
+            if passed_cnt < 1:
+                raise AssertionError("Independent verifier executed 0 passing assertions")
+            self.last_evidence = SemanticVerificationEvidence(
+                verifier_id=self._verifier_id,
+                artifact_digest=content_hash,
+                spec_digest=spec.spec_digest(),
+                tests_executed=passed_cnt,
+                assertions_passed=passed_cnt,
+                oracle_kind=self._oracle_kind,
+                passed=True,
+            )
+            return []
+        except Exception as exc:
+            self.last_evidence = SemanticVerificationEvidence(
+                verifier_id=self._verifier_id,
+                artifact_digest=content_hash,
+                spec_digest=spec.spec_digest(),
+                tests_executed=1,
+                assertions_passed=0,
+                oracle_kind=self._oracle_kind,
+                passed=False,
+            )
+            return [
+                ContractViolation(
+                    contract_id=self._verifier_id,
+                    kind=ContractKind.INVARIANT,
+                    unit_id=spec.unit_id,
+                    severity="HARD",
+                    reason=f"Independent test failed: {exc}",
+                    repair_hint="Fix implementation so independent semantic test assertions pass.",
+                )
+            ]
+
+
+@dataclass(frozen=True)
 class CompiledArtifactUnit:
     """Verified or failed compiled output unit stored transactionally in HCIR + SpanStore."""
 
@@ -201,6 +296,7 @@ class CompiledArtifactUnit:
     synthesis_prompt_context: str = ""
     is_scaffold: bool = True
     substantive_verified: bool = False
+    semantic_evidence: tuple[SemanticVerificationEvidence, ...] = ()
 
     def to_concept_node(self, *, tenant_id: str, blueprint_id: str) -> ConceptNode:
         return ConceptNode(
@@ -1060,18 +1156,24 @@ class OutputCompiler:
                     )
 
             is_scaffold = isinstance(self._synthesizer, DeterministicArtifactSynthesizer)
-            # CU-R12: A generic format-only UnitVerifier cannot stamp substantive_verified=True.
-            has_semantic_verifier = any(
-                getattr(h, "verifies_semantics", False) is True for h in self._verifiers
-            )
-            substantive_verified = unit_passed and not is_scaffold and has_semantic_verifier
+            # CU-R12: A self-declared verifies_semantics=True hook returning no valid
+            # SemanticVerificationEvidence MUST NOT stamp substantive_verified=True.
+            collected_evidence: list[SemanticVerificationEvidence] = []
+            spec_dig = spec.spec_digest()
+            for hook in self._verifiers:
+                ev = getattr(hook, "last_evidence", None)
+                if isinstance(ev, SemanticVerificationEvidence) and ev.is_valid_for(
+                    content_hash=content_hash, spec_digest=spec_dig
+                ):
+                    collected_evidence.append(ev)
+            substantive_verified = unit_passed and not is_scaffold and len(collected_evidence) > 0
 
             cunit = CompiledArtifactUnit(
                 unit_id=spec.unit_id,
                 ordinal=spec.ordinal,
                 status=status,
                 artifact_format=spec.artifact_format,
-                spec_digest=spec.spec_digest(),
+                spec_digest=spec_dig,
                 content_hash=content_hash,
                 token_estimate=tok_est,
                 byte_len=len(raw_b),
@@ -1088,6 +1190,7 @@ class OutputCompiler:
                 synthesis_prompt_context=prompt_ctx_snapshot,
                 is_scaffold=is_scaffold,
                 substantive_verified=substantive_verified,
+                semantic_evidence=tuple(collected_evidence),
             )
 
             # Commit unit ConceptNode + PART_OF / DEPENDS_ON edges transactionally

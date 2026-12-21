@@ -351,6 +351,9 @@ class LiveStreamConfig:
     auto_dialogue_on_speech: bool = True
     synthesize_voice_reply: bool = True
     use_native: bool = True
+    clock_domain: str = "monotonic"
+    min_speech_confidence: float = 0.25
+    backpressure_policy: str = "bounded_window_drop_oldest"
 
 
 @dataclass(frozen=True)
@@ -362,8 +365,13 @@ class LiveStreamUpdate:
     stream_kind: str
     timestamp_s: float
     is_speaking: bool
+    clock_domain: str = "monotonic"
+    principal_id: str = ""
+    producer_id: str = ""
     vad_segments_emitted: int = 0
     recognized_words: tuple[str, ...] = ()
+    word_evidence: tuple[dict[str, Any], ...] = ()
+    unknown_gaps: tuple[dict[str, Any], ...] = ()
     articulatory_tokens: tuple[str, ...] = ()
     visual_labels: tuple[str, ...] = ()
     motion_kinds: tuple[str, ...] = ()
@@ -381,9 +389,14 @@ class LiveStreamUpdate:
             "scene_id": self.scene_id,
             "stream_kind": self.stream_kind,
             "timestamp_s": round(self.timestamp_s, 4),
+            "clock_domain": self.clock_domain,
+            "principal_id": self.principal_id,
+            "producer_id": self.producer_id,
             "is_speaking": self.is_speaking,
             "vad_segments_emitted": self.vad_segments_emitted,
             "recognized_words": list(self.recognized_words),
+            "word_evidence": list(self.word_evidence),
+            "unknown_gaps": list(self.unknown_gaps),
             "articulatory_tokens": list(self.articulatory_tokens),
             "visual_labels": list(self.visual_labels),
             "motion_kinds": list(self.motion_kinds),
@@ -473,6 +486,8 @@ class LiveMultimodalStreamSession:
         *,
         tenant_id: str,
         scene_id: str = "default",
+        principal_id: str = "",
+        producer_id: str = "",
         config: LiveStreamConfig | None = None,
         visual_concepts: VisualConceptGroundingEngine | None = None,
         speech_engine: NativeSpeechGroundingEngine | None = None,
@@ -483,6 +498,8 @@ class LiveMultimodalStreamSession:
         self._workspace = workspace
         self.tenant_id = tenant_id
         self.scene_id = scene_id.strip() or "default"
+        self.principal_id = principal_id.strip()
+        self.producer_id = producer_id.strip()
         self.config = config or LiveStreamConfig()
 
         self._vad = StreamingSpeechVadAdapter(
@@ -598,9 +615,12 @@ class LiveMultimodalStreamSession:
             )
 
         words: list[str] = []
+        word_evidence: list[dict[str, Any]] = []
+        unknown_gaps: list[dict[str, Any]] = []
         art_tokens: list[str] = []
         for seg in segments:
             wav_b = bytes(seg["wav_bytes"])
+            seg_offset_s = float(seg.get("start_s", timestamp_s) or timestamp_s)
             rec = self._spk.recognize_speech_wav(
                 self._workspace,
                 wav_b,
@@ -612,16 +632,45 @@ class LiveMultimodalStreamSession:
             for hit in rec.hits:
                 if hit.word:
                     words.append(hit.word)
+                    word_evidence.append(
+                        {
+                            "word": hit.word,
+                            "concept_id": getattr(hit, "concept_id", ""),
+                            "confidence": round(float(getattr(hit, "confidence", 0.0)), 4),
+                            "start_s": round(seg_offset_s + float(getattr(hit, "start_s", 0.0)), 4),
+                            "end_s": round(seg_offset_s + float(getattr(hit, "end_s", 0.0)), 4),
+                            "clock_domain": self.config.clock_domain,
+                            "principal_id": self.principal_id,
+                            "producer_id": self.producer_id,
+                        }
+                    )
+            for unk in getattr(rec, "unknown_structures", ()) or ():
+                unknown_gaps.append(
+                    {
+                        "start_s": round(seg_offset_s + float(getattr(unk, "start_s", 0.0)), 4),
+                        "end_s": round(seg_offset_s + float(getattr(unk, "end_s", 0.0)), 4),
+                        "articulatory": list(getattr(unk, "articulatory_sequence", ()) or ()),
+                        "clock_domain": self.config.clock_domain,
+                    }
+                )
             for tok in rec.articulatory_sequence:
                 art_tokens.append(tok)
 
         turn_dict: dict[str, Any] | None = None
         reply_wav_b64: str | None = None
-        if words and self.config.auto_dialogue_on_speech:
+        # MM-008: Only auto-dispatch dialogue when recognized words meet confidence floor
+        # and are not obscured by unknown acoustic gaps.
+        confident_words = [
+            ev["word"]
+            for ev in word_evidence
+            if float(ev.get("confidence", 0.0)) >= self.config.min_speech_confidence
+        ]
+        if confident_words and not unknown_gaps and self.config.auto_dialogue_on_speech:
             turn = self._dialogue.process_text(
-                " ".join(words),
+                " ".join(confident_words),
                 tenant_id=self.tenant_id,
                 scene_id=self.scene_id,
+                principal_id=self.principal_id or None,
             )
             turn_dict = _turn_to_dict(turn)
             if self.config.synthesize_voice_reply and turn.answer.strip():
@@ -635,9 +684,14 @@ class LiveMultimodalStreamSession:
             scene_id=self.scene_id,
             stream_kind=stream_kind,
             timestamp_s=timestamp_s,
+            clock_domain=self.config.clock_domain,
+            principal_id=self.principal_id,
+            producer_id=self.producer_id,
             is_speaking=self._vad.is_speaking(),
             vad_segments_emitted=len(segments),
             recognized_words=tuple(words),
+            word_evidence=tuple(word_evidence),
+            unknown_gaps=tuple(unknown_gaps),
             articulatory_tokens=tuple(art_tokens),
             self_taught_labels=self_taught,
             dialogue_turn=turn_dict,
@@ -676,7 +730,8 @@ class LiveMultimodalStreamSession:
         """Process live camera frame: VisualConcept, Scene/OCR de-render, sliding Motion V2 & curiosity."""
         if not image_bytes:
             raise ValueError("image_bytes must be non-empty")
-        ts = float(timestamp_s) if timestamp_s is not None else (self._camera_frames_seen * 0.1)
+        # MM-006: Use the same monotonic clock domain as audio/telemetry when timestamp_s is omitted.
+        ts = float(timestamp_s) if timestamp_s is not None else time.monotonic()
         self._last_timestamp_s = ts
         self._camera_frames_seen += 1
         self._camera_window.append((ts, image_bytes))
@@ -876,6 +931,9 @@ class LiveMultimodalStreamSession:
         return {
             "tenant_id": self.tenant_id,
             "scene_id": self.scene_id,
+            "principal_id": self.principal_id,
+            "producer_id": self.producer_id,
+            "clock_domain": self.config.clock_domain,
             "native_vad": self._vad.is_native,
             "is_speaking": self._vad.is_speaking(),
             "noise_floor_rms": round(self._vad.noise_floor_rms(), 5),

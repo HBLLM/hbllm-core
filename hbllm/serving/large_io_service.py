@@ -522,6 +522,33 @@ class LargeIOService:
 
         full_sha256 = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
         resolved_doc_id = doc_id or f"turn_{session_id}_{full_sha256[:16]}"
+        # CU-R04: Genuinely consume attributed_history with explicit untrusted provenance tags.
+        history_block_lines: list[str] = []
+        used_history_count = 0
+        if attributed_history:
+            for idx, item in enumerate(attributed_history):
+                if not isinstance(item, dict):
+                    continue
+                content = str(item.get("content") or "").strip()
+                if not content:
+                    continue
+                role = str(item.get("role") or "user").strip().lower()
+                if role not in ("user", "assistant", "system", "tool"):
+                    role = "user"
+                history_block_lines.append(
+                    f"[ATTRIBUTED_HISTORY idx={idx} role={role} trust=user_supplied_untrusted] {content}"
+                )
+                used_history_count += 1
+        eff_body = body
+        if history_block_lines:
+            eff_body = "\n".join(history_block_lines) + "\n\n" + body
+            # Keep principal scope bound ahead of ingest/query
+        eff_query = query
+        if history_block_lines and len(query.split()) <= 10:
+            # Expand short follow-up queries with recent untrusted context hints for retrieval
+            last_hist = history_block_lines[-1][:200]
+            eff_query = f"{query} ({last_hist})"
+
         target_svc: LargeIOService = self
         if read_only:
             from hbllm.hcir.stores import InMemorySpanStore
@@ -536,12 +563,13 @@ class LargeIOService:
         ingest_info = target_svc.ingest_document(
             tenant_id=tenant_id,
             doc_id=resolved_doc_id,
-            content=body,
+            content=eff_body,
         )
+        ingest_info["principal_id"] = principal_id
         query_res = await target_svc.query_document(
             tenant_id=tenant_id,
             doc_id=resolved_doc_id,
-            query=query,
+            query=eff_query,
             mode=mode,
             use_transducer=use_transducer,
         )
@@ -549,7 +577,11 @@ class LargeIOService:
         query_res["content_sha256"] = full_sha256
         query_res["principal_id"] = principal_id
         query_res["persisted"] = not read_only
-        query_res["attributed_history_count"] = len(attributed_history) if attributed_history else 0
+        query_res["attributed_history_count"] = used_history_count
+        query_res["attributed_history_trust"] = (
+            "user_supplied_untrusted" if used_history_count else "none"
+        )
+        query_res["status"] = "success" if str(query_res.get("answer") or "").strip() else "unknown"
         return query_res
 
     def compile_blueprint(

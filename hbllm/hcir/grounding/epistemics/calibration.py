@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import math
 from dataclasses import dataclass
 
@@ -7,6 +8,31 @@ from hbllm.hcir.grounding.contracts.evidence import (
     EvidenceRecord,
     resolve_and_validate_likelihood_ratio,
 )
+
+_ALLOWED_EVAL_SPLITS = frozenset({"heldout", "validation", "test"})
+DEFAULT_MAX_CALIBRATION_ECE = 0.15
+
+
+@dataclass(frozen=True)
+class CalibrationFitArtifact:
+    """Trusted empirical fit & held-out evaluation artifact verified by SHA-256 (CU-R10)."""
+
+    artifact_id: str
+    eval_split: str
+    sample_size: int
+    eval_ece: float
+    artifact_digest: str
+    max_ece: float = DEFAULT_MAX_CALIBRATION_ECE
+
+    def verify_bytes(self, raw_bytes: bytes) -> bool:
+        """Return True only when raw evaluation bytes match digest, split, size & ECE threshold."""
+        if not raw_bytes or self.sample_size < 30:
+            return False
+        if self.eval_split not in _ALLOWED_EVAL_SPLITS:
+            return False
+        if not (0.0 <= float(self.eval_ece) <= float(self.max_ece)):
+            return False
+        return hashlib.sha256(raw_bytes).hexdigest() == self.artifact_digest
 
 
 @dataclass(frozen=True)
@@ -26,6 +52,8 @@ class PlattProfile:
     prior_prob: float = 0.5
     fit_artifact_digest: str = ""
     eval_ece: float | None = None
+    eval_split: str = ""
+    artifact_verified: bool = False
 
     def __post_init__(self) -> None:
         if not (math.isfinite(float(self.slope)) and math.isfinite(float(self.intercept))):
@@ -50,19 +78,31 @@ class PlattProfile:
 
 
 class EvidenceCalibrator:
-    """Transforms raw detector confidence scores into likelihoods P(E|H) and Bayes posteriors P(H|E).
+    """Transforms raw detector confidence scores into neutral-prior P0(H|E), LR & Bayes posteriors P(H|E).
 
     Built-in profiles carry ``fitted=False`` and are labeled ``heuristic_profile``
-    (never ``calibrated_posterior``). Only empirically fitted profiles with a dataset
-    reference and positive sample size emit ``calibrated_posterior`` (CU-R10).
+    (never ``calibrated_posterior``). Only empirically fitted profiles backed by a
+    verified ``CalibrationFitArtifact`` (bytes SHA-256 match, held-out split, ``n >= 30``,
+    ``eval_ece <= max_ece``) emit ``calibrated_posterior`` (CU-R10).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_ece: float = DEFAULT_MAX_CALIBRATION_ECE) -> None:
+        self._max_ece = float(max_ece)
+        self._verified_artifacts: dict[str, CalibrationFitArtifact] = {}
         self._profiles: dict[str, PlattProfile] = {
             "default": PlattProfile(slope=4.0, intercept=-2.0, fitted=False),
             "overconfident_vision": PlattProfile(slope=3.0, intercept=-1.8, fitted=False),
             "conservative_audio": PlattProfile(slope=5.0, intercept=-2.2, fitted=False),
         }
+
+    def register_verified_artifact(
+        self, artifact: CalibrationFitArtifact, raw_bytes: bytes
+    ) -> bool:
+        """Verify and register an empirical evaluation artifact by SHA-256 of actual bytes."""
+        if not artifact.verify_bytes(raw_bytes):
+            return False
+        self._verified_artifacts[artifact.artifact_digest] = artifact
+        return True
 
     def register_profile(
         self,
@@ -76,8 +116,23 @@ class EvidenceCalibrator:
         prior_prob: float = 0.5,
         fit_artifact_digest: str = "",
         eval_ece: float | None = None,
+        eval_split: str = "",
     ) -> None:
-        """Register a calibration profile with optional empirical fit & eval provenance."""
+        """Register a calibration profile with optional verified empirical fit provenance."""
+        verified_art = (
+            self._verified_artifacts.get(fit_artifact_digest) if fit_artifact_digest else None
+        )
+        is_verified = (
+            fitted
+            and verified_art is not None
+            and bool(fit_dataset.strip())
+            and fit_sample_size >= 30
+            and verified_art.sample_size == fit_sample_size
+            and eval_ece is not None
+            and 0.0 <= float(eval_ece) <= self._max_ece
+            and verified_art.eval_split in _ALLOWED_EVAL_SPLITS
+            and (not eval_split or eval_split == verified_art.eval_split)
+        )
         self._profiles[model_name] = PlattProfile(
             slope=slope,
             intercept=intercept,
@@ -87,13 +142,15 @@ class EvidenceCalibrator:
             prior_prob=prior_prob,
             fit_artifact_digest=fit_artifact_digest,
             eval_ece=eval_ece,
+            eval_split=eval_split or (verified_art.eval_split if verified_art else ""),
+            artifact_verified=is_verified,
         )
 
     def get_profile(self, model_name: str) -> PlattProfile:
         return self._profiles.get(model_name, self._profiles["default"])
 
     def calibrate(self, raw_score: float, model_name: str = "default") -> float:
-        """Apply Platt scaling to map a raw score [0.0, 1.0] to P(E|H)."""
+        """Apply Platt scaling to map a raw score [0.0, 1.0] to neutral-prior P0(H|E)."""
         if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
             return 0.5
         score_f = float(raw_score)
@@ -115,6 +172,7 @@ class EvidenceCalibrator:
     def calibrate_record(self, record: EvidenceRecord) -> EvidenceRecord:
         """Return an EvidenceRecord separating neutral-prior score P0(H|E), LR, and Bayes posterior P(H|E)."""
         raw_score = record.perceptual_score
+        profile = self.get_profile(record.model_name)
         is_valid_score = (
             not isinstance(raw_score, bool)
             and isinstance(raw_score, (int, float))
@@ -122,23 +180,24 @@ class EvidenceCalibrator:
             and 0.0 <= float(raw_score) <= 1.0
         )
         if not is_valid_score:
-            # Invalid/out-of-range/unmeasured scores MUST yield neutral LR=1.0 (never positive evidence!).
+            # Invalid/out-of-range/unmeasured scores MUST yield neutral LR=1.0 and retain prior (CU-R10).
             profile_name = "uncalibrated_fallback"
             conf_kind = "unmeasured"
             calibrated_lik = 0.5
-            calibrated_post = 0.5
+            calibrated_post = float(profile.prior_prob)
             lr = 1.0
         else:
-            profile = self.get_profile(record.model_name)
             calibrated_lik = self.calibrate(raw_score, model_name=record.model_name)
             if record.model_name in self._profiles:
                 profile_name = record.model_name
                 if (
-                    profile.fitted
+                    profile.artifact_verified
+                    and profile.fitted
                     and profile.fit_sample_size >= 30
                     and bool(profile.fit_dataset.strip())
                     and bool(profile.fit_artifact_digest.strip())
                     and profile.eval_ece is not None
+                    and 0.0 <= float(profile.eval_ece) <= self._max_ece
                 ):
                     conf_kind = "calibrated_posterior"
                 else:

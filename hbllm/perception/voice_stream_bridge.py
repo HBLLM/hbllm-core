@@ -168,13 +168,21 @@ class VoiceStreamBridge(Node):
             capabilities=["voice_streaming", "sentence_tts", "barge_in"],
         )
         self.config = config or VoiceStreamConfig()
-        self._buffers: dict[str, _SentenceBuffer] = {}
-        self._active_sessions: set[str] = set()
-        self._interrupted_sessions: set[str] = set()
+        self._buffers: dict[tuple[str, str, str], _SentenceBuffer] = {}
+        self._active_sessions: set[tuple[str, str, str]] = set()
+        self._interrupted_sessions: set[tuple[str, str, str]] = set()
+        self._last_dispatched: dict[tuple[str, str, str], str] = {}
 
         # Stats
         self._total_sentences: int = 0
         self._total_interruptions: int = 0
+        self._deduplicated_sentences: int = 0
+
+    @staticmethod
+    def _session_key(
+        session_id: str, tenant_id: str = "", principal_id: str = ""
+    ) -> tuple[str, str, str]:
+        return (str(tenant_id or ""), str(principal_id or ""), str(session_id or "default"))
 
     async def on_start(self) -> None:
         """Subscribe to stream events and barge-in signals."""
@@ -213,43 +221,61 @@ class VoiceStreamBridge(Node):
             return
 
         session_id = getattr(fragment, "session_id", "default")
+        tenant_id = str(getattr(fragment, "tenant_id", "") or "")
+        principal_id = str(getattr(fragment, "principal_id", "") or "")
+        skey = self._session_key(session_id, tenant_id, principal_id)
 
         # Check if session was interrupted
-        if session_id in self._interrupted_sessions:
+        if skey in self._interrupted_sessions:
             return
 
         # Get or create buffer
-        if session_id not in self._buffers:
-            self._buffers[session_id] = _SentenceBuffer(self.config)
-            self._active_sessions.add(session_id)
+        if skey not in self._buffers:
+            self._buffers[skey] = _SentenceBuffer(self.config)
+            self._active_sessions.add(skey)
 
-        buf = self._buffers[session_id]
+        buf = self._buffers[skey]
         sentences = buf.add(text)
 
         for sentence in sentences:
-            await self._dispatch_sentence(session_id, sentence, is_final=False)
+            await self._dispatch_sentence(
+                session_id, sentence, is_final=False, tenant_id=tenant_id, principal_id=principal_id
+            )
 
     # ── Bus Event Handlers ───────────────────────────────────────────────
 
     async def _on_stream_end(self, message: Message) -> None:
         """Handle end of a response stream — flush remaining buffer."""
         session_id = message.session_id or "default"
+        tenant_id = str(getattr(message, "tenant_id", "") or "")
+        principal_id = str((message.payload or {}).get("principal_id") or "")
+        skey = self._session_key(session_id, tenant_id, principal_id)
 
-        if session_id in self._buffers:
-            remaining = self._buffers[session_id].flush()
+        if skey in self._buffers:
+            remaining = self._buffers[skey].flush()
             for sentence in remaining:
-                await self._dispatch_sentence(session_id, sentence, is_final=True)
-            del self._buffers[session_id]
+                await self._dispatch_sentence(
+                    session_id,
+                    sentence,
+                    is_final=True,
+                    tenant_id=tenant_id,
+                    principal_id=principal_id,
+                )
+            del self._buffers[skey]
 
-        self._active_sessions.discard(session_id)
-        self._interrupted_sessions.discard(session_id)
+        self._active_sessions.discard(skey)
+        self._interrupted_sessions.discard(skey)
+        self._last_dispatched.pop(skey, None)
 
     async def _on_barge_in(self, message: Message) -> None:
         """Handle barge-in (user speaking while system is talking)."""
         session_id = message.session_id or "default"
+        tenant_id = str(getattr(message, "tenant_id", "") or "")
+        principal_id = str((message.payload or {}).get("principal_id") or "")
+        skey = self._session_key(session_id, tenant_id, principal_id)
 
-        if session_id in self._active_sessions:
-            self._interrupted_sessions.add(session_id)
+        if skey in self._active_sessions:
+            self._interrupted_sessions.add(skey)
             self._total_interruptions += 1
 
             logger.info(
@@ -263,16 +289,33 @@ class VoiceStreamBridge(Node):
                 Message(
                     type=MessageType.EVENT,
                     source_node_id=self.node_id,
+                    tenant_id=tenant_id,
                     session_id=session_id,
                     topic="sensory.audio.out.cancel",
-                    payload={"reason": "barge_in"},
+                    payload={"reason": "barge_in", "principal_id": principal_id},
                 ),
             )
 
     # ── Sentence Dispatch ────────────────────────────────────────────────
 
-    async def _dispatch_sentence(self, session_id: str, sentence: str, is_final: bool) -> None:
-        """Send a sentence to AudioOutNode for TTS synthesis."""
+    async def _dispatch_sentence(
+        self,
+        session_id: str,
+        sentence: str,
+        is_final: bool,
+        *,
+        tenant_id: str = "",
+        principal_id: str = "",
+    ) -> None:
+        """Send a sentence to AudioOutNode with duplicate-dispatch guard (MM-032)."""
+        skey = self._session_key(session_id, tenant_id, principal_id)
+        norm = " ".join(sentence.strip().split())
+        if not norm:
+            return
+        if self._last_dispatched.get(skey) == norm:
+            self._deduplicated_sentences += 1
+            return
+        self._last_dispatched[skey] = norm
         self._total_sentences += 1
 
         await self.bus.publish(
@@ -280,6 +323,7 @@ class VoiceStreamBridge(Node):
             Message(
                 type=MessageType.EVENT,
                 source_node_id=self.node_id,
+                tenant_id=tenant_id,
                 session_id=session_id,
                 topic="sensory.audio.out.stream",
                 payload={
@@ -288,6 +332,7 @@ class VoiceStreamBridge(Node):
                     "voice_id": self.config.default_voice_id,
                     "speed": self.config.speed,
                     "sentence_index": self._total_sentences,
+                    "principal_id": principal_id,
                 },
             ),
         )
@@ -301,21 +346,27 @@ class VoiceStreamBridge(Node):
 
     # ── Public API ───────────────────────────────────────────────────────
 
-    def start_session(self, session_id: str) -> None:
-        """Explicitly start voice streaming for a session."""
-        self._buffers[session_id] = _SentenceBuffer(self.config)
-        self._active_sessions.add(session_id)
-        self._interrupted_sessions.discard(session_id)
+    def start_session(
+        self, session_id: str, *, tenant_id: str = "", principal_id: str = ""
+    ) -> None:
+        """Explicitly start voice streaming for a scoped session."""
+        skey = self._session_key(session_id, tenant_id, principal_id)
+        self._buffers[skey] = _SentenceBuffer(self.config)
+        self._active_sessions.add(skey)
+        self._interrupted_sessions.discard(skey)
+        self._last_dispatched.pop(skey, None)
 
-    def stop_session(self, session_id: str) -> None:
-        """Stop voice streaming for a session."""
-        self._buffers.pop(session_id, None)
-        self._active_sessions.discard(session_id)
-        self._interrupted_sessions.discard(session_id)
+    def stop_session(self, session_id: str, *, tenant_id: str = "", principal_id: str = "") -> None:
+        """Stop voice streaming for a scoped session."""
+        skey = self._session_key(session_id, tenant_id, principal_id)
+        self._buffers.pop(skey, None)
+        self._active_sessions.discard(skey)
+        self._interrupted_sessions.discard(skey)
+        self._last_dispatched.pop(skey, None)
 
-    def is_active(self, session_id: str) -> bool:
-        """Check if a session has active voice streaming."""
-        return session_id in self._active_sessions
+    def is_active(self, session_id: str, *, tenant_id: str = "", principal_id: str = "") -> bool:
+        """Check if a scoped session has active voice streaming."""
+        return self._session_key(session_id, tenant_id, principal_id) in self._active_sessions
 
     def stats(self) -> dict[str, Any]:
         """Return bridge statistics."""

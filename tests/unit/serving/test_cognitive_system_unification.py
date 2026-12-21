@@ -196,12 +196,18 @@ async def test_mcp_server_executes_tools_via_cognitive_system_registry(tmp_path:
         )
         assert r_plan is not None
         plan_body = json.loads(r_plan["result"]["content"][0]["text"])
-        # CU-007: fail-closed planning never fabricates candidates when none are supplied
-        assert "candidates_generated" in plan_body or plan_body.get("status") in (
-            "NO_RESULT",
-            "UNAVAILABLE",
-            "INVALID",
+        # CU-007: fail-closed planning explicitly returns NO_RESULT/UNAVAILABLE/INVALID when prerequisites missing
+        assert plan_body.get("status") in ("NO_RESULT", "UNAVAILABLE", "INVALID")
+        assert int(plan_body.get("candidates_generated", 0) or 0) == 0
+
+        # Valid planning.validate call through registry succeeds with typed output
+        valid_plan = await registry.execute_capability(
+            "mcp_t1",
+            "planning.validate",
+            params={"preconditions": {"energy_required": 2}, "energy_available": 5},
+            read_only=True,
         )
+        assert valid_plan.get("status") in ("success", "ok", "SUCCESS")
 
         r_store = await server.handle_request(
             {

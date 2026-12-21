@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
 import os
 import time
+import uuid
 from collections import defaultdict, deque
 from dataclasses import asdict
 from typing import Any
@@ -30,8 +32,10 @@ from hbllm.network.messages import Message, MessageType
 from hbllm.serving.studio.helpers import (
     get_bus,
     get_tenant_id,
+    read_studio_snapshot_on_tenant,
     resolve_studio_seed_grant,
     resolve_studio_workspace,
+    run_studio_on_tenant,
 )
 
 logger = logging.getLogger(__name__)
@@ -145,13 +149,19 @@ async def correlate_multimodal_scene(
 ) -> dict[str, Any]:
     """Correlate Vision, Motion, Audio, and Sensory nodes via ``CORRELATES_WITH`` edges."""
     tenant_id = get_tenant_id(request)
-    ws = resolve_studio_workspace(tenant_id)
-    corrs = CrossModalBindingEngine(max_temporal_gap_s=body.max_temporal_gap_s).commit_correlations(
-        ws,
-        tenant_id=tenant_id,
-        scene_id=body.scene_id,
-        max_edges=body.max_edges,
-    )
+
+    def _op(system: Any) -> Any:
+        ws = system.workspace
+        return CrossModalBindingEngine(
+            max_temporal_gap_s=body.max_temporal_gap_s
+        ).commit_correlations(
+            ws,
+            tenant_id=tenant_id,
+            scene_id=body.scene_id,
+            max_edges=body.max_edges,
+        )
+
+    corrs = await run_studio_on_tenant(tenant_id, _op)
     return {
         "ok": True,
         "tenant_id": tenant_id,
@@ -176,12 +186,14 @@ async def correlate_multimodal_scene(
 async def bind_scene_knowledge(request: Request, body: BindKnowledgeRequest) -> dict[str, Any]:
     """Bind 4-modality scene percepts and words to book ``ConceptNode``s & ``GroundedConceptNode``s."""
     tenant_id = get_tenant_id(request)
-    ws = resolve_studio_workspace(tenant_id)
-    res = _bridge.commit_scene_to_book_knowledge(
-        ws,
-        tenant_id=tenant_id,
-        scene_id=body.scene_id,
-        ostensive_labels=body.ostensive_labels or None,
+    res = await run_studio_on_tenant(
+        tenant_id,
+        lambda system: _bridge.commit_scene_to_book_knowledge(
+            system.workspace,
+            tenant_id=tenant_id,
+            scene_id=body.scene_id,
+            ostensive_labels=body.ostensive_labels or None,
+        ),
     )
     return {
         "ok": True,
@@ -198,11 +210,13 @@ async def bind_scene_knowledge(request: Request, body: BindKnowledgeRequest) -> 
 async def verify_scene_beliefs(request: Request, body: VerifyBeliefsRequest) -> dict[str, Any]:
     """Verify book ``BeliefNode`` claims against live linked measurements & emit ``PredictionErrorNode``s."""
     tenant_id = get_tenant_id(request)
-    ws = resolve_studio_workspace(tenant_id)
-    checks = _bridge.commit_book_verification(
-        ws,
-        tenant_id=tenant_id,
-        scene_id=body.scene_id,
+    checks = await run_studio_on_tenant(
+        tenant_id,
+        lambda system: _bridge.commit_book_verification(
+            system.workspace,
+            tenant_id=tenant_id,
+            scene_id=body.scene_id,
+        ),
     )
     return {
         "ok": True,
@@ -216,8 +230,13 @@ async def verify_scene_beliefs(request: Request, body: VerifyBeliefsRequest) -> 
 async def recall_concept_modalities_endpoint(request: Request, term: str) -> dict[str, Any]:
     """Recall book beliefs + Vision/Motion/Audio/Sensory node IDs linked to ``term``."""
     tenant_id = get_tenant_id(request)
-    ws = resolve_studio_workspace(tenant_id)
-    profile = _bridge.recall_concept_modalities(ws.graph, term, tenant_id=tenant_id)
+    profile = await read_studio_snapshot_on_tenant(
+        tenant_id,
+        None,
+        lambda _sys, frozen, _p: _bridge.recall_concept_modalities(
+            frozen, term, tenant_id=tenant_id
+        ),
+    )
     if profile is None:
         raise HTTPException(status_code=404, detail=f"Concept {term!r} not found for tenant")
     return {"ok": True, "tenant_id": tenant_id, "profile": asdict(profile)}
@@ -230,8 +249,13 @@ async def recall_percept_knowledge_endpoint(
     """Reverse-lookup words, book concepts/beliefs, and peer modalities for ``node_id``."""
     _ = scene_id
     tenant_id = get_tenant_id(request)
-    ws = resolve_studio_workspace(tenant_id)
-    summary = _bridge.recall_knowledge_for_percept(ws.graph, node_id, tenant_id=tenant_id)
+    summary = await read_studio_snapshot_on_tenant(
+        tenant_id,
+        None,
+        lambda _sys, frozen, _p: _bridge.recall_knowledge_for_percept(
+            frozen, node_id, tenant_id=tenant_id
+        ),
+    )
     if summary is None:
         raise HTTPException(status_code=404, detail=f"Percept {node_id!r} not found for tenant")
     return {"ok": True, "tenant_id": tenant_id, "summary": asdict(summary)}
@@ -318,39 +342,94 @@ async def learn_speech_concept_endpoint(
 async def multimodal_dialogue_endpoint(
     request: Request, body: MultimodalDialogueRequest
 ) -> dict[str, Any]:
-    """Run an LLM-free typed or spoken-WAV multimodal dialogue turn converged on canonical HCIR (CU-R03)."""
+    """Run an LLM-free typed or spoken-WAV multimodal dialogue turn converged on canonical HCIR (CU-R02/CU-R03)."""
     from hbllm.serving.auth import extract_principal_context, resolve_authenticated_principal
 
     tenant_id = get_tenant_id(request)
     principal = extract_principal_context(request)
     principal_id = resolve_authenticated_principal(request, tenant_id)
-    ws = resolve_studio_workspace(tenant_id)
-    rt = MultimodalDialogueRuntime(workspace=ws, bridge=_bridge)
 
     if body.wav_b64 and body.text and body.text.strip():
         raise HTTPException(
             status_code=400,
             detail="Ambiguous dual input: provide either 'text' or 'wav_b64', not both",
         )
-    if body.wav_b64:
-        wav_bytes = _decode_b64_bytes(body.wav_b64, field_name="wav_b64")
-        turn = rt.process_speech_wav(
-            wav_bytes,
-            tenant_id=tenant_id,
-            scene_id=body.scene_id,
-            language=body.language,
-            use_native=body.use_native,
-            read_only=True,
-            principal_id=principal_id,
-        )
-        turn_ok = bool(turn.answer.strip()) and getattr(turn, "epistemic_status", "") not in (
-            "error",
-            "refused",
-            "denied",
-        )
-        turn_status = getattr(turn, "epistemic_status", "read_only") or "read_only"
-    elif body.text and body.text.strip():
-        turn = rt.process_text(
+    if not body.wav_b64 and not (body.text and body.text.strip()):
+        raise HTTPException(status_code=400, detail="Either 'text' or 'wav_b64' must be provided")
+
+    wav_bytes = _decode_b64_bytes(body.wav_b64, field_name="wav_b64") if body.wav_b64 else None
+
+    def _run_turn(system: Any) -> tuple[Any, bool, str, bool]:
+        ws = getattr(system, "workspace", None)
+        if ws is None:
+            raise HTTPException(status_code=503, detail="Canonical tenant workspace unavailable")
+        rt = MultimodalDialogueRuntime(workspace=ws, bridge=_bridge)
+        if wav_bytes is not None:
+            mm_turn = rt.process_speech_wav(
+                wav_bytes,
+                tenant_id=tenant_id,
+                scene_id=body.scene_id,
+                language=body.language,
+                use_native=body.use_native,
+                read_only=True,
+                principal_id=principal_id,
+            )
+            used_wav_canon = False
+            decoded_q = str(getattr(mm_turn, "query", "") or "").strip()
+            canon_fn = getattr(system, "process_dialogue", None)
+            if decoded_q and not getattr(mm_turn, "cited_node_ids", ()) and callable(canon_fn):
+                try:
+                    c_res = canon_fn(
+                        decoded_q,
+                        principal=principal,
+                        read_only=True,
+                        language=body.language,
+                    )
+                except TypeError:
+                    try:
+                        c_res = canon_fn(decoded_q, principal=principal, read_only=True)
+                    except TypeError:
+                        c_res = None
+                if c_res is not None:
+                    c_ok = bool(getattr(c_res, "is_success", False))
+                    c_text = str(getattr(c_res, "response_text", "") or "").strip()
+                    c_status = str(getattr(c_res, "turn_status", "") or "")
+                    if c_ok and c_text:
+                        from dataclasses import replace as _dc_replace
+
+                        mm_turn = _dc_replace(
+                            mm_turn,
+                            answer=c_text,
+                            is_known=True,
+                            epistemic_status=c_status or "read_only_evaluated",
+                            confidence_kind=str(
+                                getattr(c_res, "confidence_kind", "") or "canonical_hcir"
+                            ),
+                        )
+                        used_wav_canon = True
+            mm_status = getattr(mm_turn, "epistemic_status", "read_only") or "read_only"
+            mm_ok = bool(mm_turn.answer.strip()) and mm_status not in ("error", "refused", "denied")
+            return mm_turn, mm_ok, mm_status, used_wav_canon
+
+        assert body.text is not None
+        # Converge text dialogue onto canonical CognitiveSystem.process_dialogue when available (CU-R03).
+        canon_fn = getattr(system, "process_dialogue", None)
+        canon_res = None
+        if callable(canon_fn):
+            try:
+                canon_res = canon_fn(
+                    body.text,
+                    principal=principal,
+                    read_only=True,
+                    language=body.language,
+                )
+            except TypeError:
+                try:
+                    canon_res = canon_fn(body.text, principal=principal, read_only=True)
+                except TypeError:
+                    canon_res = None
+
+        mm_turn = rt.process_text(
             body.text,
             tenant_id=tenant_id,
             scene_id=body.scene_id,
@@ -358,14 +437,30 @@ async def multimodal_dialogue_endpoint(
             read_only=True,
             principal_id=principal_id,
         )
-        turn_ok = bool(turn.answer.strip()) and getattr(turn, "epistemic_status", "") not in (
-            "error",
-            "refused",
-            "denied",
-        )
-        turn_status = getattr(turn, "epistemic_status", "read_only") or "read_only"
-    else:
-        raise HTTPException(status_code=400, detail="Either 'text' or 'wav_b64' must be provided")
+        used_canon = False
+        if canon_res is not None:
+            c_ok = bool(getattr(canon_res, "is_success", False))
+            c_text = str(getattr(canon_res, "response_text", "") or "").strip()
+            c_status = str(getattr(canon_res, "turn_status", "") or "")
+            if c_ok and c_text and not getattr(mm_turn, "cited_node_ids", ()):
+                from dataclasses import replace as _dc_replace
+
+                mm_turn = _dc_replace(
+                    mm_turn,
+                    answer=c_text,
+                    is_known=True,
+                    epistemic_status=c_status or "read_only_evaluated",
+                    confidence_kind=str(
+                        getattr(canon_res, "confidence_kind", "") or "canonical_hcir"
+                    ),
+                )
+                used_canon = True
+
+        turn_status = getattr(mm_turn, "epistemic_status", "read_only") or "read_only"
+        turn_ok = bool(mm_turn.answer.strip()) and turn_status not in ("error", "refused", "denied")
+        return mm_turn, turn_ok, turn_status, used_canon
+
+    turn, turn_ok, turn_status, used_canonical = await run_studio_on_tenant(tenant_id, _run_turn)
 
     audio_b64: str | None = None
     tts_error: str | None = None
@@ -379,6 +474,7 @@ async def multimodal_dialogue_endpoint(
     turn_dict = asdict(turn)
     turn_dict["principal_id"] = principal_id
     turn_dict["trust_tier"] = str(principal.trust_tier.value)
+    turn_dict["canonical_engine"] = used_canonical
     return {
         "ok": turn_ok and tts_error is None,
         "tenant_id": tenant_id,
@@ -400,9 +496,11 @@ async def list_multimodal_curiosity_endpoint(
 ) -> dict[str, Any]:
     """List active epistemic inquiry prompts for unknown visual/speech observations."""
     tenant_id = get_tenant_id(request)
-    ws = resolve_studio_workspace(tenant_id)
-    prompts = _active_learner.discover_curiosity_prompts(
-        ws, tenant_id=tenant_id, scene_id=scene_id, commit_goals=commit_goals
+    prompts = await run_studio_on_tenant(
+        tenant_id,
+        lambda system: _active_learner.discover_curiosity_prompts(
+            system.workspace, tenant_id=tenant_id, scene_id=scene_id, commit_goals=commit_goals
+        ),
     )
     return {
         "ok": True,
@@ -418,12 +516,14 @@ async def self_teach_multimodal_endpoint(
 ) -> dict[str, Any]:
     """Autonomously resolve visual/speech unknowns using co-occurring OCR & book context."""
     tenant_id = get_tenant_id(request)
-    ws = resolve_studio_workspace(tenant_id)
-    out = _active_learner.self_teach_from_cross_modal_context(
-        ws,
-        tenant_id=tenant_id,
-        scene_id=body.scene_id,
-        max_spatial_dist_px=body.max_spatial_dist_px,
+    out = await run_studio_on_tenant(
+        tenant_id,
+        lambda system: _active_learner.self_teach_from_cross_modal_context(
+            system.workspace,
+            tenant_id=tenant_id,
+            scene_id=body.scene_id,
+            max_spatial_dist_px=body.max_spatial_dist_px,
+        ),
     )
     return {"ok": True, "tenant_id": tenant_id, "outcome": asdict(out)}
 
@@ -434,20 +534,22 @@ async def resolve_multimodal_curiosity_endpoint(
 ) -> dict[str, Any]:
     """Interactively teach an unresolved novelty hypothesis via user label."""
     tenant_id = get_tenant_id(request)
-    ws = resolve_studio_workspace(tenant_id)
     img_opt = _decode_b64_bytes(body.image_b64, field_name="image_b64") if body.image_b64 else None
     wav_opt = _decode_b64_bytes(body.wav_b64, field_name="wav_b64") if body.wav_b64 else None
     try:
-        out = _active_learner.resolve_curiosity_with_label(
-            ws,
-            hypothesis_id=body.hypothesis_id,
-            label=body.label,
-            tenant_id=tenant_id,
-            image_bytes=img_opt,
-            wav_bytes=wav_opt,
-            speaker_id=body.speaker_id,
-            lang=body.lang,
-            use_native=body.use_native,
+        out = await run_studio_on_tenant(
+            tenant_id,
+            lambda system: _active_learner.resolve_curiosity_with_label(
+                system.workspace,
+                hypothesis_id=body.hypothesis_id,
+                label=body.label,
+                tenant_id=tenant_id,
+                image_bytes=img_opt,
+                wav_bytes=wav_opt,
+                speaker_id=body.speaker_id,
+                lang=body.lang,
+                use_native=body.use_native,
+            ),
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -510,12 +612,16 @@ class MultimodalStreamHub:
         max_payload_bytes: int = 2_097_152,
         max_messages_per_second: int = 60,
         max_sessions: int = 256,
+        session_idle_ttl_s: float = 3600.0,
     ) -> None:
         self._max_payload_bytes = max(1024, int(max_payload_bytes))
         self._max_messages_per_second = max(1, int(max_messages_per_second))
         self._max_sessions = max(1, int(max_sessions))
+        self._session_idle_ttl_s = max(1.0, float(session_idle_ttl_s))
         self._subscribers: dict[tuple[str, str, str, str], set[WebSocket]] = defaultdict(set)
+        self._subscriber_exp: dict[int, float | None] = {}
         self._sessions: dict[tuple[str, str, str, str], LiveMultimodalStreamSession] = {}
+        self._session_last_active: dict[tuple[str, str, str, str], float] = {}
         self._rate_windows: dict[int, deque[float]] = defaultdict(deque)
 
     @property
@@ -550,8 +656,12 @@ class MultimodalStreamHub:
         *,
         principal_id: str = "",
         producer_id: str = "",
+        token_exp: float | None = None,
     ) -> None:
-        self._subscribers[(tenant_id, principal_id, scene_id, producer_id)].add(ws)
+        key = (tenant_id, principal_id, scene_id, producer_id)
+        self._subscribers[key].add(ws)
+        self._subscriber_exp[id(ws)] = token_exp
+        self._session_last_active[key] = time.monotonic()
 
     def unregister(
         self,
@@ -571,7 +681,20 @@ class MultimodalStreamHub:
                 self._subscribers.pop(key, None)
                 if cleanup_empty:
                     self._sessions.pop(key, None)
+                    self._session_last_active.pop(key, None)
         self._rate_windows.pop(id(ws), None)
+        self._subscriber_exp.pop(id(ws), None)
+
+    def _evict_expired_sessions(self) -> None:
+        now = time.monotonic()
+        stale = [
+            k
+            for k, last_t in self._session_last_active.items()
+            if (now - last_t) > self._session_idle_ttl_s and not self._subscribers.get(k)
+        ]
+        for k in stale:
+            self._sessions.pop(k, None)
+            self._session_last_active.pop(k, None)
 
     def get_or_create_session(
         self,
@@ -582,21 +705,26 @@ class MultimodalStreamHub:
         principal_id: str = "",
         producer_id: str = "",
     ) -> LiveMultimodalStreamSession:
+        self._evict_expired_sessions()
         key = (tenant_id, principal_id, scene_id, producer_id)
         sess = self._sessions.get(key)
         if sess is None:
             if len(self._sessions) >= self._max_sessions:
                 oldest_key = next(iter(self._sessions))
                 self._sessions.pop(oldest_key, None)
+                self._session_last_active.pop(oldest_key, None)
             sess = LiveMultimodalStreamSession(
                 workspace,
                 tenant_id=tenant_id,
                 scene_id=scene_id,
+                principal_id=principal_id,
+                producer_id=producer_id,
                 visual_concepts=_vis_concepts,
                 speech_engine=_speech_engine,
                 bridge=_bridge,
             )
             self._sessions[key] = sess
+        self._session_last_active[key] = time.monotonic()
         return sess
 
     def list_sessions_for_tenant(
@@ -628,8 +756,17 @@ class MultimodalStreamHub:
         subs = list(self._subscribers.get(key, ()))
         if subs:
             text_payload = json.dumps(payload)
+            now_wall = time.time()
             dead: list[WebSocket] = []
             for sub_ws in subs:
+                sub_exp = self._subscriber_exp.get(id(sub_ws))
+                if sub_exp is not None and now_wall >= sub_exp:
+                    try:
+                        await sub_ws.close(code=1008, reason="Token expired before outbound send")
+                    except Exception as exc:
+                        logger.debug("Multimodal WS expired close failed: %s", exc)
+                    dead.append(sub_ws)
+                    continue
                 try:
                     await sub_ws.send_text(text_payload)
                 except Exception as exc:
@@ -667,7 +804,9 @@ class MultimodalStreamHub:
 
     def reset(self) -> None:
         self._subscribers.clear()
+        self._subscriber_exp.clear()
         self._sessions.clear()
+        self._session_last_active.clear()
         self._rate_windows.clear()
 
 
@@ -747,12 +886,19 @@ async def multimodal_stream_websocket(ws: WebSocket) -> None:
                 await ws.close(code=1008, reason="Token missing tenant_id")
                 return
             tenant_id = tenant_id_raw
-            principal_id = str(
-                payload.get("principal_id")
-                or payload.get("sub")
-                or payload.get("user_id")
-                or "default"
-            )
+            raw_pid = str(
+                payload.get("principal_id") or payload.get("sub") or payload.get("user_id") or ""
+            ).strip()
+            if not raw_pid:
+                await ws.close(code=1008, reason="Token missing principal_id/sub/user_id")
+                return
+            principal_id = raw_pid
+            producer_id = str(
+                payload.get("producer_id")
+                or payload.get("device_id")
+                or ws.query_params.get("producer_id")
+                or f"ws_{uuid.uuid4().hex[:12]}"
+            ).strip()
             raw_exp = payload.get("exp")
             if raw_exp is not None:
                 token_exp = float(raw_exp)
@@ -772,19 +918,47 @@ async def multimodal_stream_websocket(ws: WebSocket) -> None:
             await ws.close(code=1008, reason="Invalid token")
             return
 
+    if "producer_id" not in locals():
+        producer_id = str(
+            ws.query_params.get("producer_id") or f"ws_{uuid.uuid4().hex[:12]}"
+        ).strip()
+
     await ws.accept()
     ws_state = resolve_studio_workspace(tenant_id)
     session = _multimodal_stream_hub.get_or_create_session(
-        ws_state, tenant_id=tenant_id, scene_id=scene_id, principal_id=principal_id
+        ws_state,
+        tenant_id=tenant_id,
+        scene_id=scene_id,
+        principal_id=principal_id,
+        producer_id=producer_id,
     )
-    _multimodal_stream_hub.register(tenant_id, scene_id, ws, principal_id=principal_id)
+    _multimodal_stream_hub.register(
+        tenant_id,
+        scene_id,
+        ws,
+        principal_id=principal_id,
+        producer_id=producer_id,
+        token_exp=token_exp,
+    )
 
     try:
         await ws.send_text(
             json.dumps({"type": "multimodal.status", "status": session.status_snapshot()})
         )
         while True:
-            raw_msg = await ws.receive_text()
+            if token_exp is not None and time.time() >= token_exp:
+                await ws.close(code=1008, reason="Token expired mid-session")
+                break
+            idle_timeout = (
+                max(0.1, min(30.0, token_exp - time.time())) if token_exp is not None else 30.0
+            )
+            try:
+                raw_msg = await asyncio.wait_for(ws.receive_text(), timeout=idle_timeout)
+            except asyncio.TimeoutError:
+                if token_exp is not None and time.time() >= token_exp:
+                    await ws.close(code=1008, reason="Token expired while idle")
+                    break
+                continue
             if token_exp is not None and time.time() >= token_exp:
                 await ws.close(code=1008, reason="Token expired mid-session")
                 break
@@ -888,8 +1062,16 @@ async def multimodal_stream_websocket(ws: WebSocket) -> None:
                 scene_id,
                 {"type": "multimodal.update", "update": upd.to_dict()},
                 principal_id=principal_id,
+                producer_id=producer_id,
             )
     except WebSocketDisconnect:
         pass
     finally:
-        _multimodal_stream_hub.unregister(tenant_id, scene_id, ws, principal_id=principal_id)
+        _multimodal_stream_hub.unregister(
+            tenant_id,
+            scene_id,
+            ws,
+            principal_id=principal_id,
+            producer_id=producer_id,
+            cleanup_empty=False,
+        )

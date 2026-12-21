@@ -15,7 +15,9 @@ Selection is based on priority, availability, and resource cost.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -23,6 +25,26 @@ if TYPE_CHECKING:
     from hbllm.hcir.kernel.capability_sandboxing import CapabilitySandboxManager
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class CapabilityExecutionContext:
+    """Non-user-forgeable execution context propagated through capability dispatch (CU-R07)."""
+
+    tenant_id: str
+    principal_id: str
+    mode: str = "live"
+    read_only: bool = False
+    cancel_event: Any | None = None
+    deadline_mono: float | None = None
+    grant_token: str | None = None
+    idempotency_key: str | None = None
+
+    def is_cancelled(self) -> bool:
+        return self.cancel_event is not None and bool(self.cancel_event.is_set())
+
+    def is_expired(self) -> bool:
+        return self.deadline_mono is not None and time.monotonic() >= float(self.deadline_mono)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -318,25 +340,65 @@ class CapabilityResolver:
         budget: int | None = None,
         required_permissions: set[str] | list[str] | None = None,
         timeout_override: float | None = None,
+        execution_context: CapabilityExecutionContext | None = None,
     ) -> dict[str, Any]:
         """Resolve and execute a capability in a single call with sandbox enforcement.
 
-        Combines resolution + sandbox policy checks + execution timeout.
-        Tracks budget consumption if a budget is provided.
+        Combines resolution + sandbox policy checks + execution timeout +
+        pre-dispatch cancel/deadline guard (CU-R07). Tracks budget consumption
+        if a budget is provided.
 
         Returns:
-            The executor result dict, or {"error": ...} on failure.
+            The executor result dict, or {"status": ..., "error": ...} on failure.
         """
+        # Strip any caller-injected _kernel_* keys defensively (CU-R07).
+        clean_params = {
+            k: v
+            for k, v in (params or {}).items()
+            if not (isinstance(k, str) and k.startswith("_kernel_"))
+        }
+        ctx = execution_context
+        if ctx is not None:
+            if ctx.is_cancelled():
+                return {"status": "cancelled", "error": "cancelled_before_resolution"}
+            if ctx.is_expired():
+                return {"status": "budget_exceeded", "error": "deadline_exceeded_before_resolution"}
+        else:
+            raw_cancel = (params or {}).get("_kernel_cancel_event")
+            raw_deadline = (params or {}).get("_kernel_deadline_mono")
+            if raw_cancel is not None and getattr(raw_cancel, "is_set", lambda: False)():
+                return {"status": "cancelled", "error": "cancelled_before_resolution"}
+            if raw_deadline is not None and time.monotonic() >= float(raw_deadline):
+                return {"status": "budget_exceeded", "error": "deadline_exceeded_before_resolution"}
+
         if budget is not None:
             impl = await self.resolve_cheapest(capability_name, max_cost=budget)
             if impl is None:
                 return {
-                    "error": f"No implementation for '{capability_name}' within budget {budget}"
+                    "status": "error",
+                    "error": f"No implementation for '{capability_name}' within budget {budget}",
                 }
         else:
             impl = self.resolve_implementation(capability_name)
             if impl is None:
-                return {"error": f"No available executor for '{capability_name}'"}
+                return {
+                    "status": "error",
+                    "error": f"No available executor for '{capability_name}'",
+                }
+
+        # Re-check cancel/deadline immediately before dispatch (CU-R07).
+        if ctx is not None:
+            if ctx.is_cancelled():
+                return {"status": "cancelled", "error": "cancelled_before_dispatch"}
+            if ctx.is_expired():
+                return {"status": "budget_exceeded", "error": "deadline_exceeded_before_dispatch"}
+            if ctx.deadline_mono is not None:
+                rem = max(0.001, float(ctx.deadline_mono) - time.monotonic())
+                timeout_override = (
+                    min(timeout_override, rem) if timeout_override is not None else rem
+                )
+
+        params = clean_params
 
         # ── Sandbox Policy Enforcement ──
         timeout = timeout_override
@@ -349,10 +411,11 @@ class CapabilityResolver:
                     impl.implementation_id,
                 )
                 return {
+                    "status": "denied",
                     "error": (
                         f"Sandbox policy violation: strict mode requires CapabilitySandboxManager "
                         f"for '{capability_name}'"
-                    )
+                    ),
                 }
         else:
             policy = self.sandbox_manager.get_policy(capability_name, impl.implementation_id)
@@ -481,13 +544,17 @@ class CapabilityResolver:
                         self._total_cost += impl.estimated_cost
                     return result
                 if timeout is not None and timeout > 0:
-                    result = await asyncio.wait_for(impl.executor.execute(params), timeout=timeout)
+                    result = await asyncio.wait_for(
+                        self._call_executor(impl.executor, params, ctx), timeout=timeout
+                    )
                 else:
-                    result = await impl.executor.execute(params)
+                    result = await self._call_executor(impl.executor, params, ctx)
             elif timeout is not None and timeout > 0:
-                result = await asyncio.wait_for(impl.executor.execute(params), timeout=timeout)
+                result = await asyncio.wait_for(
+                    self._call_executor(impl.executor, params, ctx), timeout=timeout
+                )
             else:
-                result = await impl.executor.execute(params)
+                result = await self._call_executor(impl.executor, params, ctx)
 
             if budget is not None:
                 self._total_cost += impl.estimated_cost
@@ -499,9 +566,32 @@ class CapabilityResolver:
                 impl.implementation_id,
                 timeout or 0.0,
             )
-            return {"error": f"Capability execution timed out after {timeout}s"}
+            return {
+                "status": "timeout",
+                "error": f"Capability execution timed out after {timeout}s",
+            }
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
-            return {"error": f"Execution failed: {exc}"}
+            return {"status": "error", "error": f"Execution failed: {exc}"}
+
+    @staticmethod
+    async def _call_executor(
+        executor: ICapabilityExecutor,
+        params: dict[str, Any],
+        execution_context: CapabilityExecutionContext | None,
+    ) -> dict[str, Any]:
+        """Invoke executor, forwarding ``execution_context`` if its signature accepts it."""
+        if execution_context is not None:
+            try:
+                sig = inspect.signature(executor.execute)
+                if "execution_context" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    return await executor.execute(params, execution_context=execution_context)  # type: ignore[call-arg]
+            except (TypeError, ValueError):
+                pass
+        return await executor.execute(params)
 
     def list_capabilities(self) -> list[str]:
         """Return all registered capability names."""

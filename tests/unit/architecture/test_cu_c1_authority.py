@@ -232,10 +232,16 @@ def test_c1_cu023_event_bus_principal_and_wildcard_isolation() -> None:
     unscoped_wc: list[KernelEvent] = []
     admin_wc: list[KernelEvent] = []
 
+    admin_grant = bus.issue_admin_grant(principal_id="system_admin", reason="unit_test")
     bus.subscribe("task.*", alice_events.append, tenant_id="t1", principal_id="alice")
     bus.subscribe("task.*", bob_events.append, tenant_id="t1", principal_id="bob")
     bus.subscribe("*", unscoped_wc.append)
-    bus.subscribe("*", admin_wc.append, admin_wildcard=True)
+    bus.subscribe("*", admin_wc.append, admin_grant=admin_grant)
+
+    with pytest.raises(PermissionError):
+        bus.subscribe("*", admin_wc.append, admin_wildcard=True)
+    with pytest.raises(PermissionError):
+        bus.get_history(admin_export=True)
 
     ev_alice = KernelEvent(event_type="task.done", tenant_id="t1", principal_id="alice")
     ev_sys = KernelEvent(event_type="task.done", tenant_id=None, principal_id=None)

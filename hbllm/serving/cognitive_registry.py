@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import logging
 import os
 import re
@@ -190,6 +191,12 @@ class CognitiveSystemRegistry:
     def _retire(self, tenant_id: str, runtime: _TenantRuntime) -> None:
         """Called under the registry lock, after the last accepted submission."""
         self._large_io_services.pop(tenant_id, None)
+        try:
+            from hbllm.serving.studio.helpers import detach_studio_hubs_for_tenant
+
+            detach_studio_hubs_for_tenant(tenant_id)
+        except Exception as exc:
+            logger.debug("Studio hub detach skipped for tenant=%s: %s", tenant_id, exc)
         closed = runtime.executor.submit(runtime.close)
         self._retiring[tenant_id] = closed
 
@@ -470,33 +477,56 @@ class CognitiveSystemRegistry:
                 "status": "denied",
                 "error": "Authenticated non-anonymous principal required for mutating capability",
             }
+        from hbllm.hcir.kernel.capability_resolver import CapabilityExecutionContext
+
+        eff_mode = (
+            str(mode.value)
+            if mode is not None and hasattr(mode, "value")
+            else ("read_only" if non_live else "live")
+        )
+        exec_ctx = CapabilityExecutionContext(
+            tenant_id=tenant_id,
+            principal_id=pkey,
+            mode=eff_mode,
+            read_only=non_live,
+            cancel_event=cancel_event,
+            deadline_mono=deadline_mono,
+        )
         sanitized = _deep_sanitize_params(params or {})
         payload: dict[str, Any] = {
             **(sanitized if isinstance(sanitized, dict) else {}),
             "capability": capability,
             "tenant_id": tenant_id,
             "principal_id": pkey,
-            "_kernel_effect_mode": (
-                str(mode.value)
-                if mode is not None and hasattr(mode, "value")
-                else ("read_only" if non_live else "live")
-            ),
         }
         if non_live:
             payload["read_only"] = True
-        if cancel_event is not None:
-            payload["_kernel_cancel_event"] = cancel_event
-        if deadline_mono is not None:
-            payload["_kernel_deadline_mono"] = deadline_mono
 
         async def _execute_with_cancel(system: Any, timeout_override: float | None) -> Any:
+            resolver = system.services.capability_resolver
+            sig = inspect.signature(resolver.resolve_and_execute)
+            call_kw: dict[str, Any] = {"timeout_override": timeout_override}
+            if "execution_context" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                call_kw["execution_context"] = exec_ctx
+            dispatched = True
             exec_task = asyncio.create_task(
-                system.services.capability_resolver.resolve_and_execute(
-                    capability, payload, timeout_override=timeout_override
-                )
+                resolver.resolve_and_execute(capability, payload, **call_kw)
             )
             if cancel_event is None:
-                return await exec_task
+                try:
+                    return await exec_task
+                except asyncio.CancelledError:
+                    if dispatched and not non_live:
+                        return {
+                            "status": "cancelled_after_dispatch",
+                            "reconciliation_required": True,
+                            "receipt_unknown": True,
+                            "dispatched": True,
+                            "error": "cancelled_after_dispatch",
+                        }
+                    return {"status": "cancelled", "error": "cancelled_in_flight"}
 
             async def _watch_cancel() -> None:
                 while not cancel_event.is_set() and not exec_task.done():
@@ -513,6 +543,14 @@ class CognitiveSystemRegistry:
                 try:
                     return await exec_task
                 except asyncio.CancelledError:
+                    if dispatched and not non_live:
+                        return {
+                            "status": "cancelled_after_dispatch",
+                            "reconciliation_required": True,
+                            "receipt_unknown": True,
+                            "dispatched": True,
+                            "error": "cancelled_after_dispatch",
+                        }
                     return {"status": "cancelled", "error": "cancelled_in_flight"}
             finally:
                 if not watch_task.done():

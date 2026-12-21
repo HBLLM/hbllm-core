@@ -244,7 +244,13 @@ class MultimodalDialogueRuntime:
                 metadata=LanguageMetadata(language=language),
             )
 
-    def _gather_scene_evidence(self, *, tenant_id: str, scene_id: str) -> dict[str, Any]:
+    def _gather_scene_evidence(
+        self,
+        *,
+        tenant_id: str,
+        scene_id: str,
+        principal_id: str | None = None,
+    ) -> dict[str, Any]:
         graph = self._workspace.graph
         visual_labels: list[str] = []
         ocr_texts: list[str] = []
@@ -256,7 +262,7 @@ class MultimodalDialogueRuntime:
         cited: list[str] = []
 
         for node in graph.all_nodes():
-            if node.scope.tenant_id != tenant_id or node.lifecycle == NodeLifecycle.FORGOTTEN:
+            if not self._node_visible_to_principal(node, tenant_id, principal_id):
                 continue
             mod = _classify_node_modality(node)
             if mod == "vision" and isinstance(node, PhysicalEntityNode):
@@ -314,8 +320,29 @@ class MultimodalDialogueRuntime:
             "cited": sorted(set(cited)),
         }
 
+    @staticmethod
+    def _node_visible_to_principal(node: Any, tenant_id: str, principal_id: str | None) -> bool:
+        """Enforce tenant + principal read ACL on graph nodes (CU-R03)."""
+        scope = getattr(node, "scope", None)
+        if scope is None or getattr(scope, "tenant_id", None) != tenant_id:
+            return False
+        if getattr(node, "lifecycle", None) == NodeLifecycle.FORGOTTEN:
+            return False
+        props = getattr(node, "properties", None) or {}
+        owner_pid = str(
+            getattr(scope, "owner_principal_id", None) or props.get("owner_principal_id") or ""
+        ).strip()
+        if owner_pid:
+            if not principal_id or owner_pid != principal_id:
+                return False
+        return True
+
     def _find_matching_concepts(
-        self, terms: list[str], *, tenant_id: str
+        self,
+        terms: list[str],
+        *,
+        tenant_id: str,
+        principal_id: str | None = None,
     ) -> list[MultimodalConceptProfile]:
         profiles: list[MultimodalConceptProfile] = []
         seen_ids: set[str] = set()
@@ -323,6 +350,8 @@ class MultimodalDialogueRuntime:
         term_set = set(terms)
 
         for node in graph.all_nodes():
+            if not self._node_visible_to_principal(node, tenant_id, principal_id):
+                continue
             if not _is_readable_concept(node, tenant_id) or not isinstance(node, ConceptNode):
                 continue
             lbl_tokens = set(_extract_tokens(node.label))
@@ -341,15 +370,19 @@ class MultimodalDialogueRuntime:
         return profiles
 
     def _find_direct_evidence_for_terms(
-        self, terms: list[str], *, tenant_id: str
+        self,
+        terms: list[str],
+        *,
+        tenant_id: str,
+        principal_id: str | None = None,
     ) -> tuple[list[str], list[str], list[str]]:
-        """Search tenant percepts/beliefs/grounded visual & speech concepts directly when no book ConceptNode matches."""
+        """Search tenant/principal-scoped percepts/beliefs/grounded concepts directly."""
         term_set = set(terms)
         lines: list[str] = []
         mods: set[str] = set()
         cited: list[str] = []
         for node in self._workspace.graph.all_nodes():
-            if node.scope.tenant_id != tenant_id or node.lifecycle == NodeLifecycle.FORGOTTEN:
+            if not self._node_visible_to_principal(node, tenant_id, principal_id):
                 continue
             if isinstance(node, PhysicalEntityNode):
                 tokens = (
@@ -411,10 +444,12 @@ class MultimodalDialogueRuntime:
         read_only: bool = False,
         principal_id: str | None = None,
     ) -> MultimodalDialogueTurn:
-        """Process a conversational text turn across all grounded modalities & book knowledge."""
-        del principal_id  # Reserved for unified principal ACL enforcement on graph reads (CU-R03).
+        """Process a conversational text turn across principal-scoped modalities & book knowledge."""
         if not tenant_id:
             raise ValueError("tenant_id must be non-empty")
+        eff_principal = (
+            principal_id.strip() if isinstance(principal_id, str) and principal_id.strip() else None
+        )
         raw = text.strip()
         if not raw:
             return MultimodalDialogueTurn(
@@ -569,7 +604,9 @@ class MultimodalDialogueRuntime:
         # QUERY resolution
         lower_tokens = set(_extract_tokens(en_text))
         terms = _strip_clause_words(en_text)
-        scene_ev = self._gather_scene_evidence(tenant_id=tenant_id, scene_id=scene_id)
+        scene_ev = self._gather_scene_evidence(
+            tenant_id=tenant_id, scene_id=scene_id, principal_id=eff_principal
+        )
         checks: list[BookEvidenceCheck] = scene_ev["checks"]
         verdicts_out = [
             {
@@ -622,7 +659,9 @@ class MultimodalDialogueRuntime:
                 )
 
         # Concept-specific multimodal query
-        profiles = self._find_matching_concepts(terms, tenant_id=tenant_id)
+        profiles = self._find_matching_concepts(
+            terms, tenant_id=tenant_id, principal_id=eff_principal
+        )
         if profiles:
             parts: list[str] = []
             mods_used: set[str] = {"book"}
@@ -700,7 +739,7 @@ class MultimodalDialogueRuntime:
 
         # Direct entity/sensor/speech lookup if no ConceptNode label matched
         direct_lines, direct_mods, direct_cited = self._find_direct_evidence_for_terms(
-            terms, tenant_id=tenant_id
+            terms, tenant_id=tenant_id, principal_id=eff_principal
         )
         if direct_lines:
             return MultimodalDialogueTurn(

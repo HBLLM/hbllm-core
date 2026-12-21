@@ -315,6 +315,23 @@ def test_e07_calibration_provenance_bayes_separation_and_unmeasured() -> None:
     )
     assert cal.calibrate_record(rec_builtin).confidence_kind == "heuristic_profile"
 
+    # Self-declared digest without verified artifact MUST remain heuristic_profile (CU-R10)
+    import hashlib as _hashlib
+
+    from hbllm.hcir.grounding.epistemics.calibration import CalibrationFitArtifact
+
+    eval_bytes = b'{"dataset":"calib_e07","split":"heldout","n":200,"ece":0.03}'
+    real_digest = _hashlib.sha256(eval_bytes).hexdigest()
+    cal.register_verified_artifact(
+        CalibrationFitArtifact(
+            artifact_id="art_e07",
+            eval_split="heldout",
+            sample_size=200,
+            eval_ece=0.03,
+            artifact_digest=real_digest,
+        ),
+        eval_bytes,
+    )
     cal.register_profile(
         "e07_emp",
         slope=4.0,
@@ -323,8 +340,9 @@ def test_e07_calibration_provenance_bayes_separation_and_unmeasured() -> None:
         fit_dataset="calib_e07",
         fit_sample_size=200,
         prior_prob=0.2,
-        fit_artifact_digest="sha256:e07calib",
+        fit_artifact_digest=real_digest,
         eval_ece=0.03,
+        eval_split="heldout",
     )
     rec_emp = EvidenceRecord(
         evidence_id="e07_2",
@@ -870,21 +888,26 @@ async def test_e23_audio_stream_preserves_session_id_and_hub_isolation() -> None
     assert len(hub.list_sessions_for_tenant("t_e23", principal_id="bob")) == 0
 
 
-def test_e24_cross_profile_deployment_blocked_env(tmp_path: Path) -> None:
-    import shutil
-
+def test_e24_local_sqlite_reopen_and_isolation(tmp_path: Path) -> None:
+    """Local single-writer SQLite persistence, reopen & tenant isolation (E24 local profile)."""
     from hbllm.hcir.stores import SQLiteSpanStore
 
-    # 1. Local SQLite single-writer persistence & reopen ACTUALLY executed.
     db_path = tmp_path / "e24_local.db"
     st = SQLiteSpanStore(db_path)
     ingest_text(st, b"local sqlite persistence check", tenant_id="t_e24", doc_id="d_e24")
     st.close()
     st2 = SQLiteSpanStore(db_path)
     assert len(st2.list_documents("t_e24")) == 1
+    assert len(st2.list_documents("t_other")) == 0
     st2.close()
 
-    # 2. Dynamically detect external target-profile dependencies (never hardcoded skip!).
+
+def test_e24_target_postgres_docker_multiworker() -> None:
+    """Target profile E24: requires live reachable Postgres + Docker (never vacuously passes)."""
+    import os
+    import shutil
+    import subprocess
+
     missing = [
         name
         for name, present in (
@@ -896,8 +919,19 @@ def test_e24_cross_profile_deployment_blocked_env(tmp_path: Path) -> None:
     ]
     if missing:
         pytest.skip(
-            f"BLOCKED_ENV: local SQLite single-writer PASSED; missing external target tools: {', '.join(missing)}"
+            f"BLOCKED_ENV (LOCAL_SINGLE_WRITER_ONLY): missing target tools: {', '.join(missing)}"
         )
+    dsn = os.environ.get("HBLLM_DATABASE_URL", "").strip()
+    if not dsn.startswith(("postgres://", "postgresql://")):
+        pytest.skip("BLOCKED_ENV (LOCAL_SINGLE_WRITER_ONLY): HBLLM_DATABASE_URL not configured")
+    probe = subprocess.run(["pg_isready", "-d", dsn], capture_output=True, text=True, timeout=5)
+    if probe.returncode != 0:
+        pytest.skip(
+            f"BLOCKED_ENV (LOCAL_SINGLE_WRITER_ONLY): Postgres unreachable ({probe.stdout.strip()})"
+        )
+    pytest.skip(
+        "BLOCKED_ENV: live Postgres multi-worker harness must be run via integration profile"
+    )
 
 
 @pytest.mark.parametrize("bad_var", [float("nan"), float("inf"), -0.1, "bad", True, None])
@@ -1305,6 +1339,12 @@ async def test_e41_full_cognitive_cycle_authority_chain_and_isolation() -> None:
     try:
         sys_t = reg.get_or_create("t_e41")
         ws = sys_t.workspace
+
+        # 0. Real CognitiveSystem same-turn dialogue execution
+        turn_res = await reg.process_dialogue(
+            "t_e41", "What is 2 + 3?", session_id="s_shared", principal=_principal("alice")
+        )
+        assert turn_res is not None
 
         # 1. Read-only math + plan validation (zero mutation)
         math_res = compute_math_eval("2 + 3", exact=True)

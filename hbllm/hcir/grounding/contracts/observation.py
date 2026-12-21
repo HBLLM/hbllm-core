@@ -336,25 +336,49 @@ class ObservationEnvelope:
         monotonic_timestamp: float | None = None,
         provenance_hash: str = "",
         payload_hash: str = "",
+        payload_bytes: bytes | None = None,
         clock_domain: str = "host_monotonic",
         reference_frame: ReferenceFrame | None = None,
     ) -> ObservationEnvelope:
         ref = payload_ref or raw_payload_ref
+        wt = wall_timestamp if wall_timestamp is not None else time.time()
+        meta = dict(metadata or {})
+        eff_payload_hash = payload_hash
+        eff_prov_hash = provenance_hash
+        if payload_bytes is not None:
+            content_digest = hashlib.sha256(payload_bytes).hexdigest()
+            if eff_payload_hash and eff_payload_hash != content_digest:
+                raise ValueError("ObservationEnvelope payload_hash does not match payload_bytes")
+            eff_payload_hash = content_digest
+            meta.setdefault("payload_hash_kind", "content_bytes")
+            if not eff_prov_hash:
+                owner_scope = (
+                    str(meta.get("tenant_id") or "")
+                    + ":"
+                    + str(meta.get("owner_principal_id") or "")
+                )
+                eff_prov_hash = hashlib.sha256(
+                    f"{observation_id}:{source_channel_id}:{sequence_number}:{wt}:{content_digest}:{owner_scope}".encode()
+                ).hexdigest()
+        else:
+            meta.setdefault(
+                "payload_hash_kind", "ref_only" if not eff_payload_hash else "caller_supplied"
+            )
         return cls(
             observation_id=observation_id,
             source_modality=source_modality,
             source_channel_id=source_channel_id,
             traffic_class=traffic_class,
             sequence_number=sequence_number,
-            wall_timestamp=wall_timestamp if wall_timestamp is not None else time.time(),
+            wall_timestamp=wt,
             monotonic_timestamp=(
                 monotonic_timestamp if monotonic_timestamp is not None else time.monotonic()
             ),
             raw_payload_ref=ref,
             payload_ref=ref,
-            metadata=metadata or {},
-            provenance_hash=provenance_hash,
-            payload_hash=payload_hash,
+            metadata=meta,
+            provenance_hash=eff_prov_hash,
+            payload_hash=eff_payload_hash,
             clock_domain=clock_domain,
             reference_frame=reference_frame,
         )

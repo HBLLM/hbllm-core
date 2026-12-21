@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
 from typing import Any
 
@@ -328,13 +329,18 @@ async def audio_websocket(ws: WebSocket) -> None:
         if not secret_key:
             await ws.close(code=1011, reason="Server auth not configured")
             return
+        decode_kwargs: dict[str, Any] = {
+            "algorithms": ["HS256"],
+            "options": {"require": ["tenant_id", "exp"]},
+        }
+        expected_iss = os.environ.get("HBLLM_JWT_ISSUER", "").strip()
+        expected_aud = os.environ.get("HBLLM_JWT_AUDIENCE", "").strip()
+        if expected_iss:
+            decode_kwargs["issuer"] = expected_iss
+        if expected_aud:
+            decode_kwargs["audience"] = expected_aud
         try:
-            payload = pyjwt.decode(
-                token,
-                secret_key,
-                algorithms=["HS256"],
-                options={"require": ["tenant_id", "exp"]},
-            )
+            payload = pyjwt.decode(token, secret_key, **decode_kwargs)
             tenant_id = payload.get("tenant_id", "")
             if not tenant_id:
                 await ws.close(code=1008, reason="Token missing tenant_id")
@@ -344,12 +350,17 @@ async def audio_websocket(ws: WebSocket) -> None:
             if not user_id:
                 await ws.close(code=1008, reason="Token missing user_id/sub")
                 return
+            token_exp: float | None = (
+                float(payload["exp"]) if payload.get("exp") is not None else None
+            )
         except pyjwt.ExpiredSignatureError:
             await ws.close(code=1008, reason="Token expired")
             return
         except pyjwt.InvalidTokenError:
             await ws.close(code=1008, reason="Invalid token")
             return
+    if "token_exp" not in locals():
+        token_exp = None
 
     await ws.accept()
     logger.info("Audio WebSocket connected: tenant=%s user=%s", tenant_id, user_id)
@@ -387,8 +398,14 @@ async def audio_websocket(ws: WebSocket) -> None:
             )
 
     def _principal_allowed(msg: Message) -> bool:
+        """Fail-closed outbound scoping (CU-R06): require matching principal and device."""
         msg_pid = str(msg.payload.get("principal_id") or "").strip()
-        return not msg_pid or msg_pid == user_id
+        if not msg_pid or msg_pid != user_id:
+            return False
+        msg_dev = str(getattr(msg, "device_id", "") or msg.payload.get("device_id") or "").strip()
+        if msg_dev and msg_dev != device_id:
+            return False
+        return True
 
     async def _on_audio_chunk(msg: Message) -> None:
         if (
@@ -451,6 +468,12 @@ async def audio_websocket(ws: WebSocket) -> None:
         try:
             while True:
                 data = await audio_queue.get()
+                if token_exp is not None and time.time() >= token_exp:
+                    try:
+                        await ws.close(code=1008, reason="Token expired before outbound send")
+                    except Exception as exc:
+                        logger.debug("Audio WS expired close failed: %s", exc)
+                    break
                 try:
                     await ws.send_json(data)
                 except Exception:
@@ -462,7 +485,19 @@ async def audio_websocket(ws: WebSocket) -> None:
 
     try:
         while True:
-            data = await ws.receive_json()
+            if token_exp is not None and time.time() >= token_exp:
+                await ws.close(code=1008, reason="Token expired mid-session")
+                break
+            idle_timeout = (
+                max(0.1, min(30.0, token_exp - time.time())) if token_exp is not None else 30.0
+            )
+            try:
+                data = await asyncio.wait_for(ws.receive_json(), timeout=idle_timeout)
+            except asyncio.TimeoutError:
+                if token_exp is not None and time.time() >= token_exp:
+                    await ws.close(code=1008, reason="Token expired while idle")
+                    break
+                continue
             msg_type = data.get("type", "audio")
 
             if msg_type == "audio":

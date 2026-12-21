@@ -1787,10 +1787,17 @@ def synthesize_text_speech(
     )
 
 
+# MM-020: Honest boundary — formant synthesizer generates articulatory manner approximations,
+# NOT full prosodic/natural-language speech synthesis.
+FULL_LANGUAGE_SYNTHESIS: bool = False
+SYNTHESIS_CAPABILITY_SCOPE: str = "articulatory_formant_prototype"
+
 __all__ = [
+    "FULL_LANGUAGE_SYNTHESIS",
     "NativeSpeechGroundingEngine",
     "NativeSpeechRecognitionResult",
     "RecognizedWordHit",
+    "SYNTHESIS_CAPABILITY_SCOPE",
     "SpeechFrameDescriptor",
     "SpeechSynthesisVerificationResult",
     "articulatory_edit_similarity",

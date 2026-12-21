@@ -166,10 +166,27 @@ class TestOutputCompilerScaffoldSeparation:
         assert res_no_verifier.units["u_real"].is_scaffold is False
         assert res_no_verifier.units["u_real"].substantive_verified is False
 
-        # With external verifier -> substantive_verified is True
-        res_verified = OutputCompiler(
+        # Self-declared verifies_semantics=True hook without evidence MUST stay False (CU-R12)
+        res_noop = OutputCompiler(
             synthesizer=_CustomSynthesizer(),
             verifiers=(_PassingExternalVerifier(),),
+        ).compile_blueprint(bp)
+        assert res_noop.units["u_real"].is_scaffold is False
+        assert res_noop.units["u_real"].substantive_verified is False
+
+        # Genuine IndependentExecutionVerifier -> substantive_verified is True
+        from hbllm.hcir.planning.output_compiler import IndependentExecutionVerifier
+
+        def _check_add(ns: dict[str, object]) -> int:
+            fn = ns["add"]
+            assert callable(fn)
+            assert fn(2, 3) == 5
+            assert fn(-1, 4) == 3
+            return 2
+
+        res_verified = OutputCompiler(
+            synthesizer=_CustomSynthesizer(),
+            verifiers=(IndependentExecutionVerifier(verifier_id="add_check", test_fn=_check_add),),
         ).compile_blueprint(bp)
         assert res_verified.units["u_real"].is_scaffold is False
         assert res_verified.units["u_real"].substantive_verified is True

@@ -46,8 +46,12 @@ class KinematicRenderer:
         self, intent: SymbolicActionIntent, context: dict[str, Any] | None = None
     ) -> RenderedActionPayload:
         ctx = context or {}
+        if "target_position" not in ctx:
+            raise ValueError(
+                f"KinematicRenderer requires explicit 'target_position' in context for {intent.intent_id} (MM-022)"
+            )
         curr_pos = ctx.get("current_position", (0.0, 0.0))
-        target_pos = ctx.get("target_position", (1.0, 1.0))
+        target_pos = ctx["target_position"]
         speed = float(intent.parameters.get("speed", 1.0))
 
         dx = target_pos[0] - curr_pos[0]
@@ -107,7 +111,11 @@ class GuiRenderer:
         self, intent: SymbolicActionIntent, context: dict[str, Any] | None = None
     ) -> RenderedActionPayload:
         ctx = context or {}
-        element_bbox = ctx.get("element_bbox", (100.0, 100.0, 50.0, 20.0))
+        if "element_bbox" not in ctx:
+            raise ValueError(
+                f"GuiRenderer requires explicit 'element_bbox' in context for {intent.intent_id} (MM-022)"
+            )
+        element_bbox = ctx["element_bbox"]
         target_x = element_bbox[0] + element_bbox[2] / 2.0
         target_y = element_bbox[1] + element_bbox[3] / 2.0
 
@@ -150,15 +158,20 @@ class DialogueRenderer:
     def render(
         self, intent: SymbolicActionIntent, context: dict[str, Any] | None = None
     ) -> RenderedActionPayload:
+        import re as _re
+
         ctx = context or {}
-        template = intent.parameters.get("template", "")
-        message = intent.parameters.get("message", "")
+        template = str(intent.parameters.get("template", "") or "")
+        message = str(intent.parameters.get("message", "") or "")
+        realization_verified = False
 
         if not message and template:
-            try:
-                message = template.format(**ctx)
-            except Exception:
-                message = template
+            # MM-022: Safe single-pass placeholder substitution (no Python format-string attribute access).
+            def _sub(match: _re.Match[str]) -> str:
+                key = match.group(1)
+                return str(ctx[key]) if key in ctx else match.group(0)
+
+            message = _re.sub(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}", _sub, template)
         elif not message:
             message = f"{intent.action_type}: {intent.target_ref.id}"
 
@@ -168,6 +181,8 @@ class DialogueRenderer:
             "utterance_text": message,
             "addressed_to": intent.target_ref.id,
             "tone": intent.parameters.get("tone", "neutral"),
+            "realization_verified": realization_verified,
+            "realization_kind": "safe_placeholder_template" if template else "direct_text",
         }
 
         return RenderedActionPayload(

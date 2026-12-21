@@ -772,10 +772,9 @@ async def de_render_to_canvas(request: Request, body: CanvasDeRenderRequest) -> 
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"De-render failed: {exc}") from exc
 
-    from hbllm.serving.studio.helpers import commit_studio_request_operations
+    from hbllm.serving.studio.helpers import commit_studio_request_operations_async
 
-    commit_res = commit_studio_request_operations(
-        ws,
+    commit_res = await commit_studio_request_operations_async(
         de_res.operations,
         tenant_id=tenant_id,
         request=request,

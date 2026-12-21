@@ -149,15 +149,20 @@ def execute_world_capability(
         return _world_unavailable(name)
 
     if name in ("world.predict", "world.predict_outcome", "world_prediction"):
-        action_intent = str(
-            params.get("action_intent")
-            or params.get("action")
-            or params.get("hypothesis")
-            or params.get("scenario")
-            or params.get("intent")
-            or params.get("target")
-            or ""
-        ).strip()
+        alias_values = {
+            k: str(params[k]).strip()
+            for k in ("action_intent", "action", "hypothesis", "scenario", "intent")
+            if k in params and str(params[k] or "").strip()
+        }
+        distinct_vals = set(alias_values.values())
+        if len(distinct_vals) > 1:
+            return CapabilityResult(
+                capability_name=name,
+                status=CapabilityStatus.INVALID,
+                error=f"Conflicting action aliases supplied: {sorted(alias_values.keys())}",
+                output={"error": "conflicting_action_aliases", "aliases": alias_values},
+            )
+        action_intent = next(iter(distinct_vals), "") or str(params.get("target") or "").strip()
         if not action_intent:
             return CapabilityResult(
                 capability_name=name,

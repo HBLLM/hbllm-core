@@ -179,10 +179,15 @@ class ServingTaskScheduler:
         max_concurrent_llm: int = 3,
         max_concurrent_background: int = 5,
         max_queue_size: int = 100,
+        *,
+        persistence_path: str | None = None,
+        require_typed_receipt: bool = False,
     ) -> None:
         self._resources = ResourceSlots(max_llm=max_concurrent_llm)
         self._max_concurrent_bg = max_concurrent_background
         self._max_queue = max_queue_size
+        self._persistence_path = persistence_path
+        self._require_typed_receipt = require_typed_receipt
 
         # Priority queue (sorted by priority descending, then creation time)
         self._queue: asyncio.PriorityQueue[tuple[int, float, ScheduledTask]] = (
@@ -198,6 +203,7 @@ class ServingTaskScheduler:
         # Background workers & generation-fenced recurring tasks
         self._workers: list[asyncio.Task[None]] = []
         self._recurring: dict[str, asyncio.Task[None]] = {}
+        self._recurring_specs: dict[str, dict[str, Any]] = {}
         self._recurring_generations: dict[str, int] = {}
         self._cancelled_recurring: set[str] = set()
         self._task_states: dict[str, ScheduledTask] = {}
@@ -205,6 +211,102 @@ class ServingTaskScheduler:
         self._started = False
         self._interactive_count = 0
         self._background_count = 0
+        if self._persistence_path:
+            self._load_persisted_state()
+
+    def _persist_state(self) -> None:
+        """Persist recurring specs & terminal/in-flight task states for restart recovery (CU-R09)."""
+        if not self._persistence_path:
+            return
+        import json as _json
+        from pathlib import Path as _Path
+
+        try:
+            p = _Path(self._persistence_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "recurring_specs": self._recurring_specs,
+                "recurring_generations": self._recurring_generations,
+                "tasks": {
+                    tid: {
+                        "id": t.id,
+                        "name": t.name,
+                        "state": t.state,
+                        "error": t.error,
+                        "tenant_id": t.tenant_id,
+                        "principal_id": t.principal_id,
+                        "recurring_id": t.recurring_id,
+                        "generation": t.generation,
+                        "created_at": t.created_at,
+                        "completed_at": t.completed_at,
+                    }
+                    for tid, t in list(self._task_states.items())[-200:]
+                },
+            }
+            p.write_text(_json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception as exc:
+            logger.warning("Scheduler persistence write failed: %s", exc)
+
+    def _load_persisted_state(self) -> None:
+        """Load persisted scheduler state; mark interrupted RUNNING tasks as UNKNOWN (CU-R09)."""
+        if not self._persistence_path:
+            return
+        import json as _json
+        from pathlib import Path as _Path
+
+        p = _Path(self._persistence_path)
+        if not p.is_file():
+            return
+        try:
+            data = _json.loads(p.read_text(encoding="utf-8"))
+            self._recurring_specs = dict(data.get("recurring_specs") or {})
+            self._recurring_generations = {
+                str(k): int(v) for k, v in (data.get("recurring_generations") or {}).items()
+            }
+            for tid, row in (data.get("tasks") or {}).items():
+                st = str(row.get("state") or TaskState.UNKNOWN)
+                err = row.get("error")
+                if st in (TaskState.RUNNING, TaskState.PENDING):
+                    st = TaskState.UNKNOWN
+                    err = err or "interrupted_by_restart_reconciliation_required"
+                self._task_states[str(tid)] = ScheduledTask(
+                    id=str(tid),
+                    name=str(row.get("name") or ""),
+                    state=st,
+                    error=err,
+                    tenant_id=row.get("tenant_id"),
+                    principal_id=row.get("principal_id"),
+                    recurring_id=row.get("recurring_id"),
+                    generation=int(row.get("generation") or 0),
+                    created_at=float(row.get("created_at") or 0.0),
+                    completed_at=float(row.get("completed_at") or 0.0),
+                )
+        except Exception as exc:
+            logger.warning("Scheduler persistence load failed: %s", exc)
+
+    @staticmethod
+    def next_dst_aware_run_utc(
+        local_hour: int, local_minute: int, timezone_name: str, *, after_epoch: float | None = None
+    ) -> float:
+        """Compute next UTC epoch for a local wall-clock time honoring DST transitions (CU-R09/E39)."""
+        from datetime import datetime, timedelta, timezone
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo(timezone_name)
+        base_utc = (
+            datetime.fromtimestamp(after_epoch, tz=timezone.utc)
+            if after_epoch is not None
+            else datetime.now(tz=timezone.utc)
+        )
+        local_now = base_utc.astimezone(tz)
+        candidate_local = local_now.replace(
+            hour=local_hour, minute=local_minute, second=0, microsecond=0
+        )
+        if candidate_local <= local_now:
+            candidate_local = (local_now + timedelta(days=1)).replace(
+                hour=local_hour, minute=local_minute, second=0, microsecond=0
+            )
+        return candidate_local.astimezone(timezone.utc).timestamp()
 
     # ── Lifecycle ────────────────────────────────────────────────────────
 
@@ -443,6 +545,7 @@ class ServingTaskScheduler:
                 self._completed.append(task)
                 if len(self._completed) > 50:
                     self._completed = self._completed[-50:]
+                self._persist_state()
                 continue
 
             if task.deadline_mono is not None and time.monotonic() > task.deadline_mono:
@@ -454,6 +557,7 @@ class ServingTaskScheduler:
                 self._completed.append(task)
                 if len(self._completed) > 50:
                     self._completed = self._completed[-50:]
+                self._persist_state()
                 continue
 
             task.state = TaskState.RUNNING
@@ -537,11 +641,24 @@ class ServingTaskScheduler:
                         elif st == "unsupported":
                             task.state = TaskState.UNSUPPORTED
                             task.error = err_msg
+                        elif st in ("cancelled_after_dispatch", "budget_exceeded_after_dispatch"):
+                            task.state = TaskState.UNKNOWN
+                            task.error = err_msg
                         else:
                             task.state = TaskState.UNKNOWN
                             task.error = err_msg
+                    elif "error" in task.result and task.result.get("error"):
+                        # CU-R09: Error-only dicts from CapabilityResolver are FAILED, never COMPLETED!
+                        task.state = TaskState.FAILED
+                        task.error = str(task.result["error"])
+                    elif self._require_typed_receipt:
+                        task.state = TaskState.UNKNOWN
+                        task.error = "missing_typed_terminal_status"
                     else:
                         task.state = TaskState.COMPLETED
+                elif task.result is None and self._require_typed_receipt:
+                    task.state = TaskState.UNKNOWN
+                    task.error = "none_result_without_receipt"
                 else:
                     task.state = TaskState.COMPLETED
             except asyncio.TimeoutError:
@@ -592,6 +709,7 @@ class ServingTaskScheduler:
                 self._completed.append(task)
                 if len(self._completed) > 50:
                     self._completed = self._completed[-50:]
+                self._persist_state()
 
     # ── Introspection ────────────────────────────────────────────────────
 

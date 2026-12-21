@@ -56,7 +56,23 @@ def test_q2_cu_r10_calibration_provenance_bayes_and_unmeasured_neutral() -> None
     out_builtin = cal.calibrate_record(rec_builtin)
     assert out_builtin.confidence_kind == "heuristic_profile"
 
-    # Empirically fitted profile with held-out digest + ECE + prior != 0.5 separates likelihood from posterior.
+    # Empirically fitted profile with verified CalibrationFitArtifact + held-out digest + ECE + prior != 0.5
+    import hashlib as _hashlib
+
+    from hbllm.hcir.grounding.epistemics.calibration import CalibrationFitArtifact
+
+    eval_bytes = b'{"dataset":"calib_split_2026","split":"heldout","n":250,"ece":0.03}'
+    real_digest = _hashlib.sha256(eval_bytes).hexdigest()
+    cal.register_verified_artifact(
+        CalibrationFitArtifact(
+            artifact_id="art_q2_v2",
+            eval_split="heldout",
+            sample_size=250,
+            eval_ece=0.03,
+            artifact_digest=real_digest,
+        ),
+        eval_bytes,
+    )
     cal.register_profile(
         "emp_cam_v2",
         slope=4.0,
@@ -65,8 +81,9 @@ def test_q2_cu_r10_calibration_provenance_bayes_and_unmeasured_neutral() -> None
         fit_dataset="calib_split_2026",
         fit_sample_size=250,
         prior_prob=0.2,
-        fit_artifact_digest="sha256:calibsplit2026",
+        fit_artifact_digest=real_digest,
         eval_ece=0.03,
+        eval_split="heldout",
     )
     rec_emp = EvidenceRecord(
         evidence_id="e2",

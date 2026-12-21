@@ -766,6 +766,14 @@ def _sanitize_signal_samples(samples: Sequence[float]) -> list[float]:
 class SensoryToSymbolicDeRenderer:
     """De-renders multi-channel 1D/2D/3D/discrete sensor packets into HCIR operations."""
 
+    SUPPORTED_SENSORY_MODES: tuple[str, ...] = (
+        "signals_1d",
+        "fields_2d",
+        "point_clouds_3d",
+        "discrete_events",
+    )
+    ADVERTISED_BOUNDARY: str = "bounded_signal_primitives"
+
     def de_render(
         self,
         packet: SensoryPacket | dict[str, Any],

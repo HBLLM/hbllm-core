@@ -1441,12 +1441,14 @@ def commit_propositions(
         if not hasattr(workspace, "commit_operations") and hasattr(workspace, "persistent")
         else workspace
     ) or workspace
-    eff_tenant = (
-        tenant_id
-        or str(getattr(target_ws, "tenant_id", "") or "")
-        or str(getattr(workspace, "tenant_id", "") or "")
-        or "default"
+    ws_tenant = str(
+        getattr(target_ws, "tenant_id", "") or getattr(workspace, "tenant_id", "") or ""
     )
+    if tenant_id and ws_tenant and ws_tenant != "default" and tenant_id != ws_tenant:
+        raise PermissionError(
+            f"Caller tenant_id={tenant_id!r} cannot override workspace tenant_id={ws_tenant!r}"
+        )
+    eff_tenant = tenant_id or ws_tenant or "default"
     node_scope = Scope(tenant_id=eff_tenant)
     node_ops: list[TransactionOperation] = []
     edge_ops: list[TransactionOperation] = []

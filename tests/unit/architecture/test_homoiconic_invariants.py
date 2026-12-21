@@ -374,12 +374,20 @@ def test_serving_and_blackbox_unified_over_cognitive_system(
         assert rrules.json()["total"] >= 1
 
         # 6. Cross-tenant isolation: tenant_m6_b does not see tenant_m6_a's "red ball -> table"
+        # CU-R04: Pure-HCIR refuses silent post-start fallback to brain pipeline.
         rb = client.post(
             "/v1/chat/completions",
             headers=_headers("tenant_m6_b"),
             json={"messages": [{"role": "user", "content": "Where is the red ball?"}]},
         )
-        assert rb.status_code == 503
+        assert rb.status_code == 200
+        assert "table" not in rb.text.lower()
+        assert rb.json().get("hbllm_turn_status") in (
+            "unknown",
+            "unavailable",
+            "no_result",
+            "error",
+        )
 
         # 7. CognitiveBlackbox delegates step() directly over build_cognitive_system()
         bb = CognitiveBlackbox(

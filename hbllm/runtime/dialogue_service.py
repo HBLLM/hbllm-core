@@ -864,81 +864,112 @@ class DialogueService:
         social_recorded = False
 
         if isinstance(dialogue, ObservationEnvelope):
+            import math as _math
+
             meta = dialogue.metadata or {}
+            eff_lang = language or "en"
             raw_text = meta.get("text") or meta.get("transcript") or meta.get("ocr_text")
             if raw_text is None and isinstance(getattr(dialogue, "payload", None), dict):
                 raw_text = dialogue.payload.get("text")
             text = str(raw_text) if raw_text is not None else ""
-            if read_only and not text.strip():
-                import math as _math
 
-                eff_lang = language or "en"
-                caller_pid = (
-                    getattr(principal, "principal_id", None) if principal is not None else None
-                )
-                ws_tenant = str(getattr(self.workspace, "tenant_id", "") or "")
-                meta_tenant = str(meta.get("tenant_id") or "").strip()
-                owner_pid = str(meta.get("owner_principal_id") or "").strip()
-                if (meta_tenant and ws_tenant and meta_tenant != ws_tenant) or (
-                    owner_pid and caller_pid and owner_pid != caller_pid
-                ):
-                    return LanguageTurnResult(
-                        raw_input=str(meta.get("query") or ""),
-                        language=eff_lang,
-                        semantic_frame=SemanticFrame(
-                            frame_type=FrameType.ERROR,
-                            metadata=LanguageMetadata(language=eff_lang, raw_text=""),
-                            error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
-                            error_detail="observation_scope_denied",
-                        ),
-                        is_success=False,
+            # CU-R05: Unified observation admission runs BEFORE BOTH text and non-text branches.
+            caller_pid = getattr(principal, "principal_id", None) if principal is not None else None
+            ws_tenant = str(getattr(self.workspace, "tenant_id", "") or "")
+            meta_tenant = str(meta.get("tenant_id") or "").strip()
+            owner_pid = str(meta.get("owner_principal_id") or "").strip()
+            if (meta_tenant and ws_tenant and meta_tenant != ws_tenant) or (
+                owner_pid and (not caller_pid or owner_pid != caller_pid)
+            ):
+                return LanguageTurnResult(
+                    raw_input=str(meta.get("query") or text),
+                    language=eff_lang,
+                    semantic_frame=SemanticFrame(
+                        frame_type=FrameType.ERROR,
+                        metadata=LanguageMetadata(language=eff_lang, raw_text=""),
                         error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
                         error_detail="observation_scope_denied",
-                        response_text="Observation read access denied by scope ACL.",
-                        turn_status="denied",
-                        memory_commit_status="read_only_skipped",
-                    )
+                    ),
+                    is_success=False,
+                    error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
+                    error_detail="observation_scope_denied",
+                    response_text="Observation read access denied by scope ACL.",
+                    turn_status="denied",
+                    memory_commit_status="read_only_skipped",
+                )
 
-                if dialogue.payload_hash == dialogue.provenance_hash:
+            if dialogue.payload_hash == dialogue.provenance_hash:
+                return LanguageTurnResult(
+                    raw_input=str(meta.get("query") or text),
+                    language=eff_lang,
+                    semantic_frame=SemanticFrame(
+                        frame_type=FrameType.ERROR,
+                        metadata=LanguageMetadata(language=eff_lang, raw_text=""),
+                        error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
+                        error_detail="observation_hash_conflation",
+                    ),
+                    is_success=False,
+                    error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
+                    error_detail="observation_hash_conflation",
+                    response_text="Invalid observation: payload_hash and provenance_hash must differ.",
+                    turn_status="invalid",
+                    memory_commit_status="read_only_skipped",
+                )
+
+            if "value" in meta:
+                raw_val = meta["value"]
+                if (
+                    isinstance(raw_val, bool)
+                    or not isinstance(raw_val, (int, float))
+                    or not _math.isfinite(float(raw_val))
+                ):
                     return LanguageTurnResult(
-                        raw_input=str(meta.get("query") or ""),
+                        raw_input=str(meta.get("query") or text),
                         language=eff_lang,
                         semantic_frame=SemanticFrame(
                             frame_type=FrameType.ERROR,
                             metadata=LanguageMetadata(language=eff_lang, raw_text=""),
                             error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
-                            error_detail="observation_hash_conflation",
+                            error_detail="invalid_observation_value",
                         ),
                         is_success=False,
                         error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
-                        error_detail="observation_hash_conflation",
-                        response_text="Invalid observation: payload_hash and provenance_hash must differ.",
+                        error_detail="invalid_observation_value",
+                        response_text="Invalid observation: value must be a finite number.",
                         turn_status="invalid",
                         memory_commit_status="read_only_skipped",
                     )
 
-                if "value" in meta:
-                    raw_val = meta["value"]
-                    if isinstance(raw_val, bool) or (
-                        isinstance(raw_val, (int, float)) and not _math.isfinite(float(raw_val))
-                    ):
-                        return LanguageTurnResult(
-                            raw_input=str(meta.get("query") or ""),
-                            language=eff_lang,
-                            semantic_frame=SemanticFrame(
-                                frame_type=FrameType.ERROR,
-                                metadata=LanguageMetadata(language=eff_lang, raw_text=""),
-                                error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
-                                error_detail="invalid_observation_value",
-                            ),
-                            is_success=False,
+            if "readings" in meta:
+                raw_readings = meta["readings"]
+                if (
+                    not isinstance(raw_readings, (list, tuple))
+                    or len(raw_readings) == 0
+                    or any(
+                        isinstance(v, bool)
+                        or not isinstance(v, (int, float))
+                        or not _math.isfinite(float(v))
+                        for v in raw_readings
+                    )
+                ):
+                    return LanguageTurnResult(
+                        raw_input=str(meta.get("query") or text),
+                        language=eff_lang,
+                        semantic_frame=SemanticFrame(
+                            frame_type=FrameType.ERROR,
+                            metadata=LanguageMetadata(language=eff_lang, raw_text=""),
                             error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
-                            error_detail="invalid_observation_value",
-                            response_text="Invalid observation: non-finite or boolean numeric value.",
-                            turn_status="invalid",
-                            memory_commit_status="read_only_skipped",
-                        )
+                            error_detail="invalid_observation_readings",
+                        ),
+                        is_success=False,
+                        error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
+                        error_detail="invalid_observation_readings",
+                        response_text="Invalid observation: readings must be a non-empty list of finite numbers.",
+                        turn_status="invalid",
+                        memory_commit_status="read_only_skipped",
+                    )
 
+            if read_only and not text.strip():
                 # Require genuine sensory payload keys (a bare "query" key is NOT sensory data, CU-R05).
                 has_sensory_data = any(
                     k in meta for k in ("value", "readings", "channel_id", "label")
@@ -957,31 +988,48 @@ class DialogueService:
 
                     obs_query = str(meta.get("query") or "").strip()
                     if obs_query:
-                        # Bounded read-only snapshot lookup against immutable FrozenGraphView
+                        # Bounded read-only snapshot lookup against principal-scoped FrozenGraphView
                         from hbllm.hcir.reasoning.operators.base import FrozenGraphView
 
                         frozen_view = FrozenGraphView.from_graph(self.workspace.graph)
-                        matched_count = 0
+                        matched_ids: list[str] = []
                         ch_tok = str(meta.get("channel_id") or meta.get("label") or "").lower()
                         if ch_tok:
-                            matched_count = 0
                             for nid in frozen_view.all_node_ids():
                                 nd = frozen_view.get_node(nid)
-                                if nd is not None and (
+                                if nd is None:
+                                    continue
+                                n_scope = getattr(nd, "scope", None)
+                                n_tenant = getattr(n_scope, "tenant_id", None) if n_scope else None
+                                if ws_tenant and n_tenant and n_tenant != ws_tenant:
+                                    continue
+                                n_props = getattr(nd, "properties", None) or {}
+                                n_owner = str(
+                                    (
+                                        getattr(n_scope, "owner_principal_id", None)
+                                        if n_scope
+                                        else None
+                                    )
+                                    or n_props.get("owner_principal_id")
+                                    or ""
+                                ).strip()
+                                if n_owner and (not caller_pid or n_owner != caller_pid):
+                                    continue
+                                if (
                                     ch_tok in str(getattr(nd, "id", "")).lower()
                                     or ch_tok in str(getattr(nd, "label", "")).lower()
                                 ):
-                                    matched_count += 1
+                                    matched_ids.append(str(nid))
                         obs_summary = (
                             f"Read-only observation evaluated ({', '.join(summary_parts)}; "
-                            f"obs_id={dialogue.observation_id}; matching_graph_nodes={matched_count}; "
-                            "zero mutations)."
+                            f"obs_id={dialogue.observation_id}; matching_graph_nodes={len(matched_ids)}; "
+                            f"evidence_ids={matched_ids[:16]}; mutations_applied=0)."
                         )
                         out_status = "read_only_evaluated"
                     else:
                         obs_summary = (
                             f"Read-only observation admitted ({', '.join(summary_parts)}; "
-                            f"obs_id={dialogue.observation_id}; no query requested; zero mutations)."
+                            f"obs_id={dialogue.observation_id}; no query requested; mutations_applied=0)."
                         )
                         out_status = "read_only_admitted"
                     return LanguageTurnResult(
