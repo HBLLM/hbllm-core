@@ -147,3 +147,29 @@
   - After fixing the `SemanticFrame` / `LanguageErrorType.UNSUPPORTED_CONSTRUCTION` bug caught by the new `CU-010` test and tightening the `CU-017` test window check: `test_cu_baseline_probes.py` + `test_cu_c6_c7_c8_lifecycle.py` + `test_cu_e01_e41_acceptance.py` passed: **`32 passed, 0 failed, 0 xfailed, 1 warning in 8.31s`**.
   - `ruff check` + `ruff format` across all 20 modified/new C6–C8 Python files: **`0 remaining errors`**.
 - **Register Snapshot After C6–C8 (`86` rows):** `VERIFIED=48`, `VERIFIED_EXISTING=4`, `PARTIAL=4`, `RE_AUDIT=29`, `BLOCKED_ENV=1`.
+- **Commit:** `7e69d357e94653d0fb9a0f74e0f19952415357b0` (`mypy .`: `Success: no issues found in 1220 source files`; `verify_cu_coverage.py`: `2016/2016`, `0` errors).
+
+---
+
+## Package C9 — Final Qualification Gates & Release Deliverables
+
+- **C9 Full Architecture + AGKI + Ephemeral + Graduation Pytest (on `7e69d357`):**
+  - Command: `HBLLM_DATABASE_URL="" .venv/bin/pytest tests/unit/architecture/ tests/unit/hcir/test_agki_ontology_revision.py tests/unit/hcir/test_r11_r16_ephemeral_architecture.py tests/unit/hcir/test_pure_hcir_graduation_gate.py -q --tb=short`
+  - Initial run: `166 passed, 2 failed, 2 warnings in 605.05s`.
+  - **2 real defects caught & fixed in `77d44cef`:**
+    1. `hbllm/serving/routes/memory.py`: `GET /v1/memory/{session_id}` omitted `principal=extract_principal_context(request)` when reading principal-scoped session turns (`test_serving_and_blackbox_unified_over_cognitive_system`).
+    2. `hbllm/serving/cognitive_scheduler.py`: `_close_coro` tripped `test_silent_broad_except_pass_ratchet` (`18 > 17`); narrowed to `except (RuntimeError, GeneratorExit) as exc: logger.debug(...)`.
+  - Targeted rerun on both fixes: **`2 passed, 0 failed, 1 warning`** (effective `168/168`, `0 xfailed`).
+  - Commit `77d44cef` pre-commit hook: `ruff` pass, `ruff format` pass, `mypy .` pass (`0` issues in `1220` source files), `bandit` pass.
+- **Diagnostics, Kernel Status, Strict Latency Profile & IIEC Validation (on `7e69d357`):**
+  - `hbllm diagnostics`: `10/10` Rust crates compiled, `4` memory tiers active, `0` divergences.
+  - `hbllm kernel status`: `ONLINE (verified=True)`, `7` verification stages, `4` memory tiers, `0` divergences.
+  - `hbllm bench profile --steps 20 --warmup 5 --strict`: decisional `p50=0.244 ms`, `p95=0.288 ms <= 10.0 ms`; `32×32` wall `p50=5.34 ms`, `p95=9.66 ms`, `max=9.86 ms <= 45.0 ms`; CPU `p50=4.77 ms`, `p95=8.94 ms`, `max=9.37 ms`.
+  - `benchmarks.iiec.runner validate --protocol benchmarks/iiec/protocols/iiec_dev_v1.json`: `valid=true`, `protocol_id=iiec_dev_v2`, `digest=90575aab53341510743d2c2dbc9c36f5af225435290165b6c0ab6052ca1bfc76`.
+- **Rust Clippy & Workspace Tests (on `7e69d357`):**
+  - `cargo clippy --workspace --all-targets -- -D warnings`: `exit 0`, `0` warnings.
+  - `PYO3_PYTHON="$(pwd)/.venv/bin/python" cargo test --workspace --no-default-features`: `20` suites, **`154 passed, 0 failed, 0 ignored`**.
+- **Rule Size & Knowledge Graph:**
+  - `AGENTS.md`: `22,379` bytes (`< 24,576` bytes).
+  - `graphify update .`: `36,519` nodes, `104,270` edges, `1,130` communities (AST-only, zero LLM cost).
+- **Release Deliverables Produced:** `reports/audit/CU_INTEGRATED_EVALUATION.json`, `reports/audit/CU_MIGRATION_AND_COMPATIBILITY.md`, `reports/audit/CU_RELEASE_REPORT.md`.

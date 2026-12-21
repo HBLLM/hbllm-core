@@ -1,0 +1,122 @@
+{
+  "schema_version": "1.0",
+  "program": "HBLLM Full Cognitive Module Unification (Consolidated v2)",
+  "branch": "feat/cognitive-contract-unification",
+  "base_commit": "a9839785c730a691b459a08a57d1381c1b402f26",
+  "code_commit_sha": "77d44cef38f8edff93aea51064acbce181e40891",
+  "profile_commit_sha": "7e69d357e94653d0fb9a0f74e0f19952415357b0",
+  "deployment_profile": "LOCAL_SINGLE_WRITER_ONLY",
+  "independent_external_certification": false,
+  "external_llm_calls": 0,
+  "merged_or_pushed": false,
+  "finding_register_total": 86,
+  "finding_disposition_counts": {
+    "VERIFIED": 48,
+    "VERIFIED_EXISTING": 4,
+    "PARTIAL": 4,
+    "RE_AUDIT": 29,
+    "BLOCKED_ENV": 1
+  },
+  "baseline_probes": {
+    "total": 14,
+    "promoted_passing": 14,
+    "xfailed_remaining": 0
+  },
+  "acceptance_gates_e01_e41": {
+    "automated_suite": "tests/unit/architecture/test_cu_e01_e41_acceptance.py",
+    "package_suites": [
+      "tests/unit/architecture/test_cu_baseline_probes.py",
+      "tests/unit/architecture/test_cu_c1_authority.py",
+      "tests/unit/architecture/test_cu_c2_contracts.py",
+      "tests/unit/architecture/test_cu_c3_c4_math_world_planning.py",
+      "tests/unit/architecture/test_cu_c5_chat_io_artifacts.py",
+      "tests/unit/architecture/test_cu_c6_c7_c8_lifecycle.py",
+      "tests/unit/architecture/test_cu_e01_e41_acceptance.py"
+    ],
+    "notes": "All 29 CU-001..029 findings and 19 MM findings verified by executed tests; 29 remaining MM findings honestly retained as RE_AUDIT; 4 AGKI findings honestly retained as PARTIAL; 1 AGKI finding BLOCKED_ENV."
+  },
+  "verification_gates": {
+    "pytest_architecture_agki_graduation": {
+      "commit_sha": "7e69d357e94653d0fb9a0f74e0f19952415357b0",
+      "initial_result": "166 passed, 2 failed, 2 warnings",
+      "failures_fixed_at": "77d44cef38f8edff93aea51064acbce181e40891",
+      "targeted_rerun_result": "2 passed, 0 failed, 1 warning",
+      "effective_status": "168 passed, 0 failed, 0 xfailed"
+    },
+    "mypy_full_repo": {
+      "commit_sha": "77d44cef38f8edff93aea51064acbce181e40891",
+      "files_checked": 1220,
+      "issues": 0,
+      "status": "PASS"
+    },
+    "ruff_and_bandit_pre_commit": {
+      "commit_sha": "77d44cef38f8edff93aea51064acbce181e40891",
+      "status": "PASS"
+    },
+    "diagnostics": {
+      "commit_sha": "7e69d357e94653d0fb9a0f74e0f19952415357b0",
+      "rust_crates_compiled": 10,
+      "rust_crates_total": 10,
+      "memory_tiers_active": 4,
+      "native_substrate_divergences": 0,
+      "status": "PASS"
+    },
+    "kernel_status": {
+      "commit_sha": "7e69d357e94653d0fb9a0f74e0f19952415357b0",
+      "status": "ONLINE",
+      "verified": true,
+      "verification_stages": 7,
+      "memory_tiers": 4,
+      "native_substrate_divergences": 0
+    },
+    "latency_profile_strict": {
+      "commit_sha": "7e69d357e94653d0fb9a0f74e0f19952415357b0",
+      "decisional_p50_ms": 0.244,
+      "decisional_p95_ms": 0.288,
+      "decisional_budget_p95_ms": 10.0,
+      "e2e_32x32_wall_p50_ms": 5.34,
+      "e2e_32x32_wall_p95_ms": 9.66,
+      "e2e_32x32_wall_max_ms": 9.86,
+      "e2e_32x32_budget_p95_ms": 45.0,
+      "e2e_32x32_cpu_p50_ms": 4.77,
+      "e2e_32x32_cpu_p95_ms": 8.94,
+      "e2e_32x32_cpu_max_ms": 9.37,
+      "status": "PASS"
+    },
+    "rust_clippy": {
+      "command": "cargo clippy --workspace --all-targets -- -D warnings",
+      "exit_code": 0,
+      "warnings": 0,
+      "status": "PASS"
+    },
+    "rust_tests": {
+      "command": "PYO3_PYTHON=\"$(pwd)/.venv/bin/python\" cargo test --workspace --no-default-features",
+      "suites": 20,
+      "passed": 154,
+      "failed": 0,
+      "ignored": 0,
+      "status": "PASS"
+    },
+    "iiec_protocol_validation": {
+      "protocol_id": "iiec_dev_v2",
+      "digest": "90575aab53341510743d2c2dbc9c36f5af225435290165b6c0ab6052ca1bfc76",
+      "valid": true,
+      "status": "PASS"
+    },
+    "agents_md_size_bytes": 22379,
+    "agents_md_limit_bytes": 24576,
+    "graphify_update": {
+      "nodes": 36519,
+      "edges": 104270,
+      "communities": 1130,
+      "status": "PASS"
+    }
+  },
+  "blocked_env": [
+    "docker_not_installed",
+    "postgresql_psql_pg_isready_not_installed",
+    "github_cli_unauthenticated",
+    "offline_vlm_asr_weights_unavailable",
+    "independent_external_custodian_certification_unavailable"
+  ]
+}
