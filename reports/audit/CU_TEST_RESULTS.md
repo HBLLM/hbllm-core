@@ -87,3 +87,19 @@
   - Initial run (`test_cu_baseline_probes.py`, `test_cu_c1_authority.py`, `test_cu_c2_contracts.py`, `test_cycle2_hb001_hb017.py`, `test_r11_r16_ephemeral_architecture.py`, `test_math_corpus_and_persistent_boot.py`, `test_text_math_and_agent_capabilities.py`, `test_snapshot_replay_changes.py`, `test_epistemic_frontier_exploration.py`, `test_hcir_consensus_and_attention.py`, `test_response_planning_d2.py`, `test_final03_output_verification.py`): `91 passed, 4 xfailed, 4 failed` (caught `COMPLETED` status alias used by `agent_capabilities.py`, dummy sandbox probe registered under `math.discover` in `test_cycle2_hb001_hb017.py`, and `PredictionErrorNode` field names in new test).
   - After fixes, targeted rerun (`test_cu_baseline_probes.py`, `test_cu_c2_contracts.py`, `test_cycle2_hb001_hb017.py`, `test_text_math_and_agent_capabilities.py`): **`42 passed, 4 xfailed, 6 warnings` (`EXIT_C2_RERUN=0`)**.
   - `ruff check` + `ruff format --check` across all 14 modified/new C2 files: **`All checks passed! 14 files already formatted` (`exit 0`)**.
+  - Pre-commit hook (`ruff` + `mypy .` + `bandit`): verified at C2 commit (`302d2afd`).
+
+---
+
+## Packages C3 & C4 — Math Exactness, Fail-Closed World/Planning & Fenced Scheduler
+
+- **Baseline Probes Promoted Out of `xfail` (`3/3 PASS`):** `CU-007`, `CU-008`, `CU-019` (`13/14` total promoted; `1/14` remaining for C7: `CU-017`).
+- **Key Fixes Verified:**
+  - `CU-029` / `CU-006`: `_MAX_MATH_EXPR_LEN = 4096`, strict variable validation, optional `exact=True` `Fraction` arithmetic, `value_kind` classification, `UNSUPPORTED` for complex results, additive dimensional unit mismatch checking, and `proof_verified` flag on `compute_math_discover`.
+  - `CU-007`: wired real `CounterfactualPlanner` + `HierarchicalGoalDecomposer` in `KernelServices.create_default`; removed invented default candidates, first-candidate fallback on solver error, default `energy_available=100`, and fake `SUCCESS` without planner/decomposer; added DFS cycle detection on `dependencies`.
+  - `CU-008`: every world capability returns `UNAVAILABLE` when `kernel=None` or epistemic method missing; `world.sync_twin` denied in `read_only=True`; real `kernel.predict` evaluation in `world.select_action`; explicit `epistemic_kind` tags (`predicted`, `observed_state`, `action_recommendation`, `actual_sync`).
+  - `CU-019`: `ScheduledTask` gains `tenant_id`, `principal_id`, `generation`, `recurring_id`, `deadline_mono`, `allowed_effect_class`, `accepted`; queue-full closes coroutine and records `REJECTED`; `cancel_recurring` fences already-queued ticks; expired deadlines record `EXPIRED`.
+- **C3–C4 Verification Gates:**
+  - Updated 2 legacy tests that previously asserted the removed synthetic fallbacks (`test_hcir_world_capabilities_and_kernel.py`, `test_hcir_capabilities_interconnection.py`, plus `test_text_math_and_agent_capabilities.py` asserting fail-closed `NO_RESULT` on `"plan deploy verification pipeline"` without candidate actions).
+  - Full C3–C4 suite (`test_cu_baseline_probes.py`, `test_cu_c1_authority.py`, `test_cu_c2_contracts.py`, `test_cu_c3_c4_math_world_planning.py`, `test_hcir_world_capabilities_and_kernel.py`, `test_hcir_capabilities_interconnection.py`, `test_math_corpus_and_persistent_boot.py`, `test_text_math_and_agent_capabilities.py`, `test_daemon_proactive.py`, `test_serving_modules_coverage.py`): **`84 passed, 1 xfailed, 1 warning in 15.99s` (`EXIT_C3C4_FINAL=0`)**.
+  - `ruff check` + `ruff format --check` across all 10 modified/new C3–C4 files: **`All checks passed! 10 files already formatted` (`exit 0`)**.

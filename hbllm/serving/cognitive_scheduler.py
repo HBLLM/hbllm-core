@@ -52,6 +52,7 @@ Usage::
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 import uuid
@@ -84,6 +85,8 @@ class TaskState:
     FAILED = "failed"
     CANCELLED = "cancelled"
     DEFERRED = "deferred"
+    EXPIRED = "expired"
+    REJECTED = "rejected"
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -102,6 +105,13 @@ class ScheduledTask:
     coro: Any = None  # The coroutine to execute
     result: Any = None
     error: str | None = None
+    tenant_id: str | None = None
+    principal_id: str | None = None
+    generation: int = 0
+    recurring_id: str | None = None
+    deadline_mono: float | None = None
+    allowed_effect_class: str = "pure_alu"
+    accepted: bool = True
     created_at: float = field(default_factory=time.time)
     started_at: float = 0.0
     completed_at: float = 0.0
@@ -177,9 +187,12 @@ class ServingTaskScheduler:
         self._active: dict[str, ScheduledTask] = {}
         self._completed: list[ScheduledTask] = []  # Ring buffer of last 50
 
-        # Background workers
+        # Background workers & generation-fenced recurring tasks
         self._workers: list[asyncio.Task[None]] = []
         self._recurring: dict[str, asyncio.Task[None]] = {}
+        self._recurring_generations: dict[str, int] = {}
+        self._cancelled_recurring: set[str] = set()
+        self._task_states: dict[str, ScheduledTask] = {}
 
         self._started = False
         self._interactive_count = 0
@@ -242,6 +255,25 @@ class ServingTaskScheduler:
         async with self._resources.llm:
             return await coro
 
+    @staticmethod
+    def _close_coro(coro: Any) -> None:
+        if inspect.iscoroutine(coro):
+            try:
+                coro.close()
+            except Exception:
+                pass
+
+    def _record_task_state(self, task: ScheduledTask) -> None:
+        self._task_states[task.id] = task
+        if len(self._task_states) > 500:
+            oldest = next(iter(self._task_states))
+            self._task_states.pop(oldest, None)
+
+    def get_task_status(self, task_id: str) -> str | None:
+        """Return the tracked state for *task_id*, if known."""
+        task = self._task_states.get(task_id)
+        return task.state if task is not None else None
+
     async def submit_background(
         self,
         coro: Coroutine[Any, Any, Any],
@@ -249,23 +281,25 @@ class ServingTaskScheduler:
         name: str = "",
         priority: TaskPriority = TaskPriority.BACKGROUND,
         timeout_s: float = 120.0,
+        tenant_id: str | None = None,
+        principal_id: str | None = None,
+        deadline_mono: float | None = None,
+        recurring_id: str | None = None,
+        generation: int = 0,
+        allowed_effect_class: str = "pure_alu",
     ) -> str:
-        """Submit background work to the scheduler queue.
-
-        Args:
-            coro: Coroutine to execute when resources are available.
-            name: Human-readable task name.
-            priority: Scheduling priority.
-            timeout_s: Maximum execution time.
-
-        Returns:
-            Task ID for tracking.
-        """
+        """Submit background work to the scheduler queue with explicit scope and budget."""
         task = ScheduledTask(
             name=name or f"bg-{self._background_count}",
             priority=priority,
             coro=coro,
             timeout_s=timeout_s,
+            tenant_id=tenant_id,
+            principal_id=principal_id,
+            deadline_mono=deadline_mono,
+            recurring_id=recurring_id,
+            generation=generation,
+            allowed_effect_class=allowed_effect_class,
         )
 
         # Priority queue sorts ascending — negate priority for descending
@@ -273,10 +307,16 @@ class ServingTaskScheduler:
         try:
             self._queue.put_nowait((sort_key[0], sort_key[1], task))
         except asyncio.QueueFull:
-            logger.warning("Scheduler queue full — dropping task '%s'", task.name)
-            task.state = TaskState.CANCELLED
+            logger.warning("Scheduler queue full — rejecting task '%s'", task.name)
+            self._close_coro(coro)
+            task.coro = None
+            task.state = TaskState.REJECTED
+            task.accepted = False
+            task.error = "queue_full"
+            self._record_task_state(task)
             return task.id
 
+        self._record_task_state(task)
         self._background_count += 1
         logger.debug("Queued background task '%s' (priority=%s)", task.name, priority.name)
         return task.id
@@ -303,27 +343,32 @@ class ServingTaskScheduler:
         *,
         name: str = "recurring",
         priority: TaskPriority = TaskPriority.MAINTENANCE,
+        tenant_id: str | None = None,
+        principal_id: str | None = None,
+        allowed_effect_class: str = "pure_alu",
     ) -> str:
-        """Schedule a recurring task.
-
-        Args:
-            coro_factory: Callable that creates a new coroutine each interval.
-            interval_s: Seconds between invocations.
-            name: Task name.
-            priority: Priority for each invocation.
-
-        Returns:
-            Recurring task ID (use to cancel).
-        """
+        """Schedule a recurring task with generation fencing."""
         task_id = str(uuid.uuid4())[:12]
+        gen = self._recurring_generations.get(task_id, 0) + 1
+        self._recurring_generations[task_id] = gen
+        self._cancelled_recurring.discard(task_id)
 
         async def _loop() -> None:
-            while self._started:
+            while self._started and task_id not in self._cancelled_recurring:
                 try:
                     await asyncio.sleep(interval_s)
-                    if self._started:
+                    if self._started and task_id not in self._cancelled_recurring:
                         coro = coro_factory()
-                        await self.submit_background(coro, name=f"{name}-tick", priority=priority)
+                        await self.submit_background(
+                            coro,
+                            name=f"{name}-tick",
+                            priority=priority,
+                            tenant_id=tenant_id,
+                            principal_id=principal_id,
+                            recurring_id=task_id,
+                            generation=gen,
+                            allowed_effect_class=allowed_effect_class,
+                        )
                 except asyncio.CancelledError:
                     return
                 except Exception:
@@ -332,20 +377,23 @@ class ServingTaskScheduler:
 
         self._recurring[task_id] = asyncio.create_task(_loop())
         logger.info(
-            "Scheduled recurring task '%s' every %.0fs (id=%s)",
+            "Scheduled recurring task '%s' every %.0fs (id=%s, gen=%d)",
             name,
             interval_s,
             task_id,
+            gen,
         )
         return task_id
 
     def cancel_recurring(self, task_id: str) -> bool:
-        """Cancel a recurring task."""
+        """Cancel a recurring task and fence any already-queued ticks."""
+        self._cancelled_recurring.add(task_id)
+        had_gen = self._recurring_generations.pop(task_id, None) is not None
         task = self._recurring.pop(task_id, None)
         if task:
             task.cancel()
             return True
-        return False
+        return had_gen
 
     # ── Worker Loop ──────────────────────────────────────────────────────
 
@@ -363,19 +411,50 @@ class ServingTaskScheduler:
                 return
 
             if task.state == TaskState.CANCELLED:
+                self._close_coro(task.coro)
+                task.coro = None
+                continue
+
+            if task.recurring_id is not None and (
+                task.recurring_id in self._cancelled_recurring
+                or self._recurring_generations.get(task.recurring_id) != task.generation
+            ):
+                self._close_coro(task.coro)
+                task.coro = None
+                task.state = TaskState.CANCELLED
+                task.error = "recurring_fenced"
+                task.completed_at = time.time()
+                self._completed.append(task)
+                if len(self._completed) > 50:
+                    self._completed = self._completed[-50:]
+                continue
+
+            if task.deadline_mono is not None and time.monotonic() > task.deadline_mono:
+                self._close_coro(task.coro)
+                task.coro = None
+                task.state = TaskState.EXPIRED
+                task.error = "deadline_exceeded"
+                task.completed_at = time.time()
+                self._completed.append(task)
+                if len(self._completed) > 50:
+                    self._completed = self._completed[-50:]
                 continue
 
             task.state = TaskState.RUNNING
             task.started_at = time.time()
             self._active[task.id] = task
 
+            eff_timeout = task.timeout_s
+            if task.deadline_mono is not None:
+                eff_timeout = min(eff_timeout, max(0.001, task.deadline_mono - time.monotonic()))
+
             try:
                 async with self._resources.llm:
-                    task.result = await asyncio.wait_for(task.coro, timeout=task.timeout_s)
+                    task.result = await asyncio.wait_for(task.coro, timeout=eff_timeout)
                 task.state = TaskState.COMPLETED
             except asyncio.TimeoutError:
                 task.state = TaskState.FAILED
-                task.error = f"Timed out after {task.timeout_s}s"
+                task.error = f"Timed out after {eff_timeout:.3f}s"
                 logger.warning("Task '%s' timed out", task.name)
             except asyncio.CancelledError:
                 task.state = TaskState.CANCELLED

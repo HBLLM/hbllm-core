@@ -38,7 +38,10 @@ class TestPlanningCapabilitiesInterconnection:
 
         call = CapabilityCall(
             capability_name="planning.generate_candidates",
-            arguments={"goal": goal},
+            arguments={
+                "goal": goal,
+                "candidate_actions": ["OBSERVE", "EXECUTE", "QUERY", "BRANCH"],
+            },
         )
         res = execute_planning_capability(call, planner=planner, workspace=ws)
         assert res.status == "SUCCESS"
@@ -91,7 +94,10 @@ class TestPlanningCapabilitiesInterconnection:
 
         res = await services.capability_resolver.resolve_and_execute(
             "planning.generate_candidates",
-            {"goal": {"id": "g_test", "description": "test goal"}},
+            {
+                "goal": {"id": "g_test", "description": "test goal"},
+                "candidate_actions": ["OBSERVE", "EXECUTE", "QUERY", "BRANCH"],
+            },
         )
         assert res["status"] == "SUCCESS"
         assert res["candidates_generated"] >= 4
@@ -291,8 +297,43 @@ class TestWorldKernelCapabilitiesInterconnection:
 
     @pytest.mark.asyncio
     async def test_frontier_faculties_via_capability_resolver(self):
+        from types import SimpleNamespace
+
         ws = HCIRWorkspaceState()
         services = KernelServices.create_default(ws)
+
+        # Fail closed when engine lacks method or simulator_fn is omitted (CU-008)
+        res_odo_unavail = await services.capability_resolver.resolve_and_execute(
+            "world.path_integrate_odometry",
+            {"delta_r": 1.0, "delta_c": 0.0},
+        )
+        assert res_odo_unavail.get("status") == "unavailable"
+
+        res_sp_invalid = await services.capability_resolver.resolve_and_execute(
+            "world.superposition_rollout",
+            {"candidate_actions": [1, 2]},
+        )
+        assert res_sp_invalid.get("status") == "invalid"
+
+        # Bind an epistemic_engine implementing all 5 frontier methods and verify positive paths
+        services.world_kernel.epistemic_engine = SimpleNamespace(
+            path_integrate_odometry=lambda dr, dc: (dr, dc),
+            step_predictive_coding=lambda sensory_inputs, abstract_priors: SimpleNamespace(
+                total_free_energy=0.25,
+                layer_errors={"l1": 0.25},
+                is_structural_anomaly=False,
+            ),
+            assess_metacognitive_agency=lambda **kw: SimpleNamespace(
+                agency_attribution_score=0.95,
+                subjective_confidence=0.9,
+                recommended_simulation_depth=3,
+                recommended_exploration_mode="pragmatic",
+            ),
+            evaluate_superposition_actions=lambda candidate_actions, simulator_fn: [
+                SimpleNamespace(action_id=candidate_actions[0], expected_utility=0.7)
+            ],
+            synthesize_procedural_skills_from_traces=lambda min_support: [],
+        )
 
         # 1. Odometry capability
         res_odo = await services.capability_resolver.resolve_and_execute(
@@ -327,7 +368,7 @@ class TestWorldKernelCapabilitiesInterconnection:
         # 4. Superposition rollout capability
         res_sp = await services.capability_resolver.resolve_and_execute(
             "world.superposition_rollout",
-            {"candidate_actions": [1, 2]},
+            {"candidate_actions": [1, 2], "simulator_fn": lambda act, hyp: (0.7, hyp)},
         )
         assert res_sp.get("status") == "success"
         assert "best_action" in res_sp

@@ -55,7 +55,6 @@ def test_cu006_speculative_resolver_rejects_math_discover_by_effect() -> None:
     assert _SpeculativeCapabilityResolver._is_pure_math_alu("math.discover") is False
 
 
-@pytest.mark.xfail(strict=True, reason="CU-007 baseline red — remediate in C4")
 def test_cu007_planning_generate_candidates_fails_closed_on_solver_error() -> None:
     failing_planner = MagicMock()
     failing_planner.evaluate_and_select_sync.side_effect = RuntimeError("solver boom")
@@ -73,7 +72,6 @@ def test_cu007_planning_generate_candidates_fails_closed_on_solver_error() -> No
     assert res.status != "SUCCESS"
 
 
-@pytest.mark.xfail(strict=True, reason="CU-008 baseline red — remediate in C4")
 def test_cu008_world_capability_fails_closed_without_kernel() -> None:
     pred = execute_world_capability(
         CapabilityCall(capability_name="world.predict", arguments={"action_intent": "move"}),
@@ -160,7 +158,6 @@ def test_cu018_proactive_event_carries_principal_audience() -> None:
     assert "principal_id" in field_names or "audience" in field_names
 
 
-@pytest.mark.xfail(strict=True, reason="CU-019 baseline red — remediate in C4/C8")
 def test_cu019_scheduled_task_carries_scope_and_generation() -> None:
     field_names = {f.name for f in fields(ScheduledTask)}
     assert {"tenant_id", "principal_id", "generation"}.issubset(field_names)

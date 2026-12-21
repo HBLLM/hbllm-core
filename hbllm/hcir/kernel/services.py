@@ -481,8 +481,11 @@ class KernelServices:
                 else f"Alias of {canonical}",
                 tags=["safe", "internal"] + (["alias"] if canonical != w_cap else []),
             )
+        planning_executors: list[PlanningCapabilityExecutor] = []
         for p_cap in ("planning.generate_candidates", "planning.validate", "planning.expand"):
-            _reg(p_cap, PlanningCapabilityExecutor(workspace=workspace, default_capability=p_cap))
+            p_exec = PlanningCapabilityExecutor(workspace=workspace, default_capability=p_cap)
+            planning_executors.append(p_exec)
+            _reg(p_cap, p_exec)
         for r_cap in ("routing.resolve_route", "execution.sandbox_run"):
             is_sbx = r_cap == "execution.sandbox_run"
             _reg(
@@ -750,7 +753,7 @@ class KernelServices:
         )
         feedback_svc.attach_event_bus(event_bus)
 
-        return cls(
+        services = cls(
             workspace=workspace,
             transaction_manager=tx_mgr,
             capability_resolver=resolver,
@@ -777,6 +780,17 @@ class KernelServices:
             durable_learning_available=eff_durable_avail,
             receipt_ledger=receipt_ledger,
         )
+        if planning_executors:
+            from hbllm.hcir.counterfactual_planner import CounterfactualPlanner
+            from hbllm.hcir.subgoal_decomposer import HierarchicalGoalDecomposer
+
+            bound_planner = CounterfactualPlanner(workspace, services)
+            bound_decomposer = HierarchicalGoalDecomposer()
+            for p_exec in planning_executors:
+                p_exec._services = services
+                p_exec._planner = bound_planner
+                p_exec._decomposer = bound_decomposer
+        return services
 
     @classmethod
     def create_strict(
