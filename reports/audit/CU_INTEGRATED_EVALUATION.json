@@ -1,21 +1,30 @@
 {
-  "schema_version": "1.0",
-  "program": "HBLLM Full Cognitive Module Unification (Consolidated v2)",
+  "schema_version": "1.1",
+  "program": "HBLLM Full Cognitive Module Unification (Consolidated v2 + Re-Audit Closure)",
   "branch": "feat/cognitive-contract-unification",
   "base_commit": "a9839785c730a691b459a08a57d1381c1b402f26",
-  "code_commit_sha": "77d44cef38f8edff93aea51064acbce181e40891",
-  "profile_commit_sha": "7e69d357e94653d0fb9a0f74e0f19952415357b0",
+  "origin_commit_sha": "02ae76e51779bfc915070db496db74c670c2fae3",
+  "code_commit_sha": "fbc810adbcce3790798fcb6c65ca218b0ece02b1",
+  "profile_commit_sha": "fbc810adbcce3790798fcb6c65ca218b0ece02b1",
   "deployment_profile": "LOCAL_SINGLE_WRITER_ONLY",
+  "release_recommendation": "HOLD_FULL_UNIFICATION_MERGE",
   "independent_external_certification": false,
   "external_llm_calls": 0,
-  "merged_or_pushed": false,
-  "finding_register_total": 86,
+  "merged_or_tagged": false,
+  "local_commits_ahead_of_origin": 1,
+  "finding_register_total": 99,
   "finding_disposition_counts": {
-    "VERIFIED": 48,
+    "VERIFIED": 46,
     "VERIFIED_EXISTING": 4,
-    "PARTIAL": 4,
-    "RE_AUDIT": 29,
+    "PARTIAL": 32,
+    "RE_AUDIT": 16,
     "BLOCKED_ENV": 1
+  },
+  "finding_counts_by_family": {
+    "CU": { "VERIFIED": 20, "PARTIAL": 9 },
+    "MM": { "VERIFIED": 22, "PARTIAL": 10, "RE_AUDIT": 16 },
+    "AGKI": { "VERIFIED_EXISTING": 4, "PARTIAL": 4, "BLOCKED_ENV": 1 },
+    "CU_R": { "VERIFIED": 4, "PARTIAL": 9 }
   },
   "baseline_probes": {
     "total": 14,
@@ -24,37 +33,44 @@
   },
   "acceptance_gates_e01_e41": {
     "automated_suite": "tests/unit/architecture/test_cu_e01_e41_acceptance.py",
-    "package_suites": [
-      "tests/unit/architecture/test_cu_baseline_probes.py",
-      "tests/unit/architecture/test_cu_c1_authority.py",
-      "tests/unit/architecture/test_cu_c2_contracts.py",
-      "tests/unit/architecture/test_cu_c3_c4_math_world_planning.py",
-      "tests/unit/architecture/test_cu_c5_chat_io_artifacts.py",
-      "tests/unit/architecture/test_cu_c6_c7_c8_lifecycle.py",
-      "tests/unit/architecture/test_cu_e01_e41_acceptance.py"
-    ],
-    "notes": "All 29 CU-001..029 findings and 19 MM findings verified by executed tests; 29 remaining MM findings honestly retained as RE_AUDIT; 4 AGKI findings honestly retained as PARTIAL; 1 AGKI finding BLOCKED_ENV."
+    "scenario_count": 41,
+    "scenarios_passed": 40,
+    "scenarios_skipped_blocked_env": 1,
+    "collected_cases": 46,
+    "collected_passed": 45,
+    "collected_skipped": 1,
+    "collected_failed": 0,
+    "notes": "E25 is parametrized into 6 cases; E24 dynamically executes local SQLite persistence and skips only missing external docker/psql/pg_isready probes. Several E-tests remain component-level rather than full V2 end-to-end ingress-to-receipt oracles (tracked under CU-R01 PARTIAL)."
+  },
+  "ci_regression_closure": {
+    "prior_full_ci_failures": 22,
+    "prior_full_ci_passed": 3848,
+    "resolved_at": "fbc810adbcce3790798fcb6c65ca218b0ece02b1",
+    "remaining_failures_in_targeted_rerun": 0,
+    "remote_full_ci_verified": false
   },
   "verification_gates": {
     "pytest_architecture_agki_graduation": {
-      "commit_sha": "7e69d357e94653d0fb9a0f74e0f19952415357b0",
-      "initial_result": "166 passed, 2 failed, 2 warnings",
-      "failures_fixed_at": "77d44cef38f8edff93aea51064acbce181e40891",
-      "targeted_rerun_result": "2 passed, 0 failed, 1 warning",
-      "effective_status": "168 passed, 0 failed, 0 xfailed"
+      "commit_sha": "fbc810adbcce3790798fcb6c65ca218b0ece02b1",
+      "passed": 243,
+      "skipped": 1,
+      "failed": 0,
+      "xfailed": 0,
+      "duration_s": 250.18,
+      "status": "PASS"
     },
     "mypy_full_repo": {
-      "commit_sha": "77d44cef38f8edff93aea51064acbce181e40891",
-      "files_checked": 1220,
+      "commit_sha": "fbc810adbcce3790798fcb6c65ca218b0ece02b1",
+      "files_checked": 1224,
       "issues": 0,
       "status": "PASS"
     },
     "ruff_and_bandit_pre_commit": {
-      "commit_sha": "77d44cef38f8edff93aea51064acbce181e40891",
+      "commit_sha": "fbc810adbcce3790798fcb6c65ca218b0ece02b1",
       "status": "PASS"
     },
     "diagnostics": {
-      "commit_sha": "7e69d357e94653d0fb9a0f74e0f19952415357b0",
+      "commit_sha": "fbc810adbcce3790798fcb6c65ca218b0ece02b1",
       "rust_crates_compiled": 10,
       "rust_crates_total": 10,
       "memory_tiers_active": 4,
@@ -62,7 +78,7 @@
       "status": "PASS"
     },
     "kernel_status": {
-      "commit_sha": "7e69d357e94653d0fb9a0f74e0f19952415357b0",
+      "commit_sha": "fbc810adbcce3790798fcb6c65ca218b0ece02b1",
       "status": "ONLINE",
       "verified": true,
       "verification_stages": 7,
@@ -70,17 +86,17 @@
       "native_substrate_divergences": 0
     },
     "latency_profile_strict": {
-      "commit_sha": "7e69d357e94653d0fb9a0f74e0f19952415357b0",
-      "decisional_p50_ms": 0.244,
-      "decisional_p95_ms": 0.288,
+      "commit_sha": "fbc810adbcce3790798fcb6c65ca218b0ece02b1",
+      "decisional_p50_ms": 0.139,
+      "decisional_p95_ms": 0.154,
       "decisional_budget_p95_ms": 10.0,
-      "e2e_32x32_wall_p50_ms": 5.34,
-      "e2e_32x32_wall_p95_ms": 9.66,
-      "e2e_32x32_wall_max_ms": 9.86,
+      "e2e_32x32_wall_p50_ms": 3.53,
+      "e2e_32x32_wall_p95_ms": 18.64,
+      "e2e_32x32_wall_max_ms": 113.09,
       "e2e_32x32_budget_p95_ms": 45.0,
-      "e2e_32x32_cpu_p50_ms": 4.77,
-      "e2e_32x32_cpu_p95_ms": 8.94,
-      "e2e_32x32_cpu_max_ms": 9.37,
+      "e2e_32x32_cpu_p50_ms": 3.08,
+      "e2e_32x32_cpu_p95_ms": 6.23,
+      "e2e_32x32_cpu_max_ms": 8.01,
       "status": "PASS"
     },
     "rust_clippy": {
@@ -106,10 +122,26 @@
     "agents_md_size_bytes": 22379,
     "agents_md_limit_bytes": 24576,
     "graphify_update": {
-      "nodes": 36519,
-      "edges": 104270,
-      "communities": 1130,
+      "nodes": 36703,
+      "edges": 105242,
+      "communities": 1115,
       "status": "PASS"
+    },
+    "coverage_verifier_structural": {
+      "exit_code": 0,
+      "verified": true,
+      "error_count": 0,
+      "tracked_count": 2023,
+      "stale_shas": 0
+    },
+    "coverage_verifier_strict_release": {
+      "exit_code": 1,
+      "verified": false,
+      "error_count": 112,
+      "unreviewed_in_scope": 1850,
+      "capability_matrix_unresolved": 84,
+      "entrypoint_matrix_unresolved": 211,
+      "state_authority_matrix_unresolved": 11
     }
   },
   "blocked_env": [

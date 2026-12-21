@@ -173,3 +173,39 @@
   - `AGENTS.md`: `22,379` bytes (`< 24,576` bytes).
   - `graphify update .`: `36,519` nodes, `104,270` edges, `1,130` communities (AST-only, zero LLM cost).
 - **Release Deliverables Produced:** `reports/audit/CU_INTEGRATED_EVALUATION.json`, `reports/audit/CU_MIGRATION_AND_COMPATIBILITY.md`, `reports/audit/CU_RELEASE_REPORT.md`.
+
+
+---
+
+## Re-Audit Closure & Follow-Up Phases (`Q0`–`Q4`, Follow-Up Residuals & 22 CI Fixes)
+
+- **Code Commit History After `42874a53`:**
+  - `3c393214` — `fix(cu): Q0-Q1 reopen re-audit register, strengthen verifier & close authority/scope residuals`
+  - `ee2ff562` — `fix(cu): Q2 calibration Bayes separation, explicit consolidation flags, in-flight scheduler cancel & unit-checked evidence`
+  - `a6cc0d0c` — `fix(cu): Q3-Q4 output scaffold separation, vision/sensory bounds & full 41-case behavioral E01-E41 suite`
+  - `02ae76e5` — `fix(cu): close follow-up re-audit residuals across authority, history, stream scope, cancel, recovery, calibration & scaffold propagation` (**pushed to `origin/feat/cognitive-contract-unification`**)
+  - **`fbc810adbcce3790798fcb6c65ca218b0ece02b1`** (`FINAL_CODE_SHA`, local, 1 commit ahead of `origin`) — `fix(cu): resolve all 22 CI unit test regressions while preserving hardened CU/MM contracts`
+
+### 22/22 Full CI Unit Test Regression Closure (`3,870`-Test Run)
+
+- **Initial full CI failure set:** `22 failed, 3848 passed, 29 skipped, 2 deselected` across 17 test files.
+- **Root fixes applied in `fbc810ad`:** `world_capabilities.py` (accept legacy `action`/`hypothesis`/`scenario`/`intent`/`target` keys while staying fail-closed), `reading_curriculum.py` + callers (`tenant_id` scoping preserving `MM-012`), `observation.py` (legacy deterministic `provenance_hash` seed while keeping `payload_hash` distinct per `MM-023`), `epistemic_curiosity.py` (inherit `tiered_workspace.tenant_id`), `multimodal_dialogue.py` (`speech_workspace` + `op.node_id`/`op.node_data`), `studio/multimodal.py` (`cleanup_empty=False` default + WS `principal_id` `"default"` matching `JWTAuthMiddleware`), `cognitive_registry.py` (allow proposal-only planning in read-only), `audio_in_node.py` (local-first Moonshine fallback on failed NVIDIA REST).
+- **Verification across all 20 affected/CU files (`179` collected):** `174 passed, 1 skipped (E24), 4 failed` → fixed final 4 (`ASRBackend.NVIDIA`, WS `principal_id`, `TransactionOperation.node_data`, local Moonshine fallback) → reruns **`3/3`**, **`5/5`** (`0` remaining failures).
+- **Pre-commit on `fbc810ad`:** Ruff lint PASS, Ruff format PASS (`23 files already formatted`), full `mypy .` PASS (`Success: no issues found in 1224 source files`), Bandit PASS.
+
+### Final Single-SHA Qualification Gates on `fbc810adbcce3790798fcb6c65ca218b0ece02b1`
+
+| Gate | Verbatim Command | Exit Code | Result |
+|---|---|:---:|---|
+| Architecture + AGKI + Ephemeral + Graduation pytest | `HBLLM_DATABASE_URL="" .venv/bin/pytest tests/unit/architecture/ tests/unit/hcir/test_agki_ontology_revision.py tests/unit/hcir/test_r11_r16_ephemeral_architecture.py tests/unit/hcir/test_pure_hcir_graduation_gate.py -q --tb=short` | `0` | **`243 passed, 1 skipped (dynamic E24 BLOCKED_ENV), 0 failed, 0 xfailed in 250.18s`** |
+| `E01`–`E41` behavioral suite (`test_cu_e01_e41_acceptance.py`) | Included in full run above (and standalone verified on `a6cc0d0c`) | `0` | **41 scenarios / 46 collected cases:** `40` active scenarios passed (`45` collected passed incl. 6 parametrized `E25` variants) + `1` dynamic `E24` skip (`BLOCKED_ENV`: local SQLite persistence PASSED; missing `docker`, `psql`, `pg_isready`) |
+| Runtime diagnostics | `.venv/bin/python -m hbllm diagnostics` | `0` | `10/10` Rust crates compiled, `4` memory tiers active, `0` divergences |
+| Kernel status | `.venv/bin/python -m hbllm kernel status` | `0` | `ONLINE (verified=True)`, `7` verification stages, `4` memory tiers, `0` divergences |
+| Latency profile (strict) | `.venv/bin/python -m hbllm bench profile --steps 20 --warmup 5 --strict` | `0` | Decisional `p50=0.139 ms`, `p95=0.154 ms` (`<= 10.0 ms`); `32×32` wall `p50=3.53 ms`, `p95=18.64 ms`, `max=113.09 ms` (`<= 45.0 ms`); CPU `p50=3.08 ms`, `p95=6.23 ms`, `max=8.01 ms` |
+| IIEC protocol validation | `.venv/bin/python -m benchmarks.iiec.runner validate --protocol benchmarks/iiec/protocols/iiec_dev_v1.json` | `0` | `valid=true`, `protocol_id=iiec_dev_v2`, `digest=90575aab53341510743d2c2dbc9c36f5af225435290165b6c0ab6052ca1bfc76` |
+| `AGENTS.md` rule size | `wc -c AGENTS.md` | `0` | `22,379` bytes (`< 24,576` byte limit) |
+| Rust Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | `0` | `0` warnings across all `10` crates |
+| Rust Tests | `PYO3_PYTHON="$(pwd)/.venv/bin/python" cargo test --workspace --no-default-features` | `0` | `SUITES=20 PASSED=154 FAILED=0 IGNORED=0` |
+| Knowledge graph sync | `graphify update .` | `0` | `36,703` nodes, `105,242` edges, `1,115` communities (AST-only, zero LLM cost) |
+| Coverage verifier (structural) | `.venv/bin/python scripts/verify_cu_coverage.py` | `0` | `verified=true`, `error_count=0`, `2023/2023` tracked rows, `0` stale SHAs |
+| Coverage verifier (`--strict-release`) | `.venv/bin/python scripts/verify_cu_coverage.py --strict-release` | **`1`** | **`verified=false`, `error_count=112`** (`unreviewed_in_scope=1850`, `capability_matrix: 84 unresolved`, `entrypoint_matrix: 211 unresolved`, `state_authority_matrix: 11 unresolved`, plus open `PARTIAL`/`RE_AUDIT`/`BLOCKED_ENV` findings) |
