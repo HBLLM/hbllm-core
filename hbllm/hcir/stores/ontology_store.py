@@ -1562,8 +1562,27 @@ class LexicalOntologyStore:
                 # Reject stale whole-alignment override/revocation older than existing source version!
                 return False
             eff_v = int(event_version) if event_version is not None else (max_existing_v + 1)
-            # NEVER DELETE per-source history/tombstones: mark every existing non-revision source
-            # revoked with high-water mark MAX(version, eff_v) so stale replay stays rejected!
+            target_rev = 0 if conf_c > 0.0 else 1
+            target_wt = conf_c if conf_c > 0.0 else 0.0
+            rev_row = self._conn.execute(
+                "SELECT weight, version, revoked FROM ontology_source_support "
+                "WHERE table_name = 'concept_alignments' AND key_id = ? AND source = 'revision'",
+                (key_id,),
+            ).fetchone()
+            # Pre-write validation: reject same-version conflicting revision AND ignore exact
+            # same-version identical replay BEFORE mutating any per-source support rows!
+            if rev_row is not None and event_version is not None:
+                rev_wt, rev_v, rev_rev = (
+                    float(rev_row[0]),
+                    int(rev_row[1] or 0),
+                    int(rev_row[2] or 0),
+                )
+                if int(event_version) == rev_v:
+                    if rev_wt != target_wt or rev_rev != target_rev:
+                        return False
+                    return False
+
+            # All validation passed — now apply tombstone updates + revision row atomically.
             for r_src, r_ver, r_rev, _r_wt in existing_rows:
                 if str(r_src) == "revision":
                     continue
@@ -1576,13 +1595,6 @@ class LexicalOntologyStore:
                         (new_src_v, key_id, str(r_src)),
                     )
                     support_changed = True
-            rev_row = self._conn.execute(
-                "SELECT weight, version, revoked FROM ontology_source_support "
-                "WHERE table_name = 'concept_alignments' AND key_id = ? AND source = 'revision'",
-                (key_id,),
-            ).fetchone()
-            target_rev = 0 if conf_c > 0.0 else 1
-            target_wt = conf_c if conf_c > 0.0 else 0.0
             if rev_row is None:
                 self._conn.execute(
                     "INSERT INTO ontology_source_support "
@@ -1596,12 +1608,6 @@ class LexicalOntologyStore:
                 or int(rev_row[2] or 0) != target_rev
                 or eff_v > int(rev_row[1] or 0)
             ):
-                if (
-                    event_version is not None
-                    and int(event_version) == int(rev_row[1] or 0)
-                    and (float(rev_row[0]) != target_wt or int(rev_row[2] or 0) != target_rev)
-                ):
-                    return False
                 self._conn.execute(
                     "UPDATE ontology_source_support "
                     "SET weight = ?, version = ?, revoked = ? "

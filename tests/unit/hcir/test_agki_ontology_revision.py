@@ -1053,3 +1053,67 @@ def test_r19_rollback_never_leaks_uncommitted_read_into_cache(tmp_path: Path) ->
     )
     assert st.revision == rev_before
     st.close()
+
+
+def test_r20a_rejected_whole_revision_is_strictly_atomic_no_partial_tombstone(
+    tmp_path: Path,
+) -> None:
+    """Exact bdebe9f5 re-audit repro: rejected/no-op whole revision leaves ALL support rows untouched."""
+    db = tmp_path / "r20a_atomic.db"
+    st = LexicalOntologyStore(db)
+    assert st.upsert_concept_alignments([("si", "conflict", "thing", 0.9, "A", 7)]) == 1
+    assert st.revise_concept_alignment(
+        language="si", lemma="conflict", en_concept="thing", new_confidence=0.2, version=8
+    )
+    assert st.upsert_concept_alignments([("si", "conflict", "thing", 0.7, "B", 8)]) == 1
+    before_revision = st.revision
+    rows_before = st._conn.execute(
+        "SELECT source, weight, version, revoked FROM ontology_source_support "
+        "WHERE table_name='concept_alignments' AND key_id=? ORDER BY source",
+        ("si\0conflict\0thing",),
+    ).fetchall()
+    # Conflicting positive whole revision at same version=8 -> False, ZERO mutation!
+    assert not st.revise_concept_alignment(
+        language="si", lemma="conflict", en_concept="thing", new_confidence=0.1, version=8
+    )
+    # Conflicting zero whole revocation at same version=8 -> False, ZERO mutation!
+    assert not st.revise_concept_alignment(
+        language="si", lemma="conflict", en_concept="thing", new_confidence=0.0, version=8
+    )
+    # Identical replay/no-op at same version=8 -> False, ZERO mutation (B stays active)!
+    assert not st.revise_concept_alignment(
+        language="si", lemma="conflict", en_concept="thing", new_confidence=0.2, version=8
+    )
+    # Stale whole revision at version=7 -> False, ZERO mutation!
+    assert not st.revise_concept_alignment(
+        language="si", lemma="conflict", en_concept="thing", new_confidence=0.0, version=7
+    )
+    rows_after = st._conn.execute(
+        "SELECT source, weight, version, revoked FROM ontology_source_support "
+        "WHERE table_name='concept_alignments' AND key_id=? ORDER BY source",
+        ("si\0conflict\0thing",),
+    ).fetchall()
+    assert rows_after == rows_before
+    assert st.revision == before_revision
+    assert st.align_to_english("conflict", language="si") == "thing"
+    assert math.isclose(st.list_alignments("conflict", language="si")[0].confidence, 0.7)
+
+    # Reopen confirms persisted support, projection & revision agree identically!
+    st.close()
+    reopened = LexicalOntologyStore(db)
+    rows_reopen = reopened._conn.execute(
+        "SELECT source, weight, version, revoked FROM ontology_source_support "
+        "WHERE table_name='concept_alignments' AND key_id=? ORDER BY source",
+        ("si\0conflict\0thing",),
+    ).fetchall()
+    assert rows_reopen == rows_before
+    assert reopened.revision == before_revision
+    assert math.isclose(reopened.list_alignments("conflict", language="si")[0].confidence, 0.7)
+
+    # Valid later whole revision at version=9 succeeds and overrides B=0.7 -> 0.15!
+    assert reopened.revise_concept_alignment(
+        language="si", lemma="conflict", en_concept="thing", new_confidence=0.15, version=9
+    )
+    assert math.isclose(reopened.list_alignments("conflict", language="si")[0].confidence, 0.15)
+    assert reopened.revision == before_revision + 1
+    reopened.close()
