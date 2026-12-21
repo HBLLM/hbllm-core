@@ -209,3 +209,29 @@
 | Knowledge graph sync | `graphify update .` | `0` | `36,703` nodes, `105,242` edges, `1,115` communities (AST-only, zero LLM cost) |
 | Coverage verifier (structural) | `.venv/bin/python scripts/verify_cu_coverage.py` | `0` | `verified=true`, `error_count=0`, `2023/2023` tracked rows, `0` stale SHAs |
 | Coverage verifier (`--strict-release`) | `.venv/bin/python scripts/verify_cu_coverage.py --strict-release` | **`1`** | **`verified=false`, `error_count=112`** (`unreviewed_in_scope=1850`, `capability_matrix: 84 unresolved`, `entrypoint_matrix: 211 unresolved`, `state_authority_matrix: 11 unresolved`, plus open `PARTIAL`/`RE_AUDIT`/`BLOCKED_ENV` findings) |
+
+---
+
+## Re-Audit Closure Round 2 (`148630be` → `539ab511` → `5320dd44`)
+
+- **Code Commit History After `fbc810ad`:**
+  - `148630be` — `fix(cu): close re-audit wiring, observation/recovery/verifier contracts & all 16 MM RE_AUDIT findings` (CI full unit run: `3,878 passed, 2 failed, 30 skipped, 2 deselected` — `test_e22` stale ledger + `test_f02` `409 == 403`).
+  - `539ab511` — `fix(cu): sandbox IndependentExecutionVerifier, live EventBus grant revocation, canonical Scope ACL & 148630be re-audit hardening`.
+  - **`5320dd4409084f4dce412107e25231d219f2334f`** (`FINAL_CODE_SHA`, pushed to `origin/feat/cognitive-contract-unification`) — `fix(auth): align HTTP/WS JWT principal precedence (principal_id -> user_id -> sub)`.
+
+### Observed Verification Gates on `5320dd4409084f4dce412107e25231d219f2334f`
+
+| Gate | Verbatim Command | Exit Code | Result |
+|---|---|:---:|---|
+| Pre-commit (`ruff`, `ruff format`, `mypy .`, `bandit`) | `git commit` hooks on `5320dd44` | `0` | **PASS** — `Success: no issues found in 1225 source files`; `0` Bandit warnings |
+| `E01`–`E41` behavioral suite (incl. `test_e22`) | `HBLLM_DATABASE_URL="" .venv/bin/pytest tests/unit/architecture/test_cu_e01_e41_acceptance.py -q` | `0` | **`46 passed, 1 skipped, 1 warning in 32.65s`** (`E24` Docker/PostgreSQL `BLOCKED_ENV`) |
+| Targeted `test_f02` + WS auth isolation | `pytest test_f02_authenticated_scope_delegation_and_cache_isolation test_studio_multimodal_ws_auth_isolation_and_live_loop` | `0` | **`2 passed in 39.89s`** |
+| Core 8-file qualification suite (`74` collected) | `HBLLM_DATABASE_URL="" .venv/bin/pytest tests/unit/serving/test_adli_final_closure_f01_f05.py tests/unit/architecture/test_cu_integrated_runtime_acceptance.py tests/unit/architecture/test_cu_followup_residuals.py tests/unit/architecture/test_cu_c1_authority.py tests/unit/architecture/test_cu_q2_evidence_effects.py tests/unit/architecture/test_cu_q3_output_and_perception.py tests/unit/architecture/test_structural_debt_ratchet.py tests/unit/hcir/test_live_multimodal_stream.py -q` | `1` *(host load)* | **`73 passed, 1 failed` in `449.54s`** — `test_cu_r12_sandboxed_verifier_blocks_hostile_hang_and_tampered_evidence` hit tight `timeout_s=1.5` subprocess startup timeout under macOS load spike (`77.76`). Standalone diagnostic confirmed `STATUS: verified`, `SUBSTANTIVE: True`, `VIOLATIONS: ()` (no secret leak); targeted pytest rerun passed: **`1 passed, 15 deselected, 1 warning in 21.77s`** (load `28.30 77.76 75.40`) |
+| Runtime diagnostics | `.venv/bin/python -m hbllm diagnostics` | `0` | `10/10` Rust crates compiled, `4` memory tiers active, `0` divergences |
+| Kernel status | `.venv/bin/python -m hbllm kernel status` | `0` | `ONLINE (verified=True)`, `7` verification stages, `4` memory tiers, `0` divergences |
+| Latency profile (strict) | `.venv/bin/python -m hbllm bench profile --steps 20 --warmup 5 --strict` | `1` *(host load `51.66`)* | Decisional `p50=0.271 ms`, `p95=1.257 ms <= 10.0 ms` (`budget_met=True`, `all_native_available=True`, `all_parity_verified=True`); `CPU E2E p50=5.54 ms`, `p95=11.57 ms`, `max=11.77 ms`; `Wall E2E p50=7.83 ms`, `p95=56.24 ms`, `max=87.12 ms` (`e2e_budget_met=False` under external host load `51.66`) |
+| IIEC protocol validation | `.venv/bin/python -m benchmarks.iiec.runner validate --protocol benchmarks/iiec/protocols/iiec_dev_v1.json` | `0` | `valid=true`, `protocol_id=iiec_dev_v2`, `digest=90575aab53341510743d2c2dbc9c36f5af225435290165b6c0ab6052ca1bfc76` |
+| `AGENTS.md` rule size | `wc -c AGENTS.md` | `0` | `22,379` bytes (`< 24,576` byte limit) |
+| Rust Clippy + Tests (`539ab511`, unchanged Rust at `5320dd44`) | `cargo clippy --workspace --all-targets -- -D warnings && PYO3_PYTHON="$(pwd)/.venv/bin/python" cargo test --workspace --no-default-features` | `0` | `0` warnings, `10/10` crates passed |
+| Coverage verifier (structural) | `.venv/bin/python scripts/verify_cu_coverage.py` | `0` | `verified=true`, `error_count=0`, `2024/2024` tracked rows, `0` stale SHAs |
+| Coverage verifier (`--strict-release`) | `.venv/bin/python scripts/verify_cu_coverage.py --strict-release` | **`1`** | **`verified=false`, `error_count=116`** (`unreviewed_in_scope=1850`, `capability_matrix: 84 unresolved`, `entrypoint_matrix: 211 unresolved`, `state_authority_matrix: 8 unresolved`, plus `49` `PARTIAL` + `1` `BLOCKED_ENV`) |
