@@ -272,17 +272,74 @@ def extract_main_html_article(html_text: str, *, source_url: str = "") -> tuple[
     return fallback_title or source_url, fallback_text
 
 
+_MAX_ARCHIVE_MEMBERS = 2000
+_MAX_ARCHIVE_MEMBER_BYTES = 16 * 1024 * 1024
+_MAX_ARCHIVE_TOTAL_BYTES = 64 * 1024 * 1024
+_MAX_ARCHIVE_EXPANSION_RATIO = 100.0
+
+
+def _safe_read_zip_member(
+    zf: zipfile.ZipFile,
+    member: str,
+    *,
+    state: dict[str, int],
+) -> bytes:
+    """Safely read a ZIP archive member with traversal, count, size, and ratio bounds."""
+    norm = member.replace("\\", "/")
+    if norm.startswith("/") or ".." in norm.split("/"):
+        raise ValueError(f"Forbidden archive path traversal: {member!r}")
+    state["members"] = state.get("members", 0) + 1
+    if state["members"] > _MAX_ARCHIVE_MEMBERS:
+        raise ValueError("Archive exceeds maximum member count")
+    info = zf.getinfo(member)
+    if info.file_size > _MAX_ARCHIVE_MEMBER_BYTES:
+        raise ValueError("Archive member exceeds maximum expanded size")
+    if info.file_size > 65536 and (
+        info.file_size / max(1, info.compress_size) > _MAX_ARCHIVE_EXPANSION_RATIO
+    ):
+        raise ValueError("Archive member exceeds maximum compression expansion ratio")
+    chunks: list[bytes] = []
+    member_bytes = 0
+    total_bytes = state.get("total_bytes", 0)
+    with zf.open(info, "r") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            member_bytes += len(chunk)
+            total_bytes += len(chunk)
+            if member_bytes > _MAX_ARCHIVE_MEMBER_BYTES or total_bytes > _MAX_ARCHIVE_TOTAL_BYTES:
+                raise ValueError("Archive exceeds safe extraction limits")
+            chunks.append(chunk)
+    state["total_bytes"] = total_bytes
+    return b"".join(chunks)
+
+
+def _safe_xml_fromstring(xml_bytes: bytes) -> ET.Element:
+    """Parse XML bytes while rejecting DTD/ENTITY declarations."""
+    low = xml_bytes.lower()
+    if b"<!doctype" in low or b"<!entity" in low:
+        raise ValueError("XML DTD/entity declarations are forbidden")
+    return ET.fromstring(xml_bytes)  # nosec B314
+
+
 def extract_epub_bytes(raw_bytes: bytes, *, source_name: str = "book.epub") -> ExtractedDocument:
-    """Extract ordered chapter Markdown from raw EPUB bytes using stdlib XML/ZIP."""
+    """Extract ordered chapter Markdown from raw EPUB bytes using bounded stdlib XML/ZIP."""
     chapter_markdowns: list[str] = []
     src_path = Path(source_name or "book.epub")
     book_title = src_path.stem
+    content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    zip_state: dict[str, int] = {}
 
     with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
         names = set(zf.namelist())
+        if len(names) > _MAX_ARCHIVE_MEMBERS:
+            raise ValueError("Archive exceeds maximum member count")
         opf_path = ""
         if "META-INF/container.xml" in names:
-            c_root = ET.fromstring(zf.read("META-INF/container.xml"))  # nosec B314
+            c_root = _safe_xml_fromstring(
+                _safe_read_zip_member(zf, "META-INF/container.xml", state=zip_state)
+            )
             for el in c_root.iter():
                 if el.tag.endswith("rootfile") and "full-path" in el.attrib:
                     opf_path = el.attrib["full-path"]
@@ -291,7 +348,7 @@ def extract_epub_bytes(raw_bytes: bytes, *, source_name: str = "book.epub") -> E
         spine_files: list[str] = []
         if opf_path and opf_path in names:
             opf_dir = posixpath.dirname(opf_path)
-            opf_root = ET.fromstring(zf.read(opf_path))  # nosec B314
+            opf_root = _safe_xml_fromstring(_safe_read_zip_member(zf, opf_path, state=zip_state))
             manifest: dict[str, tuple[str, str]] = {}
             for el in opf_root.iter():
                 local = el.tag.split("}", 1)[-1]
@@ -324,7 +381,9 @@ def extract_epub_bytes(raw_bytes: bytes, *, source_name: str = "book.epub") -> E
             )
 
         for member in spine_files:
-            raw_html = zf.read(member).decode("utf-8", errors="ignore")
+            raw_html = _safe_read_zip_member(zf, member, state=zip_state).decode(
+                "utf-8", errors="ignore"
+            )
             _, md = extract_main_html_article(raw_html, source_url=member)
             if md.strip():
                 chapter_markdowns.append(md.strip())
@@ -333,12 +392,12 @@ def extract_epub_bytes(raw_bytes: bytes, *, source_name: str = "book.epub") -> E
     if not combined.strip():
         raise RuntimeError(f"EPUB contained no extractable chapter text: {source_name}")
     return ExtractedDocument(
-        doc_id=f"epub:{src_path.stem}:{hashlib.blake2b(source_name.encode(), digest_size=6).hexdigest()}",
+        doc_id=f"epub:{src_path.stem}:{content_sha256[:12]}",
         source=source_name,
         title=book_title,
         format="epub",
         markdown_text=combined,
-        metadata={"chapters": len(chapter_markdowns)},
+        metadata={"chapters": len(chapter_markdowns), "content_sha256": content_sha256},
     )
 
 
@@ -600,10 +659,14 @@ def extract_docx_bytes(
 ) -> ExtractedDocument:
     """Extract headings, paragraphs, and Markdown tables from OOXML `.docx` bytes."""
     src_path = Path(source_name or "document.docx")
+    content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    zip_state: dict[str, int] = {}
     with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+        if len(zf.namelist()) > _MAX_ARCHIVE_MEMBERS:
+            raise ValueError("Archive exceeds maximum member count")
         if "word/document.xml" not in zf.namelist():
             raise RuntimeError(f"Invalid DOCX archive (missing word/document.xml): {source_name}")
-        root = ET.fromstring(zf.read("word/document.xml"))  # nosec B314
+        root = _safe_xml_fromstring(_safe_read_zip_member(zf, "word/document.xml", state=zip_state))
 
     body = next((el for el in root.iter() if _xml_local_tag(el) == "body"), root)
     blocks: list[str] = []
@@ -649,12 +712,12 @@ def extract_docx_bytes(
     if not combined:
         raise RuntimeError(f"DOCX contained no extractable text: {source_name}")
     return ExtractedDocument(
-        doc_id=f"docx:{src_path.stem}:{hashlib.blake2b(source_name.encode(), digest_size=6).hexdigest()}",
+        doc_id=f"docx:{src_path.stem}:{content_sha256[:12]}",
         source=source_name,
         title=title or src_path.stem.replace("_", " ").replace("-", " "),
         format="docx",
         markdown_text=combined,
-        metadata={"tables": table_count, "blocks": len(blocks)},
+        metadata={"tables": table_count, "blocks": len(blocks), "content_sha256": content_sha256},
     )
 
 
@@ -676,13 +739,21 @@ def _xlsx_col_index(cell_ref: str) -> int:
 def extract_xlsx_bytes(
     raw_bytes: bytes, *, source_name: str = "workbook.xlsx"
 ) -> ExtractedDocument:
-    """Extract sheets and Markdown tables from OOXML `.xlsx` bytes."""
+    """Extract sheets and Markdown tables from OOXML `.xlsx` bytes with formula provenance."""
     src_path = Path(source_name or "workbook.xlsx")
+    content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    zip_state: dict[str, int] = {}
+    formula_cells = 0
+    formula_cell_refs: list[str] = []
     with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
         names = set(zf.namelist())
+        if len(names) > _MAX_ARCHIVE_MEMBERS:
+            raise ValueError("Archive exceeds maximum member count")
         shared_strings: list[str] = []
         if "xl/sharedStrings.xml" in names:
-            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))  # nosec B314
+            ss_root = _safe_xml_fromstring(
+                _safe_read_zip_member(zf, "xl/sharedStrings.xml", state=zip_state)
+            )
             for si in ss_root:
                 if _xml_local_tag(si) != "si":
                     continue
@@ -691,7 +762,9 @@ def extract_xlsx_bytes(
 
         rel_targets: dict[str, str] = {}
         if "xl/_rels/workbook.xml.rels" in names:
-            rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))  # nosec B314
+            rels_root = _safe_xml_fromstring(
+                _safe_read_zip_member(zf, "xl/_rels/workbook.xml.rels", state=zip_state)
+            )
             for rel in rels_root:
                 rid = rel.attrib.get("Id", "")
                 target = rel.attrib.get("Target", "")
@@ -705,7 +778,9 @@ def extract_xlsx_bytes(
 
         sheet_specs: list[tuple[str, str]] = []
         if "xl/workbook.xml" in names:
-            wb_root = ET.fromstring(zf.read("xl/workbook.xml"))  # nosec B314
+            wb_root = _safe_xml_fromstring(
+                _safe_read_zip_member(zf, "xl/workbook.xml", state=zip_state)
+            )
             for el in wb_root.iter():
                 if _xml_local_tag(el) == "sheet":
                     sname = el.attrib.get("name", "Sheet")
@@ -725,7 +800,7 @@ def extract_xlsx_bytes(
         sheet_blocks: list[str] = []
         sheet_names: list[str] = []
         for sname, spath in sheet_specs:
-            s_root = ET.fromstring(zf.read(spath))  # nosec B314
+            s_root = _safe_xml_fromstring(_safe_read_zip_member(zf, spath, state=zip_state))
             rows: list[list[str]] = []
             for row_el in s_root.iter():
                 if _xml_local_tag(row_el) != "row":
@@ -738,6 +813,11 @@ def extract_xlsx_bytes(
                     cref = c_el.attrib.get("r", "")
                     c_idx = _xlsx_col_index(cref) if cref else next_col
                     next_col = c_idx + 1
+                    f_el = next((ch for ch in c_el if _xml_local_tag(ch) == "f"), None)
+                    if f_el is not None:
+                        formula_cells += 1
+                        if len(formula_cell_refs) < 200:
+                            formula_cell_refs.append(f"{sname}!{cref or c_idx}")
                     ctype = c_el.attrib.get("t", "")
                     val_text = ""
                     if ctype == "inlineStr":
@@ -772,12 +852,20 @@ def extract_xlsx_bytes(
     if not combined:
         raise RuntimeError(f"XLSX contained no extractable cells: {source_name}")
     return ExtractedDocument(
-        doc_id=f"xlsx:{src_path.stem}:{hashlib.blake2b(source_name.encode(), digest_size=6).hexdigest()}",
+        doc_id=f"xlsx:{src_path.stem}:{content_sha256[:12]}",
         source=source_name,
         title=src_path.stem.replace("_", " ").replace("-", " "),
         format="xlsx",
         markdown_text=combined,
-        metadata={"sheets": sheet_names, "sheet_count": len(sheet_names)},
+        metadata={
+            "sheets": sheet_names,
+            "sheet_count": len(sheet_names),
+            "content_sha256": content_sha256,
+            "formula_cells": formula_cells,
+            "has_cached_formulas": formula_cells > 0,
+            "formula_provenance": "cached_values_only" if formula_cells > 0 else "none",
+            "formula_cell_refs": formula_cell_refs,
+        },
     )
 
 

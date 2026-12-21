@@ -742,14 +742,32 @@ def _normalize_confidence(raw: Any) -> float | None:
     return val
 
 
+_TERMINAL_TURN_STATUSES: frozenset[str] = frozenset(
+    {
+        "pending_intervention",
+        "budget_exceeded",
+        "cancelled",
+        "denied",
+        "refused",
+        "conflicted",
+        "unsupported",
+        "persistence_failed",
+    }
+)
+
+
 async def _try_pure_hcir_chat_result(
     tenant_id: str,
     text: str,
     *,
     session_id: str = "default_session",
     principal: Any | None = None,
-) -> tuple[str, float | None, str | None, bool] | None:
-    """Attempt a deterministic Pure-HCIR turn via the per-tenant `CognitiveSystemRegistry`."""
+) -> tuple[str, float | None, str | None, bool, str] | None:
+    """Attempt a deterministic Pure-HCIR turn via the per-tenant `CognitiveSystemRegistry`.
+
+    Returns ``(response_text, confidence, intervention_id, pending_intervention, turn_status)``
+    or ``None`` only when Pure-HCIR is genuinely unavailable / non-terminal unresolved.
+    """
     from starlette.concurrency import run_in_threadpool
 
     from hbllm.serving.cognitive_registry import get_cognitive_registry
@@ -785,13 +803,20 @@ async def _try_pure_hcir_chat_result(
             )
             hcir_ok = bool(getattr(hcir_result, "is_success", False))
             hcir_text = str(getattr(hcir_result, "response_text", "") or "")
+        turn_status = str(
+            getattr(hcir_result, "turn_status", None)
+            or getattr(hcir_result, "error_type", "")
+            or ("success" if hcir_ok else "")
+        ).lower()
         if str(getattr(hcir_result, "error_type", "") or "") == "persistence_failed":
             raise HTTPException(status_code=503, detail="persistence_unavailable")
         pending_intv = bool(getattr(hcir_result, "pending_intervention", False))
         intv_id = getattr(hcir_result, "intervention_id", None)
-        if (hcir_ok or pending_intv) and hcir_text:
+        is_terminal = pending_intv or turn_status in _TERMINAL_TURN_STATUSES
+        if (hcir_ok or is_terminal) and hcir_text:
             conf = _normalize_confidence(getattr(hcir_result, "confidence", None))
-            return hcir_text, conf, (str(intv_id) if intv_id else None), pending_intv
+            eff_status = "pending_intervention" if pending_intv else (turn_status or "success")
+            return hcir_text, conf, (str(intv_id) if intv_id else None), pending_intv, eff_status
         logger.debug(
             "HCIR fallback to brain pipeline: %s",
             getattr(hcir_result, "error_type", type(hcir_result).__name__),
@@ -847,10 +872,12 @@ async def chat(api_req: Request, request: ChatRequest) -> ChatResponse | Any:
 
     lio = await _get_tenant_large_io_service(request.tenant_id)
     if lio.should_route_large_io(request.text):
+        chat_principal = extract_principal_context(api_req)
         lio_res = await lio.process_large_turn(
             tenant_id=request.tenant_id,
             text=request.text,
             session_id=request.session_id,
+            principal_id=chat_principal.principal_id,
         )
         resp_text = str(lio_res["answer"])
         return ChatResponse(
@@ -877,7 +904,7 @@ async def chat(api_req: Request, request: ChatRequest) -> ChatResponse | Any:
         principal=extract_principal_context(api_req),
     )
     if hcir_hit is not None:
-        resp_text, conf, intv_id, pending_intv = hcir_hit
+        resp_text, conf, intv_id, pending_intv, _turn_status = hcir_hit
         return ChatResponse(
             tenant_id=request.tenant_id,
             user_id=request.user_id,
@@ -920,14 +947,14 @@ async def chat_stream(api_req: Request, request: ChatRequest) -> StreamingRespon
     request.device_id = getattr(api_req.state, "device_id", None) or "unknown"
     correlation_id = str(uuid.uuid4())
 
-    hcir_hit = await _try_pure_hcir_chat(
+    hcir_hit = await _try_pure_hcir_chat_result(
         request.tenant_id,
         request.text,
         session_id=request.session_id,
         principal=extract_principal_context(api_req),
     )
     if hcir_hit is not None:
-        hcir_text, _ = hcir_hit
+        hcir_text, conf, intv_id, pending_intv, turn_status = hcir_hit
 
         async def hcir_event_generator() -> Any:
             import json as _json
@@ -936,7 +963,17 @@ async def chat_stream(api_req: Request, request: ChatRequest) -> StreamingRespon
             for idx, tok in enumerate(tokens):
                 piece = tok if idx == 0 else " " + tok
                 yield f"data: {_json.dumps({'token': piece, 'done': False})}\n\n"
-            yield f"data: {_json.dumps({'token': '', 'done': True, 'correlation_id': correlation_id, 'source_node': 'pure-hcir'})}\n\n"
+            terminal_payload: dict[str, Any] = {
+                "token": "",
+                "done": True,
+                "correlation_id": correlation_id,
+                "source_node": "pure-hcir",
+                "status": turn_status,
+                "confidence": conf,
+                "pending_intervention": pending_intv,
+                "intervention_id": intv_id,
+            }
+            yield f"data: {_json.dumps(terminal_payload)}\n\n"
 
         return StreamingResponse(
             hcir_event_generator(),
@@ -1116,6 +1153,7 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
         None,
     )
     if last_user_msg:
+        oai_principal = extract_principal_context(api_req)
         lio = await _get_tenant_large_io_service(tenant_id)
         if lio.should_route_large_io(last_user_msg) and not request.stream:
             from fastapi.responses import JSONResponse
@@ -1124,6 +1162,7 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
                 tenant_id=tenant_id,
                 text=last_user_msg,
                 session_id=session_id,
+                principal_id=oai_principal.principal_id,
             )
             lio_ans = str(lio_res["answer"])
             return JSONResponse(
@@ -1147,14 +1186,14 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
                 },
                 headers={"X-HBLLM-Engine": "hcir-large-io"},
             )
-        hcir_hit = await _try_pure_hcir_chat(
+        hcir_hit = await _try_pure_hcir_chat_result(
             tenant_id,
             last_user_msg,
             session_id=session_id,
-            principal=extract_principal_context(api_req),
+            principal=oai_principal,
         )
         if hcir_hit is not None:
-            hcir_text, _ = hcir_hit
+            hcir_text, _conf, _intv_id, pending_intv, turn_status = hcir_hit
             logger.info(
                 "HCIR autonomy: success for tenant=%s input_chars=%d",
                 tenant_id,
@@ -1460,11 +1499,11 @@ async def chat_websocket(ws: WebSocket) -> None:
                     continue
 
                 correlation_id = str(uuid.uuid4())
-                hcir_hit = await _try_pure_hcir_chat(
+                hcir_hit = await _try_pure_hcir_chat_result(
                     tenant_id, text, session_id=session_id, principal=ws_principal
                 )
                 if hcir_hit is not None:
-                    response_text, _ = hcir_hit
+                    response_text, conf, intv_id, pending_intv, turn_status = hcir_hit
                     tokens = response_text.split(" ")
                     for i, token in enumerate(tokens):
                         piece = token if i == 0 else " " + token
@@ -1475,6 +1514,10 @@ async def chat_websocket(ws: WebSocket) -> None:
                             "done": True,
                             "correlation_id": correlation_id,
                             "engine": "pure-hcir",
+                            "status": turn_status,
+                            "confidence": conf,
+                            "pending_intervention": pending_intv,
+                            "intervention_id": intv_id,
                         }
                     )
                     continue

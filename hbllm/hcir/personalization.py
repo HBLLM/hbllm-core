@@ -819,7 +819,7 @@ class PersonalizationService:
 
     @staticmethod
     def apply_response_style(text: str, profile: PersonalizationProfile) -> str:
-        """Adapt response realization to user verbosity without dropping provenance footers."""
+        """Adapt response realization to user verbosity without dropping critical qualifiers or footers."""
         if not text or float(profile.verbosity) > 0.3:
             return text
         footer = ""
@@ -832,7 +832,25 @@ class PersonalizationService:
         sentences = [s.strip() for s in _SENT_SPLIT_RE.split(body.strip()) if s.strip()]
         if len(sentences) <= 2:
             return text
-        return " ".join(sentences[:2]) + footer
+        critical_markers = (
+            "not ",
+            "cannot",
+            "failed",
+            "denied",
+            "unknown",
+            "conflict",
+            "warning",
+            "unverified",
+            "partial",
+            "requires approval",
+            "unsupported",
+        )
+        kept = list(sentences[:2])
+        for sent in sentences[2:]:
+            low = sent.lower()
+            if any(tok in low for tok in critical_markers):
+                kept.append(sent)
+        return " ".join(kept) + footer
 
 
 def make_personal_skill_scope(

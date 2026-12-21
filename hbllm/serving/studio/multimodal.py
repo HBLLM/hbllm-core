@@ -323,6 +323,11 @@ async def multimodal_dialogue_endpoint(
     ws = resolve_studio_workspace(tenant_id)
     rt = MultimodalDialogueRuntime(workspace=ws, bridge=_bridge)
 
+    if body.wav_b64 and body.text and body.text.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Ambiguous dual input: provide either 'text' or 'wav_b64', not both",
+        )
     if body.wav_b64:
         wav_bytes = _decode_b64_bytes(body.wav_b64, field_name="wav_b64")
         turn = rt.process_speech_wav(
@@ -354,6 +359,7 @@ async def multimodal_dialogue_endpoint(
         "ok": True,
         "tenant_id": tenant_id,
         "scene_id": body.scene_id,
+        "language": body.language,
         "turn": asdict(turn),
         "audio_wav_b64": audio_b64,
     }

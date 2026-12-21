@@ -502,6 +502,8 @@ class LargeIOService:
         text: str,
         session_id: str = "default",
         doc_id: str | None = None,
+        principal_id: str | None = None,
+        read_only: bool = False,
         mode: NavigatorTaskMode | str = NavigatorTaskMode.LOCAL,
         use_transducer: bool = False,
     ) -> dict[str, Any]:
@@ -517,15 +519,25 @@ class LargeIOService:
             if candidate_body:
                 body = candidate_body
 
-        resolved_doc_id = doc_id or (
-            f"turn_{session_id}_{hashlib.sha256(text[:2048].encode('utf-8', errors='replace')).hexdigest()[:10]}"
-        )
-        ingest_info = self.ingest_document(
+        full_sha256 = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+        resolved_doc_id = doc_id or f"turn_{session_id}_{full_sha256[:16]}"
+        target_svc: LargeIOService = self
+        if read_only:
+            from hbllm.hcir.stores import InMemorySpanStore
+
+            target_svc = LargeIOService(
+                span_store=InMemorySpanStore(),
+                cognition_provider=self._cognition_provider,
+                unit_synthesizer=self._unit_synthesizer,
+                verifiers=self._verifiers,
+            )
+
+        ingest_info = target_svc.ingest_document(
             tenant_id=tenant_id,
             doc_id=resolved_doc_id,
             content=body,
         )
-        query_res = await self.query_document(
+        query_res = await target_svc.query_document(
             tenant_id=tenant_id,
             doc_id=resolved_doc_id,
             query=query,
@@ -533,6 +545,9 @@ class LargeIOService:
             use_transducer=use_transducer,
         )
         query_res["ingest"] = ingest_info
+        query_res["content_sha256"] = full_sha256
+        query_res["principal_id"] = principal_id
+        query_res["persisted"] = not read_only
         return query_res
 
     def compile_blueprint(

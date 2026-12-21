@@ -103,3 +103,21 @@
   - Updated 2 legacy tests that previously asserted the removed synthetic fallbacks (`test_hcir_world_capabilities_and_kernel.py`, `test_hcir_capabilities_interconnection.py`, plus `test_text_math_and_agent_capabilities.py` asserting fail-closed `NO_RESULT` on `"plan deploy verification pipeline"` without candidate actions).
   - Full C3–C4 suite (`test_cu_baseline_probes.py`, `test_cu_c1_authority.py`, `test_cu_c2_contracts.py`, `test_cu_c3_c4_math_world_planning.py`, `test_hcir_world_capabilities_and_kernel.py`, `test_hcir_capabilities_interconnection.py`, `test_math_corpus_and_persistent_boot.py`, `test_text_math_and_agent_capabilities.py`, `test_daemon_proactive.py`, `test_serving_modules_coverage.py`): **`84 passed, 1 xfailed, 1 warning in 15.99s` (`EXIT_C3C4_FINAL=0`)**.
   - `ruff check` + `ruff format --check` across all 10 modified/new C3–C4 files: **`All checks passed! 10 files already formatted` (`exit 0`)**.
+  - Pre-commit hook (`ruff` + `mypy .` + `bandit`): verified at C3–C4 commit (`920d0c2f`).
+
+---
+
+## Package C5 — Chat, Large I/O, Multimodal Dialogue, Proofs, Artifacts & Safe Docs
+
+- **Key Fixes Verified:**
+  - `CU-002` / `MM-002` / `MM-003` / `MM-009` / `MM-025`: `multimodal_dialogue_endpoint` rejects ambiguous dual `text` + `wav_b64` with `400`; `MultimodalDialogueRuntime.process_text` removes hardcoded `0.92`/`0.94`, tags assertions `attributed_claim` & commands `proposal_only=True`, preserves `source_language`, and performs zero mutations in `read_only=True`.
+  - `CU-003` / `MM-021`: `_try_pure_hcir_chat_result` returns structured terminal status across REST, SSE, WS, and OpenAI; terminal states (`pending_intervention`, `budget_exceeded`, `cancelled`, `denied`, `refused`, `conflicted`, `unsupported`) never fall back to brain re-execution.
+  - `CU-005`: `LargeIOService.process_large_turn` computes full-content SHA-256 `doc_id` (not `text[:2048]`), forwards `principal_id`, and supports ephemeral `read_only=True` (`InMemorySpanStore`).
+  - `CU-012`: `typed_conclusions_to_response_plan` preserves all `proof_ids`/`derivation_ids` in `ResponsePlan.proof_ids` and forces `grounded=False` for hypothetical/unverified/conflicted conclusions.
+  - `CU-016` (completion): `apply_response_style` preserves critical safety/negation/status qualifier sentences even under concise verbosity (`<= 0.3`).
+  - `CU-025`: `OutputCompiler` escapes HTML elements/attributes AND HTML comments (`--` neutralized) in `_synth_html` + `_pad_to_target` (caught real comment-breakout XSS in testing) and marks `data-artifact-status="scaffold"`.
+  - `CU-026`: `document_extractors.py` enforces bounded ZIP extraction (member count/size/total/compression ratio + traversal rejection), XML DTD/entity rejection, full SHA-256 `content_sha256` `doc_id`s across EPUB/DOCX/XLSX, and XLSX `<f>` formula provenance (`formula_cells`, `has_cached_formulas`, `formula_provenance`).
+- **C5 Verification Gates:**
+  - Broad C5 suite (`test_cu_baseline_probes.py`, `test_cu_c5_chat_io_artifacts.py`, `test_response_planning_d2.py`, `test_final03_output_verification.py`, `test_personalization.py`, `test_output_compiler.py`, `test_output_compiler_hardening.py`, `test_large_io_transducer_and_serving.py`, `test_chat_completions_hcir.py`, `test_streaming.py`): `51/51` existing tests passed, `1 xfailed` (`CU-017`).
+  - After fixing 3 test/attr refs and the HTML comment XSS breakout in `_pad_to_target`, `test_cu_c5_chat_io_artifacts.py` + `test_output_compiler.py` + `test_output_compiler_hardening.py`: **`16 passed, 1 warning` (`EXIT_C5_HTML=0`)**.
+  - `ruff check` + `ruff format --check` across all 9 modified/new C5 files: **`All checks passed! 9 files already formatted` (`exit 0`)**.

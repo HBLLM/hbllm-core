@@ -164,6 +164,10 @@ class MultimodalDialogueTurn:
     modalities_used: tuple[str, ...] = ()
     verification_verdicts: tuple[dict[str, Any], ...] = ()
     grounded_frame_type: str = "query"
+    source_language: str = "en"
+    epistemic_status: str = "observed"
+    confidence_kind: str = "evidence_derived"
+    proposal_only: bool = False
 
 
 def _strip_clause_words(text: str) -> list[str]:
@@ -404,6 +408,7 @@ class MultimodalDialogueRuntime:
         tenant_id: str,
         scene_id: str = "default",
         language: str = "en",
+        read_only: bool = False,
     ) -> MultimodalDialogueTurn:
         """Process a conversational text turn across all grounded modalities & book knowledge."""
         if not tenant_id:
@@ -418,6 +423,9 @@ class MultimodalDialogueRuntime:
                 confidence=0.1,
                 uncertainty=0.9,
                 is_known=False,
+                source_language=language,
+                epistemic_status="unknown",
+                confidence_kind="unmeasured",
             )
 
         en_text = raw
@@ -431,6 +439,22 @@ class MultimodalDialogueRuntime:
         verdicts_out: list[dict[str, Any]] = []
 
         if intent == "assertion":
+            if read_only:
+                return MultimodalDialogueTurn(
+                    query=raw,
+                    language=language,
+                    intent="assertion",
+                    answer="Attributed statement received in read-only mode (not ingested or verified).",
+                    confidence=0.5,
+                    uncertainty=0.5,
+                    is_known=False,
+                    modalities_used=("language",),
+                    grounded_frame_type=str(frame.frame_type.value),
+                    source_language=language,
+                    epistemic_status="attributed",
+                    confidence_kind="attributed_claim",
+                    proposal_only=True,
+                )
             self._lang.process_utterance(en_text, language="en")
             from hbllm.hcir.language.reading_curriculum import ReadingCurriculumIngestor
 
@@ -452,22 +476,51 @@ class MultimodalDialogueRuntime:
                 }
                 for c in assert_checks
             ]
-            answer = f"Recorded fact and linked {len(kb.linked_concept_ids)} concept(s) across live observations."
+            sup_cnt = sum(1 for c in assert_checks if c.verdict == "supports")
+            con_cnt = sum(1 for c in assert_checks if c.verdict == "contradicts")
+            if assert_checks:
+                conf = round(sup_cnt / len(assert_checks), 3)
+            else:
+                conf = 0.5
+            is_verified = sup_cnt > 0 and con_cnt == 0
+            answer = (
+                f"Recorded attributed claim and linked {len(kb.linked_concept_ids)} concept(s) "
+                f"({sup_cnt} supported, {con_cnt} contradicted)."
+            )
             return MultimodalDialogueTurn(
                 query=raw,
                 language=language,
                 intent="assertion",
                 answer=answer,
-                confidence=0.92,
-                uncertainty=0.08,
-                is_known=True,
+                confidence=conf,
+                uncertainty=round(1.0 - conf, 3),
+                is_known=is_verified,
                 cited_node_ids=kb.linked_concept_ids,
                 modalities_used=("language", "book"),
                 verification_verdicts=tuple(verdicts_out),
                 grounded_frame_type=str(frame.frame_type.value),
+                source_language=language,
+                epistemic_status="attributed",
+                confidence_kind="attributed_claim",
             )
 
         if intent == "command":
+            if read_only:
+                return MultimodalDialogueTurn(
+                    query=raw,
+                    language=language,
+                    intent="command",
+                    answer="Command proposal received in read-only mode (not executed or committed).",
+                    confidence=0.5,
+                    uncertainty=0.5,
+                    is_known=False,
+                    modalities_used=("language",),
+                    grounded_frame_type=str(frame.frame_type.value),
+                    source_language=language,
+                    epistemic_status="proposed",
+                    confidence_kind="proposal_only",
+                    proposal_only=True,
+                )
             kb = self._bridge.commit_scene_to_book_knowledge(
                 self._workspace, tenant_id=tenant_id, scene_id=scene_id
             )
@@ -485,6 +538,7 @@ class MultimodalDialogueRuntime:
             ]
             sup_cnt = sum(1 for c in cmd_checks if c.verdict == "supports")
             con_cnt = sum(1 for c in cmd_checks if c.verdict == "contradicts")
+            cmd_conf = round(sup_cnt / len(cmd_checks), 3) if cmd_checks else 0.5
             answer = (
                 f"Linked {len(kb.linked_concept_ids)} concept(s) and verified {len(cmd_checks)} book claim(s): "
                 f"{sup_cnt} supported, {con_cnt} contradicted."
@@ -494,13 +548,17 @@ class MultimodalDialogueRuntime:
                 language=language,
                 intent="command",
                 answer=answer,
-                confidence=0.94,
-                uncertainty=0.06,
-                is_known=True,
+                confidence=cmd_conf,
+                uncertainty=round(1.0 - cmd_conf, 3),
+                is_known=sup_cnt > 0 and con_cnt == 0,
                 cited_node_ids=kb.linked_concept_ids,
                 modalities_used=("vision", "motion", "audio", "sensory", "book"),
                 verification_verdicts=tuple(verdicts_out),
                 grounded_frame_type=str(frame.frame_type.value),
+                source_language=language,
+                epistemic_status="proposed",
+                confidence_kind="proposal_only",
+                proposal_only=True,
             )
 
         # QUERY resolution

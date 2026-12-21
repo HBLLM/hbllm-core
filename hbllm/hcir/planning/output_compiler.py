@@ -315,13 +315,20 @@ class DeterministicArtifactSynthesizer:
         target_chars = max(0, int(unit.target_tokens_est) * 4)
         if len(text) < target_chars and target_chars > 256:
             # Pad deterministically using grounded spec notes without invalidating syntax
+            safe_uid = str(unit.unit_id)
+            safe_title = str(unit.title)
+            if comment_prefix.startswith("<!--"):
+                import html as _html
+
+                safe_uid = _html.escape(safe_uid, quote=True).replace("--", "- -")
+                safe_title = _html.escape(safe_title, quote=True).replace("--", "- -")
             pad_lines: list[str] = []
             idx = 0
             cur_len = len(text)
             while cur_len < target_chars:
                 msg = (
-                    f"{comment_prefix}Specification trace [{unit.unit_id}] block {idx:04d}: "
-                    f"{unit.title} maintains deterministic provenance & contract compliance.{comment_suffix}"
+                    f"{comment_prefix}Specification trace [{safe_uid}] block {idx:04d}: "
+                    f"{safe_title} maintains deterministic provenance & contract compliance.{comment_suffix}"
                 )
                 pad_lines.append(msg)
                 cur_len += len(msg) + 1
@@ -414,12 +421,19 @@ class DeterministicArtifactSynthesizer:
         return json.dumps(payload, indent=2, sort_keys=True) + "\n"
 
     def _synth_html(self, context: SynthesisContext) -> str:
+        import html as _html
+
         unit = context.unit
-        body = [f'<section id="{unit.unit_id}">', f"  <h2>{unit.title}</h2>"]
+        safe_id = _html.escape(str(unit.unit_id), quote=True)
+        safe_title = _html.escape(str(unit.title), quote=True)
+        body = [
+            f'<section id="{safe_id}" data-artifact-status="scaffold">',
+            f"  <h2>{safe_title}</h2>",
+        ]
         if unit.spec_text:
-            body.append(f"  <p>{unit.spec_text}</p>")
+            body.append(f"  <p>{_html.escape(str(unit.spec_text), quote=True)}</p>")
         for clm in unit.required_claims:
-            body.append(f"  <p>{clm}</p>")
+            body.append(f"  <p>{_html.escape(str(clm), quote=True)}</p>")
         body.append("</section>")
         return self._pad_to_target(body, unit, comment_prefix="<!-- ", comment_suffix=" -->")
 
