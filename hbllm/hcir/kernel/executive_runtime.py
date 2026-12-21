@@ -8,6 +8,8 @@ background event bus subscriptions, and HCIR workspace-driven cognitive cycles.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import math
 import time
@@ -21,6 +23,18 @@ from hbllm.hcir.kernel.services import KernelServices
 from hbllm.hcir.workspace import BranchMode
 
 logger = logging.getLogger(__name__)
+
+
+def _canonical_entity_digest(obj: Any) -> str:
+    """Compute canonical SHA-256 digest of a node/edge for CAS rollback checks (CU-R08)."""
+    dump_fn = getattr(obj, "model_dump", None)
+    data = (
+        dump_fn(mode="json")
+        if callable(dump_fn)
+        else (dict(obj) if isinstance(obj, dict) else str(obj))
+    )
+    raw = json.dumps(data, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()
 
 
 class ExecutiveRuntime:
@@ -604,6 +618,19 @@ class ExecutiveRuntime:
                                         edump = getattr(edge, "model_dump", None)
                                         if inc_eid and callable(edump):
                                             prev_edges[inc_eid] = edump()
+                    pre_intent = {
+                        "consolidation_run_id": consolidation_run_id,
+                        "batch_index": batch_idx,
+                        "added_node_ids": added_ids,
+                        "added_edge_ids": added_edge_ids,
+                        "prev_nodes": prev_nodes,
+                        "prev_edges": prev_edges,
+                    }
+                    self._record_journal_event(
+                        author="offline_consolidation",
+                        session_id=self._session_id,
+                        data={"event": "offline_consolidation_batch_intent", **pre_intent},
+                    )
                     try:
                         batch_tx = dest_ws.commit_operations(
                             batch_ops,
@@ -615,8 +642,25 @@ class ExecutiveRuntime:
                         commit_ok = False
                         had_failure = True
                         failed_batch_index = batch_idx
-                        # CU-R08: An exception during commit may leave unknown partial effects.
+                        # CU-R08: An exception during commit may leave unknown partial effects;
+                        # persist uncertain intent so reconciliation sees all potentially touched ids.
                         partial_writes_occurred = True
+                        uncertain_entry = {
+                            **pre_intent,
+                            "tx_id": "",
+                            "uncertain": True,
+                            "post_node_digests": {},
+                            "post_edge_digests": {},
+                        }
+                        batch_journal_entries.append(uncertain_entry)
+                        self._record_journal_event(
+                            author="offline_consolidation",
+                            session_id=self._session_id,
+                            data={
+                                "event": "offline_consolidation_batch_uncertain",
+                                **uncertain_entry,
+                            },
+                        )
                         break
                     tx = batch_tx
                     if getattr(batch_tx, "is_committed", False) is not True:
@@ -629,14 +673,21 @@ class ExecutiveRuntime:
                     tx_id = getattr(batch_tx, "id", "")
                     if tx_id:
                         committed_tx_ids.append(str(tx_id))
+                    post_node_digests: dict[str, str] = {}
+                    for nid in (*added_ids, *prev_nodes.keys()):
+                        nd_after = get_fn(nid) if callable(get_fn) else None
+                        if nd_after is not None:
+                            post_node_digests[nid] = _canonical_entity_digest(nd_after)
+                    post_edge_digests: dict[str, str] = {}
+                    for eid in (*added_edge_ids, *prev_edges.keys()):
+                        ed_after = get_edge_fn(eid) if callable(get_edge_fn) else None
+                        if ed_after is not None:
+                            post_edge_digests[eid] = _canonical_entity_digest(ed_after)
                     entry = {
-                        "consolidation_run_id": consolidation_run_id,
-                        "batch_index": batch_idx,
+                        **pre_intent,
                         "tx_id": str(tx_id),
-                        "added_node_ids": added_ids,
-                        "added_edge_ids": added_edge_ids,
-                        "prev_nodes": prev_nodes,
-                        "prev_edges": prev_edges,
+                        "post_node_digests": post_node_digests,
+                        "post_edge_digests": post_edge_digests,
                     }
                     batch_journal_entries.append(entry)
                     self._record_journal_event(
@@ -726,23 +777,48 @@ class ExecutiveRuntime:
 
                 comp_ops: list[TransactionOperation] = []
                 had_recorded_mutations = False
-                # Undo in reverse batch order: remove added edges/nodes, then restore prev nodes/edges.
+                quarantined_conflicts: list[str] = []
+                get_fn = getattr(dest_ws, "get_node", None)
+                dest_graph = getattr(dest_ws, "graph", None)
+                get_edge_fn = getattr(dest_graph, "get_edge", None)
+                # Undo in reverse batch order with CAS version checks so concurrent valid writes
+                # are quarantined rather than clobbered (CU-R08).
                 for entry in reversed(batch_entries):
                     added_eids = list(entry.get("added_edge_ids") or ())
                     added_nids = list(entry.get("added_node_ids") or ())
                     prev_n = entry.get("prev_nodes") or {}
                     prev_e = entry.get("prev_edges") or {}
+                    post_n_digs = entry.get("post_node_digests") or {}
+                    post_e_digs = entry.get("post_edge_digests") or {}
                     if added_eids or added_nids or prev_n or prev_e:
                         had_recorded_mutations = True
                     for eid in added_eids:
+                        exp_d = post_e_digs.get(eid)
+                        if exp_d and callable(get_edge_fn):
+                            cur_e = get_edge_fn(str(eid))
+                            if cur_e is not None and _canonical_entity_digest(cur_e) != exp_d:
+                                quarantined_conflicts.append(f"edge:{eid}")
+                                continue
                         comp_ops.append(
                             TransactionOperation(op=TransactionOp.REMOVE_EDGE, edge_id=str(eid))
                         )
                     for nid in added_nids:
+                        exp_d = post_n_digs.get(nid)
+                        if exp_d and callable(get_fn):
+                            cur_n = get_fn(str(nid))
+                            if cur_n is not None and _canonical_entity_digest(cur_n) != exp_d:
+                                quarantined_conflicts.append(f"node:{nid}")
+                                continue
                         comp_ops.append(
                             TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=str(nid))
                         )
                     for nid, prev_data in prev_n.items():
+                        exp_d = post_n_digs.get(nid)
+                        if exp_d and callable(get_fn):
+                            cur_n = get_fn(str(nid))
+                            if cur_n is not None and _canonical_entity_digest(cur_n) != exp_d:
+                                quarantined_conflicts.append(f"node:{nid}")
+                                continue
                         comp_ops.append(
                             TransactionOperation(
                                 op=TransactionOp.UPSERT_NODE,
@@ -751,6 +827,12 @@ class ExecutiveRuntime:
                             )
                         )
                     for eid, prev_edata in prev_e.items():
+                        exp_d = post_e_digs.get(eid)
+                        if exp_d and callable(get_edge_fn):
+                            cur_e = get_edge_fn(str(eid))
+                            if cur_e is not None and _canonical_entity_digest(cur_e) != exp_d:
+                                quarantined_conflicts.append(f"edge:{eid}")
+                                continue
                         comp_ops.append(
                             TransactionOperation(
                                 op=TransactionOp.UPSERT_EDGE,
@@ -765,8 +847,11 @@ class ExecutiveRuntime:
                         grant=grant,
                         tenant_id=self._state.tenant_id,
                     )
-                    ok = getattr(comp_tx, "is_committed", False) is True
-                elif had_recorded_mutations:
+                    ok = (
+                        getattr(comp_tx, "is_committed", False) is True
+                        and not quarantined_conflicts
+                    )
+                elif quarantined_conflicts or had_recorded_mutations:
                     ok = False
                 else:
                     ok = True
@@ -777,6 +862,7 @@ class ExecutiveRuntime:
                         "event": "offline_consolidation_reconciled",
                         "consolidation_run_id": consolidation_run_id,
                         "compensated_ops": len(comp_ops),
+                        "quarantined_conflicts": quarantined_conflicts,
                         "ok": ok,
                     },
                 )

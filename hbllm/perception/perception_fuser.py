@@ -46,6 +46,7 @@ class PerceptionEvent:
     session_id: str = ""
     clock_domain: str = "wall_utc"
     metadata: dict[str, Any] = field(default_factory=dict)
+    received_mono: float = field(default_factory=time.monotonic)
 
     def scope_key(self) -> tuple[str, str, str]:
         return (self.tenant_id, self.principal_id, self.session_id)
@@ -264,7 +265,8 @@ class PerceptionFuser:
         if not win:
             return win
         wall_cutoff = time.time() - self.window_seconds
-        mono_cutoff = time.monotonic() - self.window_seconds
+        now_mono = time.monotonic()
+        mono_cutoff = now_mono - self.window_seconds
         domain_max: dict[str, float] = {}
         wall_domains = ("", "wall", "utc", "wall_utc", "system")
         for ev in win:
@@ -283,7 +285,10 @@ class PerceptionFuser:
                 if ev.timestamp >= wall_cutoff:
                     kept.append(ev)
             else:
-                if ev.timestamp >= domain_max[dom] - self.window_seconds:
+                if (
+                    ev.timestamp >= domain_max[dom] - self.window_seconds
+                    and (now_mono - ev.received_mono) <= self.window_seconds
+                ):
                     kept.append(ev)
         return kept
 

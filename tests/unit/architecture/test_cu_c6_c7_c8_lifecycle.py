@@ -387,6 +387,7 @@ async def test_c7_cu017_executive_runtime_consolidation_guards() -> None:
     assert cortex.replayed == [2.0]
     assert [e["event"] for e in journal] == [
         "offline_consolidation_intent",
+        "offline_consolidation_batch_intent",
         "offline_consolidation_batch_committed",
         "offline_consolidation_completed",
     ]

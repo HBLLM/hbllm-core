@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -139,6 +140,8 @@ class LargeIOService:
         self._workspace = workspace
         self._lock = threading.RLock()
         self._doc_owners: dict[tuple[str, str], str] = {}
+        self._owner_db_path: str | None = self._resolve_owner_db_path()
+        self._init_owner_store()
         self.navigator = ContextNavigatorOperator(
             span_store=self.span_store,
             hybrid_index=self.hybrid_index,
@@ -158,6 +161,98 @@ class LargeIOService:
             has_persisted_store or (db_path is not None and str(db_path) != ":memory:")
         ):
             self.rehydrated_documents = self.rehydrate_from_store()
+
+    def _resolve_owner_db_path(self) -> str | None:
+        raw = self._db_path or getattr(self.span_store, "_db_path", None)
+        if isinstance(raw, str) and raw and raw != ":memory:" and not _is_postgres_dsn(raw):
+            return raw
+        return None
+
+    def _init_owner_store(self) -> None:
+        if not self._owner_db_path:
+            return
+        from hbllm.persistence.sqlite_profiles import open_connection
+
+        Path(self._owner_db_path).parent.mkdir(parents=True, exist_ok=True)
+        with closing(
+            open_connection(self._owner_db_path, profile="event_log", isolation_level=None)
+        ) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS large_io_doc_owners (
+                    tenant_id TEXT NOT NULL,
+                    doc_id TEXT NOT NULL,
+                    owner_principal_id TEXT NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (tenant_id, doc_id)
+                )
+                """
+            )
+            for row in conn.execute(
+                "SELECT tenant_id, doc_id, owner_principal_id FROM large_io_doc_owners"
+            ).fetchall():
+                self._doc_owners[(str(row[0]), str(row[1]))] = str(row[2])
+
+    def _claim_or_verify_owner(
+        self,
+        tenant_id: str,
+        doc_id: str,
+        principal_id: str,
+        *,
+        allow_claim: bool,
+    ) -> None:
+        """Enforce durable principal ownership across restarts and concurrent handles (CU-R04)."""
+        clean_pid = str(principal_id or "").strip()
+        dkey = (tenant_id, doc_id)
+        if self._owner_db_path:
+            from hbllm.persistence.sqlite_profiles import open_connection
+
+            with closing(
+                open_connection(self._owner_db_path, profile="event_log", isolation_level=None)
+            ) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute(
+                        "SELECT owner_principal_id FROM large_io_doc_owners "
+                        "WHERE tenant_id = ? AND doc_id = ?",
+                        (tenant_id, doc_id),
+                    ).fetchone()
+                    existing_owner = str(row[0]) if row is not None else ""
+                    if existing_owner and clean_pid != existing_owner:
+                        conn.execute("COMMIT")
+                        raise PermissionError(
+                            "Cross-principal document overwrite denied"
+                            if allow_claim
+                            else "Cross-principal document read denied"
+                        )
+                    if allow_claim and not existing_owner and clean_pid:
+                        conn.execute(
+                            "INSERT INTO large_io_doc_owners "
+                            "(tenant_id, doc_id, owner_principal_id, updated_at) "
+                            "VALUES (?, ?, ?, ?)",
+                            (tenant_id, doc_id, clean_pid, time.time()),
+                        )
+                        existing_owner = clean_pid
+                    conn.execute("COMMIT")
+                except PermissionError:
+                    raise
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            if existing_owner:
+                with self._lock:
+                    self._doc_owners[dkey] = existing_owner
+            return
+        with self._lock:
+            existing_owner = self._doc_owners.get(dkey, "")
+            if existing_owner and clean_pid != existing_owner:
+                raise PermissionError(
+                    "Cross-principal document overwrite denied"
+                    if allow_claim
+                    else "Cross-principal document read denied"
+                )
+            if allow_claim and not existing_owner and clean_pid:
+                self._doc_owners[dkey] = clean_pid
 
     @classmethod
     def from_cognitive_system(
@@ -358,14 +453,7 @@ class LargeIOService:
         principal_id: str = "",
     ) -> dict[str, Any]:
         """Stream input into P0 VerbatimSpanStore + HybridSpanIndex + P1 HierarchicalCorpusIndex."""
-        clean_pid = str(principal_id or "").strip()
-        dkey = (tenant_id, doc_id)
-        with self._lock:
-            existing_owner = self._doc_owners.get(dkey, "")
-            if existing_owner and clean_pid != existing_owner:
-                raise PermissionError("Cross-principal document overwrite denied")
-            if clean_pid:
-                self._doc_owners[dkey] = clean_pid
+        self._claim_or_verify_owner(tenant_id, doc_id, principal_id, allow_claim=True)
         resolved_ws = workspace if workspace is not None else self._workspace
         # Reset existing doc index entries deterministically on re-ingest
         self.hybrid_index.remove_document(tenant_id, doc_id)
@@ -438,11 +526,7 @@ class LargeIOService:
         principal_id: str = "",
     ) -> dict[str, Any]:
         """Navigate *doc_id* via P2 ContextNavigatorOperator and optionally realize via provider."""
-        clean_pid = str(principal_id or "").strip()
-        with self._lock:
-            existing_owner = self._doc_owners.get((tenant_id, doc_id), "")
-        if existing_owner and clean_pid != existing_owner:
-            raise PermissionError("Cross-principal document read denied")
+        self._claim_or_verify_owner(tenant_id, doc_id, principal_id, allow_claim=False)
         nav_mode = (
             mode if isinstance(mode, NavigatorTaskMode) else NavigatorTaskMode(str(mode).lower())
         )

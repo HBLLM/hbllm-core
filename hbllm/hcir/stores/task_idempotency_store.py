@@ -195,18 +195,19 @@ class TaskIdempotencyStore:
         response: dict[str, Any],
         principal_id: str = "",
         actor_ref: str = "",
-    ) -> None:
-        """Persist completed response for idempotent replays."""
+    ) -> bool:
+        """Persist completed response via CAS from ``in_progress`` -> ``completed``."""
         clean_principal = str(principal_id or "").strip()
         clean_actor = str(actor_ref or "").strip()
         now_ts = time.time()
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.execute(
+                cur = conn.execute(
                     "UPDATE task_proposal_runs SET status = 'completed', response_json = ?, updated_at = ? "
                     "WHERE tenant_id = ? AND site_scope = ? AND run_id = ? "
-                    "AND payload_digest = ? AND principal_id = ? AND actor_ref = ?",
+                    "AND payload_digest = ? AND principal_id = ? AND actor_ref = ? "
+                    "AND status = 'in_progress'",
                     (
                         json.dumps(response, sort_keys=True, separators=(",", ":")),
                         now_ts,
@@ -219,6 +220,7 @@ class TaskIdempotencyStore:
                     ),
                 )
                 conn.execute("COMMIT")
+                return bool(cur.rowcount == 1)
             except Exception:
                 conn.execute("ROLLBACK")
                 raise

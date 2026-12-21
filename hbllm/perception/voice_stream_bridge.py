@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -172,6 +173,7 @@ class VoiceStreamBridge(Node):
         self._active_sessions: set[tuple[str, str, str]] = set()
         self._interrupted_sessions: set[tuple[str, str, str]] = set()
         self._last_dispatched: dict[tuple[str, str, str], str] = {}
+        self._seen_event_ids: dict[tuple[str, str, str], deque[str]] = {}
 
         # Stats
         self._total_sentences: int = 0
@@ -229,6 +231,12 @@ class VoiceStreamBridge(Node):
             or getattr(fragment, "message_id", "")
             or ""
         )
+        event_id = str(
+            getattr(fragment, "event_id", "")
+            or getattr(fragment, "sequence_id", "")
+            or getattr(fragment, "seq", "")
+            or ""
+        )
         skey = self._session_key(session_id, tenant_id, principal_id)
 
         # Check if session was interrupted
@@ -251,32 +259,49 @@ class VoiceStreamBridge(Node):
                 tenant_id=tenant_id,
                 principal_id=principal_id,
                 turn_id=turn_id,
+                event_id=event_id,
             )
 
     # ── Bus Event Handlers ───────────────────────────────────────────────
 
     async def _on_stream_end(self, message: Message) -> None:
-        """Handle end of a response stream — flush remaining buffer."""
+        """Handle end of a response stream — emit exactly one final marker per turn (MM-032)."""
         session_id = message.session_id or "default"
         tenant_id = str(getattr(message, "tenant_id", "") or "")
-        principal_id = str((message.payload or {}).get("principal_id") or "")
+        payload = message.payload or {}
+        principal_id = str(payload.get("principal_id") or "")
+        turn_id = str(payload.get("turn_id") or getattr(message, "correlation_id", "") or "")
         skey = self._session_key(session_id, tenant_id, principal_id)
 
+        remaining: list[str] = []
         if skey in self._buffers:
             remaining = self._buffers[skey].flush()
-            for sentence in remaining:
+            del self._buffers[skey]
+
+        if remaining:
+            for idx, sentence in enumerate(remaining):
                 await self._dispatch_sentence(
                     session_id,
                     sentence,
-                    is_final=True,
+                    is_final=(idx == len(remaining) - 1),
                     tenant_id=tenant_id,
                     principal_id=principal_id,
+                    turn_id=turn_id,
                 )
-            del self._buffers[skey]
+        else:
+            await self._dispatch_sentence(
+                session_id,
+                "",
+                is_final=True,
+                tenant_id=tenant_id,
+                principal_id=principal_id,
+                turn_id=turn_id,
+            )
 
         self._active_sessions.discard(skey)
         self._interrupted_sessions.discard(skey)
         self._last_dispatched.pop(skey, None)
+        self._seen_event_ids.pop(skey, None)
 
     async def _on_barge_in(self, message: Message) -> None:
         """Handle barge-in (user speaking while system is talking)."""
@@ -318,22 +343,32 @@ class VoiceStreamBridge(Node):
         tenant_id: str = "",
         principal_id: str = "",
         turn_id: str = "",
+        event_id: str = "",
     ) -> None:
-        """Send a sentence to AudioOutNode with per-turn duplicate guard (MM-032).
+        """Send a sentence to AudioOutNode with event/turn-scoped dedup (MM-032).
 
-        Never drops ``is_final=True`` terminal markers or legitimate repeated
-        sentences across distinct turns.
+        When ``event_id`` is supplied, retries are deduplicated strictly by
+        ``(turn_id, event_id)`` so legitimate repeated sentences in the same turn
+        are preserved. Empty ``is_final=True`` markers are always emitted.
         """
         skey = self._session_key(session_id, tenant_id, principal_id)
         norm = " ".join(sentence.strip().split())
         if not norm and not is_final:
             return
-        dedup_key = f"{turn_id}:{norm}" if turn_id else norm
-        if not is_final and self._last_dispatched.get(skey) == dedup_key:
-            self._deduplicated_sentences += 1
-            return
-        if norm:
-            self._last_dispatched[skey] = dedup_key
+        if event_id:
+            ev_key = f"{turn_id}:{event_id}"
+            seen = self._seen_event_ids.setdefault(skey, deque(maxlen=64))
+            if not is_final and ev_key in seen:
+                self._deduplicated_sentences += 1
+                return
+            seen.append(ev_key)
+        else:
+            dedup_key = f"{turn_id}:{norm}" if turn_id else norm
+            if not is_final and self._last_dispatched.get(skey) == dedup_key:
+                self._deduplicated_sentences += 1
+                return
+            if norm:
+                self._last_dispatched[skey] = dedup_key
         self._total_sentences += 1
 
         await self.bus.publish(
@@ -352,6 +387,7 @@ class VoiceStreamBridge(Node):
                     "sentence_index": self._total_sentences,
                     "principal_id": principal_id,
                     "turn_id": turn_id,
+                    "event_id": event_id,
                 },
             ),
         )

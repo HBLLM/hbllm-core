@@ -183,7 +183,7 @@ class KernelEventBus:
         - Event history (configurable ring buffer)
     """
 
-    def __init__(self, history_size: int = 1000) -> None:
+    def __init__(self, history_size: int = 1000, *, authority_token: str | None = None) -> None:
         self._handlers: dict[str, list[KernelEventHandler]] = defaultdict(list)
         self._prefix_handlers: dict[str, list[KernelEventHandler]] = defaultdict(list)
         self._handler_scopes: dict[tuple[str, int], tuple[str | None, str | None, str | None]] = {}
@@ -191,9 +191,16 @@ class KernelEventBus:
         self._history_size = history_size
         self._event_count = 0
         self._active_admin_grants: dict[str, EventBusAdminGrant] = {}
+        self._authority_token: str | None = authority_token
         # Strong refs to spawned handler tasks so they are never GC'd mid-flight.
         self._tasks: set[asyncio.Task[Any]] = set()
         self._grant_tasks: dict[str, set[asyncio.Task[Any]]] = defaultdict(set)
+
+    def bind_authority(self, authority_token: str) -> None:
+        """Bind an owner authority token required for future admin grant issuance (CU-R11)."""
+        if self._authority_token is not None:
+            raise PermissionError("KernelEventBus authority token is already bound")
+        self._authority_token = str(authority_token)
 
     def issue_admin_grant(
         self,
@@ -201,8 +208,14 @@ class KernelEventBus:
         principal_id: str = "system_kernel",
         reason: str = "internal",
         ttl_s: float | None = None,
+        authority_token: str | None = None,
     ) -> EventBusAdminGrant:
         """Issue an opaque, revocable admin grant bound to this bus instance (CU-R11)."""
+        if self._authority_token is not None:
+            if authority_token is None or not secrets.compare_digest(
+                str(authority_token), self._authority_token
+            ):
+                raise PermissionError("Unauthorized admin grant issuance")
         now = time.time()
         exp = (now + float(ttl_s)) if ttl_s is not None else None
         grant = EventBusAdminGrant(

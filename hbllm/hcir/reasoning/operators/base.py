@@ -252,6 +252,107 @@ def is_node_visible(
     return True
 
 
+def is_edge_visible(
+    edge: HCIREdge | None,
+    scope: Scope | None = None,
+    *,
+    principal_id: str | None = None,
+    include_system: bool = True,
+    include_default_tenant: bool = False,
+) -> bool:
+    """Canonical visibility gate for an edge's own lifecycle, ACL, consent, and Scope (CU-R02)."""
+    if edge is None:
+        return False
+    lc = getattr(edge, "lifecycle", None)
+    lc_val = str(getattr(lc, "value", lc) or "").strip().lower()
+    if lc_val in (
+        NodeLifecycle.FORGOTTEN.value,
+        NodeLifecycle.ARCHIVED.value,
+        "superseded",
+    ):
+        return False
+    props = getattr(edge, "properties", None)
+    if isinstance(props, dict):
+        if (
+            props.get("forgotten")
+            or props.get("superseded")
+            or props.get("superseded_by")
+            or props.get("consent_revoked")
+        ):
+            return False
+    eff_principal = (principal_id or "").strip()
+    if not eff_principal and scope is not None:
+        uid = str(getattr(scope, "user_id", "") or "").strip()
+        if uid and uid != "default":
+            eff_principal = uid
+    if isinstance(props, dict):
+        acl = props.get("acl_principals") or props.get("acl") or props.get("allowed_principals")
+        allowed_acl = (
+            {str(p).strip() for p in acl if str(p).strip()}
+            if isinstance(acl, (list, tuple, set)) and acl
+            else set()
+        )
+        if allowed_acl and eff_principal not in allowed_acl:
+            return False
+        owner = str(props.get("owner_principal_id", "") or "").strip()
+        is_private = bool(props.get("private_to_principal")) or (
+            str(props.get("visibility", "")).strip().lower() == "private"
+        )
+        if is_private and ((owner and eff_principal != owner) or (not owner and not allowed_acl)):
+            return False
+
+    edge_scope = getattr(edge, "scope", None)
+    if edge_scope is None and isinstance(props, dict) and props.get("scope") is not None:
+        raw_es = props["scope"]
+        if isinstance(raw_es, Scope):
+            edge_scope = raw_es
+        elif isinstance(raw_es, dict):
+            try:
+                edge_scope = Scope.model_validate(raw_es)
+            except Exception:
+                return False
+    sec = getattr(edge_scope, "security_level", None) if edge_scope is not None else None
+    sec_val = str(getattr(sec, "value", sec) or "").strip().lower()
+    if sec_val == "system" and include_system:
+        return True
+    if scope is not None and edge_scope is not None:
+        req_tenant = str(getattr(scope, "tenant_id", "") or "").strip()
+        edge_tenant = str(getattr(edge_scope, "tenant_id", "") or "default").strip()
+        eff_tenant = (
+            "default" if (include_default_tenant and edge_tenant == "default") else req_tenant
+        )
+        allows_fn = getattr(edge_scope, "allows_principal", None)
+        if callable(allows_fn):
+            if not allows_fn(
+                tenant_id=eff_tenant,
+                principal_id=eff_principal or None,
+                properties=props if isinstance(props, dict) else None,
+                device_id=(
+                    str(getattr(scope, "device_id", "") or "").strip() or None
+                    if getattr(scope, "device_id", "default") not in ("", "default")
+                    else None
+                ),
+                workspace_id=(
+                    str(getattr(scope, "workspace_id", "") or "").strip() or None
+                    if getattr(scope, "workspace_id", "default") not in ("", "default")
+                    else None
+                ),
+            ):
+                return False
+        elif req_tenant and edge_tenant != req_tenant:
+            if not (include_default_tenant and edge_tenant == "default"):
+                return False
+    elif eff_principal and edge_scope is not None:
+        allows_fn = getattr(edge_scope, "allows_principal", None)
+        if callable(allows_fn) and not allows_fn(
+            tenant_id="",
+            principal_id=eff_principal,
+            properties=props if isinstance(props, dict) else None,
+        ):
+            return False
+    return True
+
+
 @dataclass(frozen=True)
 class ReasoningBudget:
     """Resource constraints for a reasoning execution.
@@ -430,6 +531,12 @@ class FrozenGraphView:
                 eid: edge
                 for eid in sorted(relevant_edge_ids)
                 if (edge := graph.get_edge(eid)) is not None
+                and is_edge_visible(
+                    edge,
+                    scope if enforce_visibility else None,
+                    principal_id=principal_id if enforce_visibility else None,
+                    include_default_tenant=eff_include_default,
+                )
             }
         else:
             edges = {
@@ -437,6 +544,7 @@ class FrozenGraphView:
                 for e in graph.all_edges()
                 if all(s in visible_ids for s in e.sources)
                 and all(t in visible_ids for t in e.targets)
+                and is_edge_visible(e, None)
             }
 
         return cls(nodes, edges, snapshot_sequence, scope=scope)

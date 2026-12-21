@@ -331,8 +331,8 @@ class Scope(BaseModel):
         if tenant_id and self.tenant_id != tenant_id:
             return False
         scope_ws = str(self.workspace_id or "").strip()
-        if scope_ws and scope_ws != "default" and workspace_id is not None:
-            if workspace_id.strip() != scope_ws:
+        if scope_ws and scope_ws != "default":
+            if not workspace_id or workspace_id.strip() != scope_ws:
                 return False
         eff_pid = (
             principal_id.strip() if isinstance(principal_id, str) and principal_id.strip() else ""

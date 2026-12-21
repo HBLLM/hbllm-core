@@ -1253,15 +1253,108 @@ async def chat_stream(api_req: Request, request: ChatRequest) -> StreamingRespon
     request.user_id = getattr(api_req.state, "user_id", None) or request.tenant_id
     request.device_id = getattr(api_req.state, "device_id", None) or "unknown"
     correlation_id = str(uuid.uuid4())
-
-    hcir_hit = await _try_pure_hcir_chat_result(
-        request.tenant_id,
-        request.text,
-        session_id=request.session_id,
-        principal=extract_principal_context(api_req),
+    stream_principal = extract_principal_context(api_req)
+    stream_session_scope = (request.session_id or "").strip() or "default"
+    stream_headers = getattr(api_req, "headers", None)
+    stream_idem_key = (
+        (stream_headers.get("X-Idempotency-Key") or "").strip()
+        if stream_headers is not None
+        else ""
     )
+    stream_req_digest = ""
+    stream_idem_owner = True
+    if stream_idem_key:
+        import hashlib as _shash
+        import json as _sjson
+
+        stream_req_digest = _shash.sha256(
+            _sjson.dumps(
+                {
+                    "tenant_id": request.tenant_id,
+                    "principal_id": stream_principal.principal_id,
+                    "session_scope": stream_session_scope,
+                    "text": request.text,
+                    "stream": True,
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+            ).encode("utf-8", errors="replace")
+        ).hexdigest()
+        stream_idem_owner, stream_cached = await _reserve_idempotency(
+            tenant_id=request.tenant_id,
+            principal_id=stream_principal.principal_id,
+            session_id=stream_session_scope,
+            idempotency_key=stream_idem_key,
+            request_digest=stream_req_digest,
+        )
+        if not stream_idem_owner and stream_cached is not None:
+
+            async def _replay_stream() -> Any:
+                import json as _rj
+
+                txt = str(stream_cached.get("text") or "")
+                for idx, tok in enumerate(txt.split(" ")):
+                    piece = tok if idx == 0 else " " + tok
+                    yield f"data: {_rj.dumps({'token': piece, 'done': False})}\n\n"
+                yield f"data: {_rj.dumps(stream_cached.get('terminal') or {'token': '', 'done': True})}\n\n"
+
+            return StreamingResponse(
+                _replay_stream(),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                    "X-HBLLM-Engine": str(stream_cached.get("engine") or "pure-hcir"),
+                    "X-HBLLM-Idempotent-Replay": "true",
+                    "X-Session-Id": stream_session_scope,
+                },
+            )
+
+    try:
+        hcir_hit = await _try_pure_hcir_chat_result(
+            request.tenant_id,
+            request.text,
+            session_id=request.session_id,
+            principal=stream_principal,
+        )
+    except BaseException:
+        if stream_idem_key and stream_idem_owner:
+            await _finish_idempotency(
+                tenant_id=request.tenant_id,
+                principal_id=stream_principal.principal_id,
+                session_id=stream_session_scope,
+                idempotency_key=stream_idem_key,
+                request_digest=stream_req_digest,
+                response_payload=None,
+                outcome="unknown",
+            )
+        raise
+
     if hcir_hit is not None:
         hcir_text, conf, intv_id, pending_intv, turn_status = hcir_hit
+        terminal_payload: dict[str, Any] = {
+            "token": "",
+            "done": True,
+            "correlation_id": correlation_id,
+            "source_node": "pure-hcir",
+            "status": turn_status,
+            "confidence": conf,
+            "pending_intervention": pending_intv,
+            "intervention_id": intv_id,
+        }
+        if stream_idem_key and stream_idem_owner:
+            await _finish_idempotency(
+                tenant_id=request.tenant_id,
+                principal_id=stream_principal.principal_id,
+                session_id=stream_session_scope,
+                idempotency_key=stream_idem_key,
+                request_digest=stream_req_digest,
+                response_payload={
+                    "engine": "pure-hcir",
+                    "text": hcir_text,
+                    "terminal": terminal_payload,
+                },
+            )
 
         async def hcir_event_generator() -> Any:
             import json as _json
@@ -1270,16 +1363,6 @@ async def chat_stream(api_req: Request, request: ChatRequest) -> StreamingRespon
             for idx, tok in enumerate(tokens):
                 piece = tok if idx == 0 else " " + tok
                 yield f"data: {_json.dumps({'token': piece, 'done': False})}\n\n"
-            terminal_payload: dict[str, Any] = {
-                "token": "",
-                "done": True,
-                "correlation_id": correlation_id,
-                "source_node": "pure-hcir",
-                "status": turn_status,
-                "confidence": conf,
-                "pending_intervention": pending_intv,
-                "intervention_id": intv_id,
-            }
             yield f"data: {_json.dumps(terminal_payload)}\n\n"
 
         return StreamingResponse(
@@ -1289,7 +1372,18 @@ async def chat_stream(api_req: Request, request: ChatRequest) -> StreamingRespon
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
                 "X-HBLLM-Engine": "pure-hcir",
+                "X-Session-Id": stream_session_scope,
             },
+        )
+    if stream_idem_key and stream_idem_owner:
+        await _finish_idempotency(
+            tenant_id=request.tenant_id,
+            principal_id=stream_principal.principal_id,
+            session_id=stream_session_scope,
+            idempotency_key=stream_idem_key,
+            request_digest=stream_req_digest,
+            response_payload=None,
+            outcome="release",
         )
 
     brain = _state.get("brain")
@@ -1451,12 +1545,11 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
     api_timeout = config.api_timeout
     stream_timeout = config.stream_timeout
     tenant_id = require_authenticated_tenant(api_req)
-    session_id = (
-        (request.session_id or "").strip()
-        or (api_req.headers.get("X-Session-Id") or "").strip()
-        or (request.user or "").strip()
-        or str(uuid.uuid4())
-    )
+    explicit_session = (request.session_id or "").strip() or (
+        api_req.headers.get("X-Session-Id") or ""
+    ).strip()
+    session_id = explicit_session or str(uuid.uuid4())
+    idem_session_scope = explicit_session or "default"
     correlation_id = str(uuid.uuid4())
 
     # ── Large-I/O & Pure-HCIR fast path (non-streaming & streaming) ──
@@ -1476,12 +1569,12 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
 
         oai_principal = extract_principal_context(api_req)
         idem_key = (api_req.headers.get("X-Idempotency-Key") or "").strip()
-        # CU-R04: Hash FULL canonical request context (all behavior-affecting fields).
+        # CU-R04: Hash FULL canonical request context (stable session_scope, never random UUID).
         full_req_repr = _idem_json.dumps(
             {
                 "tenant_id": tenant_id,
                 "principal_id": oai_principal.principal_id,
-                "session_id": session_id,
+                "session_scope": idem_session_scope,
                 "model": request.model,
                 "stream": bool(request.stream),
                 "temperature": request.temperature,
@@ -1498,7 +1591,7 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
             idem_owner, cached = await _reserve_idempotency(
                 tenant_id=tenant_id,
                 principal_id=oai_principal.principal_id,
-                session_id=session_id,
+                session_id=idem_session_scope,
                 idempotency_key=idem_key,
                 request_digest=req_digest,
                 wait_timeout=min(float(api_timeout), 30.0),
@@ -1513,13 +1606,19 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
                         finish_reason=str(cached.get("finish_reason") or "stop"),
                         pending_intervention=bool(cached.get("pending_intervention", False)),
                         engine_header=str(cached.get("engine") or "pure-hcir"),
-                        extra_headers={"X-HBLLM-Idempotent-Replay": "true"},
+                        extra_headers={
+                            "X-HBLLM-Idempotent-Replay": "true",
+                            "X-Session-Id": idem_session_scope,
+                        },
                     )
                 from fastapi.responses import JSONResponse
 
                 return JSONResponse(
                     content=cached,
-                    headers={"X-HBLLM-Idempotent-Replay": "true"},
+                    headers={
+                        "X-HBLLM-Idempotent-Replay": "true",
+                        "X-Session-Id": idem_session_scope,
+                    },
                 )
 
         dispatched_canonical = False
@@ -1542,7 +1641,7 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
                         await _finish_idempotency(
                             tenant_id=tenant_id,
                             principal_id=oai_principal.principal_id,
-                            session_id=session_id,
+                            session_id=idem_session_scope,
                             idempotency_key=idem_key,
                             request_digest=req_digest,
                             response_payload={
@@ -1563,6 +1662,7 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
                         turn_status=lio_status,
                         finish_reason=lio_finish,
                         engine_header="hcir-large-io",
+                        extra_headers={"X-Session-Id": session_id},
                     )
                 from fastapi.responses import JSONResponse
 
@@ -1589,14 +1689,14 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
                     await _finish_idempotency(
                         tenant_id=tenant_id,
                         principal_id=oai_principal.principal_id,
-                        session_id=session_id,
+                        session_id=idem_session_scope,
                         idempotency_key=idem_key,
                         request_digest=req_digest,
                         response_payload=lio_payload,
                     )
                 return JSONResponse(
                     content=lio_payload,
-                    headers={"X-HBLLM-Engine": "hcir-large-io"},
+                    headers={"X-HBLLM-Engine": "hcir-large-io", "X-Session-Id": session_id},
                 )
             dispatched_canonical = True
             hcir_hit = await _try_pure_hcir_chat_result(
@@ -1645,20 +1745,20 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
                         await _finish_idempotency(
                             tenant_id=tenant_id,
                             principal_id=oai_principal.principal_id,
-                            session_id=session_id,
+                            session_id=idem_session_scope,
                             idempotency_key=idem_key,
                             request_digest=req_digest,
                             response_payload=hcir_payload,
                         )
                     return JSONResponse(
                         content=hcir_payload,
-                        headers={"X-HBLLM-Engine": "pure-hcir"},
+                        headers={"X-HBLLM-Engine": "pure-hcir", "X-Session-Id": session_id},
                     )
                 if idem_key:
                     await _finish_idempotency(
                         tenant_id=tenant_id,
                         principal_id=oai_principal.principal_id,
-                        session_id=session_id,
+                        session_id=idem_session_scope,
                         idempotency_key=idem_key,
                         request_digest=req_digest,
                         response_payload={
@@ -1680,12 +1780,13 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
                     finish_reason=finish_reason,
                     pending_intervention=pending_intv,
                     engine_header="pure-hcir",
+                    extra_headers={"X-Session-Id": session_id},
                 )
             if idem_key and idem_owner:
                 await _finish_idempotency(
                     tenant_id=tenant_id,
                     principal_id=oai_principal.principal_id,
-                    session_id=session_id,
+                    session_id=idem_session_scope,
                     idempotency_key=idem_key,
                     request_digest=req_digest,
                     response_payload=None,
@@ -1696,7 +1797,7 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
                 await _finish_idempotency(
                     tenant_id=tenant_id,
                     principal_id=oai_principal.principal_id,
-                    session_id=session_id,
+                    session_id=idem_session_scope,
                     idempotency_key=idem_key,
                     request_digest=req_digest,
                     response_payload=None,

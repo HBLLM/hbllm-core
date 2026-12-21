@@ -292,6 +292,8 @@ async def read_studio_snapshot_on_tenant(
     from hbllm.hcir.types import Scope
 
     eff_pid = str(getattr(principal, "principal_id", principal) or "").strip() or None
+    eff_dev = str(getattr(principal, "device_id", "") or "").strip() or "default"
+    eff_ws = str(getattr(principal, "workspace_id", "") or "").strip() or "default"
 
     def _read(system: Any) -> Any:
         ws = getattr(system, "workspace", None)
@@ -299,7 +301,7 @@ async def read_studio_snapshot_on_tenant(
             raise HTTPException(status_code=503, detail="Canonical tenant workspace unavailable")
         frozen = FrozenGraphView.from_graph(
             ws.graph,
-            scope=Scope(tenant_id=tenant_id),
+            scope=Scope(tenant_id=tenant_id, device_id=eff_dev, workspace_id=eff_ws),
             principal_id=eff_pid,
         )
         return reader_fn(system, frozen, eff_pid or principal)
