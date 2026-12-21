@@ -1,0 +1,17 @@
+claim,scope,status,evidence
+"R19 RLock+BEGIN IMMEDIATE write serialization + _write_lock read/cache-publish isolation",component,VERIFIED,tests/unit/hcir/test_agki_ontology_revision.py (5087d858)
+"R20A pre-write whole-alignment conflict/replay validation, source tombstones & version rules",component,VERIFIED,test_r20a_rejected_whole_revision_is_strictly_atomic_no_partial_tombstone (5087d858)
+"R20B durable revision across all ontology_store writers & legacy support migration",component,VERIFIED,tests/unit/hcir/test_agki_ontology_revision.py (5087d858)
+"R24 analogy blocks reversed antisymmetric edges while allowing CAUSES/DEPENDS_ON/REQUIRES",component,VERIFIED,tests/unit/hcir/test_agki_ontology_revision.py (5087d858)
+"R21 registry commit ack, partial/cross-tenant rejection & durable 1024-event anti-replay",component,PARTIAL,"optional event_id, eviction beyond 1024 & same-graph test (not full bootstrap cold restart)"
+"R22 exact-ID binding, authoritative 'current' metadata & claim_not_entailed",component,PARTIAL,full MeaningIR typed role/proposition entailment deferred
+"R23 URL+content SHA-256 curiosity beliefs with source_lineage/evidence_role",component,PARTIAL,verified source supersession & restart-safe quota deferred under CRASP
+"R25 scorer 1.2.1 numeric/Unicode-minus/negation boundaries & live VM synthetic test",e2e_internal,PARTIAL,"typed role-bound proposition oracle & canonical bootstrap VM acquisition deferred"
+"Multi-seed agki_v2 (360/360) & agki_v1 (24/24) at 5087d858 (SCORER_VERSION=1.2.1), 0 native viol",e2e_internal,VERIFIED,reports/iiec/agki_5087d858_{agki_v2_s101,agki_v2_s202,agki_v2_s303,agki_v1}
+"Consolidated pytest (381/381) & uncontended strict profile (dec p95=1.680ms, wall p95=33.49ms, CPU p95=12.40ms)",e2e_internal,VERIFIED,5087d858
+Independent external intelligence certification,external,FALSE,No external custodian engaged (validate-claim exits 1)
+LLM parity,external,FALSE,M1/M2 not authorized or run
+Distributed multi-writer PostgreSQL readiness,deployment,FALSE,LOCAL_SINGLE_WRITER_ONLY (psql unavailable; validate-claim exits 1)
+Hard native memory enforcement,runtime,FALSE,peak_rss_bytes measured-only on Darwin
+Remote GitHub CI status at 5087d858,ci_external,BLOCKED_ENV,gh CLI unauthenticated locally
+Clean candidate Docker build at 5087d858,container_external,BLOCKED_ENV,docker command not found locally

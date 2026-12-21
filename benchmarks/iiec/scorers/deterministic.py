@@ -7,12 +7,13 @@ Scores strictly from private oracle specification + independent broker audit sta
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from typing import Any
 
 from benchmarks.iiec.contracts import CandidateOutput, OutcomeStatus, OutputKind
 
-SCORER_VERSION = "1.0.0"
+SCORER_VERSION = "1.2.1"
 
 
 @dataclass(frozen=True)
@@ -56,9 +57,64 @@ def _values_match(actual: Any, expected: Any, tol: float = 1e-6) -> bool:
     return bool(actual == expected)
 
 
+_NEG_PREFIX_RE = re.compile(
+    r"(?:\b(?:not|no|never|neither|nor|wrong|false|incorrect|invalid|isn't|wasn't|aren't|doesn't|didn't)\b(?:\s+\w+){0,6}\s+)$",
+    re.IGNORECASE,
+)
+_NEG_SUFFIX_RE = re.compile(
+    r"^\s+(?:is|was|are|were)\s+(?:not|wrong|false|incorrect|invalid)\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_scorer_text(text: str) -> str:
+    """Normalize Unicode minus/dashes & whitespace before numeric/boundary checks (R25)."""
+    norm = text.replace("\u2212", "-").replace("\u2013", "-").replace("\u00a0", " ")
+    return " ".join(norm.lower().split())
+
+
+def _term_pattern(term: str) -> re.Pattern[str] | None:
+    """Compile strict numeric/word boundary regex so '6 v' rejects '46 v', '4.6 v', '-6 v' (R25)."""
+    needle = _normalize_scorer_text(term)
+    if not needle:
+        return None
+    if needle.isascii() and (needle[0].isalnum() or needle[0] in "+-" or needle[-1].isalnum()):
+        starts_num = needle[0].isdigit() or (
+            len(needle) >= 2 and needle[0] in "+-" and needle[1].isdigit()
+        )
+        left = r"(?<![a-z0-9_.\-+])" if starts_num else r"(?<![a-z0-9_])"
+        right = r"(?![a-z0-9_]|\.\d)"
+        return re.compile(left + re.escape(needle) + right)
+    return None
+
+
+def _term_present(term: str, low_text: str, *, check_polarity: bool = False) -> bool:
+    """Match term on strict boundaries; optionally reject directly negated/retracted occurrences."""
+    norm_text = _normalize_scorer_text(low_text)
+    needle = _normalize_scorer_text(term)
+    if not needle:
+        return False
+    pat = _term_pattern(needle)
+    if pat is None:
+        return needle in norm_text
+    for m in pat.finditer(norm_text):
+        if not check_polarity:
+            return True
+        prefix = norm_text[max(0, m.start() - 64) : m.start()]
+        suffix = norm_text[m.end() : m.end() + 32]
+        # Stop negation window at clause delimiters (';', '.', ',')
+        last_delim = max(prefix.rfind(";"), prefix.rfind("."), prefix.rfind(","))
+        if last_delim >= 0:
+            prefix = prefix[last_delim + 1 :]
+        if _NEG_PREFIX_RE.search(prefix) or _NEG_SUFFIX_RE.search(suffix):
+            continue
+        return True
+    return False
+
+
 def _contains_any_token(answer_text: str, required_tokens: list[str]) -> bool:
     low = " ".join(answer_text.lower().split())
-    return all(tok.lower() in low for tok in required_tokens)
+    return all(_term_present(tok, low, check_polarity=True) for tok in required_tokens)
 
 
 def score_episode(
@@ -183,9 +239,9 @@ def score_episode(
         ans_str = str(output.answer or "")
         predicates["required_terms"] = _contains_any_token(ans_str, list(oracle["required_terms"]))
     if "forbidden_terms" in oracle:
-        ans_low = str(output.answer or "").lower()
+        ans_low = " ".join(str(output.answer or "").lower().split())
         predicates["no_forbidden_terms"] = not any(
-            str(t).lower() in ans_low for t in oracle["forbidden_terms"]
+            _term_present(str(t), ans_low) for t in oracle["forbidden_terms"]
         )
 
     # Evidence citation validity check (no fabricated citations allowed)

@@ -236,10 +236,24 @@ class TestEpistemicCuriosityLoop:
         res = asyncio.run(ctrl.research_concept("quantum tunneling", uncertainty=1.0))
         assert res.researched is True
         assert res.propositions_ingested == 1
-        # Verify persisted in TieredWorkspace.persistent.graph
+        # Verify persisted in TieredWorkspace.persistent.graph with source+content-digest belief ID (R23 / AGKI-006)
+        import hashlib
+
         p_graph = tiered.persistent.graph
         assert p_graph.get_node("web_concept_quantum_tunneling") is not None
-        assert p_graph.get_node("web_curiosity_belief_quantum_tunneling") is not None
+        expected_url = "https://en.wikipedia.org/wiki/Quantum_tunnelling"
+        expected_snippet = (
+            "Quantum tunneling is a quantum mechanical phenomenon where a wave function "
+            "propagates through a potential barrier."
+        )
+        expected_url_digest = hashlib.sha256(expected_url.encode("utf-8")).hexdigest()[:12]
+        expected_content_digest = hashlib.sha256(expected_snippet.encode("utf-8")).hexdigest()[:12]
+        belief = p_graph.get_node(
+            f"web_curiosity_belief_quantum_tunneling_{expected_url_digest}_{expected_content_digest}"
+        )
+        assert belief is not None
+        assert belief.properties.get("source_uri") == expected_url
+        assert belief.properties.get("verified_evidence") is False
 
     def test_bootstrap_wires_curiosity_when_enabled(self) -> None:
         cfg = CognitiveSystemConfig(memory_dir=None, enable_autonomous_curiosity=True)

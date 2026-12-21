@@ -425,12 +425,34 @@ class AnalogyOperator:
             if already_exists:
                 continue
 
-            # Counterexample / contradiction check between mapped endpoints
+            # Counterexample / contradiction check between mapped endpoints.
+            # R24: Only block reversed existing edges for strictly antisymmetric directed relations;
+            # symmetric, feedback, or mutual-dependency relations (e.g. CAUSES, DEPENDS_ON,
+            # REQUIRES, RELATED_TO) remain eligible.
+            _asymmetric_etypes = frozenset(
+                {
+                    "part_of",
+                    "instance_of",
+                    "before",
+                    "after",
+                    "supersedes",
+                    "contains",
+                    "derived_from",
+                    "generalizes",
+                    "exemplar_of",
+                }
+            )
             contradicted = any(
                 e.edge_type == HCIREdgeType.CONTRADICTS
                 and (mapped_tgt in e.targets or mapped_tgt in e.sources)
                 for e in (*existing_out, *view.edges_to(mapped_src))
             )
+            if not contradicted and etype.lower() in _asymmetric_etypes:
+                contradicted = any(
+                    str(getattr(e.edge_type, "value", e.edge_type)) == etype
+                    and mapped_src in e.targets
+                    for e in view.edges_from(mapped_tgt)
+                )
             if contradicted:
                 continue
 

@@ -1,0 +1,58 @@
+agki_id,severity,package,source_refs,status,evidence_note
+AGKI-001,P0,P00,S17,FIXED_VERIFIED,Baseline a72d0296 pinned; R19-R26 defects reproduced before edits; env blockers recorded
+AGKI-002,P0,P00,S01-S19,FIXED_VERIFIED,"Targeted source audit across ontology_store, registry, analogy, epistemic_curiosity, ephemeral_evidence & IIEC at 3546df57"
+AGKI-003,P0,P00,S17,VERIFIED_EXISTING,"CRASP ADR 011 preserved; zero new subsystems, opcodes, or LLM imports; bootstrap.py=376 LOC"
+AGKI-004,P0,P00,S19,FIXED_VERIFIED,"Added agki_v1 (24 cases) and seed-parameterized agki_v2 (120 cases x 3 seeds, SCORER_VERSION=1.1.0)"
+AGKI-005,P0,P01,S01,VERIFIED_EXISTING,R17 strict 64-char SHA-256 content_digest & trusted_metadata verified across 376 tests
+AGKI-006,P0,P01,S09,FIXED_VERIFIED,epistemic_curiosity._commit_summary_belief keys testimony beliefs by URL+content SHA-256 digest preserving versions
+AGKI-007,P1,P01,S12,VERIFIED_EXISTING,"ReadingCurriculumIngestor & T1 ontology tests pass (reading_ontology_ingest_e2, vocab_lifecycle_b3)"
+AGKI-008,P1,P01,S15,VERIFIED_EXISTING,"E2E paired dialogue learning + cold SQLite restart (frozen=0.0, adaptive=1.0, delta=+1.0)"
+AGKI-009,P0,P02,S03,FIXED_VERIFIED,"Atomic in-tx _validate_hypernym_batch (edge/visited/deadline caps), self-edge stripped from JSON & edges, streaming is_a_detailed truncation"
+AGKI-010,P0,P02,S04,VERIFIED_EXISTING,Scoped per-tenant store wiring & sense IDs verified; global multi-tenant shared-DB migration deferred
+AGKI-011,P1,P02,S03,FIXED_VERIFIED,Multi-hop nonce taxonomy proven via DeductionOperator; reversed taxonomy query abstains (taxonomic_relation_not_entailed)
+AGKI-012,P0,P02,S05,FIXED_VERIFIED,"R20A shared alignment support tx (default source=None whole-alignment override) & R20B durable revision + legacy migration across all writers"
+AGKI-013,P0,P03,S01,FIXED_VERIFIED,"All q_exact_ids required verbatim, authoritative evidence_status='current' satisfies leading 'current' qualifier, max/min preserved"
+AGKI-014,P0,P03,S02,VERIFIED_EXISTING,DialogueService routes read-only/adaptive/ephemeral through shared provenance/confidence_kind/turn_status fields
+AGKI-015,P1,P03,S01,FIXED_VERIFIED,"Verified at f6229b06 on agki_v1 (24/24) and agki_v2 (360/360 across 3 seeds, 0 native violations)"
+AGKI-016,P1,P03,S12,VERIFIED_EXISTING,"composition_grounding_b2, dialogue_lifecycle_c1 & causal_query_program pass (376/376)"
+AGKI-017,P0,P04,S06,FIXED_VERIFIED,GroundedConceptRegistry.register checks tx.is_committed is True and rejects partial invalid or cross-tenant member_ids
+AGKI-018,P1,P04,S14,VERIFIED_EXISTING,test_concepts & test_concept_learner pass
+AGKI-019,P1,P04,S14,VERIFIED_EXISTING,test_compositional_concepts_and_analogy passes
+AGKI-020,P0,P04,S07,FIXED_VERIFIED,"Durable prediction_history (window=20) & seen_event_digests (replay_horizon=1024) persisted on GroundedConceptNode.properties; survives >64 events & cold reload"
+AGKI-021,P1,P05,S10,VERIFIED_EXISTING,AnalogyOperator deterministic mapping verified; Rust global-search migration remains optional future refinement
+AGKI-022,P0,P05,S11,FIXED_VERIFIED,"AnalogyOperator._transfer_inferences blocks reversed antisymmetric edges (PART_OF etc.) while allowing CAUSES/DEPENDS_ON/REQUIRES"
+AGKI-023,P1,P05,S18,VERIFIED_EXISTING,developmental_adapter concept_abstraction & cross-domain suites pass
+AGKI-024,P1,P05,S13,VERIFIED_EXISTING,cross_lingual_grounding & agki_v1/v2 si/ta nonce transfer pass
+AGKI-025,P0,P06,S16,VERIFIED_EXISTING,TransitionKnowledgeBase & interventional causal discovery/fuzz suites pass
+AGKI-026,P1,P06,S16,VERIFIED_EXISTING,causal_discovery_property_fuzz & causal_query_program pass
+AGKI-027,P1,P06,S15,FIXED_VERIFIED,"test_r25_real_vm_skill_transfer_and_revocation executes live HCIRInterpreter VM + cold reload + unseen_valve_999 effect receipt + revocation"
+AGKI-028,P1,P06,S15,VERIFIED_EXISTING,"Compositional planning & key=value detour safety verified (agki_v1/v2, dev_f07_01)"
+AGKI-029,P0,P07,S13,DEFERRED_CRASP,Phase-locked under ADR 011 (Planning active); existing grounding contracts & tests pass (376/376)
+AGKI-030,P1,P07,S13,DEFERRED_CRASP,Phase-locked under ADR 011; existing multimodal/grounding suites pass
+AGKI-031,P1,P07,S13,DEFERRED_CRASP,"Phase-locked under ADR 011; raw RGB/PCM SNN probes pass (agki_v1/v2, dev127 18/18)"
+AGKI-032,P0,P07,S19,BLOCKED_ENV,2/20 dev127 multimodal cases (VLM caption / ASR WER) remain BLOCKED_ENV without offline models
+AGKI-033,P0,P08,S08,VERIFIED_EXISTING,"EpistemicCuriosityController enforces finite uncertainty, session quota & deque dedup"
+AGKI-034,P0,P08,S09,PARTIAL,"URL+content SHA-256 keyed testimony beliefs & source_lineage/evidence_role added; verified source supersession & restart-safe quota remain deferred under CRASP"
+AGKI-035,P1,P08,S08,VERIFIED_EXISTING,plugins/developmental_adapter/tests/test_epistemic_curiosity.py passes
+AGKI-036,P1,P08,S08,VERIFIED_EXISTING,Bounded acquire/testimony/abstain cycle verified via hermetic controls; external live web research deferred
+AGKI-037,P0,P09,S01,VERIFIED_EXISTING,Explicit confidence_kind=heuristic separated from calibrated probability across all suites
+AGKI-038,P1,P09,S19,BLOCKED_ENV,Internal public suites near ceiling; multi-class unseen custodian split required for empirical calibration
+AGKI-039,P0,P09,S05,FIXED_VERIFIED,"R20A/R20B atomic source-support revision, legacy migration & NaN rejection verified; R13 supersession/revocation never reactivates"
+AGKI-040,P1,P09,S17,VERIFIED_EXISTING,Metacognitive abstention & calibration suites pass (legacy19 honest dev_f11_01 preserved)
+AGKI-041,P0,P10,S15,VERIFIED_EXISTING,Cold SQLite restart learning & live VM disk-reloaded skill execution verified
+AGKI-042,P1,P10,S15,VERIFIED_EXISTING,"Sequential LibraryLearner bwt=0.0, sample_to_mastery=6, reloaded_durable_trace_count=6"
+AGKI-043,P0,P10,S05,FIXED_VERIFIED,"All ontology_store writers persist monotonic revision inside same SQLite tx & publish RAM revision only after commit"
+AGKI-044,P0,P10,S07,FIXED_VERIFIED,"Durable prediction_history & replay_horizon=1024 on concept node; R15 budget checks active; hard_native_memory_enforcement=false"
+AGKI-045,P0,P11,S17,VERIFIED_EXISTING,"test_state_ownership_invariants, test_bootstrap_dialogue_service, test_pure_hcir_graduation_gate & governance pass (376/376)"
+AGKI-046,P1,P11,S19,FIXED_VERIFIED,"agki_v1 & 3-seed agki_v2 added to runner.py & .github/workflows/iiec.yml with SCORER_VERSION=1.1.0"
+AGKI-047,P0,P11,S19,BLOCKED_ENV,"Local gates green at 3546df57 (376/376 pytest, strict profile dec p95=0.190ms / wall p95=6.42ms / cpu p95=5.70ms, MyPy 1212, Ruff, Bandit); Rust 154/154 at 0273379d (no Rust edits since); Docker/PG/remote CI blocked locally"
+AGKI-048,P0,P11,S19,FIXED_VERIFIED,"All 48 original rows + R19-R26 reconciled against final functional SHA 3546df57 (bundles f6229b06); independent_external_certification=false"
+R19,P0,P02,S03,FIXED_VERIFIED,"RLock+BEGIN IMMEDIATE (isolation_level=None) across all write paths AND _write_lock on all cached reads/commit/invalidation; simultaneous two-thread barrier race returns [0,1] & zero rollback dirty-cache leaks; edge/visited/deadline caps & self-edge strip from JSON"
+R20A,P0,P02,S05,FIXED_VERIFIED,"Whole-alignment revision/revocation (default source=None) validates all conflicts & identical replays BEFORE any mutation (zero partial tombstone on rejection), preserves per-source tombstones & high-water marks across close/reopen, rejects stale/equal-conflicting/unversioned/negative/missing-source requests"
+R20B,P0,P02,S05,FIXED_VERIFIED,"All ontology_store writers persist monotonic revision via _stage_revision_in_tx inside tx & publish RAM rev + cache clear under _write_lock post-commit; idempotent legacy source-support migration preserves A=0.8"
+R21,P0,P04,S06/S07,PARTIAL,"Fail-closed commit ack, reject partial/cross-tenant members, durable prediction_history (20) & seen_event_digests (replay_horizon=1024); optional event_id, eviction beyond 1024 & same-graph test (not full bootstrap cold restart) remain open"
+R22,P0,P03,S01,PARTIAL,"All q_exact_ids required verbatim, authoritative evidence_status='current' satisfies leading 'current' qualifier, fail-closed claim_not_entailed; full MeaningIR role/proposition entailment across open-domain/non-ASCII remains deferred"
+R23,P1,P01/P08,S09,PARTIAL,"URL+content SHA-256 keyed beliefs with source_lineage & evidence_role='unverified_testimony'; verified source supersession & restart-safe quota deferred under CRASP"
+R24,P1,P05,S11,FIXED_VERIFIED,"AnalogyOperator blocks reversed strictly antisymmetric edges (PART_OF etc.) while allowing CAUSES, DEPENDS_ON & REQUIRES"
+R25,P0,P11,S19,PARTIAL,"SCORER_VERSION=1.2.1 fixes numeric/decimal/ASCII+Unicode-minus/negation boundaries (bdebe9f5: agki_v2 360/360 across 3 seeds, agki_v1 24/24, 0 viol); typed role-bound proposition oracle & canonical bootstrap VM training/revocation remain deferred"
+R26,P0,P11,S19,PARTIAL,"All reports reconciled at single SHA bdebe9f5 (prior 0273379d/f6229b06/1aebd9fa bundles immutable); iiec.yml uploads all ci_*/ bundles; remote GitHub CI (gh unauth) & clean candidate Docker build (docker unavailable) remain BLOCKED_ENV locally"

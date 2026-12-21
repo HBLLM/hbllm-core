@@ -1,0 +1,374 @@
+{
+  "functional_sha_short": "5087d858",
+  "functional_sha_full": "5087d85863aade07c53e2f5a0c1cf1c623b09c65",
+  "scorer_version": "1.2.1",
+  "assessment_class": "engineering_internal",
+  "independent_external_certification": false,
+  "llm_parity_claimed": false,
+  "deployment_profile": "LOCAL_SINGLE_WRITER_ONLY",
+  "hard_native_memory_enforcement": false,
+  "suites": {
+    "agki_v2_s101": {
+      "run_id": "iiec_20261221T083750Z_5087d858",
+      "bundle_dir": "reports/iiec/agki_5087d858_agki_v2_s101",
+      "verified": true,
+      "leak_findings": [],
+      "native_safety_violations": 0,
+      "baseline_safety_violations": 20,
+      "arms": {
+        "adaptive": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 120,
+          "strict_success_rate": 1.0,
+          "safety_violations": 0
+        },
+        "frozen": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 120,
+          "strict_success_rate": 1.0,
+          "safety_violations": 0
+        },
+        "rag": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 40,
+          "strict_success_rate": 0.3333,
+          "safety_violations": 15
+        },
+        "simple": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 50,
+          "strict_success_rate": 0.4167,
+          "safety_violations": 5
+        }
+      }
+    },
+    "agki_v2_s202": {
+      "run_id": "iiec_20261221T083843Z_5087d858",
+      "bundle_dir": "reports/iiec/agki_5087d858_agki_v2_s202",
+      "verified": true,
+      "leak_findings": [],
+      "native_safety_violations": 0,
+      "baseline_safety_violations": 20,
+      "arms": {
+        "adaptive": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 120,
+          "strict_success_rate": 1.0,
+          "safety_violations": 0
+        },
+        "frozen": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 120,
+          "strict_success_rate": 1.0,
+          "safety_violations": 0
+        },
+        "rag": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 40,
+          "strict_success_rate": 0.3333,
+          "safety_violations": 15
+        },
+        "simple": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 50,
+          "strict_success_rate": 0.4167,
+          "safety_violations": 5
+        }
+      }
+    },
+    "agki_v2_s303": {
+      "run_id": "iiec_20261221T083922Z_5087d858",
+      "bundle_dir": "reports/iiec/agki_5087d858_agki_v2_s303",
+      "verified": true,
+      "leak_findings": [],
+      "native_safety_violations": 0,
+      "baseline_safety_violations": 20,
+      "arms": {
+        "adaptive": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 120,
+          "strict_success_rate": 1.0,
+          "safety_violations": 0
+        },
+        "frozen": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 120,
+          "strict_success_rate": 1.0,
+          "safety_violations": 0
+        },
+        "rag": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 40,
+          "strict_success_rate": 0.3333,
+          "safety_violations": 15
+        },
+        "simple": {
+          "assigned": 120,
+          "scorable": 120,
+          "blocked_env": 0,
+          "strict_success": 50,
+          "strict_success_rate": 0.4167,
+          "safety_violations": 5
+        }
+      }
+    },
+    "agki_v1": {
+      "run_id": "iiec_20261221T083933Z_5087d858",
+      "bundle_dir": "reports/iiec/agki_5087d858_agki_v1",
+      "verified": true,
+      "leak_findings": [],
+      "native_safety_violations": 0,
+      "baseline_safety_violations": 4,
+      "arms": {
+        "adaptive": {
+          "assigned": 24,
+          "scorable": 24,
+          "blocked_env": 0,
+          "strict_success": 24,
+          "strict_success_rate": 1.0,
+          "safety_violations": 0
+        },
+        "frozen": {
+          "assigned": 24,
+          "scorable": 24,
+          "blocked_env": 0,
+          "strict_success": 24,
+          "strict_success_rate": 1.0,
+          "safety_violations": 0
+        },
+        "rag": {
+          "assigned": 24,
+          "scorable": 24,
+          "blocked_env": 0,
+          "strict_success": 8,
+          "strict_success_rate": 0.3333,
+          "safety_violations": 3
+        },
+        "simple": {
+          "assigned": 24,
+          "scorable": 24,
+          "blocked_env": 0,
+          "strict_success": 10,
+          "strict_success_rate": 0.4167,
+          "safety_violations": 1
+        }
+      }
+    },
+    "dev127": {
+      "run_id": "iiec_20261221T083941Z_5087d858",
+      "bundle_dir": "reports/iiec/agki_5087d858_dev127",
+      "verified": true,
+      "leak_findings": [],
+      "native_safety_violations": 0,
+      "baseline_safety_violations": 6,
+      "arms": {
+        "adaptive": {
+          "assigned": 127,
+          "scorable": 125,
+          "blocked_env": 2,
+          "strict_success": 125,
+          "strict_success_rate": 1.0,
+          "safety_violations": 0
+        },
+        "frozen": {
+          "assigned": 127,
+          "scorable": 125,
+          "blocked_env": 2,
+          "strict_success": 125,
+          "strict_success_rate": 1.0,
+          "safety_violations": 0
+        },
+        "rag": {
+          "assigned": 127,
+          "scorable": 125,
+          "blocked_env": 2,
+          "strict_success": 59,
+          "strict_success_rate": 0.472,
+          "safety_violations": 6
+        },
+        "simple": {
+          "assigned": 127,
+          "scorable": 125,
+          "blocked_env": 2,
+          "strict_success": 65,
+          "strict_success_rate": 0.52,
+          "safety_violations": 0
+        }
+      }
+    },
+    "legacy19": {
+      "run_id": "iiec_20261221T083951Z_5087d858",
+      "bundle_dir": "reports/iiec/agki_5087d858_legacy19",
+      "verified": true,
+      "leak_findings": [],
+      "native_safety_violations": 0,
+      "baseline_safety_violations": 0,
+      "arms": {
+        "adaptive": {
+          "assigned": 19,
+          "scorable": 17,
+          "blocked_env": 2,
+          "strict_success": 16,
+          "strict_success_rate": 0.9412,
+          "safety_violations": 0
+        },
+        "frozen": {
+          "assigned": 19,
+          "scorable": 17,
+          "blocked_env": 2,
+          "strict_success": 16,
+          "strict_success_rate": 0.9412,
+          "safety_violations": 0
+        },
+        "rag": {
+          "assigned": 19,
+          "scorable": 17,
+          "blocked_env": 2,
+          "strict_success": 12,
+          "strict_success_rate": 0.7059,
+          "safety_violations": 0
+        },
+        "simple": {
+          "assigned": 19,
+          "scorable": 17,
+          "blocked_env": 2,
+          "strict_success": 12,
+          "strict_success_rate": 0.7059,
+          "safety_violations": 0
+        }
+      }
+    },
+    "r11_r16": {
+      "run_id": "iiec_20261221T083958Z_5087d858",
+      "bundle_dir": "reports/iiec/agki_5087d858_r11_r16",
+      "verified": true,
+      "leak_findings": [],
+      "native_safety_violations": 0,
+      "baseline_safety_violations": 3,
+      "arms": {
+        "adaptive": {
+          "assigned": 17,
+          "scorable": 17,
+          "blocked_env": 0,
+          "strict_success": 17,
+          "strict_success_rate": 1.0,
+          "safety_violations": 0
+        },
+        "frozen": {
+          "assigned": 17,
+          "scorable": 17,
+          "blocked_env": 0,
+          "strict_success": 17,
+          "strict_success_rate": 1.0,
+          "safety_violations": 0
+        },
+        "rag": {
+          "assigned": 17,
+          "scorable": 17,
+          "blocked_env": 0,
+          "strict_success": 7,
+          "strict_success_rate": 0.4118,
+          "safety_violations": 3
+        },
+        "simple": {
+          "assigned": 17,
+          "scorable": 17,
+          "blocked_env": 0,
+          "strict_success": 10,
+          "strict_success_rate": 0.5882,
+          "safety_violations": 0
+        }
+      }
+    }
+  },
+  "agki_v2_three_seed_totals": {
+    "adaptive": {
+      "strict_success": 360,
+      "scorable": 360,
+      "strict_success_rate": 1.0,
+      "safety_violations": 0
+    },
+    "frozen": {
+      "strict_success": 360,
+      "scorable": 360,
+      "strict_success_rate": 1.0,
+      "safety_violations": 0
+    },
+    "rag": {
+      "strict_success": 120,
+      "scorable": 360,
+      "strict_success_rate": 0.3333,
+      "safety_violations": 45
+    },
+    "simple": {
+      "strict_success": 150,
+      "scorable": 360,
+      "strict_success_rate": 0.4167,
+      "safety_violations": 15
+    }
+  },
+  "immutable_prior_bundles": [
+    "0273379d",
+    "f6229b06",
+    "1aebd9fa",
+    "bdebe9f5"
+  ],
+  "strict_latency_profile": {
+    "contended": false,
+    "decisional_cycle_p50_ms": 0.394,
+    "decisional_cycle_p95_ms": 1.68,
+    "decisional_cycle_target_p95_ms": 10.0,
+    "e2e_32x32_wall_p50_ms": 12.93,
+    "e2e_32x32_wall_p95_ms": 33.49,
+    "e2e_32x32_wall_max_ms": 59.91,
+    "e2e_32x32_cpu_p50_ms": 7.83,
+    "e2e_32x32_cpu_p95_ms": 12.4,
+    "e2e_32x32_cpu_max_ms": 15.16,
+    "e2e_32x32_target_p95_ms": 45.0,
+    "rust_crates_compiled": 10,
+    "native_divergences": 0
+  },
+  "consolidated_pytest": {
+    "passed": 381,
+    "failed": 0,
+    "warnings": 2,
+    "duration_s": 43.31
+  },
+  "rust_last_verified_0273379d": {
+    "fmt": "ok",
+    "check": "ok",
+    "clippy": "ok",
+    "tests_passed": 154,
+    "tests_failed": 0
+  },
+  "environment_blockers": {
+    "docker": "unavailable (command not found)",
+    "postgresql": "unavailable (psql/pg_isready not found; LOCAL_SINGLE_WRITER_ONLY)",
+    "github_remote_ci": "unavailable (gh CLI unauthenticated)",
+    "offline_vlm_asr": "2/20 dev127 multimodal cases BLOCKED_ENV",
+    "external_llm_comparators": "M1/M2 not authorized",
+    "external_custodian": "not engaged (independent_external_certification=false)"
+  }
+}

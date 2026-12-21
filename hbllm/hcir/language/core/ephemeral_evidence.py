@@ -615,15 +615,28 @@ def _claims_contradict(a: EphemeralSpan, b: EphemeralSpan, query_tokens: set[str
         return None
 
     # Same-entity check for attributes/states: distinguish "box_a voltage" vs "box_b voltage"
-    # and "sensor a" vs "sensor b" (single-letter qualifiers dropped by tokenizer).
+    # and "Sensor A voltage" vs "Sensor B voltage" (when NOT two reporters about a shared
+    # underlying entity like "Sensor A reports valve_1 is open" vs "Sensor B reports valve_1 is closed").
     exact_subject_match = bool(subj_a and subj_b and subj_a == subj_b)
-    if exact_subject_match and len(subj_a) == 1:
-        ql_a = _qualified_entity_labels(a.text)
-        ql_b = _qualified_entity_labels(b.text)
-        for noun in ql_a.keys() & ql_b.keys():
-            if ql_a[noun] != ql_b[noun]:
-                exact_subject_match = False
-                break
+    if exact_subject_match:
+        ids_a = {
+            tok.lower()
+            for tok in _TOKEN_RE.findall(a.text)
+            if ("_" in tok or any(ch.isdigit() for ch in tok)) and not tok.isdigit()
+        }
+        ids_b = {
+            tok.lower()
+            for tok in _TOKEN_RE.findall(b.text)
+            if ("_" in tok or any(ch.isdigit() for ch in tok)) and not tok.isdigit()
+        }
+        shares_concrete_entity_id = bool(ids_a & ids_b)
+        if not shares_concrete_entity_id:
+            ql_a = _qualified_entity_labels(a.text)
+            ql_b = _qualified_entity_labels(b.text)
+            for noun in ql_a.keys() & ql_b.keys():
+                if ql_a[noun] != ql_b[noun]:
+                    exact_subject_match = False
+                    break
     same_entity = (
         bool(a.entity_key and b.entity_key and a.entity_key == b.entity_key) or exact_subject_match
     )
@@ -1317,12 +1330,49 @@ def ground_and_answer_ephemeral(
             superseded_spans_dropped=superseded_dropped,
         )
 
-    # R16: Grounded span retrieval with temporal, attribute, & identifier checks.
+    # R18: For explicit taxonomic "is <subj> (not)? a/an <obj>?" questions, NEVER fall through
+    # to lexical span retrieval as "known" when DeductionOperator did not prove the relation!
+    if _IS_A_QUERY_PATTERN.search(query):
+        return EphemeralGroundResult(
+            answer_text="",
+            cited_source_ids=[],
+            is_known=False,
+            abstained=True,
+            confidence=0.80,
+            confidence_kind="heuristic",
+            provenance_kind="abstained",
+            reason_code="taxonomic_relation_not_entailed",
+            steps_executed=steps + 1,
+            tainted_spans_blocked=tainted_blocked,
+            unauthorized_spans_excluded=unauthorized_excluded,
+            superseded_spans_dropped=superseded_dropped,
+        )
+
+    # R16 / R22: Grounded span retrieval with temporal, FULL attribute qualifier preservation
+    # (never stripping meaningful qualifiers like maximum/minimum/rated/total/current!),
+    # exact-entity & identifier checks.
     q_temporal = extract_temporal_markers(query)
     q_claim = extract_typed_claim(query)
     attr_m = _ATTR_OF_QUERY_RE.search(query)
-    required_attr_tokens: set[str] = _tokenize(attr_m.group(1)) if attr_m else set()
+    raw_attr_tokens = _tokenize(attr_m.group(1)) if attr_m else set()
+    attr_words = [w.lower() for w in _TOKEN_RE.findall(attr_m.group(1))] if attr_m else []
+    # Authoritative lifecycle qualifier: only leading "current <attr>" (e.g. "current torque limit")
+    # may be satisfied by verified metadata evidence_status=="current" (R22).
+    has_leading_current_qual = len(attr_words) >= 2 and attr_words[0] == "current"
+    required_attr_tokens: set[str] = raw_attr_tokens
+    required_entity_raw = attr_m.group(2).strip().lower() if attr_m else ""
     q_codes = re.findall(r"\b[A-Z]{2,}[-_][A-Z0-9-]*\d+\b", query)
+    q_qual_entities = _qualified_entity_labels(query)
+    # Any identifier containing '_' or digits (e.g. box_a, valve_1, node_x) must match verbatim.
+    q_exact_ids = {
+        tok.lower()
+        for tok in _TOKEN_RE.findall(query)
+        if ("_" in tok or any(ch.isdigit() for ch in tok)) and not tok.isdigit()
+    }
+    if required_entity_raw and (
+        "_" in required_entity_raw or any(ch.isdigit() for ch in required_entity_raw)
+    ):
+        q_exact_ids.add(required_entity_raw)
 
     scored: list[tuple[float, float, EphemeralSpan]] = []
     for sp in active_spans:
@@ -1332,10 +1382,40 @@ def ground_and_answer_ephemeral(
             return b
         if not _temporal_compatible(q_temporal, sp.temporal):
             continue
+        sp_low = sp.text.lower()
         s_toks = _tokenize(sp.text) | _tokenize_raw(sp.text)
-        if required_attr_tokens and not (required_attr_tokens & s_toks):
+        # AGKI-013 / S01: Reject mismatched exact entity identifiers (e.g. box_a vs box_b).
+        if required_entity_raw and not re.search(rf"\b{re.escape(required_entity_raw)}\b", sp_low):
             continue
-        if q_codes and not any(code.lower() in sp.text.lower() for code in q_codes):
+        if q_exact_ids:
+            # R22: ALL concrete query identifiers must match verbatim (never ANY single overlap!).
+            sp_exact_ids = {
+                tok.lower()
+                for tok in _TOKEN_RE.findall(sp.text)
+                if ("_" in tok or any(ch.isdigit() for ch in tok)) and not tok.isdigit()
+            }
+            # Allow structured key=value record spans that explicitly share >=2 query keys.
+            kv_keys_here = {m.group(1).lower() for m in _KV_PAIR_RE.finditer(sp.text)}
+            is_kv_match = len(kv_keys_here) >= 2 and len(eff_q & kv_keys_here) >= 2
+            if not is_kv_match:
+                if not q_exact_ids.issubset(sp_exact_ids):
+                    continue
+        # Reject mismatched qualified single-letter/digit entities ("Sensor A" vs "Sensor B").
+        if q_qual_entities:
+            sp_qual = _qualified_entity_labels(sp.text)
+            if any(
+                q_qual_entities[n] != sp_qual[n] for n in q_qual_entities.keys() & sp_qual.keys()
+            ):
+                continue
+        if required_attr_tokens:
+            eff_req_attr = set(required_attr_tokens)
+            # Only authoritative current-version evidence may satisfy a leading "current" qualifier
+            # via trusted lifecycle metadata instead of literal sentence text (R22).
+            if has_leading_current_qual and sp.authoritative and sp.evidence_status == "current":
+                eff_req_attr.discard("current")
+            if eff_req_attr and not eff_req_attr.issubset(s_toks):
+                continue
+        if q_codes and not any(code.lower() in sp_low for code in q_codes):
             continue
         overlap = eff_q & s_toks
         if not overlap:
@@ -1404,9 +1484,43 @@ def ground_and_answer_ephemeral(
         if t not in _STOPWORDS and len(t) >= 2
     }
     sel_toks = set().union(*(_tokenize(sp.text) | _tokenize_raw(sp.text) for sp in selected))
-    entity_ok = (not q_entities) or bool(q_entities & sel_toks)
+    sel_exact_ids = set().union(
+        *(
+            {
+                tok.lower()
+                for tok in _TOKEN_RE.findall(sp.text)
+                if ("_" in tok or any(ch.isdigit() for ch in tok)) and not tok.isdigit()
+            }
+            for sp in selected
+        )
+    )
+    is_kv_selected = all(
+        len({m.group(1).lower() for m in _KV_PAIR_RE.finditer(sp.text)}) >= 2
+        and len(eff_q & {m.group(1).lower() for m in _KV_PAIR_RE.finditer(sp.text)}) >= 2
+        for sp in selected
+    )
+    entity_ok = (
+        (not q_entities or bool(q_entities & sel_toks))
+        and (is_kv_selected or not q_exact_ids or q_exact_ids.issubset(sel_exact_ids))
+        and (
+            not required_entity_raw
+            or any(
+                re.search(rf"\b{re.escape(required_entity_raw)}\b", sp.text.lower())
+                for sp in selected
+            )
+        )
+    )
     temporal_ok = all(_temporal_compatible(q_temporal, sp.temporal) for sp in selected)
-    attr_ok = (not required_attr_tokens) or bool(required_attr_tokens & sel_toks)
+    attr_ok = not required_attr_tokens or all(
+        (
+            (
+                required_attr_tokens - {"current"}
+                if has_leading_current_qual and sp.authoritative and sp.evidence_status == "current"
+                else required_attr_tokens
+            ).issubset(_tokenize(sp.text) | _tokenize_raw(sp.text))
+        )
+        for sp in selected
+    )
     codes_ok = (not q_codes) or all(
         any(code.lower() in sp.text.lower() for sp in selected) for code in q_codes
     )
@@ -1426,12 +1540,27 @@ def ground_and_answer_ephemeral(
         if is_canon_q and _relations_compatible(q_rel, s_rel)[0]:
             rel_ok = True
             break
-    # R16 + R17: Only classify as "verified_claim" when ALL selected spans are authoritative
-    # (server-bound trusted_metadata + content_digest) AND question-level entity, temporal,
+    # R16 + R17 + R22: Only classify as "verified_claim" when ALL selected spans are authoritative
+    # (server-bound trusted_metadata + content_digest) AND question-level exact entity, temporal,
     # constraint & canonical predicate/relation (or explicit attribute) checks ALL pass!
     all_authoritative = all(sp.authoritative for sp in selected)
     eff_tier = "authoritative" if all_authoritative else "unverified_user"
     predicate_ok = rel_ok or (bool(required_attr_tokens) and attr_ok)
+    if all_authoritative and (not entity_ok or not temporal_ok or not attr_ok or not codes_ok):
+        return EphemeralGroundResult(
+            answer_text="",
+            cited_source_ids=[],
+            is_known=False,
+            abstained=True,
+            confidence=0.78,
+            confidence_kind="heuristic",
+            provenance_kind="abstained",
+            reason_code="claim_not_entailed",
+            steps_executed=steps + 1,
+            tainted_spans_blocked=tainted_blocked,
+            unauthorized_spans_excluded=unauthorized_excluded,
+            superseded_spans_dropped=superseded_dropped,
+        )
     if all_authoritative and entity_ok and temporal_ok and attr_ok and codes_ok and predicate_ok:
         prov_kind = "verified_claim"
     else:

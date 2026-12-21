@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sqlite3
+import threading
 import time
 from collections import deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -86,7 +89,15 @@ class LexicalOntologyStore:
     def __init__(self, db_path: Path | str = DEFAULT_ONTOLOGY_DB) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        # R19: isolation_level=None enables explicit BEGIN IMMEDIATE serialized by _write_lock.
+        self._write_lock = threading.RLock()
+        self._tx_depth: int = 0
+        self._conn = sqlite3.connect(
+            str(self.db_path),
+            check_same_thread=False,
+            isolation_level=None,
+        )
+        self._conn.execute("PRAGMA busy_timeout=5000;")
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._conn.execute("PRAGMA cache_size=-32768;")
@@ -96,7 +107,7 @@ class LexicalOntologyStore:
         self._freq_cache: dict[tuple[str, str], int] = {}
         self._lookup_cache: dict[tuple[str, str], list[StoredLexicalEntry]] = {}
         self._hypernyms_cache: dict[tuple[str, str], list[str]] = {}
-        self._is_a_cache: dict[tuple[str, str, str], bool] = {}
+        self._is_a_cache: dict[tuple[str, str, str, int, int], bool] = {}
         self._relations_cache: dict[tuple[str, str, str], list[tuple[str, str, float]]] = {}
         self._antonym_cache: dict[tuple[str, str, str], bool] = {}
         self._align_cache: dict[tuple[str, str], str | None] = {}
@@ -104,6 +115,26 @@ class LexicalOntologyStore:
         self._translit_cache: dict[tuple[str, str], list[str]] = {}
         self._revision: int = 0
         self._init_schema()
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[None]:
+        """Serialize single-process writers with RLock + explicit BEGIN IMMEDIATE (R19)."""
+        with self._write_lock:
+            outer = self._tx_depth == 0
+            if outer:
+                self._conn.execute("BEGIN IMMEDIATE;")
+            self._tx_depth += 1
+            try:
+                yield
+            except BaseException:
+                self._tx_depth -= 1
+                if outer and self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK;")
+                raise
+            else:
+                self._tx_depth -= 1
+                if outer and self._conn.in_transaction:
+                    self._conn.execute("COMMIT;")
 
     @property
     def revision(self) -> int:
@@ -202,16 +233,58 @@ class LexicalOntologyStore:
                 ON lexical_senses (language, lemma, status);
             CREATE INDEX IF NOT EXISTS idx_sense_synset
                 ON lexical_senses (synset_id);
+            CREATE TABLE IF NOT EXISTS ontology_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS ontology_source_support (
+                table_name TEXT NOT NULL,
+                key_id TEXT NOT NULL,
+                source TEXT NOT NULL,
+                weight REAL NOT NULL,
+                version INTEGER NOT NULL DEFAULT 0,
+                revoked INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (table_name, key_id, source)
+            );
             """
         )
-        cols = {
-            row[1] for row in self._conn.execute("PRAGMA table_info(lexical_entries);").fetchall()
-        }
-        if "frequency" not in cols:
-            self._conn.execute(
-                "ALTER TABLE lexical_entries ADD COLUMN frequency INTEGER NOT NULL DEFAULT 0;"
-            )
-        self._conn.commit()
+        with self._write_lock:
+            with self._write_tx():
+                cols = {
+                    row[1]
+                    for row in self._conn.execute("PRAGMA table_info(lexical_entries);").fetchall()
+                }
+                if "frequency" not in cols:
+                    self._conn.execute(
+                        "ALTER TABLE lexical_entries ADD COLUMN frequency INTEGER NOT NULL DEFAULT 0;"
+                    )
+                sup_cols = {
+                    row[1]
+                    for row in self._conn.execute(
+                        "PRAGMA table_info(ontology_source_support);"
+                    ).fetchall()
+                }
+                if "version" not in sup_cols:
+                    self._conn.execute(
+                        "ALTER TABLE ontology_source_support ADD COLUMN version INTEGER NOT NULL DEFAULT 0;"
+                    )
+                if "revoked" not in sup_cols:
+                    self._conn.execute(
+                        "ALTER TABLE ontology_source_support ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0;"
+                    )
+                # Idempotent migration: backfill legacy semantic_relations & concept_alignments
+                # rows into ontology_source_support so new lower-confidence sources never clobber
+                # pre-existing independent support (R20B).
+                self._migrate_legacy_source_support_in_tx()
+                # Hydrate durable monotonic revision across reopen/restart (R20 / AGKI-012).
+                rev_row = self._conn.execute(
+                    "SELECT value FROM ontology_meta WHERE key = 'revision';"
+                ).fetchone()
+                if rev_row is not None:
+                    try:
+                        self._revision = max(0, int(rev_row[0]))
+                    except (TypeError, ValueError):
+                        self._revision = 0
 
         cur = self._conn.execute("SELECT count(*) FROM lexical_entries;")
         row = cur.fetchone()
@@ -219,6 +292,72 @@ class LexicalOntologyStore:
             from hbllm.hcir.language.ontology_bootstrap import CORE_ONTOLOGY_RECORDS
 
             self.upsert_many(CORE_ONTOLOGY_RECORDS, source="core_bootstrap")
+
+    def _migrate_legacy_source_support_in_tx(self) -> int:
+        """Idempotently backfill legacy projection rows lacking source-support records (R20B)."""
+        migrated = 0
+        rel_rows = self._conn.execute(
+            "SELECT language, subject, relation, object, weight, source FROM semantic_relations"
+        ).fetchall()
+        for lang, subj, rel, obj, wt, src in rel_rows:
+            key_id = f"{lang}\0{subj}\0{rel}\0{obj}"
+            exists = self._conn.execute(
+                "SELECT 1 FROM ontology_source_support "
+                "WHERE table_name = 'semantic_relations' AND key_id = ? LIMIT 1",
+                (key_id,),
+            ).fetchone()
+            if exists is None and math.isfinite(float(wt)) and float(wt) > 0.0:
+                eff_src = str(src or "").strip() or "legacy_uncalibrated"
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO ontology_source_support "
+                    "(table_name, key_id, source, weight) VALUES ('semantic_relations', ?, ?, ?)",
+                    (key_id, eff_src, float(wt)),
+                )
+                migrated += 1
+        align_rows = self._conn.execute(
+            "SELECT language, lemma, en_concept, confidence, source FROM concept_alignments"
+        ).fetchall()
+        for lang, lem, en_c, conf, src in align_rows:
+            key_id = f"{lang}\0{lem}\0{en_c}"
+            exists = self._conn.execute(
+                "SELECT 1 FROM ontology_source_support "
+                "WHERE table_name = 'concept_alignments' AND key_id = ? LIMIT 1",
+                (key_id,),
+            ).fetchone()
+            if exists is None and math.isfinite(float(conf)) and float(conf) > 0.0:
+                eff_src = str(src or "").strip() or "legacy_uncalibrated"
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO ontology_source_support "
+                    "(table_name, key_id, source, weight) VALUES ('concept_alignments', ?, ?, ?)",
+                    (key_id, eff_src, max(0.0, min(1.0, float(conf)))),
+                )
+                migrated += 1
+
+        return migrated
+
+    def _stage_revision_in_tx(self) -> int:
+        """Persist monotonic revision increment inside open SQLite tx WITHOUT mutating RAM yet (R20B)."""
+        cur_row = self._conn.execute(
+            "SELECT value FROM ontology_meta WHERE key = 'revision';"
+        ).fetchone()
+        db_rev = self._revision
+        if cur_row is not None:
+            try:
+                db_rev = max(db_rev, int(cur_row[0]))
+            except (TypeError, ValueError):
+                pass
+        next_rev = db_rev + 1
+        self._conn.execute(
+            "INSERT INTO ontology_meta (key, value) VALUES ('revision', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+            (str(next_rev),),
+        )
+        return next_rev
+
+    def _commit_revision_in_ram(self, staged_rev: int | None) -> None:
+        """Publish staged revision to RAM ONLY after SQLite transaction commits cleanly (R20B)."""
+        if staged_rev is not None and staged_rev > self._revision:
+            self._revision = staged_rev
 
     def upsert_many(
         self,
@@ -239,7 +378,12 @@ class LexicalOntologyStore:
                 continue
             lang = str(rec.language).strip().lower() or "en"
             pos = str(rec.pos).strip().lower() or "noun"
-            hyps = [str(h).strip().lower() for h in rec.hypernyms if str(h).strip()]
+            # R19: Strip self-edges consistently from BOTH hypernyms_json AND edge_rows!
+            hyps = [
+                str(h).strip().lower()
+                for h in rec.hypernyms
+                if str(h).strip() and str(h).strip().lower() != lemma
+            ]
             syns = [str(s).strip().lower() for s in rec.synonyms if str(s).strip()]
             roles = [str(r).strip() for r in rec.thematic_roles if str(r).strip()]
             defn = str(rec.definition or "")
@@ -263,8 +407,7 @@ class LexicalOntologyStore:
                 )
             )
             for parent in hyps:
-                if parent != lemma:
-                    edge_rows.append((lang, lemma, parent, source))
+                edge_rows.append((lang, lemma, parent, source))
 
         on_conflict_sql = (
             """
@@ -290,58 +433,57 @@ class LexicalOntologyStore:
             """
         )
 
-        with self._conn:
-            before_snaps = self.snapshot_records(records_list) if snapshot_out is not None else None
-            self._conn.executemany(
-                f"""
-                INSERT INTO lexical_entries (
-                    language, lemma, pos, definition,
-                    hypernyms_json, synonyms_json, thematic_roles_json, domain, source, frequency
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                {on_conflict_sql}
-                """,
-                entry_rows,
-            )
-            if edge_rows:
-                self._conn.executemany(
-                    """
-                    INSERT OR IGNORE INTO hypernym_edges (language, child, parent, source)
-                    VALUES (?, ?, ?, ?)
-                    """,
-                    edge_rows,
+        with self._write_lock:
+            staged_rev: int | None = None
+            with self._write_tx():
+                # R19: Validate batch cycles INSIDE the same write transaction as publication!
+                if edge_rows and not self._validate_hypernym_batch(edge_rows):
+                    return 0, 0
+                before_snaps = (
+                    self.snapshot_records(records_list) if snapshot_out is not None else None
                 )
-            if snapshot_out is not None and before_snaps is not None:
-                after_snaps = self.snapshot_records(records_list)
-                after_entries = {tuple(x["key"]): x["before"] for x in after_snaps["entries"]}
-                after_edges = {tuple(x["key"]): x["before"] for x in after_snaps["edges"]}
-                snapshot_out.clear()
-                snapshot_out["entries"] = [
-                    {
-                        "key": x["key"],
-                        "before": x["before"],
-                        "after": after_entries.get(tuple(x["key"])),
-                    }
-                    for x in before_snaps["entries"]
-                ]
-                snapshot_out["edges"] = [
-                    {
-                        "key": x["key"],
-                        "before": x["before"],
-                        "after": after_edges.get(tuple(x["key"])),
-                    }
-                    for x in before_snaps["edges"]
-                ]
-        self._trusted_cache.clear()
-        self._freq_cache.clear()
-        self._lookup_cache.clear()
-        self._hypernyms_cache.clear()
-        self._is_a_cache.clear()
-        self._relations_cache.clear()
-        self._antonym_cache.clear()
-        self._align_cache.clear()
-        self._surface_cache.clear()
-        self._translit_cache.clear()
-        self._revision += 1
+                self._conn.executemany(
+                    f"""
+                    INSERT INTO lexical_entries (
+                        language, lemma, pos, definition,
+                        hypernyms_json, synonyms_json, thematic_roles_json, domain, source, frequency
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    {on_conflict_sql}
+                    """,
+                    entry_rows,
+                )
+                if edge_rows:
+                    self._conn.executemany(
+                        """
+                        INSERT OR IGNORE INTO hypernym_edges (language, child, parent, source)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        edge_rows,
+                    )
+                if snapshot_out is not None and before_snaps is not None:
+                    after_snaps = self.snapshot_records(records_list)
+                    after_entries = {tuple(x["key"]): x["before"] for x in after_snaps["entries"]}
+                    after_edges = {tuple(x["key"]): x["before"] for x in after_snaps["edges"]}
+                    snapshot_out.clear()
+                    snapshot_out["entries"] = [
+                        {
+                            "key": x["key"],
+                            "before": x["before"],
+                            "after": after_entries.get(tuple(x["key"])),
+                        }
+                        for x in before_snaps["entries"]
+                    ]
+                    snapshot_out["edges"] = [
+                        {
+                            "key": x["key"],
+                            "before": x["before"],
+                            "after": after_edges.get(tuple(x["key"])),
+                        }
+                        for x in before_snaps["edges"]
+                    ]
+                staged_rev = self._stage_revision_in_tx()
+            self._commit_revision_in_ram(staged_rev)
+            self._clear_all_caches()
         return len(entry_rows), len(edge_rows)
 
     def _clear_all_caches(self) -> None:
@@ -408,20 +550,30 @@ class LexicalOntologyStore:
         """CAS-safe compensation of scoped ontology-store rows touched by a rolled-back saga."""
         reverted = 0
         conflicts: list[dict[str, Any]] = []
-        with self._conn:
-            for item in snapshots.get("edges", []):
-                lang, child, parent = item["key"]
-                before = item.get("before")
-                after = item.get("after")
-                cur_row = self._conn.execute(
-                    "SELECT language, child, parent, source FROM hypernym_edges WHERE language = ? AND child = ? AND parent = ?",
-                    (lang, child, parent),
-                ).fetchone()
-                if before is None:
-                    if cur_row is None:
-                        continue
-                    if after is not None:
-                        if list(cur_row) != list(after):
+        with self._write_lock:
+            with self._write_tx():
+                for item in snapshots.get("edges", []):
+                    lang, child, parent = item["key"]
+                    before = item.get("before")
+                    after = item.get("after")
+                    cur_row = self._conn.execute(
+                        "SELECT language, child, parent, source FROM hypernym_edges WHERE language = ? AND child = ? AND parent = ?",
+                        (lang, child, parent),
+                    ).fetchone()
+                    if before is None:
+                        if cur_row is None:
+                            continue
+                        if after is not None:
+                            if list(cur_row) != list(after):
+                                conflicts.append(
+                                    {
+                                        "item_kind": "ontology_edge",
+                                        "item_id": f"{lang}:{child}->{parent}",
+                                        "reason": "cas_conflict:concurrent_ontology_edge_write",
+                                    }
+                                )
+                                continue
+                        elif str(cur_row[3]) != expected_source:
                             conflicts.append(
                                 {
                                     "item_kind": "ontology_edge",
@@ -430,38 +582,38 @@ class LexicalOntologyStore:
                                 }
                             )
                             continue
-                    elif str(cur_row[3]) != expected_source:
-                        conflicts.append(
-                            {
-                                "item_kind": "ontology_edge",
-                                "item_id": f"{lang}:{child}->{parent}",
-                                "reason": "cas_conflict:concurrent_ontology_edge_write",
-                            }
+                        res_del = self._conn.execute(
+                            "DELETE FROM hypernym_edges WHERE language = ? AND child = ? AND parent = ? AND source = ?",
+                            (lang, child, parent, str(cur_row[3])),
                         )
-                        continue
-                    res_del = self._conn.execute(
-                        "DELETE FROM hypernym_edges WHERE language = ? AND child = ? AND parent = ? AND source = ?",
-                        (lang, child, parent, str(cur_row[3])),
-                    )
-                    if res_del.rowcount:
-                        reverted += 1
-            for item in snapshots.get("entries", []):
-                lang, lemma, pos = item["key"]
-                before = item.get("before")
-                after = item.get("after")
-                cur_row = self._conn.execute(
-                    """
-                    SELECT language, lemma, pos, definition, hypernyms_json, synonyms_json,
-                           thematic_roles_json, domain, source, frequency
-                    FROM lexical_entries WHERE language = ? AND lemma = ? AND pos = ?
-                    """,
-                    (lang, lemma, pos),
-                ).fetchone()
-                if before is None:
-                    if cur_row is None:
-                        continue
-                    if after is not None:
-                        if list(cur_row) != list(after):
+                        if res_del.rowcount:
+                            reverted += 1
+                for item in snapshots.get("entries", []):
+                    lang, lemma, pos = item["key"]
+                    before = item.get("before")
+                    after = item.get("after")
+                    cur_row = self._conn.execute(
+                        """
+                        SELECT language, lemma, pos, definition, hypernyms_json, synonyms_json,
+                               thematic_roles_json, domain, source, frequency
+                        FROM lexical_entries WHERE language = ? AND lemma = ? AND pos = ?
+                        """,
+                        (lang, lemma, pos),
+                    ).fetchone()
+                    if before is None:
+                        if cur_row is None:
+                            continue
+                        if after is not None:
+                            if list(cur_row) != list(after):
+                                conflicts.append(
+                                    {
+                                        "item_kind": "ontology_entry",
+                                        "item_id": f"{lang}:{lemma}:{pos}",
+                                        "reason": "cas_conflict:concurrent_ontology_entry_write",
+                                    }
+                                )
+                                continue
+                        elif str(cur_row[8]) != expected_source:
                             conflicts.append(
                                 {
                                     "item_kind": "ontology_entry",
@@ -470,40 +622,40 @@ class LexicalOntologyStore:
                                 }
                             )
                             continue
-                    elif str(cur_row[8]) != expected_source:
-                        conflicts.append(
-                            {
-                                "item_kind": "ontology_entry",
-                                "item_id": f"{lang}:{lemma}:{pos}",
-                                "reason": "cas_conflict:concurrent_ontology_entry_write",
-                            }
+                        res_del = self._conn.execute(
+                            """
+                            DELETE FROM lexical_entries
+                            WHERE language = ? AND lemma = ? AND pos = ?
+                              AND definition = ? AND hypernyms_json = ? AND synonyms_json = ?
+                              AND thematic_roles_json = ? AND domain = ? AND source = ? AND frequency = ?
+                            """,
+                            tuple(cur_row),
                         )
-                        continue
-                    res_del = self._conn.execute(
-                        """
-                        DELETE FROM lexical_entries
-                        WHERE language = ? AND lemma = ? AND pos = ?
-                          AND definition = ? AND hypernyms_json = ? AND synonyms_json = ?
-                          AND thematic_roles_json = ? AND domain = ? AND source = ? AND frequency = ?
-                        """,
-                        tuple(cur_row),
-                    )
-                    if res_del.rowcount:
-                        reverted += 1
-                else:
-                    if cur_row is None:
-                        conflicts.append(
-                            {
-                                "item_kind": "ontology_entry",
-                                "item_id": f"{lang}:{lemma}:{pos}",
-                                "reason": "cas_conflict:concurrent_ontology_entry_delete",
-                            }
-                        )
-                        continue
-                    if list(cur_row) == list(before):
-                        continue
-                    if after is not None:
-                        if list(cur_row) != list(after):
+                        if res_del.rowcount:
+                            reverted += 1
+                    else:
+                        if cur_row is None:
+                            conflicts.append(
+                                {
+                                    "item_kind": "ontology_entry",
+                                    "item_id": f"{lang}:{lemma}:{pos}",
+                                    "reason": "cas_conflict:concurrent_ontology_entry_delete",
+                                }
+                            )
+                            continue
+                        if list(cur_row) == list(before):
+                            continue
+                        if after is not None:
+                            if list(cur_row) != list(after):
+                                conflicts.append(
+                                    {
+                                        "item_kind": "ontology_entry",
+                                        "item_id": f"{lang}:{lemma}:{pos}",
+                                        "reason": "cas_conflict:concurrent_ontology_entry_update",
+                                    }
+                                )
+                                continue
+                        elif str(cur_row[8]) not in (expected_source, str(before[8])):
                             conflicts.append(
                                 {
                                     "item_kind": "ontology_entry",
@@ -512,39 +664,31 @@ class LexicalOntologyStore:
                                 }
                             )
                             continue
-                    elif str(cur_row[8]) not in (expected_source, str(before[8])):
-                        conflicts.append(
-                            {
-                                "item_kind": "ontology_entry",
-                                "item_id": f"{lang}:{lemma}:{pos}",
-                                "reason": "cas_conflict:concurrent_ontology_entry_update",
-                            }
+                        self._conn.execute(
+                            """
+                            UPDATE lexical_entries
+                            SET definition = ?, hypernyms_json = ?, synonyms_json = ?,
+                                thematic_roles_json = ?, domain = ?, source = ?, frequency = ?
+                            WHERE language = ? AND lemma = ? AND pos = ?
+                            """,
+                            (
+                                before[3],
+                                before[4],
+                                before[5],
+                                before[6],
+                                before[7],
+                                before[8],
+                                int(before[9]),
+                                lang,
+                                lemma,
+                                pos,
+                            ),
                         )
-                        continue
-                    self._conn.execute(
-                        """
-                        UPDATE lexical_entries
-                        SET definition = ?, hypernyms_json = ?, synonyms_json = ?,
-                            thematic_roles_json = ?, domain = ?, source = ?, frequency = ?
-                        WHERE language = ? AND lemma = ? AND pos = ?
-                        """,
-                        (
-                            before[3],
-                            before[4],
-                            before[5],
-                            before[6],
-                            before[7],
-                            before[8],
-                            int(before[9]),
-                            lang,
-                            lemma,
-                            pos,
-                        ),
-                    )
-                    reverted += 1
-        if reverted:
-            self._clear_all_caches()
-            self._revision += 1
+                        reverted += 1
+                staged_rev = self._stage_revision_in_tx() if reverted else None
+            if reverted:
+                self._commit_revision_in_ram(staged_rev)
+                self._clear_all_caches()
         return reverted, conflicts
 
     def lookup(self, lemma: str, *, language: str = "en") -> list[StoredLexicalEntry]:
@@ -553,66 +697,68 @@ class LexicalOntologyStore:
         if not key:
             return []
         cache_key = (language, key)
-        if cache_key in self._lookup_cache:
-            return self._lookup_cache[cache_key]
-        cur = self._conn.execute(
-            """
-            SELECT lemma, pos, language, definition,
-                   hypernyms_json, synonyms_json, thematic_roles_json, domain, source, frequency
-            FROM lexical_entries
-            WHERE language = ? AND lemma = ?
-            ORDER BY
-                CASE
-                    WHEN source = 'core_ontology' THEN 0
-                    WHEN source IN ('open_english_wordnet', 't4_reading_curriculum', 't3_llm_scaffold') THEN 1
-                    WHEN definition LIKE 'Corpus-grounded%' OR source = 'corpus:gutenberg_cache' THEN 3
-                    ELSE 2
-                END,
-                CASE pos
-                    WHEN 'noun' THEN 0
-                    WHEN 'n' THEN 0
-                    WHEN 'verb' THEN 1
-                    WHEN 'v' THEN 1
-                    WHEN 'adj' THEN 2
-                    WHEN 'a' THEN 2
-                    WHEN 's' THEN 2
-                    ELSE 3
-                END
-            """,
-            (language, key),
-        )
-        results: list[StoredLexicalEntry] = []
-        for row in cur.fetchall():
-            results.append(
-                StoredLexicalEntry(
-                    lemma=row[0],
-                    pos=row[1],
-                    language=row[2],
-                    definition=row[3],
-                    hypernyms=tuple(json.loads(row[4])),
-                    synonyms=tuple(json.loads(row[5])),
-                    thematic_roles=tuple(json.loads(row[6])),
-                    domain=row[7],
-                    source=row[8],
-                    frequency=int(row[9] or 0),
-                )
+        with self._write_lock:
+            if cache_key in self._lookup_cache:
+                return self._lookup_cache[cache_key]
+            cur = self._conn.execute(
+                """
+                SELECT lemma, pos, language, definition,
+                       hypernyms_json, synonyms_json, thematic_roles_json, domain, source, frequency
+                FROM lexical_entries
+                WHERE language = ? AND lemma = ?
+                ORDER BY
+                    CASE
+                        WHEN source = 'core_ontology' THEN 0
+                        WHEN source IN ('open_english_wordnet', 't4_reading_curriculum', 't3_llm_scaffold') THEN 1
+                        WHEN definition LIKE 'Corpus-grounded%' OR source = 'corpus:gutenberg_cache' THEN 3
+                        ELSE 2
+                    END,
+                    CASE pos
+                        WHEN 'noun' THEN 0
+                        WHEN 'n' THEN 0
+                        WHEN 'verb' THEN 1
+                        WHEN 'v' THEN 1
+                        WHEN 'adj' THEN 2
+                        WHEN 'a' THEN 2
+                        WHEN 's' THEN 2
+                        ELSE 3
+                    END
+                """,
+                (language, key),
             )
-        if len(self._lookup_cache) < 32768:
-            self._lookup_cache[cache_key] = results
-        return results
+            results: list[StoredLexicalEntry] = []
+            for row in cur.fetchall():
+                results.append(
+                    StoredLexicalEntry(
+                        lemma=row[0],
+                        pos=row[1],
+                        language=row[2],
+                        definition=row[3],
+                        hypernyms=tuple(json.loads(row[4])),
+                        synonyms=tuple(json.loads(row[5])),
+                        thematic_roles=tuple(json.loads(row[6])),
+                        domain=row[7],
+                        source=row[8],
+                        frequency=int(row[9] or 0),
+                    )
+                )
+            if len(self._lookup_cache) < 32768:
+                self._lookup_cache[cache_key] = results
+            return results
 
     def has_word(self, lemma: str, *, language: str = "en") -> bool:
         key = lemma.strip().lower()
         if not key:
             return False
         cache_key = (language, key)
-        if cache_key in self._lookup_cache:
-            return bool(self._lookup_cache[cache_key])
-        cur = self._conn.execute(
-            "SELECT 1 FROM lexical_entries WHERE language = ? AND lemma = ? LIMIT 1",
-            (language, key),
-        )
-        return cur.fetchone() is not None
+        with self._write_lock:
+            if cache_key in self._lookup_cache:
+                return bool(self._lookup_cache[cache_key])
+            cur = self._conn.execute(
+                "SELECT 1 FROM lexical_entries WHERE language = ? AND lemma = ? LIMIT 1",
+                (language, key),
+            )
+            return cur.fetchone() is not None
 
     def get_word_frequency(self, lemma: str, *, language: str = "en") -> int:
         """Return max recorded corpus frequency for *lemma* (0 if unknown)."""
@@ -620,21 +766,22 @@ class LexicalOntologyStore:
         if not key:
             return 0
         cache_key = (language, key)
-        if cache_key in self._freq_cache:
-            return self._freq_cache[cache_key]
-        row = self._conn.execute(
-            "SELECT COALESCE(MAX(frequency), 0), definition FROM lexical_entries "
-            "WHERE language = ? AND lemma = ?",
-            (language, key),
-        ).fetchone()
-        freq = int(row[0] or 0) if row else 0
-        if freq == 0 and row and row[1]:
-            m = _CORPUS_FREQ_RE.search(str(row[1]))
-            if m:
-                freq = int(m.group(1))
-        if len(self._freq_cache) < 16384:
-            self._freq_cache[cache_key] = freq
-        return freq
+        with self._write_lock:
+            if cache_key in self._freq_cache:
+                return self._freq_cache[cache_key]
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(frequency), 0), definition FROM lexical_entries "
+                "WHERE language = ? AND lemma = ?",
+                (language, key),
+            ).fetchone()
+            freq = int(row[0] or 0) if row else 0
+            if freq == 0 and row and row[1]:
+                m = _CORPUS_FREQ_RE.search(str(row[1]))
+                if m:
+                    freq = int(m.group(1))
+            if len(self._freq_cache) < 16384:
+                self._freq_cache[cache_key] = freq
+            return freq
 
     def record_frequencies(self, counts: Mapping[str, int], *, language: str = "en") -> None:
         """Persist or increment word frequencies for existing entries in SQLite."""
@@ -645,14 +792,21 @@ class LexicalOntologyStore:
         ]
         if not rows:
             return
-        with self._conn:
-            self._conn.executemany(
-                "UPDATE lexical_entries SET frequency = MAX(frequency, ?) "
-                "WHERE language = ? AND lemma = ?",
-                rows,
-            )
-        self._freq_cache.clear()
-        self._trusted_cache.clear()
+        with self._write_lock:
+            staged_rev: int | None = None
+            with self._write_tx():
+                before = self._conn.total_changes
+                self._conn.executemany(
+                    "UPDATE lexical_entries SET frequency = MAX(frequency, ?) "
+                    "WHERE language = ? AND lemma = ? AND frequency < ?",
+                    [(f, lang, lem, f) for f, lang, lem in rows],
+                )
+                if self._conn.total_changes > before:
+                    staged_rev = self._stage_revision_in_tx()
+            if staged_rev is not None:
+                self._commit_revision_in_ram(staged_rev)
+                self._freq_cache.clear()
+                self._trusted_cache.clear()
 
     def is_trusted_word(
         self,
@@ -666,18 +820,19 @@ class LexicalOntologyStore:
         if not key:
             return False
         cache_key = (language, key)
-        if cache_key in self._trusted_cache:
-            return self._trusted_cache[cache_key]
-        cur = self._conn.execute(
-            "SELECT 1 FROM lexical_entries WHERE language = ? AND lemma = ? "
-            "AND (source NOT IN ('corpus:gutenberg_cache', 'hcir_language_gateway', 'discourse_expository') OR frequency >= ?) "
-            "LIMIT 1",
-            (language, key, int(min_corpus_freq)),
-        )
-        trusted = cur.fetchone() is not None
-        if len(self._trusted_cache) < 8192:
-            self._trusted_cache[cache_key] = trusted
-        return trusted
+        with self._write_lock:
+            if cache_key in self._trusted_cache:
+                return self._trusted_cache[cache_key]
+            cur = self._conn.execute(
+                "SELECT 1 FROM lexical_entries WHERE language = ? AND lemma = ? "
+                "AND (source NOT IN ('corpus:gutenberg_cache', 'hcir_language_gateway', 'discourse_expository') OR frequency >= ?) "
+                "LIMIT 1",
+                (language, key, int(min_corpus_freq)),
+            )
+            trusted = cur.fetchone() is not None
+            if len(self._trusted_cache) < 8192:
+                self._trusted_cache[cache_key] = trusted
+            return trusted
 
     def fuzzy_lookup(
         self,
@@ -762,16 +917,81 @@ class LexicalOntologyStore:
         if not key:
             return []
         cache_key = (language, key)
-        if cache_key in self._hypernyms_cache:
-            return self._hypernyms_cache[cache_key]
-        cur = self._conn.execute(
-            "SELECT parent FROM hypernym_edges WHERE language = ? AND child = ?",
-            (language, key),
-        )
-        res = [row[0] for row in cur.fetchall()]
-        if len(self._hypernyms_cache) < 32768:
-            self._hypernyms_cache[cache_key] = res
-        return res
+        with self._write_lock:
+            if cache_key in self._hypernyms_cache:
+                return self._hypernyms_cache[cache_key]
+            cur = self._conn.execute(
+                "SELECT parent FROM hypernym_edges WHERE language = ? AND child = ?",
+                (language, key),
+            )
+            res = [row[0] for row in cur.fetchall()]
+            if len(self._hypernyms_cache) < 32768:
+                self._hypernyms_cache[cache_key] = res
+            return res
+
+    def is_a_detailed(
+        self,
+        child: str,
+        ancestor: str,
+        *,
+        language: str = "en",
+        max_depth: int = 8,
+        max_visited: int = 10_000,
+        max_edges: int = 50_000,
+        deadline_mono: float | None = None,
+    ) -> dict[str, Any]:
+        """Transitive taxonomic proof distinguishing ``true``, ``false``, and ``truncated`` (R19/AGKI-009)."""
+        start = child.strip().lower()
+        target = ancestor.strip().lower()
+        with self._write_lock:
+            if not start or not target:
+                return {"status": "false", "path": [], "revision": self._revision}
+            if start == target:
+                return {"status": "true", "path": [start], "revision": self._revision}
+            eff_depth = max(0, int(max_depth))
+            visited: set[str] = {start}
+            queue: deque[tuple[str, list[str], int]] = deque([(start, [start], 0)])
+            truncated = False
+            edges_examined = 0
+            while queue:
+                if deadline_mono is not None and time.monotonic() > deadline_mono:
+                    return {"status": "truncated", "path": [], "revision": self._revision}
+                curr, path, depth = queue.popleft()
+                if depth >= eff_depth:
+                    has_more = self._conn.execute(
+                        "SELECT 1 FROM hypernym_edges WHERE language = ? AND child = ? LIMIT 1",
+                        (language, curr),
+                    ).fetchone()
+                    if has_more is not None:
+                        truncated = True
+                    continue
+                cur_edges = self._conn.execute(
+                    "SELECT parent FROM hypernym_edges WHERE language = ? AND child = ?",
+                    (language, curr),
+                )
+                for (parent_raw,) in cur_edges:
+                    if deadline_mono is not None and time.monotonic() > deadline_mono:
+                        return {"status": "truncated", "path": [], "revision": self._revision}
+                    parent = str(parent_raw)
+                    edges_examined += 1
+                    if edges_examined > max_edges:
+                        return {"status": "truncated", "path": [], "revision": self._revision}
+                    if parent == target:
+                        return {
+                            "status": "true",
+                            "path": [*path, parent],
+                            "revision": self._revision,
+                        }
+                    if parent not in visited:
+                        if len(visited) >= max_visited:
+                            return {"status": "truncated", "path": [], "revision": self._revision}
+                        visited.add(parent)
+                        queue.append((parent, [*path, parent], depth + 1))
+            return {
+                "status": "truncated" if truncated else "false",
+                "path": [],
+                "revision": self._revision,
+            }
 
     def is_a(
         self,
@@ -788,79 +1008,156 @@ class LexicalOntologyStore:
             return False
         if start == target:
             return True
-        cache_key = (language, start, target)
-        if cache_key in self._is_a_cache:
-            return self._is_a_cache[cache_key]
+        eff_depth = max(0, int(max_depth))
+        with self._write_lock:
+            cache_key = (language, start, target, eff_depth, self._revision)
+            if cache_key in self._is_a_cache:
+                return self._is_a_cache[cache_key]
+            res = self.is_a_detailed(start, target, language=language, max_depth=eff_depth)
+            matched = res["status"] == "true"
+            if len(self._is_a_cache) < 32768:
+                self._is_a_cache[cache_key] = matched
+            return matched
 
-        visited: set[str] = {start}
-        queue: deque[tuple[str, int]] = deque([(start, 0)])
-        while queue:
-            curr, depth = queue.popleft()
-            if depth >= max_depth:
-                continue
-            for parent in self.get_hypernyms(curr, language=language):
-                if parent == target:
-                    if len(self._is_a_cache) < 32768:
-                        self._is_a_cache[cache_key] = True
-                    return True
-                if parent not in visited:
-                    visited.add(parent)
-                    queue.append((parent, depth + 1))
-        if len(self._is_a_cache) < 32768:
-            self._is_a_cache[cache_key] = False
-        return False
-
-    def _would_create_hypernym_cycle(self, language: str, child: str, parent: str) -> bool:
-        """Return True if adding ``child -> parent`` closes an ancestor cycle."""
+    def _would_create_hypernym_cycle(
+        self,
+        language: str,
+        child: str,
+        parent: str,
+        *,
+        pending_edges: dict[tuple[str, str], set[str]] | None = None,
+        max_visited: int = 100_000,
+        edge_budget: list[int] | None = None,
+        deadline_mono: float | None = None,
+    ) -> bool:
+        """Return True if adding ``child -> parent`` closes a cycle (or exceeds bound; fail closed)."""
         if child == parent:
             return True
         visited: set[str] = {parent}
         queue: deque[str] = deque([parent])
-        depth = 0
-        while queue and depth < 16:
-            level_n = len(queue)
-            for _ in range(level_n):
-                cur = queue.popleft()
-                rows = self._conn.execute(
-                    "SELECT parent FROM hypernym_edges WHERE language = ? AND child = ?",
-                    (language, cur),
-                ).fetchall()
-                for (nxt,) in rows:
-                    nxt_s = str(nxt)
+        while queue:
+            if deadline_mono is not None and time.monotonic() > deadline_mono:
+                return True
+            if len(visited) >= max_visited:
+                # Fail closed: cannot certify acyclicity within bound.
+                return True
+            cur = queue.popleft()
+            db_cur = self._conn.execute(
+                "SELECT parent FROM hypernym_edges WHERE language = ? AND child = ?",
+                (language, cur),
+            )
+            for (nxt,) in db_cur:
+                if deadline_mono is not None and time.monotonic() > deadline_mono:
+                    return True
+                if edge_budget is not None:
+                    edge_budget[0] -= 1
+                    if edge_budget[0] < 0:
+                        return True
+                nxt_s = str(nxt)
+                if nxt_s == child:
+                    return True
+                if nxt_s not in visited:
+                    if len(visited) >= max_visited:
+                        return True
+                    visited.add(nxt_s)
+                    queue.append(nxt_s)
+            if pending_edges:
+                for nxt_s in pending_edges.get((language, cur), ()):
+                    if deadline_mono is not None and time.monotonic() > deadline_mono:
+                        return True
+                    if edge_budget is not None:
+                        edge_budget[0] -= 1
+                        if edge_budget[0] < 0:
+                            return True
                     if nxt_s == child:
                         return True
                     if nxt_s not in visited:
+                        if len(visited) >= max_visited:
+                            return True
                         visited.add(nxt_s)
                         queue.append(nxt_s)
-            depth += 1
         return False
+
+    def _validate_hypernym_batch(
+        self,
+        edges: list[tuple[str, str, str, str]],
+        *,
+        max_visited: int = 50_000,
+        max_total_edges: int = 200_000,
+        deadline_s: float | None = 5.0,
+    ) -> bool:
+        """Atomically verify the ENTIRE batch + committed DAG contains ZERO cycles (R19)."""
+        pending_edges: dict[tuple[str, str], set[str]] = {}
+        seen_batch: set[tuple[str, str, str]] = set()
+        edge_budget = [max_total_edges]
+        deadline_mono = (
+            time.monotonic() + deadline_s if deadline_s is not None and deadline_s > 0 else None
+        )
+        for lang, child, parent, _src in edges:
+            if deadline_mono is not None and time.monotonic() > deadline_mono:
+                return False
+            lang_c = str(lang).strip().lower() or "en"
+            child_c = str(child).strip().lower()
+            parent_c = str(parent).strip().lower()
+            if not child_c or not parent_c or child_c == parent_c:
+                return False
+            ek = (lang_c, child_c, parent_c)
+            if ek in seen_batch:
+                continue
+            if self._would_create_hypernym_cycle(
+                lang_c,
+                child_c,
+                parent_c,
+                pending_edges=pending_edges,
+                max_visited=max_visited,
+                edge_budget=edge_budget,
+                deadline_mono=deadline_mono,
+            ):
+                return False
+            seen_batch.add(ek)
+            pending_edges.setdefault((lang_c, child_c), set()).add(parent_c)
+        return True
 
     def upsert_hypernyms(
         self,
         edges: Iterable[tuple[str, str, str, str]],
     ) -> int:
-        """Insert ``(language, child, parent, source)`` hypernym edges enforcing DAG acyclicity."""
-        rows: list[tuple[str, str, str, str]] = []
+        """Atomically insert ``(language, child, parent, source)`` hypernym edges (all-or-nothing DAG, R19)."""
+        raw_edges: list[tuple[str, str, str, str]] = []
+        seen_batch: set[tuple[str, str, str]] = set()
         for lang, child, parent, src in edges:
             lang_c = str(lang).strip().lower() or "en"
             child_c = str(child).strip().lower()
             parent_c = str(parent).strip().lower()
             if not child_c or not parent_c or child_c == parent_c:
+                return 0
+            ek = (lang_c, child_c, parent_c)
+            if ek in seen_batch:
                 continue
-            if self._would_create_hypernym_cycle(lang_c, child_c, parent_c):
-                continue
-            rows.append((lang_c, child_c, parent_c, str(src or "")))
-        if not rows:
+            seen_batch.add(ek)
+            raw_edges.append((lang_c, child_c, parent_c, str(src or "")))
+        if not raw_edges:
             return 0
-        with self._conn:
-            self._conn.executemany(
-                "INSERT OR IGNORE INTO hypernym_edges (language, child, parent, source) "
-                "VALUES (?, ?, ?, ?)",
-                rows,
-            )
-        self._hypernyms_cache.clear()
-        self._is_a_cache.clear()
-        return len(rows)
+        with self._write_lock:
+            staged_rev: int | None = None
+            with self._write_tx():
+                # R19: Validate cycles INSIDE the same write transaction as publication!
+                if not self._validate_hypernym_batch(raw_edges):
+                    return 0
+                before = self._conn.total_changes
+                self._conn.executemany(
+                    "INSERT OR IGNORE INTO hypernym_edges (language, child, parent, source) "
+                    "VALUES (?, ?, ?, ?)",
+                    raw_edges,
+                )
+                inserted = self._conn.total_changes - before
+                if inserted > 0:
+                    staged_rev = self._stage_revision_in_tx()
+            if inserted > 0:
+                self._commit_revision_in_ram(staged_rev)
+                self._hypernyms_cache.clear()
+                self._is_a_cache.clear()
+        return inserted
 
     def upsert_sense(
         self,
@@ -896,41 +1193,43 @@ class LexicalOntologyStore:
         )
         conf_val = max(0.0, min(1.0, float(confidence)))
         now_ts = time.time()
-        with self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO lexical_senses (
-                    sense_id, synset_id, language, lemma, pos, definition, domain,
-                    hypernyms_json, thematic_frames_json, confidence, status,
-                    provenance, revision, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-                ON CONFLICT(sense_id) DO UPDATE SET
-                    definition = CASE WHEN excluded.definition != '' THEN excluded.definition ELSE lexical_senses.definition END,
-                    hypernyms_json = CASE WHEN excluded.hypernyms_json != '[]' THEN excluded.hypernyms_json ELSE lexical_senses.hypernyms_json END,
-                    thematic_frames_json = CASE WHEN excluded.thematic_frames_json != '[]' THEN excluded.thematic_frames_json ELSE lexical_senses.thematic_frames_json END,
-                    confidence = excluded.confidence,
-                    status = excluded.status,
-                    provenance = CASE WHEN excluded.provenance != '' THEN excluded.provenance ELSE lexical_senses.provenance END,
-                    revision = lexical_senses.revision + 1,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    eff_sense,
-                    eff_synset,
-                    clean_lang,
-                    clean_lemma,
-                    clean_pos,
-                    definition.strip(),
-                    domain.strip() or "general",
-                    hyps_j,
-                    frames_j,
-                    conf_val,
-                    status.strip().lower() or "active",
-                    provenance.strip(),
-                    now_ts,
-                ),
-            )
-        self._revision += 1
+        with self._write_lock:
+            with self._write_tx():
+                self._conn.execute(
+                    """
+                    INSERT INTO lexical_senses (
+                        sense_id, synset_id, language, lemma, pos, definition, domain,
+                        hypernyms_json, thematic_frames_json, confidence, status,
+                        provenance, revision, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    ON CONFLICT(sense_id) DO UPDATE SET
+                        definition = CASE WHEN excluded.definition != '' THEN excluded.definition ELSE lexical_senses.definition END,
+                        hypernyms_json = CASE WHEN excluded.hypernyms_json != '[]' THEN excluded.hypernyms_json ELSE lexical_senses.hypernyms_json END,
+                        thematic_frames_json = CASE WHEN excluded.thematic_frames_json != '[]' THEN excluded.thematic_frames_json ELSE lexical_senses.thematic_frames_json END,
+                        confidence = excluded.confidence,
+                        status = excluded.status,
+                        provenance = CASE WHEN excluded.provenance != '' THEN excluded.provenance ELSE lexical_senses.provenance END,
+                        revision = lexical_senses.revision + 1,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        eff_sense,
+                        eff_synset,
+                        clean_lang,
+                        clean_lemma,
+                        clean_pos,
+                        definition.strip(),
+                        domain.strip() or "general",
+                        hyps_j,
+                        frames_j,
+                        conf_val,
+                        status.strip().lower() or "active",
+                        provenance.strip(),
+                        now_ts,
+                    ),
+                )
+                staged_rev = self._stage_revision_in_tx()
+            self._commit_revision_in_ram(staged_rev)
         return eff_sense
 
     def lookup_senses(
@@ -945,22 +1244,23 @@ class LexicalOntologyStore:
         lang_c = language.strip().lower() or "en"
         if not key:
             return []
-        if include_deprecated:
-            rows = self._conn.execute(
-                "SELECT sense_id, synset_id, language, lemma, pos, definition, domain, "
-                "hypernyms_json, thematic_frames_json, confidence, status, provenance, revision, updated_at "
-                "FROM lexical_senses WHERE language = ? AND lemma = ? "
-                "ORDER BY confidence DESC, sense_id ASC",
-                (lang_c, key),
-            ).fetchall()
-        else:
-            rows = self._conn.execute(
-                "SELECT sense_id, synset_id, language, lemma, pos, definition, domain, "
-                "hypernyms_json, thematic_frames_json, confidence, status, provenance, revision, updated_at "
-                "FROM lexical_senses WHERE language = ? AND lemma = ? AND status = 'active' "
-                "ORDER BY confidence DESC, sense_id ASC",
-                (lang_c, key),
-            ).fetchall()
+        with self._write_lock:
+            if include_deprecated:
+                rows = self._conn.execute(
+                    "SELECT sense_id, synset_id, language, lemma, pos, definition, domain, "
+                    "hypernyms_json, thematic_frames_json, confidence, status, provenance, revision, updated_at "
+                    "FROM lexical_senses WHERE language = ? AND lemma = ? "
+                    "ORDER BY confidence DESC, sense_id ASC",
+                    (lang_c, key),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT sense_id, synset_id, language, lemma, pos, definition, domain, "
+                    "hypernyms_json, thematic_frames_json, confidence, status, provenance, revision, updated_at "
+                    "FROM lexical_senses WHERE language = ? AND lemma = ? AND status = 'active' "
+                    "ORDER BY confidence DESC, sense_id ASC",
+                    (lang_c, key),
+                ).fetchall()
         return [
             StoredLexicalSense(
                 sense_id=str(r[0]),
@@ -991,25 +1291,29 @@ class LexicalOntologyStore:
         provenance: str | None = None,
     ) -> bool:
         """Non-destructively revise confidence (including decreases) or deprecate an obsolete sense."""
-        row = self._conn.execute(
-            "SELECT confidence, status, definition, provenance FROM lexical_senses WHERE sense_id = ?",
-            (sense_id,),
-        ).fetchone()
-        if row is None:
-            return False
-        new_conf = (
-            max(0.0, min(1.0, float(confidence))) if confidence is not None else float(row[0])
-        )
-        new_status = str(status).strip().lower() if status is not None else str(row[1])
-        new_def = str(definition) if definition is not None else str(row[2])
-        new_prov = str(provenance) if provenance is not None else str(row[3])
-        with self._conn:
-            self._conn.execute(
-                "UPDATE lexical_senses SET confidence = ?, status = ?, definition = ?, "
-                "provenance = ?, revision = revision + 1, updated_at = ? WHERE sense_id = ?",
-                (new_conf, new_status, new_def, new_prov, time.time(), sense_id),
-            )
-        self._revision += 1
+        with self._write_lock:
+            with self._write_tx():
+                row = self._conn.execute(
+                    "SELECT confidence, status, definition, provenance FROM lexical_senses WHERE sense_id = ?",
+                    (sense_id,),
+                ).fetchone()
+                if row is None:
+                    return False
+                new_conf = (
+                    max(0.0, min(1.0, float(confidence)))
+                    if confidence is not None
+                    else float(row[0])
+                )
+                new_status = str(status).strip().lower() if status is not None else str(row[1])
+                new_def = str(definition) if definition is not None else str(row[2])
+                new_prov = str(provenance) if provenance is not None else str(row[3])
+                self._conn.execute(
+                    "UPDATE lexical_senses SET confidence = ?, status = ?, definition = ?, "
+                    "provenance = ?, revision = revision + 1, updated_at = ? WHERE sense_id = ?",
+                    (new_conf, new_status, new_def, new_prov, time.time(), sense_id),
+                )
+                staged_rev = self._stage_revision_in_tx()
+            self._commit_revision_in_ram(staged_rev)
         return True
 
     def migrate_lexical_entries_to_senses(self, *, limit: int = 50_000) -> int:
@@ -1049,35 +1353,95 @@ class LexicalOntologyStore:
         rows: Iterable[tuple[str, str, str, str, float, str]],
     ) -> int:
         """Bulk-upsert `(language, subject, relation, object, weight, source)` commonsense edges."""
-        cleaned = [
-            (
-                str(lang).strip().lower() or "en",
-                str(subj).strip().lower(),
-                str(rel).strip(),
-                str(obj).strip().lower(),
-                float(wt),
-                str(src or ""),
+        cleaned: list[tuple[str, str, str, str, float, str]] = []
+        for lang, subj, rel, obj, wt, src in rows:
+            if not (str(subj).strip() and str(rel).strip() and str(obj).strip()):
+                continue
+            try:
+                f_wt = float(wt)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(f_wt):
+                continue
+            cleaned.append(
+                (
+                    str(lang).strip().lower() or "en",
+                    str(subj).strip().lower(),
+                    str(rel).strip(),
+                    str(obj).strip().lower(),
+                    max(0.0, f_wt),
+                    str(src or ""),
+                )
             )
-            for lang, subj, rel, obj, wt, src in rows
-            if str(subj).strip() and str(rel).strip() and str(obj).strip()
-        ]
         if not cleaned:
             return 0
-        with self._conn:
-            self._conn.executemany(
-                """
-                INSERT INTO semantic_relations (language, subject, relation, object, weight, source)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(language, subject, relation, object) DO UPDATE SET
-                    weight = MAX(semantic_relations.weight, excluded.weight),
-                    source = CASE WHEN excluded.weight >= semantic_relations.weight
-                             THEN excluded.source ELSE semantic_relations.source END
-                """,
-                cleaned,
-            )
-        self._relations_cache.clear()
-        self._antonym_cache.clear()
-        return len(cleaned)
+        staged_rev: int | None = None
+        with self._write_lock:
+            with self._write_tx():
+                changed = 0
+                for lang_c, subj_c, rel_c, obj_c, wt_c, src_c in cleaned:
+                    key_id = f"{lang_c}\0{subj_c}\0{rel_c}\0{obj_c}"
+                    support_changed = False
+                    if wt_c <= 0.0:
+                        dcur = self._conn.execute(
+                            "DELETE FROM ontology_source_support "
+                            "WHERE table_name = 'semantic_relations' AND key_id = ? AND source = ?",
+                            (key_id, src_c),
+                        )
+                        support_changed = bool(dcur.rowcount and dcur.rowcount > 0)
+                    else:
+                        prev_sup = self._conn.execute(
+                            "SELECT weight FROM ontology_source_support "
+                            "WHERE table_name = 'semantic_relations' AND key_id = ? AND source = ?",
+                            (key_id, src_c),
+                        ).fetchone()
+                        if prev_sup is None or float(prev_sup[0]) != wt_c:
+                            self._conn.execute(
+                                "INSERT INTO ontology_source_support (table_name, key_id, source, weight) "
+                                "VALUES ('semantic_relations', ?, ?, ?) "
+                                "ON CONFLICT(table_name, key_id, source) DO UPDATE SET weight = excluded.weight",
+                                (key_id, src_c, wt_c),
+                            )
+                            support_changed = True
+                    best = self._conn.execute(
+                        "SELECT source, weight FROM ontology_source_support "
+                        "WHERE table_name = 'semantic_relations' AND key_id = ? "
+                        "ORDER BY weight DESC, source ASC LIMIT 1",
+                        (key_id,),
+                    ).fetchone()
+                    if best is None:
+                        cur = self._conn.execute(
+                            "DELETE FROM semantic_relations "
+                            "WHERE language = ? AND subject = ? AND relation = ? AND object = ?",
+                            (lang_c, subj_c, rel_c, obj_c),
+                        )
+                        if (cur.rowcount and cur.rowcount > 0) or support_changed:
+                            changed += 1
+                    else:
+                        b_src, b_wt = str(best[0]), float(best[1])
+                        prev = self._conn.execute(
+                            "SELECT weight, source FROM semantic_relations "
+                            "WHERE language = ? AND subject = ? AND relation = ? AND object = ?",
+                            (lang_c, subj_c, rel_c, obj_c),
+                        ).fetchone()
+                        if prev is None or float(prev[0]) != b_wt or str(prev[1]) != b_src:
+                            self._conn.execute(
+                                "INSERT INTO semantic_relations (language, subject, relation, object, weight, source) "
+                                "VALUES (?, ?, ?, ?, ?, ?) "
+                                "ON CONFLICT(language, subject, relation, object) DO UPDATE SET "
+                                "weight = excluded.weight, source = excluded.source",
+                                (lang_c, subj_c, rel_c, obj_c, b_wt, b_src),
+                            )
+                            changed += 1
+                        elif support_changed:
+                            changed += 1
+                if changed > 0:
+                    staged_rev = self._stage_revision_in_tx()
+            if changed > 0:
+                self._commit_revision_in_ram(staged_rev)
+                self._relations_cache.clear()
+                self._antonym_cache.clear()
+        return changed
 
     def get_relations(
         self,
@@ -1093,34 +1457,35 @@ class LexicalOntologyStore:
             return []
         rel_key = relation.strip() if relation else ""
         cache_key = (language, key, f"{rel_key}:{limit}")
-        if cache_key in self._relations_cache:
-            return self._relations_cache[cache_key]
-        if rel_key:
-            cur = self._conn.execute(
-                """
-                SELECT relation, object, weight
-                FROM semantic_relations
-                WHERE language = ? AND subject = ? AND relation = ?
-                ORDER BY weight DESC, object ASC
-                LIMIT ?
-                """,
-                (language, key, rel_key, int(limit)),
-            )
-        else:
-            cur = self._conn.execute(
-                """
-                SELECT relation, object, weight
-                FROM semantic_relations
-                WHERE language = ? AND subject = ?
-                ORDER BY weight DESC, relation ASC, object ASC
-                LIMIT ?
-                """,
-                (language, key, int(limit)),
-            )
-        res = [(str(r[0]), str(r[1]), float(r[2])) for r in cur.fetchall()]
-        if len(self._relations_cache) < 32768:
-            self._relations_cache[cache_key] = res
-        return res
+        with self._write_lock:
+            if cache_key in self._relations_cache:
+                return self._relations_cache[cache_key]
+            if rel_key:
+                cur = self._conn.execute(
+                    """
+                    SELECT relation, object, weight
+                    FROM semantic_relations
+                    WHERE language = ? AND subject = ? AND relation = ?
+                    ORDER BY weight DESC, object ASC
+                    LIMIT ?
+                    """,
+                    (language, key, rel_key, int(limit)),
+                )
+            else:
+                cur = self._conn.execute(
+                    """
+                    SELECT relation, object, weight
+                    FROM semantic_relations
+                    WHERE language = ? AND subject = ?
+                    ORDER BY weight DESC, relation ASC, object ASC
+                    LIMIT ?
+                    """,
+                    (language, key, int(limit)),
+                )
+            res = [(str(r[0]), str(r[1]), float(r[2])) for r in cur.fetchall()]
+            if len(self._relations_cache) < 32768:
+                self._relations_cache[cache_key] = res
+            return res
 
     def are_antonyms(
         self,
@@ -1136,54 +1501,280 @@ class LexicalOntologyStore:
             return False
         pair = (a, b) if a < b else (b, a)
         cache_key = (language, pair[0], pair[1])
-        if cache_key in self._antonym_cache:
-            return self._antonym_cache[cache_key]
-        row = self._conn.execute(
-            """
-            SELECT 1 FROM semantic_relations
-            WHERE language = ? AND relation IN ('Antonym', 'DistinctFrom')
-              AND ((subject = ? AND object = ?) OR (subject = ? AND object = ?))
-            LIMIT 1
-            """,
-            (language, a, b, b, a),
+        with self._write_lock:
+            if cache_key in self._antonym_cache:
+                return self._antonym_cache[cache_key]
+            row = self._conn.execute(
+                """
+                SELECT 1 FROM semantic_relations
+                WHERE language = ? AND relation IN ('Antonym', 'DistinctFrom')
+                  AND ((subject = ? AND object = ?) OR (subject = ? AND object = ?))
+                LIMIT 1
+                """,
+                (language, a, b, b, a),
+            ).fetchone()
+            matched = row is not None
+            if len(self._antonym_cache) < 32768:
+                self._antonym_cache[cache_key] = matched
+            return matched
+
+    def _apply_alignment_support_in_tx(
+        self,
+        lang_c: str,
+        lem_c: str,
+        en_c: str,
+        conf_c: float,
+        src_c: str,
+        *,
+        whole_alignment: bool = False,
+        event_version: int | None = None,
+        require_existing: bool = False,
+    ) -> bool:
+        """Authoritative single-source/whole-alignment support mutation preserving tombstones (R20A)."""
+        key_id = f"{lang_c}\0{lem_c}\0{en_c}"
+        if require_existing:
+            if whole_alignment:
+                existing_proj = self._conn.execute(
+                    "SELECT 1 FROM concept_alignments WHERE language = ? AND lemma = ? AND en_concept = ?",
+                    (lang_c, lem_c, en_c),
+                ).fetchone()
+                if existing_proj is None:
+                    return False
+            else:
+                # Explicit per-source revision MUST NOT silently create missing source support!
+                existing_sup = self._conn.execute(
+                    "SELECT 1 FROM ontology_source_support "
+                    "WHERE table_name = 'concept_alignments' AND key_id = ? AND source = ?",
+                    (key_id, src_c),
+                ).fetchone()
+                if existing_sup is None:
+                    return False
+
+        support_changed = False
+        if whole_alignment:
+            existing_rows = self._conn.execute(
+                "SELECT source, version, revoked, weight FROM ontology_source_support "
+                "WHERE table_name = 'concept_alignments' AND key_id = ?",
+                (key_id,),
+            ).fetchall()
+            max_existing_v = max((int(r[1] or 0) for r in existing_rows), default=0)
+            if event_version is not None and int(event_version) < max_existing_v:
+                # Reject stale whole-alignment override/revocation older than existing source version!
+                return False
+            eff_v = int(event_version) if event_version is not None else (max_existing_v + 1)
+            target_rev = 0 if conf_c > 0.0 else 1
+            target_wt = conf_c if conf_c > 0.0 else 0.0
+            rev_row = self._conn.execute(
+                "SELECT weight, version, revoked FROM ontology_source_support "
+                "WHERE table_name = 'concept_alignments' AND key_id = ? AND source = 'revision'",
+                (key_id,),
+            ).fetchone()
+            # Pre-write validation: reject same-version conflicting revision AND ignore exact
+            # same-version identical replay BEFORE mutating any per-source support rows!
+            if rev_row is not None and event_version is not None:
+                rev_wt, rev_v, rev_rev = (
+                    float(rev_row[0]),
+                    int(rev_row[1] or 0),
+                    int(rev_row[2] or 0),
+                )
+                if int(event_version) == rev_v:
+                    if rev_wt != target_wt or rev_rev != target_rev:
+                        return False
+                    return False
+
+            # All validation passed — now apply tombstone updates + revision row atomically.
+            for r_src, r_ver, r_rev, _r_wt in existing_rows:
+                if str(r_src) == "revision":
+                    continue
+                new_src_v = max(int(r_ver or 0), eff_v)
+                if int(r_rev or 0) != 1 or new_src_v > int(r_ver or 0):
+                    self._conn.execute(
+                        "UPDATE ontology_source_support "
+                        "SET weight = 0.0, version = ?, revoked = 1 "
+                        "WHERE table_name = 'concept_alignments' AND key_id = ? AND source = ?",
+                        (new_src_v, key_id, str(r_src)),
+                    )
+                    support_changed = True
+            if rev_row is None:
+                self._conn.execute(
+                    "INSERT INTO ontology_source_support "
+                    "(table_name, key_id, source, weight, version, revoked) "
+                    "VALUES ('concept_alignments', ?, 'revision', ?, ?, ?)",
+                    (key_id, target_wt, eff_v, target_rev),
+                )
+                support_changed = True
+            elif (
+                float(rev_row[0]) != target_wt
+                or int(rev_row[2] or 0) != target_rev
+                or eff_v > int(rev_row[1] or 0)
+            ):
+                self._conn.execute(
+                    "UPDATE ontology_source_support "
+                    "SET weight = ?, version = ?, revoked = ? "
+                    "WHERE table_name = 'concept_alignments' AND key_id = ? AND source = 'revision'",
+                    (target_wt, max(int(rev_row[1] or 0), eff_v), target_rev, key_id),
+                )
+                support_changed = True
+        elif conf_c <= 0.0:
+            prev_sup = self._conn.execute(
+                "SELECT weight, version, revoked FROM ontology_source_support "
+                "WHERE table_name = 'concept_alignments' AND key_id = ? AND source = ?",
+                (key_id, src_c),
+            ).fetchone()
+            if prev_sup is not None:
+                prev_wt, prev_v, prev_rev = (
+                    float(prev_sup[0]),
+                    int(prev_sup[1] or 0),
+                    int(prev_sup[2] or 0),
+                )
+                # Reject unversioned overwrite of versioned history, stale version, or same-version conflict.
+                if event_version is None and prev_v > 0:
+                    return False
+                if event_version is not None and int(event_version) < prev_v:
+                    return False
+                if event_version is not None and int(event_version) == prev_v and prev_rev != 1:
+                    return False
+                eff_v = int(event_version) if event_version is not None else (prev_v + 1)
+                if prev_rev != 1 or prev_wt != 0.0 or eff_v > prev_v:
+                    self._conn.execute(
+                        "UPDATE ontology_source_support "
+                        "SET weight = 0.0, version = ?, revoked = 1 "
+                        "WHERE table_name = 'concept_alignments' AND key_id = ? AND source = ?",
+                        (eff_v, key_id, src_c),
+                    )
+                    support_changed = True
+        else:
+            prev_sup = self._conn.execute(
+                "SELECT weight, version, revoked FROM ontology_source_support "
+                "WHERE table_name = 'concept_alignments' AND key_id = ? AND source = ?",
+                (key_id, src_c),
+            ).fetchone()
+            if prev_sup is not None:
+                prev_wt, prev_v, prev_rev = (
+                    float(prev_sup[0]),
+                    int(prev_sup[1] or 0),
+                    int(prev_sup[2] or 0),
+                )
+                # Reject unversioned overwrite of versioned history, revoked replay, stale, or same-version conflict!
+                if event_version is None and prev_v > 0:
+                    return False
+                if prev_rev == 1 and (event_version is None or int(event_version) <= prev_v):
+                    return False
+                if event_version is not None and int(event_version) < prev_v:
+                    return False
+                if (
+                    event_version is not None
+                    and int(event_version) == prev_v
+                    and (prev_wt != conf_c or prev_rev != 0)
+                ):
+                    return False
+                eff_v = int(event_version) if event_version is not None else prev_v
+                if prev_rev == 1 or prev_wt != conf_c or eff_v > prev_v:
+                    self._conn.execute(
+                        "UPDATE ontology_source_support "
+                        "SET weight = ?, version = ?, revoked = 0 "
+                        "WHERE table_name = 'concept_alignments' AND key_id = ? AND source = ?",
+                        (conf_c, eff_v, key_id, src_c),
+                    )
+                    support_changed = True
+            else:
+                eff_v = int(event_version) if event_version is not None else 0
+                self._conn.execute(
+                    "INSERT INTO ontology_source_support "
+                    "(table_name, key_id, source, weight, version, revoked) "
+                    "VALUES ('concept_alignments', ?, ?, ?, ?, 0)",
+                    (key_id, src_c, conf_c, eff_v),
+                )
+                support_changed = True
+
+        best = self._conn.execute(
+            "SELECT source, weight FROM ontology_source_support "
+            "WHERE table_name = 'concept_alignments' AND key_id = ? "
+            "  AND revoked = 0 AND weight > 0.0 "
+            "ORDER BY weight DESC, source ASC LIMIT 1",
+            (key_id,),
         ).fetchone()
-        matched = row is not None
-        if len(self._antonym_cache) < 32768:
-            self._antonym_cache[cache_key] = matched
-        return matched
+        proj_changed = False
+        if best is None:
+            cur = self._conn.execute(
+                "DELETE FROM concept_alignments WHERE language = ? AND lemma = ? AND en_concept = ?",
+                (lang_c, lem_c, en_c),
+            )
+            proj_changed = bool(cur.rowcount and cur.rowcount > 0)
+        else:
+            b_src, b_wt = str(best[0]), float(best[1])
+            prev = self._conn.execute(
+                "SELECT confidence, source FROM concept_alignments "
+                "WHERE language = ? AND lemma = ? AND en_concept = ?",
+                (lang_c, lem_c, en_c),
+            ).fetchone()
+            if prev is None or float(prev[0]) != b_wt or str(prev[1]) != b_src:
+                self._conn.execute(
+                    "INSERT INTO concept_alignments (language, lemma, en_concept, confidence, source) "
+                    "VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(language, lemma, en_concept) DO UPDATE SET "
+                    "confidence = excluded.confidence, source = excluded.source",
+                    (lang_c, lem_c, en_c, b_wt, b_src),
+                )
+                proj_changed = True
+        return support_changed or proj_changed
 
     def upsert_concept_alignments(
         self,
-        rows: Iterable[tuple[str, str, str, float, str]],
+        rows: Iterable[tuple[Any, ...]],
     ) -> int:
-        """Bulk-upsert `(language, lemma, en_concept, confidence, source)` alignments."""
-        cleaned = [
-            (
-                str(lang).strip().lower(),
-                str(lemma).strip().lower(),
-                str(en).strip().lower(),
-                float(conf),
-                str(src or ""),
+        """Bulk-upsert `(language, lemma, en_concept, confidence, source[, version])` alignments."""
+        cleaned: list[tuple[str, str, str, float, str, int | None]] = []
+        for row in rows:
+            if len(row) < 5:
+                continue
+            lang, lemma, en, conf, src = row[0], row[1], row[2], row[3], row[4]
+            ver_raw = row[5] if len(row) >= 6 else None
+            if not (str(lang).strip() and str(lemma).strip() and str(en).strip()):
+                continue
+            try:
+                f_conf = float(conf)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(f_conf):
+                continue
+            ver_val: int | None = None
+            if ver_raw is not None:
+                if isinstance(ver_raw, bool):
+                    continue
+                try:
+                    ver_val = int(ver_raw)
+                except (TypeError, ValueError):
+                    continue
+                if ver_val < 0:
+                    continue
+            cleaned.append(
+                (
+                    str(lang).strip().lower(),
+                    str(lemma).strip().lower(),
+                    str(en).strip().lower(),
+                    max(0.0, min(1.0, f_conf)),
+                    str(src or ""),
+                    ver_val,
+                )
             )
-            for lang, lemma, en, conf, src in rows
-            if str(lang).strip() and str(lemma).strip() and str(en).strip()
-        ]
         if not cleaned:
             return 0
-        with self._conn:
-            self._conn.executemany(
-                """
-                INSERT INTO concept_alignments (language, lemma, en_concept, confidence, source)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(language, lemma, en_concept) DO UPDATE SET
-                    confidence = MAX(concept_alignments.confidence, excluded.confidence),
-                    source = CASE WHEN excluded.confidence >= concept_alignments.confidence
-                             THEN excluded.source ELSE concept_alignments.source END
-                """,
-                cleaned,
-            )
-        self._align_cache.clear()
-        return len(cleaned)
+        with self._write_lock:
+            staged_rev: int | None = None
+            with self._write_tx():
+                changed = 0
+                for lang_c, lem_c, en_c, conf_c, src_c, ver_c in cleaned:
+                    if self._apply_alignment_support_in_tx(
+                        lang_c, lem_c, en_c, conf_c, src_c, event_version=ver_c
+                    ):
+                        changed += 1
+                if changed > 0:
+                    staged_rev = self._stage_revision_in_tx()
+            if changed > 0:
+                self._commit_revision_in_ram(staged_rev)
+                self._align_cache.clear()
+        return changed
 
     def revise_concept_alignment(
         self,
@@ -1192,29 +1783,54 @@ class LexicalOntologyStore:
         lemma: str,
         en_concept: str,
         new_confidence: float,
-        source: str = "revision",
+        source: str | None = None,
+        version: int | None = None,
     ) -> bool:
-        """Update alignment confidence monotonically up OR down; delete if ``new_confidence <= 0``."""
+        """Atomically revise/revoke an existing alignment (``source=None`` = whole alignment) (R20A)."""
         lang_c = language.strip().lower()
         lem_c = lemma.strip().lower()
         en_c = en_concept.strip().lower()
         if not lang_c or not lem_c or not en_c:
             return False
-        with self._conn:
-            if new_confidence <= 0.0:
-                cur = self._conn.execute(
-                    "DELETE FROM concept_alignments WHERE language = ? AND lemma = ? AND en_concept = ?",
-                    (lang_c, lem_c, en_c),
+        try:
+            f_conf = float(new_confidence)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(f_conf):
+            return False
+        ver_val: int | None = None
+        if version is not None:
+            if isinstance(version, bool):
+                return False
+            try:
+                ver_val = int(version)
+            except (TypeError, ValueError):
+                return False
+            if ver_val < 0:
+                return False
+        conf_c = max(0.0, min(1.0, f_conf))
+        whole = source is None
+        src_c = "" if source is None else str(source)
+        with self._write_lock:
+            staged_rev: int | None = None
+            with self._write_tx():
+                changed = self._apply_alignment_support_in_tx(
+                    lang_c,
+                    lem_c,
+                    en_c,
+                    conf_c,
+                    src_c,
+                    whole_alignment=whole,
+                    event_version=ver_val,
+                    require_existing=True,
                 )
-            else:
-                cur = self._conn.execute(
-                    "UPDATE concept_alignments SET confidence = ?, source = ? "
-                    "WHERE language = ? AND lemma = ? AND en_concept = ?",
-                    (max(0.0, min(1.0, float(new_confidence))), source, lang_c, lem_c, en_c),
-                )
-        self._align_cache.clear()
-        self._revision += 1
-        return bool(cur.rowcount and cur.rowcount > 0)
+                if changed:
+                    staged_rev = self._stage_revision_in_tx()
+            if changed:
+                self._commit_revision_in_ram(staged_rev)
+                self._align_cache.clear()
+                return True
+        return False
 
     def list_alignments(
         self, lemma: str, *, language: str, limit: int = 10
@@ -1224,12 +1840,13 @@ class LexicalOntologyStore:
         lang_c = language.strip().lower()
         if not key:
             return []
-        rows = self._conn.execute(
-            "SELECT language, lemma, en_concept, confidence, source "
-            "FROM concept_alignments WHERE language = ? AND lemma = ? "
-            "ORDER BY confidence DESC, en_concept ASC LIMIT ?",
-            (lang_c, key, int(limit)),
-        ).fetchall()
+        with self._write_lock:
+            rows = self._conn.execute(
+                "SELECT language, lemma, en_concept, confidence, source "
+                "FROM concept_alignments WHERE language = ? AND lemma = ? "
+                "ORDER BY confidence DESC, en_concept ASC LIMIT ?",
+                (lang_c, key, int(limit)),
+            ).fetchall()
         return [
             ConceptAlignmentCandidate(
                 language=str(r[0]),
@@ -1247,25 +1864,26 @@ class LexicalOntologyStore:
         if not key:
             return None
         cache_key = (language, key)
-        if cache_key in self._align_cache:
-            return self._align_cache[cache_key]
-        row = self._conn.execute(
-            """
-            SELECT ca.en_concept
-            FROM concept_alignments AS ca
-            LEFT JOIN lexical_entries AS le
-              ON le.language = 'en' AND le.lemma = ca.en_concept
-            WHERE ca.language = ? AND ca.lemma = ?
-            GROUP BY ca.en_concept, ca.confidence
-            ORDER BY ca.confidence DESC, COALESCE(MAX(le.frequency), 0) DESC, LENGTH(ca.en_concept) ASC, ca.en_concept ASC
-            LIMIT 1
-            """,
-            (language, key),
-        ).fetchone()
-        res = str(row[0]) if row else None
-        if len(self._align_cache) < 32768:
-            self._align_cache[cache_key] = res
-        return res
+        with self._write_lock:
+            if cache_key in self._align_cache:
+                return self._align_cache[cache_key]
+            row = self._conn.execute(
+                """
+                SELECT ca.en_concept
+                FROM concept_alignments AS ca
+                LEFT JOIN lexical_entries AS le
+                  ON le.language = 'en' AND le.lemma = ca.en_concept
+                WHERE ca.language = ? AND ca.lemma = ?
+                GROUP BY ca.en_concept, ca.confidence
+                ORDER BY ca.confidence DESC, COALESCE(MAX(le.frequency), 0) DESC, LENGTH(ca.en_concept) ASC, ca.en_concept ASC
+                LIMIT 1
+                """,
+                (language, key),
+            ).fetchone()
+            res = str(row[0]) if row else None
+            if len(self._align_cache) < 32768:
+                self._align_cache[cache_key] = res
+            return res
 
     def align_from_english(
         self,
@@ -1278,15 +1896,16 @@ class LexicalOntologyStore:
         key = en_concept.strip().lower()
         if not key:
             return []
-        rows = self._conn.execute(
-            """
-            SELECT lemma FROM concept_alignments
-            WHERE language = ? AND en_concept = ?
-            ORDER BY confidence DESC, lemma ASC
-            LIMIT ?
-            """,
-            (language, key, int(limit)),
-        ).fetchall()
+        with self._write_lock:
+            rows = self._conn.execute(
+                """
+                SELECT lemma FROM concept_alignments
+                WHERE language = ? AND en_concept = ?
+                ORDER BY confidence DESC, lemma ASC
+                LIMIT ?
+                """,
+                (language, key, int(limit)),
+            ).fetchall()
         return [str(r[0]) for r in rows]
 
     def upsert_surface_forms(
@@ -1307,16 +1926,24 @@ class LexicalOntologyStore:
         ]
         if not cleaned:
             return 0
-        with self._conn:
-            self._conn.executemany(
-                """
-                INSERT OR IGNORE INTO surface_forms (language, surface, lemma, pos, tags_json)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                cleaned,
-            )
-        self._surface_cache.clear()
-        return len(cleaned)
+        staged_rev: int | None = None
+        with self._write_lock:
+            with self._write_tx():
+                before = self._conn.total_changes
+                self._conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO surface_forms (language, surface, lemma, pos, tags_json)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    cleaned,
+                )
+                inserted = self._conn.total_changes - before
+                if inserted > 0:
+                    staged_rev = self._stage_revision_in_tx()
+            if inserted > 0:
+                self._commit_revision_in_ram(staged_rev)
+                self._surface_cache.clear()
+        return inserted
 
     def lemmatize_surface(self, surface: str, *, language: str = "en") -> list[tuple[str, str]]:
         """Return `(lemma, pos)` pairs for an inflected *surface* form."""
@@ -1324,16 +1951,17 @@ class LexicalOntologyStore:
         if not key:
             return []
         cache_key = (language, key)
-        if cache_key in self._surface_cache:
-            return self._surface_cache[cache_key]
-        rows = self._conn.execute(
-            "SELECT lemma, pos FROM surface_forms WHERE language = ? AND surface = ?",
-            (language, key),
-        ).fetchall()
-        res = [(str(r[0]), str(r[1])) for r in rows]
-        if len(self._surface_cache) < 32768:
-            self._surface_cache[cache_key] = res
-        return res
+        with self._write_lock:
+            if cache_key in self._surface_cache:
+                return self._surface_cache[cache_key]
+            rows = self._conn.execute(
+                "SELECT lemma, pos FROM surface_forms WHERE language = ? AND surface = ?",
+                (language, key),
+            ).fetchall()
+            res = [(str(r[0]), str(r[1])) for r in rows]
+            if len(self._surface_cache) < 32768:
+                self._surface_cache[cache_key] = res
+            return res
 
     def upsert_transliterations(
         self,
@@ -1353,19 +1981,29 @@ class LexicalOntologyStore:
         ]
         if not cleaned:
             return 0
-        with self._conn:
-            self._conn.executemany(
-                """
-                INSERT INTO transliterations (language, romanized, native, count, source)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(language, romanized, native) DO UPDATE SET
-                    count = MAX(transliterations.count, excluded.count),
-                    source = excluded.source
-                """,
-                cleaned,
-            )
-        self._translit_cache.clear()
-        return len(cleaned)
+        staged_rev: int | None = None
+        with self._write_lock:
+            with self._write_tx():
+                before = self._conn.total_changes
+                self._conn.executemany(
+                    """
+                    INSERT INTO transliterations (language, romanized, native, count, source)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(language, romanized, native) DO UPDATE SET
+                        count = MAX(transliterations.count, excluded.count),
+                        source = excluded.source
+                    WHERE transliterations.count < excluded.count
+                       OR transliterations.source != excluded.source
+                    """,
+                    cleaned,
+                )
+                changed = self._conn.total_changes - before
+                if changed > 0:
+                    staged_rev = self._stage_revision_in_tx()
+            if changed > 0:
+                self._commit_revision_in_ram(staged_rev)
+                self._translit_cache.clear()
+        return changed
 
     def transliterate_romanized(
         self,
@@ -1379,21 +2017,22 @@ class LexicalOntologyStore:
         if not key:
             return []
         cache_key = (language, key)
-        if cache_key in self._translit_cache:
-            return self._translit_cache[cache_key][:limit]
-        rows = self._conn.execute(
-            """
-            SELECT native FROM transliterations
-            WHERE language = ? AND romanized = ?
-            ORDER BY count DESC, LENGTH(native) ASC, native ASC
-            LIMIT 8
-            """,
-            (language, key),
-        ).fetchall()
-        res = [str(r[0]) for r in rows]
-        if len(self._translit_cache) < 32768:
-            self._translit_cache[cache_key] = res
-        return res[:limit]
+        with self._write_lock:
+            if cache_key in self._translit_cache:
+                return self._translit_cache[cache_key][:limit]
+            rows = self._conn.execute(
+                """
+                SELECT native FROM transliterations
+                WHERE language = ? AND romanized = ?
+                ORDER BY count DESC, LENGTH(native) ASC, native ASC
+                LIMIT 8
+                """,
+                (language, key),
+            ).fetchall()
+            res = [str(r[0]) for r in rows]
+            if len(self._translit_cache) < 32768:
+                self._translit_cache[cache_key] = res
+            return res[:limit]
 
     def record_thematic_roles(
         self,
@@ -1431,44 +2070,47 @@ class LexicalOntologyStore:
                 existing_pos.setdefault(str(lemma), str(pos))
 
         updated = 0
-        with self._conn:
-            for verb, new_roles in norm_map.items():
-                if not new_roles:
-                    continue
-                pos = existing_pos.get(verb, "verb")
-                prev = existing_roles.get((verb, pos), [])
-                merged = sorted(set(prev) | set(new_roles))
-                if merged == prev and (verb, pos) in existing_roles:
-                    continue
-                rows_to_upsert.append(
-                    (
-                        language,
-                        verb,
-                        pos,
-                        "",
-                        "[]",
-                        "[]",
-                        json.dumps(merged, ensure_ascii=False),
-                        "general",
-                        source,
-                        0,
+        with self._write_lock:
+            with self._write_tx():
+                for verb, new_roles in norm_map.items():
+                    if not new_roles:
+                        continue
+                    pos = existing_pos.get(verb, "verb")
+                    prev = existing_roles.get((verb, pos), [])
+                    merged = sorted(set(prev) | set(new_roles))
+                    if merged == prev and (verb, pos) in existing_roles:
+                        continue
+                    rows_to_upsert.append(
+                        (
+                            language,
+                            verb,
+                            pos,
+                            "",
+                            "[]",
+                            "[]",
+                            json.dumps(merged, ensure_ascii=False),
+                            "general",
+                            source,
+                            0,
+                        )
                     )
-                )
-            if rows_to_upsert:
-                self._conn.executemany(
-                    """
-                    INSERT INTO lexical_entries (
-                        language, lemma, pos, definition,
-                        hypernyms_json, synonyms_json, thematic_roles_json, domain, source, frequency
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(language, lemma, pos) DO UPDATE SET
-                        thematic_roles_json = excluded.thematic_roles_json
-                    """,
-                    rows_to_upsert,
-                )
-                updated = len(rows_to_upsert)
-        self._lookup_cache.clear()
-        self._revision += 1
+                if rows_to_upsert:
+                    self._conn.executemany(
+                        """
+                        INSERT INTO lexical_entries (
+                            language, lemma, pos, definition,
+                            hypernyms_json, synonyms_json, thematic_roles_json, domain, source, frequency
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(language, lemma, pos) DO UPDATE SET
+                            thematic_roles_json = excluded.thematic_roles_json
+                        """,
+                        rows_to_upsert,
+                    )
+                    updated = len(rows_to_upsert)
+                staged_rev = self._stage_revision_in_tx() if rows_to_upsert else None
+            if updated:
+                self._commit_revision_in_ram(staged_rev)
+                self._lookup_cache.clear()
         return updated
 
     def stats(self) -> dict[str, Any]:
