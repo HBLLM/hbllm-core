@@ -1,0 +1,87 @@
+finding_id,family,severity,package,source_anchors,disposition,baseline_probe,fix_commit,regression_tests,acceptance_gates,crosslinks,notes
+CU-001,CU,P0,C1,"hbllm/serving/studio/helpers.py:103-132,144-165",FINDING_OPEN,test_cu001_studio_workspace_isolated_per_tenant,,,E13,MM-001,resolve_studio_workspace ignores tenant_id and returns shared brain/fallback workspace
+CU-002,CU,P0,C5/C6,hbllm/serving/studio/multimodal.py:318-359;hbllm/hcir/grounding/multimodal_dialogue.py:400-504,FINDING_OPEN,,,,E10,MM-002;MM-003;MM-009;MM-025,"Separate MultimodalDialogueRuntime auto-ingests assertions, translates to EN, returns fixed confidence, prefers wav on dual input"
+CU-003,CU,P0,C5,"hbllm/serving/api.py:745-804,807-823,869-901,919-935,1441-1454",FINDING_OPEN,,,,E09;E20;E23,MM-021,Lossy pure chat tuple wrapper drops intervention fields on SSE/WS and triggers fallback on non-success
+CU-004,CU,P0,C1,"hbllm/serving/cognitive_registry.py:72,168-189,316-321;hbllm/serving/api.py:1351-1403,1433-1441",FINDING_OPEN,test_cu004_session_turns_scoped_by_principal,,,E09;E13,,"Session ledger keyed only by (tenant_id, session_id) without principal; WS JWT query not forwarded cleanly"
+CU-005,CU,P0,C5,"hbllm/serving/api.py:844-867,1106-1151;hbllm/serving/large_io_service.py:498-535",FINDING_OPEN,,,,E12;E09,,"Large I/O branches separately, hashes only first 2048 chars, writes before query without principal/read_only; OpenAI fast path sends only last message"
+CU-006,CU,P0,C2/C3,"hbllm/hcir/reasoning/unified_runtime.py:62-115;hbllm/hcir/capabilities/math_capabilities.py:614-725,866-879;hbllm/hcir/reasoning/mathematical_corpus_bridge.py:449-482",FINDING_OPEN,test_cu006_speculative_resolver_rejects_math_discover_by_effect,,,E14;E18,,Speculative resolver trusts math.* prefix allowing math.discover; align with replay_debugger.py allowlist; separate node/edge commits
+CU-007,CU,P0,C4,hbllm/hcir/capabilities/planning_capabilities.py:43-139;hbllm/hcir/kernel/services.py:485,FINDING_OPEN,test_cu007_planning_generate_candidates_fails_closed_on_solver_error,,,E04;E06;E15,,"Invents default action candidates, selects first candidate on exception, returns SUCCESS with default energy=100"
+CU-008,CU,P0,C4,"hbllm/hcir/capabilities/world_capabilities.py:135-217,384-401",FINDING_OPEN,test_cu008_world_capability_fails_closed_without_kernel,,,E05;E15,,"Returns synthetic nominal prediction/state, fixed 0.85 utility, and synced=True when WorldKernel is absent"
+CU-009,CU,P1,C2,hbllm/hcir/kernel/cognitive_abi.py:20-63;hbllm/runtime/dialogue_service.py:59-151,FINDING_OPEN,test_cu009_cognitive_abi_has_no_optimistic_defaults,,,E16,MM-024,"CapabilityCall/Result default to default_ctx, SUCCESS, rcpt_abi_0; inconsistent producer status shapes and fallback Executed text"
+CU-010,CU,P0,C2/C5,"hbllm/runtime/dialogue_service.py:803-840,925-1017;benchmarks/iiec/adapters/native.py:258-268",FINDING_OPEN,,,,E08,,Direct ObservationEnvelope & ephemeral branches need unified read-only admission and semantic equivalence
+CU-011,CU,P1,C6,"hbllm/hcir/grounding/sensory/cross_modal.py:97-106,141-158",FINDING_OPEN,,,,E11,MM-005;MM-006;MM-035,Cross-modal correlation mixes relative/epoch timestamps and uses same-scene fallback without clock mapping
+CU-012,CU,P1,C5,"hbllm/hcir/reasoning/operators/base.py:590-706,744-771;hbllm/hcir/language/core/response_planner.py:990-1064",FINDING_OPEN,,,,E20;E21,AGKI-R22,Response planner drops proof_ids=() and formats hypotheses/confidence via strings
+CU-013,CU,P0,C1/C2,hbllm/serving/cognitive_registry.py:223-338,FINDING_OPEN,test_cu013_registry_execute_capability_requires_principal_and_mode,,,E13;E14,,execute_capability lacks principal and mode/read_only; non-read-only path drops deadline/max_steps/cancel_event
+CU-014,CU,P1,C9,benchmarks/iiec/adapters/native.py:274-293,FINDING_OPEN,,,,E08;E22,AGKI-R25,IIEC native adapter labels confidence as heuristic even when richer confidence kind exists; add full-stack serving arms
+CU-015,CU,P0,C1,"hbllm/hcir/kernel/safety_corrigibility.py:122-186,237-298",FINDING_OPEN,test_cu015_safety_arbiter_fails_closed_on_nan_variance,,,E25,,NaN epistemic_variance defeats ordered comparison; negative/unknown hazard not rejected; checkpoint assertion != verified stop
+CU-016,CU,P0,C1/C5,"hbllm/hcir/personalization.py:52-54,215-254,466-525,775-797",FINDING_OPEN,test_cu016_personalization_slug_collision_and_reserved_metadata,,,E26,,Lossy _slug collides a-b/a_b; value_metadata overwrites reserved owner_principal_id/min_trust_tier; truncation/caution floor
+CU-017,CU,P0,C7,"hbllm/hcir/kernel/executive_runtime.py:315-355,450-519,548-589",FINDING_OPEN,test_cu017_executive_runtime_rejects_missing_terminal_reward,,,E27,,Trajectory replay defaults missing terminal_reward to 1.0; multi-batch promotion atomicity and idle scope boundary
+CU-018,CU,P0,C1/C8,"hbllm/serving/proactive.py:65-175,252-430;hbllm/serving/routes/notifications.py:44-161",FINDING_OPEN,test_cu018_proactive_event_carries_principal_audience,,,E29,,ProactiveEvent/SSEChannel scoped tenant-wide without principal audience; remove_tenant leaves named subscribers; overflow logs title
+CU-019,CU,P0,C4/C8,"hbllm/serving/cognitive_scheduler.py:95-110,245-393",FINDING_OPEN,test_cu019_scheduled_task_carries_scope_and_generation,,,E28;E39,,"ScheduledTask lacks tenant_id, principal_id, generation, parent budget; recurring cancel does not fence queued ticks"
+CU-020,CU,P1,C2/C3,hbllm/hcir/kernel/autonomy_tracker.py:141-201;hbllm/hcir/grounding/epistemics/calibration.py:27-89;hbllm/hcir/grounding/epistemics/fusion.py:53-132;hbllm/hcir/grounding/contracts/evidence.py:10-135,FINDING_OPEN,test_cu020_autonomy_tracker_rejects_string_false_outcome,,,E30,,bool(raw_outcome) maps string 'false' to True; Platt fallback 0.5; LR/prior semantics and conflict cancellation
+CU-021,CU,P1,C2/C4,hbllm/hcir/kernel/attention_graph.py:64-96,FINDING_OPEN,,,,E31,,"Verify principal-scoped bounded attention selection, fairness, conflict reservation, and zero mutation in frozen views"
+CU-022,CU,P1,C3/C5/C7,hbllm/serving/studio/emotion.py:21-81;plugins/developmental_adapter/metacognition.py;docs/architecture/self-model.md,FINDING_OPEN,,,,E32;E33,,Studio emotion ignores tenant/agent_name and defaults neutral; verify empirical self-model wiring in production turn path
+CU-023,CU,P0,C1/C2/C8,"hbllm/hcir/kernel/event_bus.py:119-149,166-236,275-310",FINDING_OPEN,,,,E34,,"Audit all KernelEventBus bridges, wildcard/prefix subscribers, history export, and outbox consistency across principals"
+CU-024,CU,P0,C1/C8,hbllm/network/multi_agent/coordinator.py:129-298,FINDING_OPEN,,,,E35,,Result resolved by task_id without peer/sender/authority match; default handler returns completed stub; disable if unverified
+CU-025,CU,P1,C5/C8,hbllm/hcir/planning/output_compiler.py:307-424,FINDING_OPEN,,,,E36,,"Token-count padding, name-returning Python stubs, and raw HTML interpolation must be separated from verified artifacts"
+CU-026,CU,P0,C5/C6,"hbllm/serving/document_extractors.py:326-340,598-760",FINDING_OPEN,,,,E37,,"EPUB/DOCX/XLSX archive bounds, XML hardening, content-hash doc_id (not basename), formula vs cached value provenance"
+CU-027,CU,P0,C1/C7,hbllm/serving/studio/knowledge_graph.py:25-118,FINDING_OPEN,test_cu027_studio_kg_surfaces_backend_error_instead_of_empty,,,E38,,Swallows backend/auth errors into empty []/{entity_count:0}; lacks principal visibility and deletion/restore lineage
+CU-028,CU,P1,C2/C4/C6,hbllm/hcir/world/;hbllm/hcir/reasoning/;hbllm/serving/cognitive_scheduler.py,FINDING_OPEN,,,,E39,,"Typed instant/interval, clock domains, DST/timezone recurrence, valid-time vs transaction-time, long-lived project continuity"
+CU-029,CU,P1,C3,hbllm/hcir/capabilities/math_capabilities.py:524-588;hbllm/hcir/reasoning/term_algebra.py,FINDING_OPEN,,,,E01;E02;E40,,"Exact int/rational/decimal vs float, units/dimensions, algebraic proof obligations, interval/statistics breadth and resource limits"
+MM-001,MM,P0,C1,dec16_mm_audit_crosswalk,FINDING_OPEN,,,,E03;E13,CU-001,Studio tenant workspace ignored
+MM-002,MM,P0,C5/C6,dec16_mm_audit_crosswalk,FINDING_OPEN,,,,E03;E13,CU-002,Parallel multimodal language and English intent path
+MM-003,MM,P0,C5/C7,dec16_mm_audit_crosswalk,FINDING_OPEN,,,,E03;E13,CU-002,Automatic fact ingestion/fixed confidence
+MM-004,MM,P1,C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E10;E11,,Cloud TTS before local provider; audio_out_node
+MM-005,MM,P1,C6,dec16_mm_audit_crosswalk,PARTIAL,,,,E10;E11,CU-011,"Same-scene false temporal correlation; decay added, clock boundary open"
+MM-006,MM,P1,C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,CU-011,Incompatible live timestamps not passed to recognition
+MM-007,MM,P0,C1/C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,WS producer conflation/disconnect state
+MM-008,MM,P1,C5/C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Live recognized words lose evidence/unknown gaps
+MM-009,MM,P1,C5/C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E10;E11,CU-002,Multilingual speech metadata loss
+MM-010,MM,P1,C7,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Weak association automatically promoted
+MM-011,MM,P1,C3/C4,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Numeric belief verification discards units/selects by ID
+MM-012,MM,P0,C1/C7,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Default-domain knowledge exception without public grant
+MM-013,MM,P1,C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,OCR no timeout/resources
+MM-014,MM,P0,C2/C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E10;E11,,Nested audio-analysis commits before outer transaction
+MM-015,MM,P1,C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E10;E11,,Native speech batch/live mismatch
+MM-016,MM,P1,C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Provider ASR provenance/confidence loss
+MM-017,MM,P1,C6/C8,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Sensory adapter advertised beyond implementation
+MM-018,MM,P1,C3/C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Unbounded telemetry channels and changing units
+MM-019,MM,P1,C2/C5/C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Uniform REST/WS/backpressure absent
+MM-020,MM,P2,C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Articulatory native synthesis not full language
+MM-021,MM,P1,C5/C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,CU-003,Output completion unreliable
+MM-022,MM,P1,C5/C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Rendered dialogue action bypasses realization
+MM-023,MM,P1,C2/C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Cross-modal event and content identity conflation
+MM-024,MM,P1,C2/C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,CU-009,Incompatible provider failure shapes
+MM-025,MM,P0,C5/C6,dec16_mm_audit_crosswalk,FINDING_OPEN,,,,E03;E13,CU-002,REST ambiguous input choice (wav preferred over text)
+MM-026,MM,P0,C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Production vision mock provider
+MM-027,MM,P1,C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Hash vectors as semantic embedding
+MM-028,MM,P0,C1/C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Vision cache unscoped
+MM-029,MM,P0,C6/C8,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Ambiguous arbitrary media path
+MM-030,MM,P0,C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,File ASR bypass local-only
+MM-031,MM,P1,C5/C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,File ASR identity loss/implicit dialogue effect
+MM-032,MM,P1,C5/C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Duplicate voice-to-language dispatch
+MM-033,MM,P0,C1/C5,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Global mutable conversation turn
+MM-034,MM,P1,C5/C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Voice stream scope loss/interrupt flush
+MM-035,MM,P1,C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,CU-011,Legacy fuser capture scope/time loss
+MM-036,MM,P0,C1/C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E10;E11,,Legacy audio REST context loss/fallback
+MM-037,MM,P0,C1/C2/C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E10;E11,,Audio WS auth/resource/recipient gaps
+MM-038,MM,P0,C1/C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Shared wake-word/voice config writes
+MM-039,MM,P0,C6/C8,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Optional visual model network policy
+MM-040,MM,P1,C2/C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Observation provenance vs content hash/time validation
+MM-041,MM,P0,C1/C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Observation bus channel-only routing/replay
+MM-042,MM,P1,C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Reconstruction fabricates default inputs
+MM-043,MM,P1,C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Incremental projectors without base
+MM-044,MM,P0,C1/C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Projector prototype read grants
+MM-045,MM,P1,C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Sample-rate mixing/hidden failures
+MM-046,MM,P1,C2/C6,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Unbounded output allocations/expansion
+MM-047,MM,P2,C8,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E03;E13,,Mobile facade not stable native ABI
+MM-048,MM,P0,C1/C6/C7,dec16_mm_audit_crosswalk,RE_AUDIT,,,,E10;E11,,Audio similarity scope/retention/model compatibility
+AGKI-R19,AGKI,P0,C1/C2/C7,hbllm/hcir/stores/ontology_store.py,VERIFIED_EXISTING,,a9839785,tests/unit/hcir/test_agki_ontology_revision.py,E18,AGKI_RELEASE_REPORT.md,Atomic hypernym DAG validation verified locally at merged PR #111 (5087d858/a9839785)
+AGKI-R20A,AGKI,P0,C2/C7,hbllm/hcir/stores/ontology_store.py,VERIFIED_EXISTING,,a9839785,tests/unit/hcir/test_agki_ontology_revision.py::test_r20a_rejected_whole_revision_is_strictly_atomic_no_partial_tombstone,E18,AGKI_RELEASE_REPORT.md,Whole-alignment revision conflict validation strictly precedes mutations
+AGKI-R20B,AGKI,P0,C2/C7,hbllm/hcir/stores/ontology_store.py,VERIFIED_EXISTING,,a9839785,tests/unit/hcir/test_agki_ontology_revision.py,E18,AGKI_RELEASE_REPORT.md,Durable ontology revision & legacy migration verified locally at PR #111
+AGKI-R21,AGKI,P0,C2/C6/C7,hbllm/hcir/grounding/concepts/registry.py,PARTIAL,,,tests/unit/hcir/test_agki_ontology_revision.py,E17;E18,AGKI_RELEASE_REPORT.md,Explicit tx ack & durable stats merged in PR #111; honestly marked PARTIAL in AGKI_RELEASE_REPORT.md
+AGKI-R22,AGKI,P0,C2/C3/C5,hbllm/hcir/language/core/ephemeral_evidence.py,PARTIAL,,,tests/unit/hcir/test_r11_r16_ephemeral_architecture.py,E08;E20;E21,CU-012;AGKI_RELEASE_REPORT.md,Typed role-bound proposition oracle residual retained as PARTIAL
+AGKI-R23,AGKI,P0,C1/C2/C7,hbllm/hcir/capabilities/epistemic_curiosity.py,PARTIAL,,,tests/unit/hcir/test_autonomous_curiosity.py,E17;E38,AGKI_RELEASE_REPORT.md,Source-digest-keyed beliefs merged; broader verification/budget lifecycle retained PARTIAL
+AGKI-R24,AGKI,P0,C3/C4/C7,hbllm/hcir/reasoning/operators/analogy.py,VERIFIED_EXISTING,,a9839785,tests/unit/hcir/test_agki_ontology_revision.py,E07,AGKI_RELEASE_REPORT.md,Antisymmetric relation guard verified locally at PR #111
+AGKI-R25,AGKI,P0,C9,benchmarks/iiec/families/agki_v1.py;benchmarks/iiec/families/agki_v2.py,PARTIAL,,,,E17;E22,CU-014;AGKI_RELEASE_REPORT.md,Canonical bootstrap VM acquisition & independent certification remain PARTIAL
+AGKI-R26,AGKI,P1,C0/C9,reports/audit/AGKI_RELEASE_REPORT.md,BLOCKED_ENV,,,,E24,AGKI_RELEASE_REPORT.md,"Remote CI (gh unauth), clean Docker build, live PG CAS, offline VLM/ASR remain BLOCKED_ENV locally"

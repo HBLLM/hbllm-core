@@ -1,0 +1,61 @@
+# HBLLM — Cognitive Unification Test Results (`CU_TEST_RESULTS`)
+
+## Package C0 — Baseline Verification Evidence (`master` @ `a9839785c730a691b459a08a57d1381c1b402f26`)
+
+- **Date:** 2026-12-21
+- **Branch:** `feat/cognitive-contract-unification` (created from clean `master` `a9839785`)
+- **Rebase Delta vs. Handoff Pinned SHA (`a72d0296`):** 25 files changed (PR #111 AGKI merge)
+- **Host / OS:** `Darwin 24.6.0 x86_64` (macOS)
+- **Python:** `3.12.16` (`.venv/bin/python`)
+- **Rust / Cargo:** `rustc 1.98.1`, `cargo 1.98.1`
+- **Tracked Files at Baseline:** `2,001` (exact `git ls-files -z`)
+- **Production Runtime Files Modified in C0:** `0`
+
+### Baseline Gates Executed
+
+| Gate | Verbatim Command | Exit Code | Result |
+|---|---|:---:|---|
+| Architecture tests | `HBLLM_DATABASE_URL="" .venv/bin/pytest tests/unit/architecture/ -q --tb=short` | `0` | `67 passed, 1 warning in 657.32s` |
+| HCIR / AGKI / IIEC gates | `HBLLM_DATABASE_URL="" .venv/bin/pytest tests/unit/hcir/test_agki_ontology_revision.py tests/unit/hcir/test_r11_r16_ephemeral_architecture.py tests/unit/hcir/test_pure_hcir_graduation_gate.py -q --tb=short` | `0` | `37 passed, 2 warnings in 92.60s` |
+| Runtime diagnostics | `.venv/bin/python -m hbllm diagnostics` | `0` | `10/10` Rust crates compiled, 4 memory tiers active, native substrate divergences: `0` |
+| Kernel status | `.venv/bin/python -m hbllm kernel status` | `0` | `ONLINE (verified=True)`, 7 verification stages, 4 memory tiers, divergences: `0` |
+| Latency profile (strict) | `.venv/bin/python -m hbllm bench profile --steps 20 --warmup 5 --strict` | `0` | Decisional `p50=0.268 ms`, `p95=0.313 ms` (≤ `10.0 ms`); `32×32` wall `p50=8.28 ms`, `p95=18.19 ms`, `max=34.40 ms` (≤ `45.0 ms`); CPU `p50=5.16 ms`, `p95=11.30 ms`, `max=11.97 ms` |
+| IIEC protocol validation | `.venv/bin/python -m benchmarks.iiec.runner validate --protocol benchmarks/iiec/protocols/iiec_dev_v1.json` | `0` | `valid=true`, `protocol_id=iiec_dev_v2`, `digest=90575aab53341510743d2c2dbc9c36f5af225435290165b6c0ab6052ca1bfc76` |
+| Rust Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | `0` | `0` warnings across all 10 crates |
+| Rust Tests | `PYO3_PYTHON="$(pwd)/.venv/bin/python" cargo test --workspace --no-default-features` | `0` | `154 passed, 0 failed` (unit tests + doc-tests across 10 crates). *Note: initial run without `PYO3_PYTHON` failed with exit `101` because system Python was `3.10` (`abi3-py311` requires `>=3.11`); matching CI's `PYO3_PYTHON` resolved cleanly.* |
+| CU Baseline Red Probes | `HBLLM_DATABASE_URL="" .venv/bin/pytest tests/unit/architecture/test_cu_baseline_probes.py -v --tb=short` | `0` | `14 xfailed, 1 warning in 29.31s` (`strict=True`, `0` unexpected passes, `0` errors) |
+| Ruff lint & format (new C0 files) | `.venv/bin/ruff check scripts/verify_cu_coverage.py tests/unit/architecture/test_cu_baseline_probes.py && .venv/bin/ruff format --check scripts/verify_cu_coverage.py tests/unit/architecture/test_cu_baseline_probes.py` | `0` | `All checks passed!`, `2 files already formatted` |
+| MyPy (new C0 files, `--follow-imports=silent`) | `.venv/bin/mypy --follow-imports=silent scripts/verify_cu_coverage.py tests/unit/architecture/test_cu_baseline_probes.py --config-file pyproject.toml` | `0` | `Success: no issues found in 2 source files` (*Note: concurrent transitive `mypy` without `--follow-imports=silent` hit `mypy 2.4.1` `INTERNAL ERROR`, exit `2`*) |
+
+### Environment Blockers (`BLOCKED_ENV` — Honestly Recorded)
+
+| Dependency | Probe | Status | Impact |
+|---|---|---|---|
+| Docker | `command -v docker` | `BLOCKED_ENV` (not found) | Clean Docker/OpenSSL build not runnable locally |
+| PostgreSQL | `command -v psql && command -v pg_isready` | `BLOCKED_ENV` (not found) | Live multi-process PostgreSQL CAS not runnable locally; `LOCAL_SINGLE_WRITER_ONLY` retained |
+| GitHub CLI auth | `gh auth status` | `BLOCKED_ENV` (`not logged into any GitHub hosts`) | Remote GitHub CI triggers/inspection blocked locally |
+
+### C0 Introspection Summary
+
+- **Live capabilities registered (`KernelServices.create_default` & `build_cognitive_system`):** `84` (with `84` sandbox policies)
+- **FastAPI/WS routes scanned statically across `hbllm/serving/**/*.py`:** `199` (`22` mounted directly on `hbllm.serving.api.app`)
+- **Non-HTTP entrypoints added (CLI, MCP, registry, scheduler, proactive, coordinator, device, runtime):** `12` (`211` total rows in `CU_ENTRYPOINT_MATRIX.csv`)
+- **State stores inventoried (`CU_STATE_AUTHORITY_MATRIX.csv`):** `16`
+- **Bindings registered (`CU_FINDING_REGISTER.csv`):** `86` (`29` `CU-001..029`, `48` `MM-001..048`, `9` `AGKI-R19..R26`)
+
+### Baseline Red Probes Confirmed (`14/14 XFAIL`)
+
+- `test_cu001_studio_workspace_isolated_per_tenant` (`CU-001`)
+- `test_cu004_session_turns_scoped_by_principal` (`CU-004`)
+- `test_cu006_speculative_resolver_rejects_math_discover_by_effect` (`CU-006`)
+- `test_cu007_planning_generate_candidates_fails_closed_on_solver_error` (`CU-007`)
+- `test_cu008_world_capability_fails_closed_without_kernel` (`CU-008`)
+- `test_cu009_cognitive_abi_has_no_optimistic_defaults` (`CU-009`)
+- `test_cu013_registry_execute_capability_requires_principal_and_mode` (`CU-013`)
+- `test_cu015_safety_arbiter_fails_closed_on_nan_variance` (`CU-015`)
+- `test_cu016_personalization_slug_collision_and_reserved_metadata` (`CU-016`)
+- `test_cu017_executive_runtime_rejects_missing_terminal_reward` (`CU-017`)
+- `test_cu018_proactive_event_carries_principal_audience` (`CU-018`)
+- `test_cu019_scheduled_task_carries_scope_and_generation` (`CU-019`)
+- `test_cu020_autonomy_tracker_rejects_string_false_outcome` (`CU-020`)
+- `test_cu027_studio_kg_surfaces_backend_error_instead_of_empty` (`CU-027`)
