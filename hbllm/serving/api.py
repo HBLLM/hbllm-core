@@ -773,8 +773,12 @@ async def _try_pure_hcir_chat_result(
             hcir_ok = bool(getattr(hcir_result, "is_success", False))
             hcir_text = str(getattr(hcir_result, "response_text", "") or "")
             if hcir_ok and hcir_text:
-                registry.record_session_turn(tenant_id, session_id, "user", text)
-                registry.record_session_turn(tenant_id, session_id, "assistant", hcir_text)
+                registry.record_session_turn(
+                    tenant_id, session_id, "user", text, principal=principal
+                )
+                registry.record_session_turn(
+                    tenant_id, session_id, "assistant", hcir_text, principal=principal
+                )
         else:
             hcir_result = await registry.process_dialogue(
                 tenant_id, text, session_id=session_id, principal=principal
@@ -1355,9 +1359,12 @@ async def chat_websocket(ws: WebSocket) -> None:
 
     import jwt as pyjwt
 
-    from hbllm.security.tenant_guard import TenantContext
-
     # ── 1. Extract and verify JWT ──
+    from hbllm.hcir.kernel.normative import PrincipalContext
+    from hbllm.hcir.types import TrustTier
+    from hbllm.security.tenant_guard import TenantContext
+    from hbllm.serving.auth import _role_to_trust_tier
+
     token = ws.query_params.get("token", "")
     unsafe_dev_auth = os.environ.get("HBLLM_UNSAFE_DEV_AUTH", "").strip().lower() in (
         "1",
@@ -1369,6 +1376,13 @@ async def chat_websocket(ws: WebSocket) -> None:
 
         tenant_id, device_id = resolve_sovereign_identity()
         user_id = tenant_id
+        ws_principal = PrincipalContext(
+            principal_id=str(user_id),
+            role_tag="owner",
+            trust_tier=TrustTier.ADMIN,
+            auth_method="unsafe_dev_auth_ws",
+            auth_confidence=0.5,
+        )
     else:
         if not token:
             await ws.close(code=1008, reason="Missing authentication token")
@@ -1400,6 +1414,14 @@ async def chat_websocket(ws: WebSocket) -> None:
                 return
             user_id = payload.get("user_id", "default")
             device_id = payload.get("device_id", "default")
+            role_tag = str(payload.get("role", "member") or "member")
+            ws_principal = PrincipalContext(
+                principal_id=str(user_id),
+                role_tag=role_tag,
+                trust_tier=_role_to_trust_tier(role_tag, payload.get("trust_tier")),
+                auth_method="jwt_ws",
+                auth_confidence=1.0,
+            )
         except pyjwt.ExpiredSignatureError:
             await ws.close(code=1008, reason="Token expired")
             return
@@ -1438,7 +1460,9 @@ async def chat_websocket(ws: WebSocket) -> None:
                     continue
 
                 correlation_id = str(uuid.uuid4())
-                hcir_hit = await _try_pure_hcir_chat(tenant_id, text, session_id=session_id)
+                hcir_hit = await _try_pure_hcir_chat(
+                    tenant_id, text, session_id=session_id, principal=ws_principal
+                )
                 if hcir_hit is not None:
                     response_text, _ = hcir_hit
                     tokens = response_text.split(" ")

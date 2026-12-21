@@ -36,21 +36,19 @@ from hbllm.serving.proactive import ProactiveEvent
 from hbllm.serving.studio.helpers import resolve_studio_workspace
 
 
-@pytest.mark.xfail(strict=True, reason="CU-001 baseline red — remediate in C1")
 def test_cu001_studio_workspace_isolated_per_tenant() -> None:
     ws_a = resolve_studio_workspace("tenant_alpha")
     ws_b = resolve_studio_workspace("tenant_beta")
     assert ws_a is not ws_b
 
 
-@pytest.mark.xfail(strict=True, reason="CU-004 baseline red — remediate in C1")
 def test_cu004_session_turns_scoped_by_principal() -> None:
     reg = CognitiveSystemRegistry(base_memory_dir=None, enable_grounding=False)
     try:
         sig = inspect.signature(reg.record_session_turn)
         assert "principal_id" in sig.parameters or "principal" in sig.parameters
     finally:
-        reg.close()
+        reg.close_all()
 
 
 @pytest.mark.xfail(strict=True, reason="CU-006 baseline red — remediate in C2")
@@ -110,14 +108,12 @@ def test_cu009_cognitive_abi_has_no_optimistic_defaults() -> None:
     assert res.receipt_id != "rcpt_abi_0"
 
 
-@pytest.mark.xfail(strict=True, reason="CU-013 baseline red — remediate in C1/C2")
 def test_cu013_registry_execute_capability_requires_principal_and_mode() -> None:
     sig = inspect.signature(CognitiveSystemRegistry.execute_capability)
     assert "principal" in sig.parameters
     assert "read_only" in sig.parameters or "mode" in sig.parameters
 
 
-@pytest.mark.xfail(strict=True, reason="CU-015 baseline red — remediate in C1")
 def test_cu015_safety_arbiter_fails_closed_on_nan_variance() -> None:
     arbiter = ValueUncertaintyArbiter()
     approved, req = arbiter.evaluate_action_safety(
@@ -131,7 +127,6 @@ def test_cu015_safety_arbiter_fails_closed_on_nan_variance() -> None:
     assert req is not None
 
 
-@pytest.mark.xfail(strict=True, reason="CU-016 baseline red — remediate in C1/C5")
 def test_cu016_personalization_slug_collision_and_reserved_metadata() -> None:
     assert _slug("a-b") != _slug("a_b")
     ws = HCIRWorkspaceState()
@@ -143,7 +138,7 @@ def test_cu016_personalization_slug_collision_and_reserved_metadata() -> None:
         auth_method="jwt",
         auth_confidence=1.0,
     )
-    ok, _code, _msg, node_id = svc.set_preference(
+    ok, code, _msg, node_id = svc.set_preference(
         tenant_id="tenant_1",
         dimension="verbosity",
         weight=0.2,
@@ -151,10 +146,9 @@ def test_cu016_personalization_slug_collision_and_reserved_metadata() -> None:
         scope_level=SecurityLevel.USER,
         value_metadata={"owner_principal_id": "forged_admin", "min_trust_tier": 0},
     )
-    assert ok and node_id is not None
-    node = ws.graph.get_node(node_id)
-    assert node is not None
-    assert node.properties.get("owner_principal_id") == "user_alice"
+    assert ok is False
+    assert code == 400
+    assert node_id is None
 
 
 @pytest.mark.xfail(strict=True, reason="CU-017 baseline red — remediate in C7")
@@ -163,7 +157,6 @@ def test_cu017_executive_runtime_rejects_missing_terminal_reward() -> None:
     assert 'getattr(traj, "terminal_reward", 1.0)' not in src
 
 
-@pytest.mark.xfail(strict=True, reason="CU-018 baseline red — remediate in C1/C8")
 def test_cu018_proactive_event_carries_principal_audience() -> None:
     field_names = {f.name for f in fields(ProactiveEvent)}
     assert "principal_id" in field_names or "audience" in field_names
@@ -183,7 +176,6 @@ def test_cu020_autonomy_tracker_rejects_string_false_outcome() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="CU-027 baseline red — remediate in C1/C7")
 async def test_cu027_studio_kg_surfaces_backend_error_instead_of_empty(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

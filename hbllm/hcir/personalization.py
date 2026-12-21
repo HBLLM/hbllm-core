@@ -14,7 +14,9 @@ isolation or ADR 009 normative precedence:
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import math
 import re
 import time
 from collections.abc import Iterable, Mapping
@@ -49,9 +51,27 @@ _SCOPE_RANK: dict[SecurityLevel, int] = {
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
 
+_RESERVED_PREFERENCE_PROPERTIES = frozenset(
+    {
+        "owner_principal_id",
+        "scope_level",
+        "updated_at",
+        "min_trust_tier",
+        "tenant_id",
+        "security_level",
+        "authority",
+        "trust_tier",
+        "receipt_id",
+        "provenance",
+    }
+)
+
+
 def _slug(value: str) -> str:
-    cleaned = re.sub(r"[^a-z0-9_]+", "_", str(value or "").strip().lower()).strip("_")
-    return cleaned or "default"
+    raw = str(value or "")
+    cleaned = re.sub(r"[^a-z0-9_]+", "_", raw.strip().lower()).strip("_") or "default"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
+    return f"{cleaned[:40]}_{digest}"
 
 
 @dataclass
@@ -498,7 +518,12 @@ class PersonalizationService:
             owner_id=owner_id,
             device_id=eff_device,
         )
-        clamped_w = max(0.0, min(1.0, float(weight)))
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+            return False, 400, "Preference weight must be a finite number.", None
+        raw_w = float(weight)
+        if not math.isfinite(raw_w):
+            return False, 400, "Preference weight must be a finite number.", None
+        clamped_w = max(0.0, min(1.0, raw_w))
         props: dict[str, Any] = {
             "owner_principal_id": owner_id,
             "scope_level": scope_level.value,
@@ -507,6 +532,14 @@ class PersonalizationService:
         if scope_level == SecurityLevel.TENANT:
             props["min_trust_tier"] = int(TrustTier.GUEST)
         if value_metadata:
+            forbidden = sorted(set(value_metadata.keys()) & _RESERVED_PREFERENCE_PROPERTIES)
+            if forbidden:
+                return (
+                    False,
+                    400,
+                    f"Cannot overwrite reserved preference metadata: {', '.join(forbidden)}",
+                    None,
+                )
             props.update(dict(value_metadata))
 
         node = ValueNode(
@@ -773,10 +806,15 @@ class PersonalizationService:
 
     @staticmethod
     def adjust_deferral_threshold(base_threshold: float, profile: PersonalizationProfile) -> float:
-        """Scale a safety deferral threshold cleanly within [0.5x, 1.35x] by user caution."""
-        caution = max(0.0, min(1.0, float(profile.confirmation_caution)))
-        factor = 1.0 - (caution - 0.5) * 0.8
-        clamped_factor = max(0.5, min(1.35, factor))
+        """Tighten a safety deferral threshold by user caution without relaxing the safety floor."""
+        if isinstance(base_threshold, bool) or not math.isfinite(float(base_threshold)):
+            raise ValueError(f"base_threshold must be finite, got {base_threshold!r}")
+        raw_caution = float(profile.confirmation_caution)
+        if not math.isfinite(raw_caution):
+            raise ValueError(f"confirmation_caution must be finite, got {raw_caution!r}")
+        caution = max(0.0, min(1.0, raw_caution))
+        factor = 1.0 - max(0.0, caution - 0.5) * 0.8
+        clamped_factor = max(0.5, min(1.0, factor))
         return float(base_threshold) * clamped_factor
 
     @staticmethod

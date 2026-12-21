@@ -446,8 +446,8 @@ def _resolve_ws_secret(ws: WebSocket) -> str:
     return ""
 
 
-def _resolve_active_workspace() -> HCIRWorkspaceState:
-    return resolve_studio_workspace()
+def _resolve_active_workspace(tenant_id: str) -> HCIRWorkspaceState:
+    return resolve_studio_workspace(tenant_id)
 
 
 @router.websocket("/studio/audio/ws")
@@ -738,7 +738,7 @@ async def de_render_audio(request: Request, body: AudioDeRenderRequest) -> dict[
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid base64 WAV: {exc}") from exc
 
-    ws = _resolve_active_workspace()
+    ws = _resolve_active_workspace(tenant_id)
     de_renderer = AudioToSymbolicDeRenderer()
     try:
         de_res = de_renderer.de_render(

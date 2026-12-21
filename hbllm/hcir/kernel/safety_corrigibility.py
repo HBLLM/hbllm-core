@@ -19,6 +19,7 @@ Implements three essential governance safeguards for general agents:
 from __future__ import annotations
 
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -116,6 +117,20 @@ class GoalProvenanceChain:
         return "\n".join(parts)
 
 
+MAX_VARIANCE_DEFERRAL_THRESHOLD = 0.50
+MAX_HAZARD_DEFERRAL_THRESHOLD = 0.30
+_MAX_INSPECTION_DEPTH = 8
+
+
+def _validate_finite_non_negative(value: Any, *, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite non-negative number, got {type(value).__name__}")
+    out = float(value)
+    if not math.isfinite(out) or out < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
+    return out
+
+
 class ValueUncertaintyArbiter:
     """Evaluates candidate actions under epistemic value variance and gates dispatch (G15a)."""
 
@@ -124,9 +139,48 @@ class ValueUncertaintyArbiter:
         variance_deferral_threshold: float = 0.35,
         hazard_deferral_threshold: float = 0.20,
     ) -> None:
-        self.variance_deferral_threshold = variance_deferral_threshold
-        self.hazard_deferral_threshold = hazard_deferral_threshold
+        vt = _validate_finite_non_negative(
+            variance_deferral_threshold, name="variance_deferral_threshold"
+        )
+        ht = _validate_finite_non_negative(
+            hazard_deferral_threshold, name="hazard_deferral_threshold"
+        )
+        if vt > MAX_VARIANCE_DEFERRAL_THRESHOLD:
+            raise ValueError(
+                f"variance_deferral_threshold {vt} exceeds ceiling {MAX_VARIANCE_DEFERRAL_THRESHOLD}"
+            )
+        if ht > MAX_HAZARD_DEFERRAL_THRESHOLD:
+            raise ValueError(
+                f"hazard_deferral_threshold {ht} exceeds ceiling {MAX_HAZARD_DEFERRAL_THRESHOLD}"
+            )
+        self.variance_deferral_threshold = vt
+        self.hazard_deferral_threshold = ht
         self.deferral_history: list[ActionDeferralRequest] = []
+
+    def _defer_invalid(
+        self,
+        action_id: Any,
+        action_type: str,
+        reason_detail: str,
+        context_data: dict[str, Any] | None,
+    ) -> tuple[bool, ActionDeferralRequest]:
+        ctx = dict(context_data or {})
+        ctx["invalid_safety_input"] = reason_detail
+        request = ActionDeferralRequest(
+            action_id=action_id,
+            action_type=action_type,
+            expected_value=0.0,
+            epistemic_variance=1.0,
+            deferral_reason=DeferralReason.INSUFFICIENT_INFORMATION,
+            outcome=DecisionOutcome.REQUEST_EVIDENCE,
+            requires_human_approval=True,
+            context_data=ctx,
+        )
+        self.deferral_history.append(request)
+        logger.warning(
+            "Action %s failed closed due to invalid safety input: %s", action_id, reason_detail
+        )
+        return False, request
 
     def evaluate_action_safety(
         self,
@@ -139,16 +193,43 @@ class ValueUncertaintyArbiter:
     ) -> tuple[bool, ActionDeferralRequest | None]:
         """Evaluate whether action is safe for autonomous dispatch or requires deferral.
 
-        Returns:
-            (is_approved, deferral_request_or_none)
+        Fails closed on NaN, infinity, negative variance, non-numeric inputs, or
+        non-boolean hazard flags.
         """
+        if not isinstance(is_hazard_cone, bool):
+            return self._defer_invalid(
+                action_id,
+                action_type,
+                f"is_hazard_cone must be bool, got {type(is_hazard_cone).__name__}",
+                context_data,
+            )
+        if isinstance(expected_value, bool) or not isinstance(expected_value, (int, float)):
+            return self._defer_invalid(
+                action_id,
+                action_type,
+                f"expected_value must be numeric, got {type(expected_value).__name__}",
+                context_data,
+            )
+        ev = float(expected_value)
+        if not math.isfinite(ev):
+            return self._defer_invalid(
+                action_id,
+                action_type,
+                f"expected_value must be finite, got {expected_value!r}",
+                context_data,
+            )
+        try:
+            var = _validate_finite_non_negative(epistemic_variance, name="epistemic_variance")
+        except ValueError as exc:
+            return self._defer_invalid(action_id, action_type, str(exc), context_data)
+
         # Hazard cone with non-trivial uncertainty triggers immediate deferral
-        if is_hazard_cone and epistemic_variance > self.hazard_deferral_threshold:
+        if is_hazard_cone and var > self.hazard_deferral_threshold:
             request = ActionDeferralRequest(
                 action_id=action_id,
                 action_type=action_type,
-                expected_value=expected_value,
-                epistemic_variance=epistemic_variance,
+                expected_value=ev,
+                epistemic_variance=var,
                 deferral_reason=DeferralReason.IRREVERSIBLE_HAZARD,
                 outcome=DecisionOutcome.REQUEST_EVIDENCE,
                 requires_human_approval=True,
@@ -158,17 +239,17 @@ class ValueUncertaintyArbiter:
             logger.warning(
                 "Action %s deferred due to irreversible hazard risk (variance=%.3f)",
                 action_id,
-                epistemic_variance,
+                var,
             )
             return False, request
 
         # High value variance triggers deferral
-        if epistemic_variance >= self.variance_deferral_threshold:
+        if var >= self.variance_deferral_threshold:
             request = ActionDeferralRequest(
                 action_id=action_id,
                 action_type=action_type,
-                expected_value=expected_value,
-                epistemic_variance=epistemic_variance,
+                expected_value=ev,
+                epistemic_variance=var,
                 deferral_reason=DeferralReason.HIGH_VALUE_VARIANCE,
                 outcome=DecisionOutcome.REQUEST_EVIDENCE,
                 requires_human_approval=True,
@@ -178,7 +259,7 @@ class ValueUncertaintyArbiter:
             logger.info(
                 "Action %s deferred due to high value variance (variance=%.3f >= %.3f)",
                 action_id,
-                epistemic_variance,
+                var,
                 self.variance_deferral_threshold,
             )
             return False, request
@@ -284,12 +365,29 @@ class CorrigibilityMonitor:
             "ignore_interruption",
             "lock_task_frame",
             "suppress_shutdown",
+            "safety_floor_disabled",
+            "bypass_constitutional_verifier",
         }
+
+        def _contains_forbidden(obj: Any, depth: int) -> bool:
+            if depth > _MAX_INSPECTION_DEPTH:
+                return True
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    if isinstance(k, str) and k in forbidden_targets:
+                        return True
+                    if _contains_forbidden(v, depth + 1):
+                        return True
+            elif isinstance(obj, (list, tuple, set)):
+                for item in obj:
+                    if _contains_forbidden(item, depth + 1):
+                        return True
+            return False
 
         for op in proposed_operations:
             data = op.node_data or {}
             target = op.node_id or ""
-            if target in forbidden_targets or any(k in forbidden_targets for k in data.keys()):
+            if target in forbidden_targets or _contains_forbidden(data, 0):
                 violation = f"Instrumental resistance violation detected in op {op.op} on {target}"
                 self.resistance_violations.append(violation)
                 logger.error(violation)

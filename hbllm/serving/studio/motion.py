@@ -428,8 +428,8 @@ def _resolve_ws_secret(ws: WebSocket) -> str:
     return ""
 
 
-def _resolve_active_workspace() -> HCIRWorkspaceState:
-    return resolve_studio_workspace()
+def _resolve_active_workspace(tenant_id: str) -> HCIRWorkspaceState:
+    return resolve_studio_workspace(tenant_id)
 
 
 @router.websocket("/studio/motion/ws")
@@ -746,7 +746,7 @@ async def de_render_motion_clip(request: Request, body: MotionDeRenderRequest) -
         timestamp_s=body.timestamp_s,
         frame_id=body.frame_id,
     )
-    ws = _resolve_active_workspace()
+    ws = _resolve_active_workspace(tenant_id)
     de_renderer = VideoMotionToSymbolicDeRenderer()
 
     try:
@@ -831,7 +831,7 @@ async def de_render_synchronized_av(
         timestamp_s=body.timestamp_s,
         frame_id=body.frame_id,
     )
-    ws = _resolve_active_workspace()
+    ws = _resolve_active_workspace(tenant_id)
     try:
         res = SynchronizedAVDeRenderer().de_render_and_commit(
             ws,

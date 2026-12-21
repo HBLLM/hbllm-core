@@ -59,3 +59,15 @@
 - `test_cu019_scheduled_task_carries_scope_and_generation` (`CU-019`)
 - `test_cu020_autonomy_tracker_rejects_string_false_outcome` (`CU-020`)
 - `test_cu027_studio_kg_surfaces_backend_error_instead_of_empty` (`CU-027`)
+
+---
+
+## Package C1 — Authority, Identity, Scope & Safety Floor
+
+- **Baseline Probes Promoted Out of `xfail` (`7/7 PASS`):** `CU-001`, `CU-004`, `CU-013`, `CU-015`, `CU-016`, `CU-018`, `CU-027`.
+- **Remaining Baseline Probes (`7/7 XFAIL`):** `CU-006`, `CU-007`, `CU-008`, `CU-009`, `CU-017`, `CU-019`, `CU-020`.
+- **Unexpected Defect Caught During C1 Testing:** `_TRUSTED_PURE_MATH_CAPABILITIES` in `hbllm/hcir/replay_debugger.py` includes `math.discover` (because it sets `frozenset(MATH_CAPABILITIES)`). C1 explicitly denies `math.discover`, `memory.store`, `memory.forget`, and `knowledge.ingest` in `cognitive_registry._is_capability_allowed_read_only`; C2 will replace the shared allowlist with pure effect descriptors.
+- **C1 Verification Gates:**
+  - `tests/unit/architecture/test_cu_baseline_probes.py` + `tests/unit/architecture/test_cu_c1_authority.py` + `tests/unit/serving/` + `tests/unit/network/` + `tests/unit/hcir/test_personalization.py` + `tests/unit/hcir/test_cycle2_hb001_hb017.py`: initial run `518 passed, 7 xfailed, 5 failed`; after fixing all 5 items (including moving `coordinator._send_message` inside `try:` to prevent leaked futures and explicit `math.discover` denial), targeted rerun `tests/unit/architecture/test_cu_baseline_probes.py` + `test_cu_c1_authority.py` + `test_adli_release_verification.py` + `test_multi_agent_coordination.py` + `test_text_math_and_agent_capabilities.py` + `test_event_sourced_resume.py` + `test_event_store_envelope_integrity.py` passed: **`39 passed, 7 xfailed, 2 warnings` (`EXIT_C1_RERUN=0`)**.
+  - `ruff check` + `ruff format --check` across all 18 modified/new C1 files: **`All checks passed! 18 files already formatted` (`exit 0`)**.
+  - Pre-commit hook (`ruff` + `mypy .` + `bandit`): verified at C1 commit.

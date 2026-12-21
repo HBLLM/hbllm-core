@@ -175,24 +175,27 @@ class MultiAgentCoordinator:
             payload=task.to_dict(),
         )
 
-        await self._send_message(msg)
-
-        logger.info(
-            "Delegated task '%s' to %s (%s)",
-            task.description[:50],
-            target.name,
-            target.agent_id[:8],
-        )
-
-        # Wait for result
+        # Send delegation message and wait for result (always clean up future on failure)
         timeout = timeout_s or task.max_duration_s
         try:
+            await self._send_message(msg)
+            logger.info(
+                "Delegated task '%s' to %s (%s)",
+                task.description[:50],
+                target.name,
+                target.agent_id[:8],
+            )
             result = await asyncio.wait_for(future, timeout=timeout)
             task.status = "completed"
             task.result = result
             self._tasks_completed += 1
             return result
         except asyncio.TimeoutError:
+            task.status = "failed"
+            self._tasks_failed += 1
+            self._delegation_futures.pop(task.task_id, None)
+            raise
+        except Exception:
             task.status = "failed"
             self._tasks_failed += 1
             self._delegation_futures.pop(task.task_id, None)
@@ -254,8 +257,27 @@ class MultiAgentCoordinator:
             )
 
     async def _handle_result(self, msg: AgentMessage) -> AgentMessage | None:
-        """Handle a result from a delegated task."""
+        """Handle a result from a delegated task, verifying expected peer and recipient."""
         task_id = msg.payload.get("task_id", "")
+        task = self._delegations.get(task_id)
+        if task is None:
+            logger.warning("Dropping unsolicited result for unknown task_id '%s'", task_id)
+            return None
+        if task.delegated_to != msg.sender_id:
+            logger.warning(
+                "Dropping forged result for task '%s': sender '%s' != delegated peer '%s'",
+                task_id,
+                msg.sender_id,
+                task.delegated_to,
+            )
+            return None
+        if msg.recipient_id not in (self.identity.agent_id, ""):
+            logger.warning(
+                "Dropping misrouted result for task '%s': recipient '%s'",
+                task_id,
+                msg.recipient_id,
+            )
+            return None
         future = self._delegation_futures.pop(task_id, None)
         if future and not future.done():
             future.set_result(msg.payload.get("result", {}))
@@ -281,21 +303,15 @@ class MultiAgentCoordinator:
         return None
 
     async def _execute_delegated_task(self, task_data: dict[str, Any]) -> dict[str, Any]:
-        """Execute a delegated task. Override in subclasses.
-
-        Default implementation returns a stub result.
-        """
-        return {"status": "completed", "message": "Task processed by default handler"}
+        """Execute a delegated task. Subclasses must override this method."""
+        raise NotImplementedError("No delegated task handler configured")
 
     async def _send_message(self, msg: AgentMessage) -> None:
-        """Send a message via the transport layer."""
+        """Send a message via the transport layer, failing closed when unavailable."""
         if self._transport:
             await self._transport.send(msg)
         else:
-            logger.debug(
-                "No transport configured — message to %s dropped",
-                msg.recipient_id[:8] if msg.recipient_id else "broadcast",
-            )
+            raise RuntimeError("Multi-agent transport is not configured")
 
     async def broadcast_discovery(self) -> None:
         """Broadcast our identity to discover peers."""

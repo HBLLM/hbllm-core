@@ -466,10 +466,10 @@ def _resolve_ws_secret(ws: WebSocket) -> str:
     return ""
 
 
-def _resolve_active_workspace() -> HCIRWorkspaceState:
-    """Return the active HCIR workspace (or a shared Studio ``HCIRWorkspaceState``)."""
+def _resolve_active_workspace(tenant_id: str) -> HCIRWorkspaceState:
+    """Return the tenant-scoped HCIR workspace."""
     _canvas_hub  # keep hub referenced alongside helpers
-    return resolve_studio_workspace()
+    return resolve_studio_workspace(tenant_id)
 
 
 @router.websocket("/studio/canvas/ws")
@@ -757,7 +757,7 @@ async def de_render_to_canvas(request: Request, body: CanvasDeRenderRequest) -> 
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid base64 image: {exc}") from exc
 
-    ws = _resolve_active_workspace()
+    ws = _resolve_active_workspace(tenant_id)
     de_renderer = ImageToSymbolicDeRenderer()
     try:
         de_res = de_renderer.de_render(

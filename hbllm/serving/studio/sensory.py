@@ -431,8 +431,8 @@ def _resolve_ws_secret(ws: WebSocket) -> str:
     return ""
 
 
-def _resolve_active_workspace() -> HCIRWorkspaceState:
-    return resolve_studio_workspace()
+def _resolve_active_workspace(tenant_id: str) -> HCIRWorkspaceState:
+    return resolve_studio_workspace(tenant_id)
 
 
 @router.websocket("/studio/sensory/ws")
@@ -716,7 +716,7 @@ async def de_render_sensory_packet(
     """De-render a universal ``SensoryPacket`` into HCIR, project telemetry, and verify."""
     tenant_id = get_tenant_id(request)
     pkt = SensoryPacket.from_dict(body.packet)
-    ws = _resolve_active_workspace()
+    ws = _resolve_active_workspace(tenant_id)
     de_renderer = SensoryToSymbolicDeRenderer()
 
     try:

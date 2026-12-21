@@ -101,11 +101,15 @@ def ensure_studio_hubs_attached(event_bus: Any | None = None) -> bool:
 
 
 def resolve_studio_workspace(tenant_id: str | None = None) -> HCIRWorkspaceState:
-    """Return the active brain HCIR workspace (attaching hubs) or shared Studio fallback workspace."""
-    _ = tenant_id
+    """Return a strictly tenant-scoped HCIR workspace (fail closed with 401 if unauthenticated)."""
+    clean_tenant = tenant_id.strip() if isinstance(tenant_id, str) else ""
+    if not clean_tenant:
+        raise HTTPException(status_code=401, detail="Authenticated tenant_id required")
+
     brain = get_brain()
     services = getattr(brain, "hcir_services", None) if brain is not None else None
-    if services is not None:
+    brain_tenant = getattr(brain, "tenant_id", None) if brain is not None else None
+    if services is not None and brain_tenant == clean_tenant:
         bus = getattr(services, "event_bus", None)
         if bus is not None:
             ensure_studio_hubs_attached(bus)
@@ -113,19 +117,33 @@ def resolve_studio_workspace(tenant_id: str | None = None) -> HCIRWorkspaceState
         if isinstance(ws, HCIRWorkspaceState):
             return ws
 
-    existing = _state.get("studio_workspace")
+    workspaces = _state.setdefault("studio_workspaces", {})
+    if not isinstance(workspaces, dict):
+        workspaces = {}
+        _state["studio_workspaces"] = workspaces
+    existing = workspaces.get(clean_tenant)
     if isinstance(existing, HCIRWorkspaceState):
         return existing
+
     from hbllm.hcir.kernel.services import KernelServices
     from hbllm.hcir.tier_types import WorkspaceTier
 
     created = HCIRWorkspaceState()
     svc = KernelServices.create_default(created)
-    _state["studio_workspace"] = created
-    _state["studio_services"] = svc
+    workspaces[clean_tenant] = created
+    services_map = _state.setdefault("studio_services_map", {})
+    if not isinstance(services_map, dict):
+        services_map = {}
+        _state["studio_services_map"] = services_map
+    services_map[clean_tenant] = svc
+
+    grants_map = _state.setdefault("studio_seed_grants", {})
+    if not isinstance(grants_map, dict):
+        grants_map = {}
+        _state["studio_seed_grants"] = grants_map
     if svc.commit_authority_registry is not None:
-        _state["studio_seed_grant"] = svc.commit_authority_registry.issue(
-            "studio_seed",
+        grants_map[clean_tenant] = svc.commit_authority_registry.issue(
+            f"studio_seed:{clean_tenant}",
             {WorkspaceTier.WORKING, WorkspaceTier.BRAIN, WorkspaceTier.PERSISTENT},
             system_scope=True,
         )
@@ -134,6 +152,12 @@ def resolve_studio_workspace(tenant_id: str | None = None) -> HCIRWorkspaceState
 
 def resolve_studio_seed_grant(ws: HCIRWorkspaceState) -> Any:
     """Return kernel-issued system seed grant for Studio Layer-1 hydration if provisioned."""
+    workspaces = _state.get("studio_workspaces")
+    grants_map = _state.get("studio_seed_grants")
+    if isinstance(workspaces, dict) and isinstance(grants_map, dict):
+        for tid, candidate_ws in workspaces.items():
+            if candidate_ws is ws:
+                return grants_map.get(tid)
     if ws is _state.get("studio_workspace"):
         return _state.get("studio_seed_grant")
     brain = get_brain()

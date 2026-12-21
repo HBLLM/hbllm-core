@@ -125,6 +125,9 @@ class KernelEvent:
     timestamp: float = field(default_factory=time.time)
     data: dict[str, Any] = field(default_factory=dict)
     payload: dict[str, Any] | None = None
+    tenant_id: str | None = None
+    principal_id: str | None = None
+    correlation_id: str = ""
 
     def __post_init__(self) -> None:
         if self.payload is not None and not self.data:
@@ -166,11 +169,36 @@ class KernelEventBus:
     def __init__(self, history_size: int = 1000) -> None:
         self._handlers: dict[str, list[KernelEventHandler]] = defaultdict(list)
         self._prefix_handlers: dict[str, list[KernelEventHandler]] = defaultdict(list)
+        self._handler_scopes: dict[tuple[str, int], tuple[str | None, str | None, bool]] = {}
         self._history: deque[KernelEvent] = deque(maxlen=history_size)
         self._history_size = history_size
         self._event_count = 0
         # Strong refs to spawned handler tasks so they are never GC'd mid-flight.
         self._tasks: set[asyncio.Task[Any]] = set()
+
+    @staticmethod
+    def _scope_allows(
+        event: KernelEvent,
+        *,
+        sub_tenant: str | None,
+        sub_principal: str | None,
+        admin_wildcard: bool,
+        is_wildcard: bool,
+    ) -> bool:
+        if admin_wildcard:
+            return True
+        if sub_tenant is not None and event.tenant_id != sub_tenant:
+            return False
+        if sub_principal is not None and event.principal_id != sub_principal:
+            return False
+        if (
+            is_wildcard
+            and sub_tenant is None
+            and sub_principal is None
+            and event.principal_id is not None
+        ):
+            return False
+        return True
 
     def _rebuild_prefix_cache(self) -> None:
         """Rebuild the prefix topic cache for O(1) prefix lookup."""
@@ -180,15 +208,25 @@ class KernelEventBus:
                 prefix = topic[:-2]
                 self._prefix_handlers[prefix].extend(handlers)
 
-    def subscribe(self, topic: str, handler: KernelEventHandler) -> None:
-        """Subscribe a handler to a topic.
+    def subscribe(
+        self,
+        topic: str,
+        handler: KernelEventHandler,
+        *,
+        tenant_id: str | None = None,
+        principal_id: str | None = None,
+        admin_wildcard: bool = False,
+    ) -> None:
+        """Subscribe a handler to a topic with optional tenant/principal scoping.
 
         Topics:
             "transaction.committed"  — exact match
             "transaction.*"         — prefix match
-            "*"                     — all events
+            "*"                     — all events (private principal events require
+                                      matching scope or ``admin_wildcard=True``)
         """
         self._handlers[topic].append(handler)
+        self._handler_scopes[(topic, id(handler))] = (tenant_id, principal_id, admin_wildcard)
         if topic.endswith(".*"):
             self._rebuild_prefix_cache()
 
@@ -197,6 +235,7 @@ class KernelEventBus:
         handlers = self._handlers.get(topic, [])
         try:
             handlers.remove(handler)
+            self._handler_scopes.pop((topic, id(handler)), None)
             if not handlers:
                 del self._handlers[topic]
             if topic.endswith(".*"):
@@ -206,7 +245,7 @@ class KernelEventBus:
             return False
 
     def publish(self, event: KernelEvent) -> None:
-        """Publish an event to all matching subscribers."""
+        """Publish an event to all matching authorized subscribers."""
         self._event_count += 1
 
         # Store in bounded history
@@ -217,23 +256,63 @@ class KernelEventBus:
 
         # 1. Exact match
         for handler in self._handlers.get(event.event_type, []):
-            if id(handler) not in matched:
-                matched.add(id(handler))
-                self._safe_call(handler, event)
+            hid = id(handler)
+            if hid in matched:
+                continue
+            sub_tenant, sub_principal, admin_wc = self._handler_scopes.get(
+                (event.event_type, hid), (None, None, False)
+            )
+            if not self._scope_allows(
+                event,
+                sub_tenant=sub_tenant,
+                sub_principal=sub_principal,
+                admin_wildcard=admin_wc,
+                is_wildcard=False,
+            ):
+                continue
+            matched.add(hid)
+            self._safe_call(handler, event)
 
         # 2. Prefix match (e.g., "transaction.*") via pre-cached index
         for prefix, handlers in self._prefix_handlers.items():
             if event.event_type.startswith(prefix + "."):
+                full_topic = prefix + ".*"
                 for handler in handlers:
-                    if id(handler) not in matched:
-                        matched.add(id(handler))
-                        self._safe_call(handler, event)
+                    hid = id(handler)
+                    if hid in matched:
+                        continue
+                    sub_tenant, sub_principal, admin_wc = self._handler_scopes.get(
+                        (full_topic, hid), (None, None, False)
+                    )
+                    if not self._scope_allows(
+                        event,
+                        sub_tenant=sub_tenant,
+                        sub_principal=sub_principal,
+                        admin_wildcard=admin_wc,
+                        is_wildcard=True,
+                    ):
+                        continue
+                    matched.add(hid)
+                    self._safe_call(handler, event)
 
         # 3. Wildcard
         for handler in self._handlers.get("*", []):
-            if id(handler) not in matched:
-                matched.add(id(handler))
-                self._safe_call(handler, event)
+            hid = id(handler)
+            if hid in matched:
+                continue
+            sub_tenant, sub_principal, admin_wc = self._handler_scopes.get(
+                ("*", hid), (None, None, False)
+            )
+            if not self._scope_allows(
+                event,
+                sub_tenant=sub_tenant,
+                sub_principal=sub_principal,
+                admin_wildcard=admin_wc,
+                is_wildcard=True,
+            ):
+                continue
+            matched.add(hid)
+            self._safe_call(handler, event)
 
     def publish_many(self, events: list[KernelEvent]) -> None:
         """Publish a batch of events efficiently."""
@@ -304,11 +383,22 @@ class KernelEventBus:
         self,
         event_type: str | None = None,
         last_n: int = 50,
+        *,
+        tenant_id: str | None = None,
+        principal_id: str | None = None,
+        admin_export: bool = False,
     ) -> list[KernelEvent]:
-        """Retrieve recent events from the ring buffer."""
+        """Retrieve recent events from the ring buffer with optional tenant/principal scoping."""
         events = list(self._history)
         if event_type:
             events = [e for e in events if e.event_type == event_type]
+        if not admin_export:
+            if tenant_id is not None:
+                events = [e for e in events if e.tenant_id == tenant_id]
+            if principal_id is not None:
+                events = [e for e in events if e.principal_id == principal_id]
+            elif tenant_id is None:
+                events = [e for e in events if e.principal_id is None]
         return events[-last_n:]
 
     @property

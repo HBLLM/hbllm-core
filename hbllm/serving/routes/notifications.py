@@ -26,6 +26,24 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["notifications"])
 
 
+def _get_principal_id(request: Request, tenant_id: str) -> str:
+    """Resolve authenticated principal_id from request state (never from body)."""
+    from hbllm.serving.auth import extract_principal_context
+
+    principal = extract_principal_context(request)
+    if (
+        principal.auth_method != "none"
+        and isinstance(principal.principal_id, str)
+        and principal.principal_id.strip()
+        and principal.principal_id.strip().lower() != "anonymous"
+    ):
+        return principal.principal_id.strip()
+    user_id = getattr(getattr(request, "state", None), "user_id", None)
+    if isinstance(user_id, str) and user_id.strip() and user_id.strip().lower() != "anonymous":
+        return user_id.strip()
+    return tenant_id
+
+
 def _get_brain(request: Request) -> Any:
     """Extract brain from app state or shared serving state."""
     from hbllm.serving.state import _state as shared_state
@@ -53,6 +71,7 @@ async def get_notifications(
         return {"notifications": [], "unread_count": 0}
 
     tenant_id = get_tenant_id(request)
+    principal_id = _get_principal_id(request, tenant_id)
 
     from hbllm.serving.notifications import NotificationCategory
 
@@ -63,11 +82,13 @@ async def get_notifications(
             raise HTTPException(status_code=400, detail=f"Invalid category: {category}") from exc
     else:
         cat = None
-    notifications = gateway.get_unread(tenant_id, category=cat, limit=limit)
+    notifications = gateway.get_unread(
+        tenant_id, category=cat, limit=limit, principal_id=principal_id
+    )
 
     return {
         "notifications": [n.to_dict() for n in notifications],
-        "unread_count": gateway.unread_count(tenant_id),
+        "unread_count": gateway.unread_count(tenant_id, principal_id=principal_id),
     }
 
 
@@ -84,7 +105,10 @@ async def get_all_notifications(
         return {"notifications": [], "total": 0}
 
     tenant_id = get_tenant_id(request)
-    notifications = gateway.get_all(tenant_id, limit=limit, include_read=include_read)
+    principal_id = _get_principal_id(request, tenant_id)
+    notifications = gateway.get_all(
+        tenant_id, limit=limit, include_read=include_read, principal_id=principal_id
+    )
 
     return {
         "notifications": [n.to_dict() for n in notifications],
@@ -106,17 +130,18 @@ async def mark_notifications_read(request: Request) -> Any:
         raise HTTPException(status_code=503, detail="Notification gateway not initialized")
 
     tenant_id = get_tenant_id(request)
+    principal_id = _get_principal_id(request, tenant_id)
     body = await request.json()
 
     if body.get("all"):
-        count = gateway.mark_all_read(tenant_id)
+        count = gateway.mark_all_read(tenant_id, principal_id=principal_id)
         return {"marked_read": count}
 
     notification_id = body.get("notification_id")
     if not notification_id:
         raise HTTPException(status_code=400, detail="notification_id or all=true required")
 
-    success = gateway.mark_read(tenant_id, notification_id)
+    success = gateway.mark_read(tenant_id, notification_id, principal_id=principal_id)
     if not success:
         raise HTTPException(status_code=404, detail="Notification not found")
 
@@ -140,10 +165,11 @@ async def notification_stream(request: Request) -> StreamingResponse:
         raise HTTPException(status_code=503, detail="SSE channel not initialized")
 
     tenant_id = get_tenant_id(request)
+    principal_id = _get_principal_id(request, tenant_id)
 
     async def event_generator():
         """Yield SSE events from an owned per-subscriber queue."""
-        sub_id, queue = sse_channel.subscribe(tenant_id)
+        sub_id, queue = sse_channel.subscribe(tenant_id, principal_id=principal_id)
         try:
             while True:
                 try:

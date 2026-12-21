@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -52,6 +53,45 @@ class _TenantRuntime:
             self.ready.result().close()
 
 
+def _resolve_principal_key(
+    principal: Any | None = None,
+    principal_id: str | None = None,
+) -> str:
+    """Extract canonical principal identifier for session/capability scoping."""
+    if isinstance(principal_id, str) and principal_id.strip():
+        return principal_id.strip()
+    if principal is not None:
+        pid = getattr(principal, "principal_id", None)
+        if isinstance(pid, str) and pid.strip():
+            return pid.strip()
+        if isinstance(principal, str) and principal.strip():
+            return principal.strip()
+    return "anonymous"
+
+
+def _is_capability_allowed_read_only(capability: str) -> bool:
+    """Fail-closed allowlist check for pure/read-only capability execution."""
+    if capability in ("math.discover", "memory.store", "memory.forget", "knowledge.ingest"):
+        return False
+    from hbllm.hcir.replay_debugger import _TRUSTED_PURE_MATH_CAPABILITIES
+
+    if capability in _TRUSTED_PURE_MATH_CAPABILITIES:
+        return True
+    return capability in {
+        "memory.recall",
+        "knowledge.explain",
+        "knowledge.explain_how",
+        "knowledge.explain_why",
+        "world.query_state",
+        "fs.list",
+        "fs.read",
+        "fs.search",
+        "git.status",
+        "agents.list",
+        "agents.status",
+    }
+
+
 class CognitiveSystemRegistry:
     """Thread-safe LRU registry of per-tenant `CognitiveSystem` runtimes."""
 
@@ -69,7 +109,7 @@ class CognitiveSystemRegistry:
         self._retiring: dict[str, Future[None]] = {}
         self._closing = False
         self._max_sessions = max(1, max_sessions)
-        self._session_turns: OrderedDict[tuple[str, str], list[dict[str, Any]]] = OrderedDict()
+        self._session_turns: OrderedDict[tuple[str, str, str], list[dict[str, Any]]] = OrderedDict()
         self._max_tenants = max(1, max_tenants)
         self._enable_grounding = enable_grounding
         self.hcir_fallback_count: int = 0
@@ -165,13 +205,24 @@ class CognitiveSystemRegistry:
     def get_or_create(self, tenant_id: str) -> Any:
         return self._submit(tenant_id, lambda system: system).result()
 
-    def record_session_turn(self, tenant_id: str, session_id: str, role: str, content: str) -> None:
-        """Record a dialogue turn scoped to `(tenant_id, session_id)` (bounded to 100 turns)."""
+    def record_session_turn(
+        self,
+        tenant_id: str,
+        session_id: str,
+        role: str,
+        content: str,
+        *,
+        principal_id: str | None = None,
+        principal: Any | None = None,
+    ) -> None:
+        """Record a dialogue turn scoped to ``(tenant_id, principal_id, session_id)`` (bounded)."""
         if not tenant_id or not session_id or not content:
             return
+        pkey = _resolve_principal_key(principal=principal, principal_id=principal_id)
+        key = (tenant_id, pkey, session_id)
         with self._lock:
-            turns = self._session_turns.setdefault((tenant_id, session_id), [])
-            self._session_turns.move_to_end((tenant_id, session_id))
+            turns = self._session_turns.setdefault(key, [])
+            self._session_turns.move_to_end(key)
             if len(self._session_turns) > self._max_sessions:
                 self._session_turns.popitem(last=False)
             turns.append({"role": role, "content": content})
@@ -179,11 +230,18 @@ class CognitiveSystemRegistry:
                 del turns[:-100]
 
     def get_session_turns(
-        self, tenant_id: str, session_id: str, limit: int = 20
+        self,
+        tenant_id: str,
+        session_id: str,
+        limit: int = 20,
+        *,
+        principal_id: str | None = None,
+        principal: Any | None = None,
     ) -> list[dict[str, Any]]:
-        """Return recent conversation turns for `(tenant_id, session_id)`."""
+        """Return recent conversation turns for ``(tenant_id, principal_id, session_id)``."""
+        pkey = _resolve_principal_key(principal=principal, principal_id=principal_id)
         with self._lock:
-            turns = list(self._session_turns.get((tenant_id, session_id), ()))
+            turns = list(self._session_turns.get((tenant_id, pkey, session_id), ()))
         if limit <= 0:
             return []
         return turns[-limit:]
@@ -242,6 +300,8 @@ class CognitiveSystemRegistry:
         """
         import inspect
 
+        pkey = _resolve_principal_key(principal=principal)
+
         def _snapshot_isolation_state(system: Any) -> dict[str, Any]:
             snap: dict[str, Any] = {}
             tw = getattr(system, "tiered_workspace", None)
@@ -272,17 +332,37 @@ class CognitiveSystemRegistry:
                 except Exception:
                     pass
             with self._lock:
-                snap["session_turns"] = len(self._session_turns.get((tenant_id, session_id), ()))
+                snap["session_turns"] = len(
+                    self._session_turns.get((tenant_id, pkey, session_id), ())
+                )
             return snap
 
         def _invoke(system: Any) -> Any:
-            if not read_only:
-                return system.process_dialogue(
-                    text, speaker_id=speaker_id, session_id=session_id, principal=principal
-                )
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("cancelled")
 
             sig = inspect.signature(system.process_dialogue)
             params = sig.parameters
+            if (
+                deadline_mono is not None
+                and "deadline_mono" not in params
+                and time.monotonic() > deadline_mono
+            ):
+                raise TimeoutError("turn_deadline_exceeded")
+            if not read_only:
+                kw_live: dict[str, Any] = {
+                    "speaker_id": speaker_id,
+                    "session_id": session_id,
+                    "principal": principal,
+                }
+                if "deadline_mono" in params and deadline_mono is not None:
+                    kw_live["deadline_mono"] = deadline_mono
+                if "max_steps" in params and max_steps is not None:
+                    kw_live["max_steps"] = max_steps
+                if "cancel_event" in params and cancel_event is not None:
+                    kw_live["cancel_event"] = cancel_event
+                return system.process_dialogue(text, **kw_live)
+
             if "read_only" not in params:
                 raise PermissionError("read_only_pathway_unavailable")
 
@@ -301,8 +381,6 @@ class CognitiveSystemRegistry:
 
             before = _snapshot_isolation_state(system)
             try:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise RuntimeError("cancelled")
                 res = system.process_dialogue(text, **kw)
             finally:
                 after = _snapshot_isolation_state(system)
@@ -317,8 +395,10 @@ class CognitiveSystemRegistry:
         if not read_only and bool(getattr(result, "is_success", False)):
             resp_text = str(getattr(result, "response_text", "") or "")
             if resp_text:
-                self.record_session_turn(tenant_id, session_id, "user", text)
-                self.record_session_turn(tenant_id, session_id, "assistant", resp_text)
+                self.record_session_turn(tenant_id, session_id, "user", text, principal_id=pkey)
+                self.record_session_turn(
+                    tenant_id, session_id, "assistant", resp_text, principal_id=pkey
+                )
         return result
 
     async def execute_capability(
@@ -326,13 +406,56 @@ class CognitiveSystemRegistry:
         tenant_id: str,
         capability: str,
         params: dict[str, Any] | None = None,
+        *,
+        principal: Any | None = None,
+        read_only: bool = False,
+        mode: Any | None = None,
+        deadline_mono: float | None = None,
+        cancel_event: Any | None = None,
     ) -> dict[str, Any]:
         """Execute a governed kernel capability on the tenant's dedicated owner thread."""
-        payload = {**(params or {}), "capability": capability, "tenant_id": tenant_id}
+        from hbllm.hcir.types import BranchMode
+
+        if cancel_event is not None and cancel_event.is_set():
+            return {"status": "cancelled", "error": "cancelled"}
+        if deadline_mono is not None and time.monotonic() > deadline_mono:
+            return {"status": "budget_exceeded", "error": "deadline_exceeded"}
+
+        non_live = read_only or mode in (BranchMode.SIMULATION, BranchMode.REPLAY)
+        if non_live and not _is_capability_allowed_read_only(capability):
+            return {
+                "status": "denied",
+                "error": f"Capability '{capability}' denied in read_only/non-live mode",
+            }
+
+        pkey = _resolve_principal_key(principal=principal)
+        sanitized = {
+            k: v
+            for k, v in (params or {}).items()
+            if k
+            not in ("tenant_id", "principal_id", "principal", "read_only", "mode", "capability")
+        }
+        payload: dict[str, Any] = {
+            **sanitized,
+            "capability": capability,
+            "tenant_id": tenant_id,
+            "principal_id": pkey,
+        }
+        if non_live:
+            payload["read_only"] = True
 
         def _run(system: Any) -> dict[str, Any]:
+            if cancel_event is not None and cancel_event.is_set():
+                return {"status": "cancelled", "error": "cancelled"}
+            if deadline_mono is not None and time.monotonic() > deadline_mono:
+                return {"status": "budget_exceeded", "error": "deadline_exceeded"}
+            timeout_override = (
+                max(0.001, deadline_mono - time.monotonic()) if deadline_mono is not None else None
+            )
             return asyncio.run(
-                system.services.capability_resolver.resolve_and_execute(capability, payload)
+                system.services.capability_resolver.resolve_and_execute(
+                    capability, payload, timeout_override=timeout_override
+                )
             )
 
         return await asyncio.wrap_future(self._submit(tenant_id, _run))
