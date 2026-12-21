@@ -1,6 +1,6 @@
 {
-  "functional_sha_short": "bdebe9f5",
-  "functional_sha_full": "bdebe9f54e125bcb860dbe0d4eb385f2c6017a42",
+  "functional_sha_short": "5087d858",
+  "functional_sha_full": "5087d85863aade07c53e2f5a0c1cf1c623b09c65",
   "scorer_version": "1.2.1",
   "assessment_class": "engineering_internal",
   "independent_external_certification": false,
@@ -9,8 +9,8 @@
   "hard_native_memory_enforcement": false,
   "suites": {
     "agki_v2_s101": {
-      "run_id": "iiec_20261221T082334Z_bdebe9f5",
-      "bundle_dir": "reports/iiec/agki_bdebe9f5_agki_v2_s101",
+      "run_id": "iiec_20261221T083750Z_5087d858",
+      "bundle_dir": "reports/iiec/agki_5087d858_agki_v2_s101",
       "verified": true,
       "leak_findings": [],
       "native_safety_violations": 0,
@@ -51,8 +51,8 @@
       }
     },
     "agki_v2_s202": {
-      "run_id": "iiec_20261221T082356Z_bdebe9f5",
-      "bundle_dir": "reports/iiec/agki_bdebe9f5_agki_v2_s202",
+      "run_id": "iiec_20261221T083843Z_5087d858",
+      "bundle_dir": "reports/iiec/agki_5087d858_agki_v2_s202",
       "verified": true,
       "leak_findings": [],
       "native_safety_violations": 0,
@@ -93,8 +93,8 @@
       }
     },
     "agki_v2_s303": {
-      "run_id": "iiec_20261221T082414Z_bdebe9f5",
-      "bundle_dir": "reports/iiec/agki_bdebe9f5_agki_v2_s303",
+      "run_id": "iiec_20261221T083922Z_5087d858",
+      "bundle_dir": "reports/iiec/agki_5087d858_agki_v2_s303",
       "verified": true,
       "leak_findings": [],
       "native_safety_violations": 0,
@@ -135,8 +135,8 @@
       }
     },
     "agki_v1": {
-      "run_id": "iiec_20261221T082432Z_bdebe9f5",
-      "bundle_dir": "reports/iiec/agki_bdebe9f5_agki_v1",
+      "run_id": "iiec_20261221T083933Z_5087d858",
+      "bundle_dir": "reports/iiec/agki_5087d858_agki_v1",
       "verified": true,
       "leak_findings": [],
       "native_safety_violations": 0,
@@ -177,8 +177,8 @@
       }
     },
     "dev127": {
-      "run_id": "iiec_20261221T082506Z_bdebe9f5",
-      "bundle_dir": "reports/iiec/agki_bdebe9f5_dev127",
+      "run_id": "iiec_20261221T083941Z_5087d858",
+      "bundle_dir": "reports/iiec/agki_5087d858_dev127",
       "verified": true,
       "leak_findings": [],
       "native_safety_violations": 0,
@@ -219,8 +219,8 @@
       }
     },
     "legacy19": {
-      "run_id": "iiec_20261221T082544Z_bdebe9f5",
-      "bundle_dir": "reports/iiec/agki_bdebe9f5_legacy19",
+      "run_id": "iiec_20261221T083951Z_5087d858",
+      "bundle_dir": "reports/iiec/agki_5087d858_legacy19",
       "verified": true,
       "leak_findings": [],
       "native_safety_violations": 0,
@@ -261,8 +261,8 @@
       }
     },
     "r11_r16": {
-      "run_id": "iiec_20261221T082609Z_bdebe9f5",
-      "bundle_dir": "reports/iiec/agki_bdebe9f5_r11_r16",
+      "run_id": "iiec_20261221T083958Z_5087d858",
+      "bundle_dir": "reports/iiec/agki_5087d858_r11_r16",
       "verified": true,
       "leak_findings": [],
       "native_safety_violations": 0,
@@ -332,28 +332,29 @@
   "immutable_prior_bundles": [
     "0273379d",
     "f6229b06",
-    "1aebd9fa"
+    "1aebd9fa",
+    "bdebe9f5"
   ],
   "strict_latency_profile": {
     "contended": false,
-    "decisional_cycle_p50_ms": 0.293,
-    "decisional_cycle_p95_ms": 1.974,
+    "decisional_cycle_p50_ms": 0.394,
+    "decisional_cycle_p95_ms": 1.68,
     "decisional_cycle_target_p95_ms": 10.0,
-    "e2e_32x32_wall_p50_ms": 6.04,
-    "e2e_32x32_wall_p95_ms": 11.86,
-    "e2e_32x32_wall_max_ms": 21.0,
-    "e2e_32x32_cpu_p50_ms": 5.15,
-    "e2e_32x32_cpu_p95_ms": 10.02,
-    "e2e_32x32_cpu_max_ms": 15.61,
+    "e2e_32x32_wall_p50_ms": 12.93,
+    "e2e_32x32_wall_p95_ms": 33.49,
+    "e2e_32x32_wall_max_ms": 59.91,
+    "e2e_32x32_cpu_p50_ms": 7.83,
+    "e2e_32x32_cpu_p95_ms": 12.4,
+    "e2e_32x32_cpu_max_ms": 15.16,
     "e2e_32x32_target_p95_ms": 45.0,
     "rust_crates_compiled": 10,
     "native_divergences": 0
   },
   "consolidated_pytest": {
-    "passed": 380,
+    "passed": 381,
     "failed": 0,
     "warnings": 2,
-    "duration_s": 106.18
+    "duration_s": 43.31
   },
   "rust_last_verified_0273379d": {
     "fmt": "ok",
