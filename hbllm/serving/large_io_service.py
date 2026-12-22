@@ -141,6 +141,7 @@ class LargeIOService:
         self._lock = threading.RLock()
         self._doc_owners: dict[tuple[str, str], str] = {}
         self._doc_visibility: dict[tuple[str, str], str] = {}
+        self._doc_tombstones: set[tuple[str, str]] = set()
         self._owner_db_path: str | None = self._resolve_owner_db_path()
         self._init_owner_store()
         self.navigator = ContextNavigatorOperator(
@@ -203,6 +204,21 @@ class LargeIOService:
                 key = (str(row[0]), str(row[1]))
                 self._doc_owners[key] = str(row[2])
                 self._doc_visibility[key] = str(row[3] or "private")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS large_io_doc_tombstones (
+                    tenant_id TEXT NOT NULL,
+                    doc_id TEXT NOT NULL,
+                    forgotten_by TEXT NOT NULL,
+                    forgotten_at REAL NOT NULL,
+                    PRIMARY KEY (tenant_id, doc_id)
+                )
+                """
+            )
+            for trow in conn.execute(
+                "SELECT tenant_id, doc_id FROM large_io_doc_tombstones"
+            ).fetchall():
+                self._doc_tombstones.add((str(trow[0]), str(trow[1])))
 
     def _claim_or_verify_owner(
         self,
@@ -1031,7 +1047,41 @@ class LargeIOService:
         with self._lock:
             self._doc_owners.pop((tenant_id, doc_id), None)
             self._doc_visibility.pop((tenant_id, doc_id), None)
+            self._doc_tombstones.add((tenant_id, doc_id))
+        if self._owner_db_path:
+            from hbllm.persistence.sqlite_profiles import open_connection
+
+            with closing(
+                open_connection(self._owner_db_path, profile="event_log", isolation_level=None)
+            ) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO large_io_doc_tombstones "
+                        "(tenant_id, doc_id, forgotten_by, forgotten_at) VALUES (?, ?, ?, ?)",
+                        (tenant_id, doc_id, clean_pid, time.time()),
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
         return deleted
+
+    def revoke_public_visibility(
+        self,
+        *,
+        tenant_id: str,
+        doc_id: str,
+        principal_id: str,
+        require_principal: bool = True,
+    ) -> bool:
+        """Revoke public sharing for *doc_id* (strictly owner-authorized)."""
+        clean_pid = str(principal_id or "").strip()
+        if require_principal and not clean_pid:
+            raise PermissionError("Authenticated principal_id required")
+        self._claim_or_verify_owner(tenant_id, doc_id, clean_pid, allow_claim=False)
+        self._set_doc_visibility(tenant_id, doc_id, "private")
+        return True
 
     def list_collection_documents(
         self,
@@ -1091,15 +1141,18 @@ class LargeIOService:
     ) -> dict[str, Any]:
         """Ingest an enterprise document into an authorized collection with immutability & owner ACL."""
         self._check_project_auth(project_id, authorized_project_ids)
+        existing = self.span_store.get_document_manifest(tenant_id, doc_id)
+        if existing is not None:
+            # Verify ownership and immutability BEFORE mutating visibility or deleting old data.
+            self._claim_or_verify_owner(tenant_id, doc_id, principal_id, allow_claim=False)
+            if existing.is_immutable:
+                raise ValueError(
+                    f"Document '{doc_id}' (revision '{existing.revision_id}') is immutable "
+                    f"with status '{existing.approval_status.value}'; ingest a new doc_id/revision instead"
+                )
         self._claim_or_verify_owner(tenant_id, doc_id, principal_id, allow_claim=True)
         if visibility:
             self._set_doc_visibility(tenant_id, doc_id, visibility)
-        existing = self.span_store.get_document_manifest(tenant_id, doc_id)
-        if existing is not None and existing.is_immutable:
-            raise ValueError(
-                f"Document '{doc_id}' (revision '{existing.revision_id}') is immutable "
-                f"with status '{existing.approval_status.value}'; ingest a new doc_id/revision instead"
-            )
         if existing is not None:
             self.hybrid_index.remove_document(tenant_id, doc_id)
             self.hierarchical_index.remove_document(tenant_id, doc_id)
@@ -1423,6 +1476,10 @@ class LargeIOService:
                 "llm_tokens_used": tokens_used,
             },
         }
+        doc_revisions = {
+            m.doc_id: {"revision_id": m.revision_id, "content_hash": m.content_hash}
+            for m in manifests
+        }
         self.audit_store.save_execution(
             tenant_id,
             execution_id,
@@ -1431,7 +1488,12 @@ class LargeIOService:
             query,
             nav_mode.value,
             time.time(),
-            {**response, "include_superseded": include_superseded, "principal_id": clean_pid},
+            {
+                **response,
+                "include_superseded": include_superseded,
+                "principal_id": clean_pid,
+                "doc_revisions": doc_revisions,
+            },
         )
         return response
 
@@ -1529,9 +1591,13 @@ class LargeIOService:
         self._check_project_auth(str(rec.get("project_id", "default")), authorized_project_ids)
         if clean_pid:
             auth_docs = self._get_owned_doc_ids(tenant_id, clean_pid)
+            doc_a = str(rec.get("doc_a", ""))
+            doc_b = str(rec.get("doc_b", ""))
             if (
-                str(rec.get("doc_a", "")) not in auth_docs
-                or str(rec.get("doc_b", "")) not in auth_docs
+                doc_a not in auth_docs
+                or doc_b not in auth_docs
+                or (tenant_id, doc_a) in self._doc_tombstones
+                or (tenant_id, doc_b) in self._doc_tombstones
             ):
                 raise PermissionError("Cross-principal conflict access denied")
         return rec
@@ -1556,9 +1622,13 @@ class LargeIOService:
         self._check_project_auth(str(rec.get("project_id", "default")), authorized_project_ids)
         if clean_pid:
             auth_docs = self._get_owned_doc_ids(tenant_id, clean_pid)
+            doc_a = str(rec.get("doc_a", ""))
+            doc_b = str(rec.get("doc_b", ""))
             if (
-                str(rec.get("doc_a", "")) not in auth_docs
-                or str(rec.get("doc_b", "")) not in auth_docs
+                doc_a not in auth_docs
+                or doc_b not in auth_docs
+                or (tenant_id, doc_a) in self._doc_tombstones
+                or (tenant_id, doc_b) in self._doc_tombstones
             ):
                 raise PermissionError("Cross-principal conflict escalation denied")
         return self.audit_store.attach_conflict_intervention(
@@ -1584,14 +1654,45 @@ class LargeIOService:
         self._check_project_auth(str(rec.get("project_id", "default")), authorized_project_ids)
         if clean_pid:
             rec_pid = str(rec.get("principal_id") or "")
-            if rec_pid and rec_pid != clean_pid:
+            if not rec_pid:
+                raise PermissionError(
+                    "Legacy unowned execution record cannot be replayed by principal"
+                )
+            if rec_pid != clean_pid:
                 raise PermissionError("Cross-principal execution replay denied")
             auth_docs = self._get_owned_doc_ids(tenant_id, clean_pid)
+            referenced_docs: set[str] = set()
             for item in rec.get("evidence") or ():
-                if isinstance(item, dict) and str(item.get("doc_id", "")) not in auth_docs:
+                if isinstance(item, dict) and item.get("doc_id"):
+                    referenced_docs.add(str(item["doc_id"]))
+            for cf in rec.get("conflicts") or ():
+                if isinstance(cf, dict):
+                    if cf.get("doc_a"):
+                        referenced_docs.add(str(cf["doc_a"]))
+                    if cf.get("doc_b"):
+                        referenced_docs.add(str(cf["doc_b"]))
+            for er in rec.get("enumerated_records") or ():
+                if isinstance(er, dict) and er.get("doc_id"):
+                    referenced_docs.add(str(er["doc_id"]))
+            doc_revs = (
+                rec.get("doc_revisions") if isinstance(rec.get("doc_revisions"), dict) else {}
+            )
+            for ref_doc in referenced_docs:
+                if ref_doc not in auth_docs or (tenant_id, ref_doc) in self._doc_tombstones:
                     raise PermissionError(
                         "Execution replay denied: referenced evidence revoked or unauthorized"
                     )
+                if ref_doc in doc_revs:
+                    live_m = self.span_store.get_document_manifest(tenant_id, ref_doc)
+                    snap = doc_revs[ref_doc]
+                    if (
+                        live_m is None
+                        or live_m.revision_id != snap.get("revision_id")
+                        or live_m.content_hash != snap.get("content_hash")
+                    ):
+                        raise PermissionError(
+                            "Execution replay denied: referenced document revision/content changed"
+                        )
         return rec
 
 

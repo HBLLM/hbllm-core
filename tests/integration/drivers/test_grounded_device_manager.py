@@ -513,6 +513,238 @@ class TestCognitiveBlackboxGrounding:
         fake_ver = bridge.verify_post_action_outcome({"success": True})
         assert fake_ver is not None and fake_ver.state == ActionLifecycleState.FAILED
 
+    def test_e479e6b4_prior_denial_acl_envelope_integrity_continuous_path_and_recovery(
+        self, tmp_path: object
+    ) -> None:
+        """Close all e479e6b4 P0 motor/gateway/ledger/learning gaps with negative spy tests."""
+        import asyncio
+        from pathlib import Path
+
+        from hbllm.hcir.grounding.actions.gateway import ActionValidationGateway
+        from hbllm.hcir.grounding.actions.renderers import KinematicRenderer
+        from hbllm.hcir.grounding.contracts.actions import (
+            ActionExecutionRecord,
+            ExecutionEnvelope,
+            SymbolicActionIntent,
+        )
+        from hbllm.hcir.grounding.contracts.enums import ActionLifecycleState
+        from hbllm.hcir.grounding.contracts.references import GroundedEntityRef
+        from hbllm.hcir.stores.effect_operation_ledger import EffectOperationLedger
+
+        class _AclSpyDriver(BaseDriver):
+            def __init__(self, name: str) -> None:
+                super().__init__(name=name, capabilities={DriverCapability.DISCRETE_ACTIONS})
+                self.sends: list[DriverAction] = []
+
+            def connect(self, target: object) -> bool:
+                self.is_connected = True
+                return True
+
+            def disconnect(self) -> None:
+                self.is_connected = False
+
+            def get_inputs(self) -> DriverInput:
+                return DriverInput(
+                    raw_data={}, modality=DriverModality.STRUCTURED, source_id=self.name
+                )
+
+            def get_action_list(self, inputs: DriverInput) -> list[DriverAction]:
+                return [DriverAction(action_id=1, semantic_intent="INCREMENT")]
+
+            def send_output(self, action: DriverAction) -> object:
+                self.sends.append(action)
+                return {"status": "ok"}
+
+            def process_feedback(self, raw_result: object) -> DriverFeedback:
+                return DriverFeedback(success=True, reward=2.0, raw_response=raw_result)
+
+        ledger_path = Path(str(tmp_path)) / "recovery.db"
+        seed_ledger = EffectOperationLedger(db_path=ledger_path)
+        dummy_env = ExecutionEnvelope(
+            operation_id="op_crashed_1",
+            intent_id="i_c",
+            payload_id="p_c",
+            validation_id="v_c",
+            tenant_id="t1",
+            principal_id="alice",
+            actor_id="alice",
+            device_id="acl_dev",
+            driver_generation=0,
+            world_revision=0,
+            action_id=1,
+            semantic_intent="INCREMENT",
+            execution_channel="discrete_device_actuator",
+            payload_json="{}",
+            payload_digest="d",
+            action_digest="a",
+            issued_at=100.0,
+            expires_at=9_999_999_999.0,
+        )
+        ok_seed, _ = seed_ledger.reserve_for_send(
+            dummy_env,
+            expected_device_id="acl_dev",
+            expected_generation=0,
+            expected_tenant_id="t1",
+            expected_principal_id="alice",
+        )
+        assert ok_seed is True
+
+        dm = DriverManager(effect_ledger_path=ledger_path)
+        recovered = dm._effect_ledger.get_operation("op_crashed_1")
+        assert recovered is not None and recovered["state"] == "unknown"
+
+        cb = CognitiveBlackbox()
+        dm.set_cognitive_engine(cb)
+        spy = _AclSpyDriver("acl_dev")
+        dm.register(spy)
+        dm.register_device_scope("acl_dev", tenant_id="t1", principal_id="alice")
+        dm.bind("acl_dev", target="world")
+
+        # 1. Prior canonical denial is NEVER re-authorized even if action_id is declared
+        denied_action = DriverAction(
+            action_id=1,
+            semantic_intent="INCREMENT",
+            authorization_metadata={
+                "authorized": False,
+                "rejected": True,
+                "rejection_reasons": ["blocked"],
+            },
+        )
+        fb_denied = asyncio.run(
+            dm.dispatch_action_async("acl_dev", denied_action, tenant_id="t1", principal_id="alice")
+        )
+        assert fb_denied.success is False
+        assert "prior canonical denial" in fb_denied.info["rejection_reason"].lower()
+        assert len(spy.sends) == 0
+
+        # 2. Device ACL blocks wrong principal & wrong tenant (0 sends)
+        fb_bob = asyncio.run(
+            dm.dispatch_action_async(
+                "acl_dev",
+                DriverAction(action_id=1, semantic_intent="INCREMENT"),
+                tenant_id="t1",
+                principal_id="bob",
+            )
+        )
+        fb_t2 = asyncio.run(
+            dm.dispatch_action_async(
+                "acl_dev",
+                DriverAction(action_id=1, semantic_intent="INCREMENT"),
+                tenant_id="t2",
+                principal_id="alice",
+            )
+        )
+        assert fb_bob.success is False and fb_t2.success is False
+        assert len(spy.sends) == 0
+
+        # 3. Client operation idempotency deduplicates retries with fresh validation IDs
+        fb_c1 = asyncio.run(
+            dm.dispatch_action_async(
+                "acl_dev",
+                DriverAction(action_id=1, semantic_intent="INCREMENT"),
+                tenant_id="t1",
+                principal_id="alice",
+                client_operation_id="cli-op-42",
+            )
+        )
+        fb_c2 = asyncio.run(
+            dm.dispatch_action_async(
+                "acl_dev",
+                DriverAction(action_id=1, semantic_intent="INCREMENT"),
+                tenant_id="t1",
+                principal_id="alice",
+                client_operation_id="cli-op-42",
+            )
+        )
+        assert fb_c1.success is True and fb_c2.success is False
+        assert len(spy.sends) == 1
+
+        # 4. Governed cb.update without driver_dispatched=True does NOT pollute reward/history
+        st_before = cb.get_state("acl_dev")
+        rew_before = st_before.total_reward
+        hist_before = len(st_before.recent_action_history)
+        cb.update(
+            DriverAction(action_id=1, semantic_intent="INCREMENT"),
+            DriverFeedback(success=True, reward=99.0),
+            source_id="acl_dev",
+        )
+        assert st_before.total_reward == rew_before
+        assert len(st_before.recent_action_history) == hist_before
+
+        # 5. Gateway rejects forged record, dummy payload, missing confidence & continuous segment barrier
+        gw = ActionValidationGateway(min_visibility_confidence=0.5, max_velocity=5.0)
+        kin = KinematicRenderer()
+        intent = SymbolicActionIntent(
+            intent_id="i_seg",
+            action_type="MOVE",
+            target_ref=GroundedEntityRef("e_t"),
+            parameters={"speed": 1.0},
+        )
+        payload = kin.render(
+            intent, {"current_position": (0.0, 0.0), "target_position": (10.0, 0.0)}
+        )
+        v_no_conf = gw.validate_action(intent, payload, {"tracked_entities": {"e_t": {}}})
+        assert v_no_conf.is_authorized is False
+        v_bar = gw.validate_action(
+            intent,
+            payload,
+            {
+                "tracked_entities": {"e_t": {"confidence": 0.9}},
+                "forbidden_regions": [{"x": (2.1, 2.2), "y": (-0.5, 0.5)}],
+            },
+        )
+        assert v_bar.is_authorized is False
+        import pytest
+
+        with pytest.raises(ValueError, match="dispatch_mac"):
+            gw.issue_execution_envelope(
+                record=ActionExecutionRecord(
+                    intent_id="i_seg",
+                    payload_id=payload.payload_id,
+                    state=ActionLifecycleState.DISPATCHED,
+                ),
+                payload=payload,
+                device_id="acl_dev",
+                driver_generation=0,
+                world_revision=0,
+                action_id=1,
+                semantic_intent="MOVE",
+                action_digest="dig",
+            )
+        v_ok = gw.validate_action(
+            intent, payload, {"tracked_entities": {"e_t": {"confidence": 0.9}}}
+        )
+        rec_ok = gw.dispatch_action(intent, payload, v_ok)
+        dummy_payload = kin.render(
+            intent, {"current_position": (0.0, 0.0), "target_position": (1.0, 0.0)}
+        )
+        with pytest.raises(ValueError, match="mismatches originally validated payload"):
+            gw.issue_execution_envelope(
+                record=rec_ok,
+                payload=dummy_payload,
+                device_id="acl_dev",
+                driver_generation=0,
+                world_revision=0,
+                action_id=1,
+                semantic_intent="MOVE",
+                action_digest="dig",
+            )
+        env_ok = gw.issue_execution_envelope(
+            record=rec_ok,
+            payload=payload,
+            device_id="acl_dev",
+            driver_generation=0,
+            world_revision=0,
+            action_id=1,
+            semantic_intent="MOVE",
+            action_digest="dig",
+        )
+        gw.revoke_operation(env_ok.operation_id)
+        rev_ok, rev_err = gw.verify_execution_envelope(
+            env_ok, device_id="acl_dev", driver_generation=0, action_digest="dig"
+        )
+        assert rev_ok is False and "revoked" in rev_err.lower()
+
 
 class TestDeviceBridgeModalities:
     """Tests DeviceBridge modality inference for SGE."""

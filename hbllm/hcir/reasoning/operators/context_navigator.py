@@ -1219,16 +1219,21 @@ class ContextNavigatorOperator:
             candidates = _prune_candidates(candidates, apply_abstention=True)
 
         elif mode == NavigatorTaskMode.GLOBAL_ENUMERATION:
-            all_spans = store.list_collection_spans(
-                tenant_id,
-                project_id=project_id,
-                collection_id=collection_id,
-                authorized_project_ids=authorized_project_ids,
-                as_of_date=as_of_date,
-                include_superseded=include_superseded,
-            )
             if authorized_doc_ids is not None:
-                all_spans = [sp for sp in all_spans if sp.doc_id in manifest_by_id]
+                all_spans = [
+                    sp
+                    for did in allowed_doc_ids
+                    for sp in store.list_document_spans(tenant_id, did)
+                ]
+            else:
+                all_spans = store.list_collection_spans(
+                    tenant_id,
+                    project_id=project_id,
+                    collection_id=collection_id,
+                    authorized_project_ids=authorized_project_ids,
+                    as_of_date=as_of_date,
+                    include_superseded=include_superseded,
+                )
             p_size = max(1, int(partition_size))
             partitions = [all_spans[i : i + p_size] for i in range(0, len(all_spans), p_size)]
             total_partitions = len(partitions)
@@ -1310,16 +1315,21 @@ class ContextNavigatorOperator:
                 tolerance_policy=tolerance_policy,
                 authorized_doc_ids=frozenset(allowed_doc_ids),
             )
-            all_spans = store.list_collection_spans(
-                tenant_id,
-                project_id=project_id,
-                collection_id=collection_id,
-                authorized_project_ids=authorized_project_ids,
-                as_of_date=as_of_date,
-                include_superseded=include_superseded,
-            )
             if authorized_doc_ids is not None:
-                all_spans = [sp for sp in all_spans if sp.doc_id in manifest_by_id]
+                all_spans = [
+                    sp
+                    for did in allowed_doc_ids
+                    for sp in store.list_document_spans(tenant_id, did)
+                ]
+            else:
+                all_spans = store.list_collection_spans(
+                    tenant_id,
+                    project_id=project_id,
+                    collection_id=collection_id,
+                    authorized_project_ids=authorized_project_ids,
+                    as_of_date=as_of_date,
+                    include_superseded=include_superseded,
+                )
             total_partitions = max(
                 1, (len(all_spans) + max(1, partition_size) - 1) // max(1, partition_size)
             )

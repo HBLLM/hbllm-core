@@ -65,7 +65,10 @@ class DriverManager:
         *,
         gateway: ActionValidationGateway | None = None,
         effect_ledger_path: str | Path | None = None,
+        require_durable_ledger: bool = False,
     ) -> None:
+        if require_durable_ledger and effect_ledger_path is None:
+            raise ValueError("Durable effect_ledger_path required when require_durable_ledger=True")
         self._drivers: dict[str, BaseDriver] = {}
         self._active_driver: BaseDriver | None = None
 
@@ -77,8 +80,12 @@ class DriverManager:
         # Manager-owned trusted execution authority (MM-022 / CU-R07)
         self._gateway: ActionValidationGateway = gateway or ActionValidationGateway()
         self._effect_ledger = EffectOperationLedger(db_path=effect_ledger_path)
+        if effect_ledger_path is not None and str(effect_ledger_path) != ":memory:":
+            self._effect_ledger.recover_inflight_operations()
         self._driver_generations: dict[str, int] = {}
         self._world_revisions: dict[str, int] = {}
+        self._device_scopes: dict[str, tuple[str, str]] = {}
+        self._observed_devices: set[str] = set()
         self._noop_renderer = NoOpRenderer()
         self._kinematic_renderer = KinematicRenderer()
         self._gui_renderer = GuiRenderer()
@@ -92,6 +99,24 @@ class DriverManager:
         self._streaming_tasks: dict[str, asyncio.Task[None]] = {}
         self._streaming_active: bool = False
         self._observation_adapter: Any | None = None
+
+    def register_device_scope(
+        self, driver_name: str, *, tenant_id: str, principal_id: str = ""
+    ) -> None:
+        """Bind *driver_name* to an owning (tenant_id, principal_id) ACL scope."""
+        clean_t = str(tenant_id or "").strip()
+        if not clean_t:
+            raise ValueError("tenant_id must be non-empty")
+        self._device_scopes[driver_name] = (clean_t, str(principal_id or "").strip())
+
+    def get_device_scope(self, driver_name: str) -> tuple[str, str] | None:
+        """Return registered (tenant_id, principal_id) scope for *driver_name*, if any."""
+        return self._device_scopes.get(driver_name)
+
+    def revoke_device_scope(self, driver_name: str) -> None:
+        """Remove registered ACL scope and bump generation for *driver_name*."""
+        self._device_scopes.pop(driver_name, None)
+        self._driver_generations[driver_name] = self._driver_generations.get(driver_name, 0) + 1
 
     @property
     def observation_adapter(self) -> Any:
@@ -349,13 +374,23 @@ class DriverManager:
         action: DriverAction,
         available_actions: list[DriverAction] | None = None,
     ) -> bool:
-        """Verify *action* matches canonical driver action_schema or declared action list."""
+        """Verify *action* matches canonical driver action_schema/action list AND semantic intent."""
+        caller_intent = str(action.semantic_intent or "").strip()
+
+        def _matches_action(candidate: DriverAction) -> bool:
+            if candidate.action_id != action.action_id:
+                return False
+            cand_intent = str(candidate.semantic_intent or "").strip()
+            if cand_intent and caller_intent and cand_intent != caller_intent:
+                return False
+            return True
+
         if available_actions is not None:
-            if any(a.action_id == action.action_id for a in available_actions):
+            if any(_matches_action(a) for a in available_actions):
                 return True
         try:
             avail = driver.get_action_list(driver.get_inputs())
-            if any(a.action_id == action.action_id for a in avail):
+            if any(_matches_action(a) for a in avail):
                 return True
         except Exception as exc:
             logger.debug("driver.get_action_list failed during declaration check: %s", exc)
@@ -367,10 +402,12 @@ class DriverManager:
             s_name = str(entry.get("name") or "")
             clean_name = f"device_{driver.name}_{s_name}" if s_name else ""
             if s_id is not None and action.action_id == s_id:
+                if s_name and caller_intent and caller_intent not in (s_name, clean_name):
+                    continue
                 return True
-            if s_name and (action.action_id == s_name or action.semantic_intent == s_name):
+            if s_name and (action.action_id == s_name or caller_intent == s_name):
                 return True
-            if clean_name and action.semantic_intent == clean_name:
+            if clean_name and caller_intent == clean_name:
                 return True
         return False
 
@@ -382,6 +419,7 @@ class DriverManager:
         tenant_id: str = "default",
         principal_id: str = "",
         available_actions: list[DriverAction] | None = None,
+        client_operation_id: str = "",
         mode: str = "live",
     ) -> tuple[ExecutionEnvelope | None, DriverAction | None, str]:
         """Single manager-owned authority validating, signing, and reserving every actuator send."""
@@ -390,21 +428,42 @@ class DriverManager:
         if mode != "live":
             return None, None, f"Non-live execution mode '{mode}' cannot reach live actuator"
 
+        # 1. Terminal prior denial: NEVER re-authorize a previously rejected decision.
+        prior_meta = action.authorization_metadata or {}
+        if prior_meta.get("rejected") is True or prior_meta.get("authorized") is False:
+            reasons = prior_meta.get("rejection_reasons") or ["Previously denied action"]
+            return None, None, f"Prior canonical denial is terminal: {'; '.join(map(str, reasons))}"
+
         eff_tenant = str(tenant_id or "default")
         eff_principal = str(principal_id or "")
+
+        # 2. Enforce registered device tenant/principal ACL if scoped.
+        dev_scope = self._device_scopes.get(driver.name)
+        if dev_scope is not None:
+            owner_tenant, owner_principal = dev_scope
+            if owner_tenant != eff_tenant or (owner_principal and owner_principal != eff_principal):
+                return (
+                    None,
+                    None,
+                    f"Principal '{eff_principal}' in tenant '{eff_tenant}' not authorized for device '{driver.name}'",
+                )
+
         gen = self._driver_generations.get(driver.name, 0)
         world_rev = self._world_revisions.get(driver.name, 0)
         params = dict(action.parameters or {})
         action_digest = self._gateway.compute_action_digest(
             action.action_id, action.semantic_intent, params
         )
+        eff_client_op_id = str(
+            client_operation_id or params.get("client_operation_id") or ""
+        ).strip()
         dispatched_action = DriverAction(
             action_id=action.action_id,
             semantic_intent=action.semantic_intent,
             parameters=params,
             confidence=action.confidence,
             authorization_token=action.authorization_token,
-            authorization_metadata=dict(action.authorization_metadata or {}),
+            authorization_metadata=dict(prior_meta),
         )
 
         envelope: ExecutionEnvelope | None = None
@@ -431,27 +490,29 @@ class DriverManager:
             )
             if not ok:
                 return None, None, reason
-            dummy_payload = self._discrete_renderer.render(
-                SymbolicActionIntent(
-                    intent_id=tok.intent_id,
-                    action_type=action.semantic_intent.strip() or str(action.action_id),
-                    target_ref=GroundedEntityRef(f"e_device_{driver.name}"),
-                    parameters=params,
-                    context={"discrete_action_declared": True, "action_id": action.action_id},
+            orig_payload = self._gateway.get_dispatched_payload(tok.validation_id)
+            if orig_payload is None:
+                return (
+                    None,
+                    None,
+                    "Original validated RenderedActionPayload missing from gateway for dispatch record",
                 )
-            )
-            envelope = self._gateway.issue_execution_envelope(
-                record=tok,
-                payload=dummy_payload,
-                device_id=driver.name,
-                driver_generation=gen,
-                world_revision=world_rev,
-                action_id=action.action_id,
-                semantic_intent=action.semantic_intent,
-                action_digest=action_digest,
-                actor_id=eff_principal or "system",
-                mode="live",
-            )
+            try:
+                envelope = self._gateway.issue_execution_envelope(
+                    record=tok,
+                    payload=orig_payload,
+                    device_id=driver.name,
+                    driver_generation=gen,
+                    world_revision=world_rev,
+                    action_id=action.action_id,
+                    semantic_intent=action.semantic_intent,
+                    action_digest=action_digest,
+                    actor_id=eff_principal or "system",
+                    client_operation_id=eff_client_op_id,
+                    mode="live",
+                )
+            except ValueError as exc:
+                return None, None, str(exc)
         else:
             if not self._is_declared_driver_action(driver, action, available_actions):
                 return (
@@ -493,15 +554,20 @@ class DriverManager:
                     break
             if renderer is None:
                 return None, None, f"Unsupported action_type '{act_type}'"
+            # Only bind synthetic device-target entry for non-spatial declared device/noop actions.
+            if renderer in (self._kinematic_renderer, self._gui_renderer):
+                return (
+                    None,
+                    None,
+                    f"Spatial/GUI action '{act_type}' requires grounded bridge authorization (no synthetic visibility)",
+                )
             render_ctx: dict[str, Any] = dict(params)
             try:
                 payload = renderer.render(intent, context=render_ctx)
             except (ValueError, TypeError) as exc:
                 return None, None, str(exc)
             world_state: dict[str, Any] = {
-                "tracked_entities": {
-                    target_id: {"confidence": 1.0, "position": params.get("target_position")}
-                },
+                "tracked_entities": {target_id: {"confidence": 1.0, "position": None}},
                 "world_revision": world_rev,
             }
             val = self._gateway.validate_action(
@@ -533,6 +599,7 @@ class DriverManager:
                 semantic_intent=action.semantic_intent,
                 action_digest=action_digest,
                 actor_id=eff_principal or "system",
+                client_operation_id=eff_client_op_id,
                 mode="live",
             )
             dispatched_action.authorization_token = rec
@@ -561,6 +628,57 @@ class DriverManager:
         }
         return envelope, dispatched_action, ""
 
+    def _stamp_authoritative_feedback(
+        self,
+        envelope: ExecutionEnvelope,
+        feedback: DriverFeedback,
+        *,
+        raw_result: Any,
+    ) -> tuple[bool, DriverFeedback]:
+        ack_dig = hashlib.sha256(repr(raw_result).encode("utf-8")).hexdigest()[:16]
+        if not self._effect_ledger.mark_sent(envelope.operation_id, raw_ack_digest=ack_dig):
+            self._effect_ledger.mark_unknown(envelope.operation_id, reason="mark_sent CAS failed")
+            return False, DriverFeedback(
+                success=False,
+                info={
+                    "operation_id": envelope.operation_id,
+                    "operation_state": "unknown",
+                    "reconciliation_required": True,
+                    "driver_dispatched": True,
+                    "error": "mark_sent CAS failed",
+                },
+            )
+        fb_dig = hashlib.sha256(
+            repr((feedback.success, feedback.info)).encode("utf-8")
+        ).hexdigest()[:16]
+        if not self._effect_ledger.mark_reported(
+            envelope.operation_id,
+            success=bool(feedback.success),
+            feedback_digest=fb_dig,
+        ):
+            self._effect_ledger.mark_unknown(
+                envelope.operation_id, reason="mark_reported CAS failed"
+            )
+            return False, DriverFeedback(
+                success=False,
+                info={
+                    "operation_id": envelope.operation_id,
+                    "operation_state": "unknown",
+                    "reconciliation_required": True,
+                    "driver_dispatched": True,
+                    "error": "mark_reported CAS failed",
+                },
+            )
+        if not isinstance(feedback.info, dict):
+            feedback.info = {}
+        feedback.info["driver_dispatched"] = True
+        feedback.info["operation_id"] = envelope.operation_id
+        feedback.info["intent_id"] = envelope.intent_id
+        feedback.info["payload_id"] = envelope.payload_id
+        feedback.info["validation_id"] = envelope.validation_id
+        feedback.info["operation_state"] = "reported" if feedback.success else "failed"
+        return True, feedback
+
     async def dispatch_action_async(
         self,
         driver_name: str,
@@ -568,6 +686,7 @@ class DriverManager:
         *,
         tenant_id: str = "default",
         principal_id: str = "",
+        client_operation_id: str = "",
     ) -> DriverFeedback:
         """Asynchronously authorize, reserve, and dispatch an action to a connected driver."""
         driver = self.get_driver(driver_name)
@@ -579,6 +698,7 @@ class DriverManager:
             action,
             tenant_id=tenant_id,
             principal_id=principal_id,
+            client_operation_id=client_operation_id,
         )
         if envelope is None or dispatched_action is None:
             feedback = DriverFeedback(
@@ -587,6 +707,7 @@ class DriverManager:
                     "action_rejected_by_gateway": True,
                     "rejection_reason": denial_reason,
                     "driver_dispatched": False,
+                    "operation_state": "denied",
                 },
             )
             if self._cognitive_engine is not None and hasattr(self._cognitive_engine, "update"):
@@ -596,9 +717,16 @@ class DriverManager:
             return feedback
 
         try:
-            feedback = await driver.handle_action(dispatched_action)
-        except Exception as exc:
+            raw_feedback = await driver.handle_action(dispatched_action)
+            ok, feedback = self._stamp_authoritative_feedback(
+                envelope, raw_feedback, raw_result=raw_feedback.raw_response
+            )
+            if not ok:
+                return feedback
+        except BaseException as exc:
             self._effect_ledger.mark_unknown(envelope.operation_id, reason=str(exc))
+            if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+                raise
             return DriverFeedback(
                 success=False,
                 info={
@@ -609,22 +737,6 @@ class DriverManager:
                     "error": str(exc),
                 },
             )
-
-        ack_dig = hashlib.sha256(repr(feedback.raw_response).encode("utf-8")).hexdigest()[:16]
-        self._effect_ledger.mark_sent(envelope.operation_id, raw_ack_digest=ack_dig)
-        fb_dig = hashlib.sha256(
-            repr((feedback.success, feedback.info)).encode("utf-8")
-        ).hexdigest()[:16]
-        self._effect_ledger.mark_reported(
-            envelope.operation_id,
-            success=bool(feedback.success),
-            feedback_digest=fb_dig,
-        )
-        if isinstance(feedback.info, dict):
-            feedback.info.setdefault("driver_dispatched", True)
-            feedback.info.setdefault("operation_id", envelope.operation_id)
-            feedback.info.setdefault("intent_id", envelope.intent_id)
-            feedback.info.setdefault("payload_id", envelope.payload_id)
 
         if self._cognitive_engine is not None and hasattr(self._cognitive_engine, "update"):
             res = self._cognitive_engine.update(dispatched_action, feedback, source_id=driver_name)
@@ -758,16 +870,6 @@ class DriverManager:
 
     # ── Cognitive Step Execution ──────────────────────────────────────────
 
-    def _authorize_driver_dispatch(
-        self, agent: Any, selected_action: DriverAction, *, source_id: str
-    ) -> tuple[bool, str]:
-        """Require signed single-use gateway authorization before calling driver.send_output."""
-        if hasattr(agent, "verify_and_consume_dispatch"):
-            return tuple(agent.verify_and_consume_dispatch(selected_action, source_id=source_id))
-        if getattr(self, "_require_gateway_authorization", False):
-            return False, "Agent lacks gateway dispatch authorization"
-        return True, ""
-
     def execute_cognitive_step(self, cognitive_agent: Any = None) -> DriverFeedback:
         """Execute a single canonical cognitive-driver step.
 
@@ -852,8 +954,16 @@ class DriverManager:
 
         try:
             raw_result = driver.send_output(dispatched_action)
-        except Exception as exc:
+            raw_feedback = driver.process_feedback(raw_result)
+            ok, feedback = self._stamp_authoritative_feedback(
+                envelope, raw_feedback, raw_result=raw_result
+            )
+            if not ok:
+                return feedback
+        except BaseException as exc:
             self._effect_ledger.mark_unknown(envelope.operation_id, reason=str(exc))
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
             return DriverFeedback(
                 success=False,
                 info={
@@ -864,24 +974,6 @@ class DriverManager:
                     "error": str(exc),
                 },
             )
-
-        # 6. Feedback normalization with authorization & ledger correlation
-        ack_dig = hashlib.sha256(repr(raw_result).encode("utf-8")).hexdigest()[:16]
-        self._effect_ledger.mark_sent(envelope.operation_id, raw_ack_digest=ack_dig)
-        feedback = driver.process_feedback(raw_result)
-        fb_dig = hashlib.sha256(
-            repr((feedback.success, feedback.info)).encode("utf-8")
-        ).hexdigest()[:16]
-        self._effect_ledger.mark_reported(
-            envelope.operation_id,
-            success=bool(feedback.success),
-            feedback_digest=fb_dig,
-        )
-        if isinstance(feedback.info, dict):
-            feedback.info.setdefault("driver_dispatched", True)
-            feedback.info.setdefault("operation_id", envelope.operation_id)
-            feedback.info.setdefault("intent_id", envelope.intent_id)
-            feedback.info.setdefault("payload_id", envelope.payload_id)
 
         # 7. Core learns from action-outcome pair
         if hasattr(agent, "update") and hasattr(agent, "observe"):
@@ -969,8 +1061,17 @@ class DriverManager:
 
             try:
                 raw_result = driver.send_output(dispatched_action)
-            except Exception as exc:
+                raw_feedback = driver.process_feedback(raw_result)
+                ok, feedback = self._stamp_authoritative_feedback(
+                    envelope, raw_feedback, raw_result=raw_result
+                )
+                if not ok:
+                    results[name] = feedback
+                    continue
+            except BaseException as exc:
                 self._effect_ledger.mark_unknown(envelope.operation_id, reason=str(exc))
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    raise
                 results[name] = DriverFeedback(
                     success=False,
                     info={
@@ -982,23 +1083,6 @@ class DriverManager:
                     },
                 )
                 continue
-
-            ack_dig = hashlib.sha256(repr(raw_result).encode("utf-8")).hexdigest()[:16]
-            self._effect_ledger.mark_sent(envelope.operation_id, raw_ack_digest=ack_dig)
-            feedback = driver.process_feedback(raw_result)
-            fb_dig = hashlib.sha256(
-                repr((feedback.success, feedback.info)).encode("utf-8")
-            ).hexdigest()[:16]
-            self._effect_ledger.mark_reported(
-                envelope.operation_id,
-                success=bool(feedback.success),
-                feedback_digest=fb_dig,
-            )
-            if isinstance(feedback.info, dict):
-                feedback.info.setdefault("driver_dispatched", True)
-                feedback.info.setdefault("operation_id", envelope.operation_id)
-                feedback.info.setdefault("intent_id", envelope.intent_id)
-                feedback.info.setdefault("payload_id", envelope.payload_id)
             agent.update(dispatched_action, feedback, source_id=name)
             results[name] = feedback
 

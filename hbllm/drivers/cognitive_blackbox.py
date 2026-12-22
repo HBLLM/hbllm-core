@@ -1689,7 +1689,15 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
         """
         state = self.get_state(source_id)
         info = feedback.info or {}
-        if info.get("action_rejected_by_gateway") is True or info.get("driver_dispatched") is False:
+        auth_meta = action.authorization_metadata or {}
+        governed = self._trusted_gateway is not None or bool(auth_meta)
+        if (
+            info.get("action_rejected_by_gateway") is True
+            or info.get("driver_dispatched") is False
+            or info.get("operation_state") in ("unknown", "denied")
+            or auth_meta.get("rejected") is True
+            or (governed and info.get("driver_dispatched") is not True)
+        ):
             state.last_action_blocked = True
             return
         state.total_reward += feedback.reward

@@ -58,6 +58,21 @@ class ActionValidationGateway:
         self._external_consumed_store = consumed_store is not None
         self._consumed_dispatches: deque[str] = deque(maxlen=4096)
         self._consumed_dispatch_set: set[str] = set()
+        self._dispatched_order: deque[str] = deque(maxlen=4096)
+        self._dispatched_records: dict[
+            str, tuple[ActionExecutionRecord, RenderedActionPayload, ActionValidationResult]
+        ] = {}
+        self._revoked_operations: set[str] = set()
+
+    def revoke_operation(self, operation_id: str) -> None:
+        """Mark *operation_id* revoked so verify_execution_envelope rejects it fail-closed."""
+        if operation_id:
+            self._revoked_operations.add(str(operation_id))
+
+    def get_dispatched_payload(self, validation_id: str) -> RenderedActionPayload | None:
+        """Return the original validated RenderedActionPayload recorded for *validation_id*."""
+        entry = self._dispatched_records.get(str(validation_id))
+        return entry[1] if entry is not None else None
 
     @staticmethod
     def compute_action_digest(
@@ -148,11 +163,21 @@ class ActionValidationGateway:
                 f"Target entity {target_id} is not tracked or visible in current world state"
             )
         else:
-            conf = float(target_info.get("confidence", 1.0))
-            if conf < self._min_visibility_conf:
+            raw_conf = target_info.get("confidence", 0.0)
+            if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)):
                 rejection_reasons.append(
-                    f"Target entity {target_id} tracking confidence {conf:.2f} is below threshold {self._min_visibility_conf}"
+                    f"Target entity {target_id} has invalid non-numeric confidence {raw_conf!r}"
                 )
+            else:
+                conf = float(raw_conf)
+                if not (conf == conf and 0.0 <= conf <= 1.0):
+                    rejection_reasons.append(
+                        f"Target entity {target_id} confidence {conf!r} is non-finite or outside [0, 1]"
+                    )
+                elif conf < self._min_visibility_conf:
+                    rejection_reasons.append(
+                        f"Target entity {target_id} tracking confidence {conf:.2f} is below threshold {self._min_visibility_conf}"
+                    )
 
         # Check 2: Precondition and Affordance Checks
         for pre in intent.preconditions:
@@ -172,12 +197,19 @@ class ActionValidationGateway:
 
         forbidden_regions = world_state.get("forbidden_regions", [])
         if forbidden_regions:
-            waypoints = payload.payload_data.get("trajectory_waypoints") or ()
+            waypoints = tuple(payload.payload_data.get("trajectory_waypoints") or ())
             violated_coord: Any | None = None
             for wp in waypoints:
                 if self._in_forbidden_region(wp, forbidden_regions):
                     violated_coord = wp
                     break
+            if violated_coord is None and len(waypoints) >= 2:
+                for idx in range(len(waypoints) - 1):
+                    if self._segment_in_forbidden_region(
+                        waypoints[idx], waypoints[idx + 1], forbidden_regions
+                    ):
+                        violated_coord = (waypoints[idx], waypoints[idx + 1])
+                        break
             target_coords = payload.payload_data.get("target_coordinates")
             if violated_coord is None and target_coords:
                 if self._in_forbidden_region(target_coords, forbidden_regions):
@@ -358,7 +390,7 @@ class ActionValidationGateway:
             expires_at=validation.expires_at,
             action_digest=str(action_digest or ""),
         )
-        return ActionExecutionRecord(
+        signed_rec = ActionExecutionRecord(
             intent_id=rec.intent_id,
             payload_id=rec.payload_id,
             state=rec.state,
@@ -372,6 +404,12 @@ class ActionValidationGateway:
             action_digest=rec.action_digest,
             dispatch_mac=self._compute_dispatch_mac(rec),
         )
+        if len(self._dispatched_order) == self._dispatched_order.maxlen:
+            evicted_vid = self._dispatched_order.popleft()
+            self._dispatched_records.pop(evicted_vid, None)
+        self._dispatched_order.append(validation.validation_id)
+        self._dispatched_records[validation.validation_id] = (signed_rec, payload, validation)
+        return signed_rec
 
     def consume_actuator_dispatch(
         self,
@@ -438,10 +476,13 @@ class ActionValidationGateway:
             "action_id": env.action_id,
             "semantic_intent": env.semantic_intent,
             "execution_channel": env.execution_channel,
+            "payload_json": env.payload_json,
             "payload_digest": env.payload_digest,
             "action_digest": env.action_digest,
             "issued_at": env.issued_at,
             "expires_at": env.expires_at,
+            "policy_version": env.policy_version,
+            "client_operation_id": env.client_operation_id,
             "mode": env.mode,
         }
         canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), default=repr).encode(
@@ -461,20 +502,42 @@ class ActionValidationGateway:
         semantic_intent: str,
         action_digest: str,
         actor_id: str = "",
+        client_operation_id: str = "",
         mode: str = "live",
     ) -> ExecutionEnvelope:
-        """Mint an immutable gateway-signed ExecutionEnvelope binding payload to target device."""
-        import copy as _copy
-
+        """Mint an immutable gateway-signed ExecutionEnvelope after verifying original receipt & payload."""
         if record.state != ActionLifecycleState.DISPATCHED:
             raise ValueError(
                 f"Cannot issue ExecutionEnvelope from non-dispatched state {record.state.value}"
             )
+        expected_dispatch_mac = self._compute_dispatch_mac(record)
+        if not record.dispatch_mac or not hmac.compare_digest(
+            record.dispatch_mac, expected_dispatch_mac
+        ):
+            raise ValueError("Cannot issue ExecutionEnvelope: invalid or missing dispatch_mac")
+        orig_entry = self._dispatched_records.get(record.validation_id)
+        if orig_entry is None:
+            raise ValueError(
+                "Cannot issue ExecutionEnvelope: validation_id not dispatched by this gateway"
+            )
+        _orig_rec, orig_payload, _orig_val = orig_entry
+        supplied_digest = self._payload_digest(payload)
+        if (
+            payload.payload_id != orig_payload.payload_id
+            or payload.execution_channel != orig_payload.execution_channel
+            or supplied_digest != record.payload_digest
+        ):
+            raise ValueError(
+                "Cannot issue ExecutionEnvelope: supplied payload mismatches originally validated payload"
+            )
+        payload_json = json.dumps(
+            orig_payload.payload_data, sort_keys=True, separators=(",", ":"), default=repr
+        )
         op_id = record.operation_id or f"op_{uuid.uuid4().hex[:16]}"
         env = ExecutionEnvelope(
             operation_id=op_id,
             intent_id=record.intent_id,
-            payload_id=record.payload_id,
+            payload_id=orig_payload.payload_id,
             validation_id=record.validation_id,
             tenant_id=record.tenant_id or "default",
             principal_id=record.principal_id or "",
@@ -484,12 +547,14 @@ class ActionValidationGateway:
             world_revision=int(world_revision),
             action_id=action_id,
             semantic_intent=str(semantic_intent or ""),
-            execution_channel=payload.execution_channel,
-            payload_data=_copy.deepcopy(payload.payload_data),
-            payload_digest=record.payload_digest or self._payload_digest(payload),
+            execution_channel=orig_payload.execution_channel,
+            payload_json=payload_json,
+            payload_digest=record.payload_digest,
             action_digest=str(action_digest),
             issued_at=record.dispatched_at or time.time(),
             expires_at=record.expires_at or (time.time() + self._validation_ttl_s),
+            policy_version=self._policy_version,
+            client_operation_id=str(client_operation_id or ""),
             mode=str(mode or "live"),
         )
         return ExecutionEnvelope(
@@ -506,11 +571,13 @@ class ActionValidationGateway:
             action_id=env.action_id,
             semantic_intent=env.semantic_intent,
             execution_channel=env.execution_channel,
-            payload_data=env.payload_data,
+            payload_json=env.payload_json,
             payload_digest=env.payload_digest,
             action_digest=env.action_digest,
             issued_at=env.issued_at,
             expires_at=env.expires_at,
+            policy_version=env.policy_version,
+            client_operation_id=env.client_operation_id,
             mode=env.mode,
             envelope_mac=self._compute_envelope_mac(env),
         )
@@ -525,9 +592,10 @@ class ActionValidationGateway:
         tenant_id: str = "default",
         principal_id: str = "",
         require_live: bool = True,
+        expected_world_revision: int | None = None,
         now: float | None = None,
     ) -> tuple[bool, str]:
-        """Verify HMAC, expiry, scope, device/generation, mode, and live action digest."""
+        """Verify HMAC, payload integrity, policy, revocation, expiry, scope, device/gen & digest."""
         if not isinstance(envelope, ExecutionEnvelope):
             return False, "Missing ExecutionEnvelope"
         expected_mac = self._compute_envelope_mac(envelope)
@@ -535,6 +603,13 @@ class ActionValidationGateway:
             envelope.envelope_mac, expected_mac
         ):
             return False, "ExecutionEnvelope MAC invalid or missing"
+        if envelope.operation_id in self._revoked_operations:
+            return False, f"ExecutionEnvelope operation '{envelope.operation_id}' revoked"
+        if int(envelope.policy_version) != int(self._policy_version):
+            return (
+                False,
+                f"ExecutionEnvelope policy_version {envelope.policy_version} != {self._policy_version}",
+            )
         if require_live and envelope.mode != "live":
             return False, f"ExecutionEnvelope mode '{envelope.mode}' cannot execute live"
         eff_now = time.time() if now is None else float(now)
@@ -547,6 +622,13 @@ class ActionValidationGateway:
                 False,
                 f"ExecutionEnvelope driver_generation {envelope.driver_generation} != {driver_generation}",
             )
+        if expected_world_revision is not None and int(envelope.world_revision) != int(
+            expected_world_revision
+        ):
+            return (
+                False,
+                f"ExecutionEnvelope world_revision {envelope.world_revision} != {expected_world_revision}",
+            )
         eff_tenant = str(tenant_id or "default")
         if envelope.tenant_id != eff_tenant:
             return False, f"ExecutionEnvelope tenant '{envelope.tenant_id}' != '{eff_tenant}'"
@@ -556,6 +638,21 @@ class ActionValidationGateway:
                 False,
                 f"ExecutionEnvelope principal '{envelope.principal_id}' != '{eff_principal}'",
             )
+        orig_entry = self._dispatched_records.get(envelope.validation_id)
+        if orig_entry is not None:
+            orig_rec, orig_payload, _ = orig_entry
+            orig_json = json.dumps(
+                orig_payload.payload_data, sort_keys=True, separators=(",", ":"), default=repr
+            )
+            if (
+                envelope.payload_json != orig_json
+                or envelope.payload_digest != orig_rec.payload_digest
+                or envelope.execution_channel != orig_payload.execution_channel
+            ):
+                return (
+                    False,
+                    "ExecutionEnvelope payload_json mismatches originally validated payload",
+                )
         if not hmac.compare_digest(envelope.action_digest, str(action_digest)):
             return False, "Action payload digest mismatches ExecutionEnvelope"
         return True, ""
@@ -753,6 +850,59 @@ class ActionValidationGateway:
             min_x, max_x = reg.get("x", (-float("inf"), float("inf")))
             min_y, max_y = reg.get("y", (-float("inf"), float("inf")))
             if min_x <= coords[0] <= max_x and min_y <= coords[1] <= max_y:
+                return True
+        return False
+
+    @staticmethod
+    def _segment_intersects_aabb(
+        p0: tuple[float, ...],
+        p1: tuple[float, ...],
+        min_x: float,
+        max_x: float,
+        min_y: float,
+        max_y: float,
+    ) -> bool:
+        """Liang-Barsky continuous segment vs 2D AABB intersection for t in [0, 1]."""
+        x0, y0 = float(p0[0]), float(p0[1])
+        dx = float(p1[0]) - x0
+        dy = float(p1[1]) - y0
+        t0, t1 = 0.0, 1.0
+        for p, q in (
+            (-dx, x0 - min_x),
+            (dx, max_x - x0),
+            (-dy, y0 - min_y),
+            (dy, max_y - y0),
+        ):
+            if p == 0.0:
+                if q < 0.0:
+                    return False
+            else:
+                t = q / p
+                if p < 0.0:
+                    if t > t1:
+                        return False
+                    if t > t0:
+                        t0 = t
+                else:
+                    if t < t0:
+                        return False
+                    if t < t1:
+                        t1 = t
+        return t0 <= t1
+
+    @classmethod
+    def _segment_in_forbidden_region(
+        cls,
+        p0: tuple[float, ...],
+        p1: tuple[float, ...],
+        forbidden_regions: list[dict[str, Any]],
+    ) -> bool:
+        for reg in forbidden_regions:
+            min_x, max_x = reg.get("x", (-float("inf"), float("inf")))
+            min_y, max_y = reg.get("y", (-float("inf"), float("inf")))
+            if cls._segment_intersects_aabb(
+                p0, p1, float(min_x), float(max_x), float(min_y), float(max_y)
+            ):
                 return True
         return False
 

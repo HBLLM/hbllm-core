@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -26,7 +27,7 @@ class OperationLifecycleState(StrEnum):
 
 @dataclass(frozen=True)
 class ExecutionEnvelope:
-    """Immutable, gateway-signed execution envelope binding validated intent to actuator send."""
+    """Immutable, gateway-signed execution envelope binding validated payload JSON to actuator send."""
 
     operation_id: str
     intent_id: str
@@ -41,13 +42,20 @@ class ExecutionEnvelope:
     action_id: Any
     semantic_intent: str
     execution_channel: str
-    payload_data: dict[str, Any]
+    payload_json: str
     payload_digest: str
     action_digest: str
     issued_at: float
     expires_at: float
+    policy_version: int = 1
+    client_operation_id: str = ""
     mode: str = "live"
     envelope_mac: str = ""
+
+    def payload_data_copy(self) -> dict[str, Any]:
+        """Return a fresh detached copy of the signed canonical payload JSON."""
+        data = json.loads(self.payload_json) if self.payload_json else {}
+        return dict(data) if isinstance(data, dict) else {}
 
 
 @dataclass(frozen=True)

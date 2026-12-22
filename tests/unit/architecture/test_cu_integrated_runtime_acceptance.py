@@ -2940,3 +2940,172 @@ def test_dc1f77d4_pillow_guard_prereasoning_acl_wholepath_and_ambiguous_legacy(
         legacy_scope_prefix="oai_chat",
     )
     assert ambig_state == "conflict" and ambig_payload is None
+
+
+def test_e479e6b4_safe_image_concurrency_and_evidence_lifecycle_atomicity(
+    tmp_path: Path,
+) -> None:
+    """Verify safe_image thread-safety/symlink/multiframe guards & evidence immutability/revocation/tombstone replay."""
+    import asyncio
+    import concurrent.futures
+    import io
+
+    from PIL import Image
+
+    from hbllm.perception.safe_image import safe_open_image_bytes, safe_open_image_path
+    from hbllm.serving.large_io_service import LargeIOService
+
+    # 1. safe_image: concurrent decodes preserve global MAX_IMAGE_PIXELS, block symlinks & animated GIF
+    orig_limit = Image.MAX_IMAGE_PIXELS
+    png_buf = io.BytesIO()
+    Image.new("RGB", (6, 6), color=(1, 2, 3)).save(png_buf, format="PNG")
+    png_bytes = png_buf.getvalue()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(safe_open_image_bytes, png_bytes, max_pixels=100 + i) for i in range(8)]
+        for f in futs:
+            assert f.result().size == (6, 6)
+    assert Image.MAX_IMAGE_PIXELS == orig_limit
+
+    real_img = tmp_path / "real.png"
+    real_img.write_bytes(png_bytes)
+    link_img = tmp_path / "link.png"
+    link_img.symlink_to(real_img)
+    with pytest.raises(ValueError, match="symlink"):
+        safe_open_image_path(link_img)
+    with pytest.raises(ValueError, match="max_bytes"):
+        safe_open_image_path(real_img, max_bytes=4)
+
+    gif_buf = io.BytesIO()
+    f1 = Image.new("RGB", (4, 4), color=(255, 0, 0))
+    f2 = Image.new("RGB", (4, 4), color=(0, 255, 0))
+    f1.save(gif_buf, format="GIF", save_all=True, append_images=[f2], duration=100, loop=0)
+    with pytest.raises(ValueError, match="max_frames"):
+        safe_open_image_bytes(gif_buf.getvalue(), max_frames=1)
+
+    # 2. Evidence lifecycle atomicity: rejected immutable ingest leaves visibility private; revoke & legacy fail closed
+    lio = LargeIOService(rehydrate_on_boot=False, db_path=str(tmp_path / "ev_atomic.db"))
+    try:
+        lio.ingest_collection_document(
+            tenant_id="t_ev",
+            project_id="p1",
+            collection_id="c1",
+            doc_id="imm_priv",
+            content="# Policy\nPrivate key TTL is 10 minutes.\n",
+            principal_id="alice",
+            visibility="private",
+            approval_status="approved",
+        )
+        # Attempt overwrite of immutable doc with visibility="public" -> MUST reject with ZERO visibility side effect!
+        with pytest.raises(ValueError, match="immutable"):
+            lio.ingest_collection_document(
+                tenant_id="t_ev",
+                project_id="p1",
+                collection_id="c1",
+                doc_id="imm_priv",
+                content="# Policy\nChanged TTL.\n",
+                principal_id="alice",
+                visibility="public",
+                approval_status="approved",
+            )
+        bob_after_rej = asyncio.run(
+            lio.query_collection(
+                tenant_id="t_ev",
+                project_id="p1",
+                collection_id="c1",
+                query="Private key TTL",
+                principal_id="bob",
+                require_principal=True,
+            )
+        )
+        assert bob_after_rej["abstained"] is True
+
+        # Public share -> Bob reads -> Alice revokes -> Bob denied both query AND replay!
+        lio.ingest_collection_document(
+            tenant_id="t_ev",
+            project_id="p1",
+            collection_id="c1",
+            doc_id="shared_rev",
+            content="# Shared\nShared voltage limit is 24 volts.\n",
+            principal_id="alice",
+            visibility="public",
+            approval_status="approved",
+        )
+        bob_pub = asyncio.run(
+            lio.query_collection(
+                tenant_id="t_ev",
+                project_id="p1",
+                collection_id="c1",
+                query="voltage limit volts",
+                principal_id="bob",
+                require_principal=True,
+            )
+        )
+        assert "24 volts" in bob_pub["answer"]
+        assert lio.revoke_public_visibility(
+            tenant_id="t_ev", doc_id="shared_rev", principal_id="alice"
+        )
+        with pytest.raises(PermissionError):
+            lio.get_execution_record(
+                tenant_id="t_ev",
+                execution_id=bob_pub["execution_id"],
+                principal_id="bob",
+                require_principal=True,
+            )
+
+        # Legacy ownerless execution record denied when replayed by a principal
+        lio.audit_store.save_execution(
+            "t_ev",
+            "exec_legacy_ownerless",
+            "p1",
+            "c1",
+            "legacy query",
+            "local",
+            1.0,
+            {"execution_id": "exec_legacy_ownerless", "project_id": "p1", "evidence": []},
+        )
+        with pytest.raises(PermissionError, match="Legacy unowned"):
+            lio.get_execution_record(
+                tenant_id="t_ev",
+                execution_id="exec_legacy_ownerless",
+                principal_id="alice",
+                require_principal=True,
+            )
+
+        # Delete + re-ingest draft doc with new content invalidates old execution replay
+        lio.ingest_collection_document(
+            tenant_id="t_ev",
+            project_id="p1",
+            collection_id="c1",
+            doc_id="draft_rev",
+            content="# Draft\nInitial draft setpoint is 50 psi.\n",
+            principal_id="alice",
+            approval_status="draft",
+        )
+        alice_old = asyncio.run(
+            lio.query_collection(
+                tenant_id="t_ev",
+                project_id="p1",
+                collection_id="c1",
+                query="draft setpoint psi",
+                principal_id="alice",
+                require_principal=True,
+            )
+        )
+        lio.ingest_collection_document(
+            tenant_id="t_ev",
+            project_id="p1",
+            collection_id="c1",
+            doc_id="draft_rev",
+            content="# Draft\nUpdated draft setpoint is 75 psi.\n",
+            principal_id="alice",
+            approval_status="draft",
+        )
+        with pytest.raises(PermissionError, match="revision/content changed"):
+            lio.get_execution_record(
+                tenant_id="t_ev",
+                execution_id=alice_old["execution_id"],
+                principal_id="alice",
+                require_principal=True,
+            )
+    finally:
+        lio.close()

@@ -207,6 +207,23 @@ async def dispatch_device_action(
     if action_id is None:
         raise HTTPException(status_code=400, detail="Missing required 'action_id'")
 
+    # Enforce device ownership ACL before dispatching any action (MM-022 / CU-R07)
+    scope = dm.get_device_scope(device_id) if hasattr(dm, "get_device_scope") else None
+    if scope is None:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Device '{device_id}' has no registered tenant/principal scope",
+        )
+    owner_tenant, owner_principal = scope
+    if owner_tenant != tenant_id or (owner_principal and owner_principal != principal.principal_id):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Principal not authorized for device '{device_id}'",
+        )
+
+    client_op_id = str(
+        payload.get("client_operation_id") or request.headers.get("Idempotency-Key") or ""
+    ).strip()
     action = DriverAction(
         action_id=action_id,
         semantic_intent=payload.get("semantic_intent", ""),
@@ -219,6 +236,7 @@ async def dispatch_device_action(
             action,
             tenant_id=tenant_id,
             principal_id=principal.principal_id,
+            client_operation_id=client_op_id,
         )
         return {
             "device_id": device_id,

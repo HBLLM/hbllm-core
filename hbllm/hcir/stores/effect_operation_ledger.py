@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import time
@@ -22,6 +23,7 @@ class EffectOperationLedger:
         self._lock = threading.RLock()
         self._ops: dict[str, dict[str, Any]] = {}
         self._by_validation: dict[str, str] = {}
+        self._by_client_op: dict[tuple[str, str, str], str] = {}
         if self._db_path is not None:
             self._init_schema()
 
@@ -40,6 +42,7 @@ class EffectOperationLedger:
                 CREATE TABLE IF NOT EXISTS effect_operations (
                     operation_id TEXT PRIMARY KEY,
                     validation_id TEXT UNIQUE NOT NULL,
+                    client_operation_id TEXT NOT NULL DEFAULT '',
                     tenant_id TEXT NOT NULL,
                     principal_id TEXT NOT NULL,
                     device_id TEXT NOT NULL,
@@ -47,6 +50,7 @@ class EffectOperationLedger:
                     world_revision INTEGER NOT NULL,
                     payload_digest TEXT NOT NULL,
                     action_digest TEXT NOT NULL,
+                    envelope_json TEXT NOT NULL DEFAULT '',
                     state TEXT NOT NULL,
                     mode TEXT NOT NULL,
                     raw_ack_digest TEXT NOT NULL DEFAULT '',
@@ -57,6 +61,55 @@ class EffectOperationLedger:
                 )
                 """
             )
+            cols = {
+                str(r[1]) for r in conn.execute("PRAGMA table_info(effect_operations)").fetchall()
+            }
+            if "client_operation_id" not in cols:
+                conn.execute(
+                    "ALTER TABLE effect_operations ADD COLUMN client_operation_id TEXT NOT NULL DEFAULT ''"
+                )
+            if "envelope_json" not in cols:
+                conn.execute(
+                    "ALTER TABLE effect_operations ADD COLUMN envelope_json TEXT NOT NULL DEFAULT ''"
+                )
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_effect_ops_client_id
+                ON effect_operations (tenant_id, device_id, client_operation_id)
+                WHERE client_operation_id != ''
+                """
+            )
+
+    @staticmethod
+    def _serialize_envelope_metadata(envelope: ExecutionEnvelope) -> str:
+        return json.dumps(
+            {
+                "operation_id": envelope.operation_id,
+                "intent_id": envelope.intent_id,
+                "payload_id": envelope.payload_id,
+                "validation_id": envelope.validation_id,
+                "client_operation_id": envelope.client_operation_id,
+                "tenant_id": envelope.tenant_id,
+                "principal_id": envelope.principal_id,
+                "actor_id": envelope.actor_id,
+                "device_id": envelope.device_id,
+                "driver_generation": envelope.driver_generation,
+                "world_revision": envelope.world_revision,
+                "action_id": envelope.action_id,
+                "semantic_intent": envelope.semantic_intent,
+                "execution_channel": envelope.execution_channel,
+                "payload_json": envelope.payload_json,
+                "payload_digest": envelope.payload_digest,
+                "action_digest": envelope.action_digest,
+                "policy_version": envelope.policy_version,
+                "issued_at": envelope.issued_at,
+                "expires_at": envelope.expires_at,
+                "mode": envelope.mode,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            default=repr,
+        )
 
     def reserve_for_send(
         self,
@@ -105,19 +158,23 @@ class EffectOperationLedger:
             if envelope.mode == "live"
             else OperationLifecycleState.SIMULATED.value
         )
+        env_json = self._serialize_envelope_metadata(envelope)
+        client_op_id = str(envelope.client_operation_id or "").strip()
+
         if self._db_path is not None:
             with closing(self._connect()) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
                     conn.execute(
                         "INSERT INTO effect_operations ("
-                        "operation_id, validation_id, tenant_id, principal_id, device_id, "
-                        "driver_generation, world_revision, payload_digest, action_digest, "
-                        "state, mode, created_at, updated_at"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "operation_id, validation_id, client_operation_id, tenant_id, principal_id, "
+                        "device_id, driver_generation, world_revision, payload_digest, action_digest, "
+                        "envelope_json, state, mode, created_at, updated_at"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             envelope.operation_id,
                             envelope.validation_id,
+                            client_op_id,
                             envelope.tenant_id,
                             envelope.principal_id,
                             envelope.device_id,
@@ -125,6 +182,7 @@ class EffectOperationLedger:
                             int(envelope.world_revision),
                             envelope.payload_digest,
                             envelope.action_digest,
+                            env_json,
                             init_state,
                             envelope.mode,
                             eff_now,
@@ -137,21 +195,27 @@ class EffectOperationLedger:
                     conn.execute("ROLLBACK")
                     return (
                         False,
-                        f"Duplicate operation_id '{envelope.operation_id}' or validation_id '{envelope.validation_id}'",
+                        f"Duplicate operation_id '{envelope.operation_id}', validation_id '{envelope.validation_id}', or client_operation_id '{client_op_id}'",
                     )
                 except Exception:
                     conn.execute("ROLLBACK")
                     raise
 
         with self._lock:
-            if envelope.operation_id in self._ops or envelope.validation_id in self._by_validation:
+            client_key = (envelope.tenant_id, envelope.device_id, client_op_id)
+            if (
+                envelope.operation_id in self._ops
+                or envelope.validation_id in self._by_validation
+                or (client_op_id and client_key in self._by_client_op)
+            ):
                 return (
                     False,
-                    f"Duplicate operation_id '{envelope.operation_id}' or validation_id '{envelope.validation_id}'",
+                    f"Duplicate operation_id '{envelope.operation_id}', validation_id '{envelope.validation_id}', or client_operation_id '{client_op_id}'",
                 )
             self._ops[envelope.operation_id] = {
                 "operation_id": envelope.operation_id,
                 "validation_id": envelope.validation_id,
+                "client_operation_id": client_op_id,
                 "tenant_id": envelope.tenant_id,
                 "principal_id": envelope.principal_id,
                 "device_id": envelope.device_id,
@@ -159,6 +223,7 @@ class EffectOperationLedger:
                 "world_revision": int(envelope.world_revision),
                 "payload_digest": envelope.payload_digest,
                 "action_digest": envelope.action_digest,
+                "envelope_json": env_json,
                 "state": init_state,
                 "mode": envelope.mode,
                 "raw_ack_digest": "",
@@ -168,7 +233,61 @@ class EffectOperationLedger:
                 "updated_at": eff_now,
             }
             self._by_validation[envelope.validation_id] = envelope.operation_id
+            if client_op_id:
+                self._by_client_op[client_key] = envelope.operation_id
             return True, ""
+
+    def recover_inflight_operations(self) -> list[dict[str, Any]]:
+        """Quarantine stale RESERVED/SENT rows to UNKNOWN on startup recovery."""
+        now_ts = time.time()
+        quarantined: list[dict[str, Any]] = []
+        inflight = (
+            OperationLifecycleState.RESERVED.value,
+            OperationLifecycleState.SENT.value,
+        )
+        if self._db_path is not None:
+            with closing(self._connect()) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    rows = conn.execute(
+                        "SELECT operation_id FROM effect_operations WHERE state IN (?, ?)",
+                        inflight,
+                    ).fetchall()
+                    op_ids = [str(r["operation_id"]) for r in rows]
+                    for oid in op_ids:
+                        cur = conn.execute(
+                            "UPDATE effect_operations "
+                            "SET state = ?, error_message = ?, updated_at = ? "
+                            "WHERE operation_id = ? AND state IN (?, ?)",
+                            (
+                                OperationLifecycleState.UNKNOWN.value,
+                                "quarantined_on_startup_recovery",
+                                now_ts,
+                                oid,
+                                *inflight,
+                            ),
+                        )
+                        if cur.rowcount == 1:
+                            updated = conn.execute(
+                                "SELECT * FROM effect_operations WHERE operation_id = ?",
+                                (oid,),
+                            ).fetchone()
+                            if updated is not None:
+                                quarantined.append(dict(updated))
+                    conn.execute("COMMIT")
+                    return quarantined
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+        with self._lock:
+            for row in self._ops.values():
+                if row["state"] in inflight:
+                    row["state"] = OperationLifecycleState.UNKNOWN.value
+                    row["error_message"] = "quarantined_on_startup_recovery"
+                    row["updated_at"] = now_ts
+                    quarantined.append(dict(row))
+            return quarantined
 
     def _cas_transition(
         self,
