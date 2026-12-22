@@ -140,6 +140,7 @@ class LargeIOService:
         self._workspace = workspace
         self._lock = threading.RLock()
         self._doc_owners: dict[tuple[str, str], str] = {}
+        self._doc_visibility: dict[tuple[str, str], str] = {}
         self._owner_db_path: str | None = self._resolve_owner_db_path()
         self._init_owner_store()
         self.navigator = ContextNavigatorOperator(
@@ -183,15 +184,25 @@ class LargeIOService:
                     tenant_id TEXT NOT NULL,
                     doc_id TEXT NOT NULL,
                     owner_principal_id TEXT NOT NULL,
+                    visibility TEXT NOT NULL DEFAULT 'private',
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (tenant_id, doc_id)
                 )
                 """
             )
+            cols = {
+                str(r[1]) for r in conn.execute("PRAGMA table_info(large_io_doc_owners)").fetchall()
+            }
+            if "visibility" not in cols:
+                conn.execute(
+                    "ALTER TABLE large_io_doc_owners ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'"
+                )
             for row in conn.execute(
-                "SELECT tenant_id, doc_id, owner_principal_id FROM large_io_doc_owners"
+                "SELECT tenant_id, doc_id, owner_principal_id, visibility FROM large_io_doc_owners"
             ).fetchall():
-                self._doc_owners[(str(row[0]), str(row[1]))] = str(row[2])
+                key = (str(row[0]), str(row[1]))
+                self._doc_owners[key] = str(row[2])
+                self._doc_visibility[key] = str(row[3] or "private")
 
     def _claim_or_verify_owner(
         self,
@@ -932,8 +943,30 @@ class LargeIOService:
             "doc_metadata": dict(m.doc_metadata),
         }
 
+    def _set_doc_visibility(self, tenant_id: str, doc_id: str, visibility: str) -> None:
+        vis = "public" if str(visibility or "").strip().lower() == "public" else "private"
+        if self._owner_db_path:
+            from hbllm.persistence.sqlite_profiles import open_connection
+
+            with closing(
+                open_connection(self._owner_db_path, profile="event_log", isolation_level=None)
+            ) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        "UPDATE large_io_doc_owners SET visibility = ?, updated_at = ? "
+                        "WHERE tenant_id = ? AND doc_id = ?",
+                        (vis, time.time(), tenant_id, doc_id),
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+        with self._lock:
+            self._doc_visibility[(tenant_id, doc_id)] = vis
+
     def _get_owned_doc_ids(self, tenant_id: str, principal_id: str) -> set[str]:
-        """Return doc_ids durably owned by *principal_id* within *tenant_id* (CU-R04/CU-005)."""
+        """Return doc_ids owned by *principal_id* or explicitly marked visibility='public'."""
         clean_pid = str(principal_id or "").strip()
         if not clean_pid:
             return set()
@@ -950,7 +983,7 @@ class LargeIOService:
             ) as conn:
                 rows = conn.execute(
                     "SELECT doc_id FROM large_io_doc_owners "
-                    "WHERE tenant_id = ? AND owner_principal_id = ?",
+                    "WHERE tenant_id = ? AND (owner_principal_id = ? OR visibility = 'public')",
                     (tenant_id, clean_pid),
                 ).fetchall()
             return {str(r[0]) for r in rows}
@@ -958,8 +991,47 @@ class LargeIOService:
             return {
                 doc_id
                 for (tid, doc_id), owner in self._doc_owners.items()
-                if tid == tenant_id and owner == clean_pid
+                if tid == tenant_id
+                and (owner == clean_pid or self._doc_visibility.get((tid, doc_id)) == "public")
             }
+
+    def forget_collection_document(
+        self,
+        *,
+        tenant_id: str,
+        doc_id: str,
+        principal_id: str = "",
+        require_principal: bool = False,
+    ) -> bool:
+        """Delete a document owned by *principal_id* and purge ownership/index/claims state."""
+        clean_pid = str(principal_id or "").strip()
+        if require_principal and not clean_pid:
+            raise PermissionError("Authenticated principal_id required")
+        self._claim_or_verify_owner(tenant_id, doc_id, clean_pid, allow_claim=False)
+        self.hybrid_index.remove_document(tenant_id, doc_id)
+        self.hierarchical_index.remove_document(tenant_id, doc_id)
+        self.claim_store.delete_document_claims(tenant_id, doc_id)
+        deleted = bool(self.span_store.delete_document(tenant_id, doc_id))
+        if self._owner_db_path:
+            from hbllm.persistence.sqlite_profiles import open_connection
+
+            with closing(
+                open_connection(self._owner_db_path, profile="event_log", isolation_level=None)
+            ) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        "DELETE FROM large_io_doc_owners WHERE tenant_id = ? AND doc_id = ?",
+                        (tenant_id, doc_id),
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+        with self._lock:
+            self._doc_owners.pop((tenant_id, doc_id), None)
+            self._doc_visibility.pop((tenant_id, doc_id), None)
+        return deleted
 
     def list_collection_documents(
         self,
@@ -971,10 +1043,13 @@ class LargeIOService:
         include_superseded: bool = True,
         authorized_project_ids: Sequence[str] | None = None,
         principal_id: str = "",
+        require_principal: bool = False,
     ) -> list[dict[str, Any]]:
         """Return authoritative ``DocumentManifest`` summaries for a collection."""
         self._check_project_auth(project_id, authorized_project_ids)
         clean_pid = str(principal_id or "").strip()
+        if require_principal and not clean_pid:
+            raise PermissionError("Authenticated principal_id required")
         owned_doc_ids = self._get_owned_doc_ids(tenant_id, clean_pid) if clean_pid else None
         manifests = self.span_store.list_documents(
             tenant_id,
@@ -1012,10 +1087,13 @@ class LargeIOService:
         authorized_project_ids: Sequence[str] | None = None,
         rebuild_collection_graph: bool = True,
         principal_id: str = "",
+        visibility: str = "private",
     ) -> dict[str, Any]:
         """Ingest an enterprise document into an authorized collection with immutability & owner ACL."""
         self._check_project_auth(project_id, authorized_project_ids)
         self._claim_or_verify_owner(tenant_id, doc_id, principal_id, allow_claim=True)
+        if visibility:
+            self._set_doc_visibility(tenant_id, doc_id, visibility)
         existing = self.span_store.get_document_manifest(tenant_id, doc_id)
         if existing is not None and existing.is_immutable:
             raise ValueError(
@@ -1155,10 +1233,13 @@ class LargeIOService:
         tolerance_policy: AcceptanceTolerancePolicy | None = None,
         use_transducer: bool = False,
         principal_id: str = "",
+        require_principal: bool = False,
     ) -> dict[str, Any]:
-        """Run a multi-document hydrated evidence query with deterministic replay tracking."""
+        """Run a multi-document hydrated evidence query with pre-reasoning ACL enforcement."""
         self._check_project_auth(project_id, authorized_project_ids)
         clean_pid = str(principal_id or "").strip()
+        if require_principal and not clean_pid:
+            raise PermissionError("Authenticated principal_id required")
         owned_doc_ids = self._get_owned_doc_ids(tenant_id, clean_pid) if clean_pid else None
         nav_mode = (
             mode if isinstance(mode, NavigatorTaskMode) else NavigatorTaskMode(str(mode).lower())
@@ -1182,6 +1263,7 @@ class LargeIOService:
             enum_pattern=enum_pattern,
             claim_store=self.claim_store,
             tolerance_policy=tolerance_policy,
+            authorized_doc_ids=frozenset(owned_doc_ids) if owned_doc_ids is not None else None,
         )
 
         manifests = self.span_store.list_documents(
@@ -1196,7 +1278,6 @@ class LargeIOService:
         manifest_by_id = {m.doc_id: m for m in manifests}
 
         hydrated_items: list[dict[str, Any]] = []
-        raw_items_count = len(bundle.items)
         for it in bundle.items:
             if owned_doc_ids is not None and it.doc_id not in owned_doc_ids:
                 continue
@@ -1254,11 +1335,7 @@ class LargeIOService:
         if owned_doc_ids is not None:
             enum_records = [r for r in enum_records if str(r.get("doc_id", "")) in owned_doc_ids]
         acl_filtered_all = (
-            owned_doc_ids is not None
-            and raw_items_count > 0
-            and not hydrated_items
-            and not conflicts
-            and not enum_records
+            owned_doc_ids is not None and not hydrated_items and not conflicts and not enum_records
         )
         reasoning_paths = (
             []
@@ -1354,7 +1431,7 @@ class LargeIOService:
             query,
             nav_mode.value,
             time.time(),
-            {**response, "include_superseded": include_superseded},
+            {**response, "include_superseded": include_superseded, "principal_id": clean_pid},
         )
         return response
 
@@ -1371,9 +1448,15 @@ class LargeIOService:
         requires_human_review: bool | None = None,
         authorized_project_ids: Sequence[str] | None = None,
         tolerance_policy: AcceptanceTolerancePolicy | None = None,
+        principal_id: str = "",
+        require_principal: bool = False,
     ) -> list[dict[str, Any]]:
         """Analyze and return classified conflicts across an authorized project collection."""
         self._check_project_auth(project_id, authorized_project_ids)
+        clean_pid = str(principal_id or "").strip()
+        if require_principal and not clean_pid:
+            raise PermissionError("Authenticated principal_id required")
+        auth_docs = frozenset(self._get_owned_doc_ids(tenant_id, clean_pid)) if clean_pid else None
         target_cls = (
             conflict_class.value
             if isinstance(conflict_class, ConflictClassification)
@@ -1391,6 +1474,7 @@ class LargeIOService:
             hierarchical_index=self.hierarchical_index,
             claim_store=self.claim_store,
             tolerance_policy=tolerance_policy,
+            authorized_doc_ids=auth_docs,
         )
         out: list[dict[str, Any]] = []
         for cf in classified:
@@ -1432,12 +1516,24 @@ class LargeIOService:
         tenant_id: str,
         conflict_id: str,
         authorized_project_ids: Sequence[str] | None = None,
+        principal_id: str = "",
+        require_principal: bool = False,
     ) -> dict[str, Any] | None:
-        """Fetch a persisted classified conflict owned by *tenant_id*."""
+        """Fetch a persisted classified conflict owned by *tenant_id* and authorized for principal."""
+        clean_pid = str(principal_id or "").strip()
+        if require_principal and not clean_pid:
+            raise PermissionError("Authenticated principal_id required")
         rec = self.audit_store.get_conflict(tenant_id, conflict_id)
         if rec is None:
             return None
         self._check_project_auth(str(rec.get("project_id", "default")), authorized_project_ids)
+        if clean_pid:
+            auth_docs = self._get_owned_doc_ids(tenant_id, clean_pid)
+            if (
+                str(rec.get("doc_a", "")) not in auth_docs
+                or str(rec.get("doc_b", "")) not in auth_docs
+            ):
+                raise PermissionError("Cross-principal conflict access denied")
         return rec
 
     def attach_conflict_intervention(
@@ -1447,12 +1543,24 @@ class LargeIOService:
         conflict_id: str,
         intervention_id: str,
         authorized_project_ids: Sequence[str] | None = None,
+        principal_id: str = "",
+        require_principal: bool = False,
     ) -> bool:
         """Persist the ADR 010 ``intervention_id`` linked to an escalated conflict."""
+        clean_pid = str(principal_id or "").strip()
+        if require_principal and not clean_pid:
+            raise PermissionError("Authenticated principal_id required")
         rec = self.audit_store.get_conflict(tenant_id, conflict_id)
         if rec is None:
             return False
         self._check_project_auth(str(rec.get("project_id", "default")), authorized_project_ids)
+        if clean_pid:
+            auth_docs = self._get_owned_doc_ids(tenant_id, clean_pid)
+            if (
+                str(rec.get("doc_a", "")) not in auth_docs
+                or str(rec.get("doc_b", "")) not in auth_docs
+            ):
+                raise PermissionError("Cross-principal conflict escalation denied")
         return self.audit_store.attach_conflict_intervention(
             tenant_id, conflict_id, intervention_id
         )
@@ -1463,12 +1571,27 @@ class LargeIOService:
         tenant_id: str,
         execution_id: str,
         authorized_project_ids: Sequence[str] | None = None,
+        principal_id: str = "",
+        require_principal: bool = False,
     ) -> dict[str, Any] | None:
-        """Fetch a persisted evidence execution audit & replay record owned by *tenant_id*."""
+        """Fetch a persisted evidence execution audit & replay record authorized for principal."""
+        clean_pid = str(principal_id or "").strip()
+        if require_principal and not clean_pid:
+            raise PermissionError("Authenticated principal_id required")
         rec = self.audit_store.get_execution(tenant_id, execution_id)
         if rec is None:
             return None
         self._check_project_auth(str(rec.get("project_id", "default")), authorized_project_ids)
+        if clean_pid:
+            rec_pid = str(rec.get("principal_id") or "")
+            if rec_pid and rec_pid != clean_pid:
+                raise PermissionError("Cross-principal execution replay denied")
+            auth_docs = self._get_owned_doc_ids(tenant_id, clean_pid)
+            for item in rec.get("evidence") or ():
+                if isinstance(item, dict) and str(item.get("doc_id", "")) not in auth_docs:
+                    raise PermissionError(
+                        "Execution replay denied: referenced evidence revoked or unauthorized"
+                    )
         return rec
 
 

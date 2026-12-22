@@ -2711,3 +2711,232 @@ def test_eb3f9f46_section3_residuals_oracle_idempotency_acl_voice_and_kbus(
         svc_direct.event_bus.issue_admin_grant(principal_id="rogue", reason="unbound")
     with pytest.raises(PermissionError):
         svc_direct.issue_event_bus_admin_grant(principal_id="rogue", reason="no_proof")
+
+
+def test_dc1f77d4_pillow_guard_prereasoning_acl_wholepath_and_ambiguous_legacy(
+    tmp_path: Path,
+) -> None:
+    """Verify Pillow CVE-2026-137940 mitigation, pre-reasoning ACL invariance, whole-path safety & ambiguous legacy idempotency."""
+    import asyncio
+    import io
+
+    from PIL import Image
+
+    from hbllm.hcir.grounding.actions.gateway import ActionValidationGateway
+    from hbllm.hcir.grounding.actions.renderers import KinematicRenderer
+    from hbllm.hcir.grounding.contracts.actions import SymbolicActionIntent
+    from hbllm.hcir.grounding.contracts.references import GroundedEntityRef
+    from hbllm.hcir.stores.task_idempotency_store import TaskIdempotencyStore
+    from hbllm.perception.safe_image import safe_open_image_bytes
+    from hbllm.serving.large_io_service import LargeIOService
+
+    # 1. Pillow CVE-2026-137940: zero ImageMath usage + reject untrusted TIFF/mode-'I'
+    root = Path(__file__).resolve().parents[3]
+    for folder in (root / "hbllm", root / "plugins"):
+        if not folder.exists():
+            continue
+        for py in folder.rglob("*.py"):
+            txt = py.read_text(encoding="utf-8", errors="ignore")
+            assert "ImageMath" not in txt, f"Unexpected ImageMath usage in {py}"
+    png_buf = io.BytesIO()
+    Image.new("RGB", (8, 8), color=(10, 20, 30)).save(png_buf, format="PNG")
+    ok_img = safe_open_image_bytes(png_buf.getvalue(), convert_mode="RGB")
+    assert ok_img.size == (8, 8)
+    tiff_buf = io.BytesIO()
+    timg = Image.new("I", (2, 2))
+    timg.putpixel((0, 0), -2147483648)
+    timg.save(tiff_buf, format="TIFF")
+    with pytest.raises(ValueError, match="TIFF"):
+        safe_open_image_bytes(tiff_buf.getvalue())
+    with pytest.raises(ValueError, match="max_pixels"):
+        safe_open_image_bytes(png_buf.getvalue(), max_pixels=16)
+
+    # 2. Whole-path forbidden_regions + bounded trajectory waypoints
+    kin = KinematicRenderer()
+    kin_intent = SymbolicActionIntent(
+        intent_id="intent_wp_1",
+        action_type="MOVE",
+        target_ref=GroundedEntityRef("e_goal"),
+        parameters={"speed": 1.0},
+    )
+    with pytest.raises(ValueError, match="MAX_STEP_DISTANCE"):
+        kin.render(kin_intent, {"current_position": (0.0, 0.0), "target_position": (50_000.0, 0.0)})
+    with pytest.raises(ValueError, match="positive"):
+        kin.render(
+            SymbolicActionIntent(
+                intent_id="intent_neg",
+                action_type="MOVE",
+                target_ref=GroundedEntityRef("e_goal"),
+                parameters={"speed": -1.0},
+            ),
+            {"current_position": (0.0, 0.0), "target_position": (2.0, 0.0)},
+        )
+    payload_cross = kin.render(
+        kin_intent,
+        {"current_position": (0.0, 0.0), "target_position": (10.0, 0.0)},
+    )
+    assert len(payload_cross.payload_data["trajectory_waypoints"]) <= 256
+    gw = ActionValidationGateway(max_velocity=5.0)
+    val_cross = gw.validate_action(
+        kin_intent,
+        payload_cross,
+        {
+            "tracked_entities": {"e_goal": {"confidence": 0.95, "position": (10.0, 0.0)}},
+            "forbidden_regions": [{"x": (4.0, 6.0), "y": (-1.0, 1.0)}],
+        },
+    )
+    assert val_cross.is_authorized is False
+    assert any("forbidden" in r.lower() for r in val_cross.rejection_reasons)
+
+    # 3. Pre-reasoning Evidence Collection ACL invariance (overlap + conflicting private docs)
+    lio = LargeIOService(rehydrate_on_boot=False, db_path=str(tmp_path / "acl_pre.db"))
+    try:
+        lio.ingest_collection_document(
+            tenant_id="t_pre",
+            project_id="p1",
+            collection_id="c1",
+            doc_id="alice_policy",
+            content="# Auth Policy\nJWT token TTL MUST be 15 minutes.\n",
+            principal_id="alice",
+            approval_status="approved",
+        )
+        alice_before = asyncio.run(
+            lio.query_collection(
+                tenant_id="t_pre",
+                project_id="p1",
+                collection_id="c1",
+                query="JWT token TTL minutes",
+                mode="global_audit",
+                principal_id="alice",
+                require_principal=True,
+            )
+        )
+        # Bob ingests overlapping conflicting private doc
+        lio.ingest_collection_document(
+            tenant_id="t_pre",
+            project_id="p1",
+            collection_id="c1",
+            doc_id="bob_secret_a",
+            content="# Auth Policy\nJWT token TTL MUST be 60 minutes. Secret BOBSKEY-1.\n",
+            principal_id="bob",
+            approval_status="approved",
+        )
+        lio.ingest_collection_document(
+            tenant_id="t_pre",
+            project_id="p1",
+            collection_id="c1",
+            doc_id="bob_secret_b",
+            content="# Gateway Config\nJWT token TTL MUST be 120 minutes. Secret BOBSKEY-2.\n",
+            principal_id="bob",
+            approval_status="approved",
+        )
+        alice_after = asyncio.run(
+            lio.query_collection(
+                tenant_id="t_pre",
+                project_id="p1",
+                collection_id="c1",
+                query="JWT token TTL minutes",
+                mode="global_audit",
+                principal_id="alice",
+                require_principal=True,
+            )
+        )
+        assert alice_after["evidence"] == alice_before["evidence"]
+        assert alice_after["conflicts"] == alice_before["conflicts"]
+        assert alice_after["confidence"] == alice_before["confidence"]
+        assert (
+            alice_after["metrics"]["total_partitions"]
+            == alice_before["metrics"]["total_partitions"]
+        )
+        assert "BOBSKEY" not in alice_after["answer"]
+
+        bob_conflicts = lio.list_collection_conflicts(
+            tenant_id="t_pre",
+            project_id="p1",
+            collection_id="c1",
+            principal_id="bob",
+            require_principal=True,
+        )
+        assert len(bob_conflicts) >= 1
+        with pytest.raises(PermissionError):
+            lio.get_known_conflict(
+                tenant_id="t_pre",
+                conflict_id=bob_conflicts[0]["conflict_id"],
+                principal_id="alice",
+                require_principal=True,
+            )
+        with pytest.raises(PermissionError):
+            lio.get_execution_record(
+                tenant_id="t_pre",
+                execution_id=alice_before["execution_id"],
+                principal_id="bob",
+                require_principal=True,
+            )
+        with pytest.raises(PermissionError):
+            asyncio.run(
+                lio.query_collection(
+                    tenant_id="t_pre",
+                    project_id="p1",
+                    collection_id="c1",
+                    query="JWT",
+                    principal_id="",
+                    require_principal=True,
+                )
+            )
+        # Intentional public share readable by alice, then purged by forget
+        lio.ingest_collection_document(
+            tenant_id="t_pre",
+            project_id="p1",
+            collection_id="c1",
+            doc_id="shared_handbook",
+            content="# Shared\nShared calibration factor is 42 ohms.\n",
+            principal_id="bob",
+            visibility="public",
+            approval_status="approved",
+        )
+        alice_pub = asyncio.run(
+            lio.query_collection(
+                tenant_id="t_pre",
+                project_id="p1",
+                collection_id="c1",
+                query="calibration factor ohms",
+                principal_id="alice",
+                require_principal=True,
+            )
+        )
+        assert "42 ohms" in alice_pub["answer"]
+        assert lio.forget_collection_document(
+            tenant_id="t_pre", doc_id="shared_handbook", principal_id="bob", require_principal=True
+        )
+        with pytest.raises(PermissionError):
+            lio.get_execution_record(
+                tenant_id="t_pre",
+                execution_id=alice_pub["execution_id"],
+                principal_id="alice",
+                require_principal=True,
+            )
+    finally:
+        lio.close()
+
+    # 4. CU-R04: ambiguous multiple legacy oai_chat:<session> rows fail closed with conflict
+    idem = TaskIdempotencyStore(tmp_path / "ambig_legacy.db")
+    for s_id in ("sess_1", "sess_2"):
+        st, _ = idem.reserve_or_get(
+            tenant_id="t_amb",
+            site_scope=f"oai_chat:{s_id}",
+            run_id="dup-key",
+            payload_digest="dig-a",
+            principal_id="alice",
+            actor_ref="alice",
+        )
+        assert st == "reserved"
+    ambig_state, ambig_payload = idem.reserve_or_get(
+        tenant_id="t_amb",
+        site_scope="oai_chat",
+        run_id="dup-key",
+        payload_digest="dig-a",
+        principal_id="alice",
+        actor_ref="alice",
+        legacy_scope_prefix="oai_chat",
+    )
+    assert ambig_state == "conflict" and ambig_payload is None

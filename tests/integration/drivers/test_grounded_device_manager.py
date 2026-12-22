@@ -217,8 +217,12 @@ class TestCognitiveBlackboxGrounding:
         assert bridge.state.last_execution_record is not None
         assert bridge.state.last_execution_record.state == ActionLifecycleState.DISPATCHED
 
-        # Update with feedback
-        cb.update(chosen, DriverFeedback(success=True), source_id="robot_source")
+        # Update with explicitly dispatched driver feedback
+        cb.update(
+            chosen,
+            DriverFeedback(success=True, info={"driver_dispatched": True}),
+            source_id="robot_source",
+        )
         assert bridge.state.last_execution_record.state == ActionLifecycleState.EXECUTION_REPORTED
 
     def test_driver_manager_cognitive_step_full_sge_grounding_cycle(self) -> None:
@@ -383,6 +387,131 @@ class TestCognitiveBlackboxGrounding:
         assert mimo_res["mimo_bad"].success is False
         assert len(spy_m_ok.sends) == 1
         assert len(spy_m_bad.sends) == 0
+
+    def test_async_dispatch_durable_ledger_generation_and_non_polluting_denial(
+        self, tmp_path: object
+    ) -> None:
+        """Async dispatch enforces manager authority, durable SQLite UNKNOWN quarantine, generation fencing, and zero learning on denial."""
+        import asyncio
+        from pathlib import Path
+
+        from hbllm.hcir.grounding.contracts.enums import ActionLifecycleState
+        from hbllm.hcir.stores.effect_operation_ledger import EffectOperationLedger
+
+        class _AsyncSpyDriver(BaseDriver):
+            def __init__(self, name: str, *, fail_send: bool = False) -> None:
+                super().__init__(name=name, capabilities={DriverCapability.DISCRETE_ACTIONS})
+                self.sends: list[DriverAction] = []
+                self.fail_send = fail_send
+
+            def connect(self, target: object) -> bool:
+                self.is_connected = True
+                return True
+
+            def disconnect(self) -> None:
+                self.is_connected = False
+
+            def get_inputs(self) -> DriverInput:
+                return DriverInput(
+                    raw_data={}, modality=DriverModality.STRUCTURED, source_id=self.name
+                )
+
+            def get_action_list(self, inputs: DriverInput) -> list[DriverAction]:
+                return [DriverAction(action_id=1, semantic_intent="INCREMENT")]
+
+            def send_output(self, action: DriverAction) -> object:
+                self.sends.append(action)
+                if self.fail_send:
+                    raise ConnectionError("actuator bus lost")
+                return {"status": "ok"}
+
+            def process_feedback(self, raw_result: object) -> DriverFeedback:
+                return DriverFeedback(success=True, reward=1.0, raw_response=raw_result)
+
+        ledger_path = Path(str(tmp_path)) / "effects.db"
+        dm = DriverManager(effect_ledger_path=ledger_path)
+        cb = CognitiveBlackbox()
+        dm.set_cognitive_engine(cb)
+        spy = _AsyncSpyDriver("async_spy")
+        dm.register(spy)
+        dm.bind("async_spy", target="world")
+
+        # 1. Undeclared action denied on dispatch_action_async (0 sends) & no learning pollution
+        fb_undec = asyncio.run(
+            dm.dispatch_action_async(
+                "async_spy", DriverAction(action_id=999, semantic_intent="NUKE")
+            )
+        )
+        assert fb_undec.success is False
+        assert fb_undec.info["driver_dispatched"] is False
+        assert len(spy.sends) == 0
+        st = cb.get_state("async_spy")
+        assert st.total_reward == 0.0
+        assert len(st.recent_action_history) == 0
+
+        # 2. Declared action succeeds (1 send) and attaches signed ExecutionEnvelope
+        fb_ok = asyncio.run(
+            dm.dispatch_action_async(
+                "async_spy", DriverAction(action_id=1, semantic_intent="INCREMENT")
+            )
+        )
+        assert fb_ok.success is True
+        assert len(spy.sends) == 1
+        sent_env = spy.sends[0].execution_envelope
+        assert sent_env is not None
+
+        # 3. Replaying the same ExecutionEnvelope fails closed (0 extra sends)
+        fb_replay = asyncio.run(
+            dm.dispatch_action_async(
+                "async_spy",
+                DriverAction(action_id=1, semantic_intent="INCREMENT", execution_envelope=sent_env),
+            )
+        )
+        assert fb_replay.success is False
+        assert len(spy.sends) == 1
+
+        # 4. Rebinding bumps driver_generation so old envelope is rejected
+        dm.unbind()
+        dm.bind("async_spy", target="world")
+        fb_stale_gen = asyncio.run(
+            dm.dispatch_action_async(
+                "async_spy",
+                DriverAction(action_id=1, semantic_intent="INCREMENT", execution_envelope=sent_env),
+            )
+        )
+        assert fb_stale_gen.success is False
+        assert "generation" in fb_stale_gen.info["rejection_reason"].lower()
+        assert len(spy.sends) == 1
+
+        # 5. Transport exception quarantines operation as UNKNOWN in durable SQLite ledger
+        spy_fail = _AsyncSpyDriver("fail_spy", fail_send=True)
+        dm.register(spy_fail)
+        dm.bind_concurrent("fail_spy", target="world")
+        fb_unk = asyncio.run(
+            dm.dispatch_action_async(
+                "fail_spy", DriverAction(action_id=1, semantic_intent="INCREMENT")
+            )
+        )
+        assert fb_unk.success is False
+        assert fb_unk.info["operation_state"] == "unknown"
+        assert fb_unk.info["reconciliation_required"] is True
+        reloaded = EffectOperationLedger(db_path=ledger_path)
+        op_row = reloaded.get_operation(fb_unk.info["operation_id"])
+        assert op_row is not None and op_row["state"] == "unknown"
+
+        # 6. Counterfeit bare {"success": True} fails outcome verification on spatial channel
+        bridge = cb.get_epistemic_engine("async_spy").grounding_bridge
+        assert bridge is not None
+        act_sp, rej_sp = bridge.process_motor(
+            proposed_action="PUSH",
+            action_data={"target_id": "e_crate", "target_position": (2.0, 2.0), "speed": 1.0},
+            world_state={
+                "tracked_entities": {"e_crate": {"confidence": 0.95, "position": (2.0, 2.0)}}
+            },
+        )
+        assert act_sp == "PUSH" and rej_sp is None
+        fake_ver = bridge.verify_post_action_outcome({"success": True})
+        assert fake_ver is not None and fake_ver.state == ActionLifecycleState.FAILED
 
 
 class TestDeviceBridgeModalities:

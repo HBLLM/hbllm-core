@@ -147,13 +147,18 @@ class TaskIdempotencyStore:
                     (tenant_id, site_scope, run_id),
                 ).fetchone()
                 if row is None and clean_legacy_prefix:
-                    row = conn.execute(
+                    legacy_rows = conn.execute(
                         "SELECT payload_digest, status, response_json, principal_id, actor_ref "
                         "FROM task_proposal_runs "
                         "WHERE tenant_id = ? AND run_id = ? AND site_scope LIKE ? "
-                        "ORDER BY updated_at DESC LIMIT 1",
+                        "LIMIT 2",
                         (tenant_id, run_id, f"{clean_legacy_prefix}:%"),
-                    ).fetchone()
+                    ).fetchall()
+                    if len(legacy_rows) > 1:
+                        conn.execute("COMMIT")
+                        return "conflict", None
+                    if len(legacy_rows) == 1:
+                        row = legacy_rows[0]
                 if row is not None:
                     prev_digest = str(row[0])
                     prev_status = str(row[1])

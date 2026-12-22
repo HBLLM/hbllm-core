@@ -2,10 +2,52 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any
 
 from hbllm.hcir.grounding.contracts.enums import ActionLifecycleState
 from hbllm.hcir.grounding.contracts.references import GroundedRef
+
+
+class OperationLifecycleState(StrEnum):
+    """Canonical lifecycle states for durable effect operations (MM-022 / CU-R07)."""
+
+    VALIDATED = "validated"
+    AUTHORIZED = "authorized"
+    RESERVED = "reserved"
+    SENT = "sent"
+    REPORTED = "reported"
+    VERIFIED = "verified"
+    FAILED = "failed"
+    UNKNOWN = "unknown"
+    DENIED = "denied"
+    SIMULATED = "simulated"
+
+
+@dataclass(frozen=True)
+class ExecutionEnvelope:
+    """Immutable, gateway-signed execution envelope binding validated intent to actuator send."""
+
+    operation_id: str
+    intent_id: str
+    payload_id: str
+    validation_id: str
+    tenant_id: str
+    principal_id: str
+    actor_id: str
+    device_id: str
+    driver_generation: int
+    world_revision: int
+    action_id: Any
+    semantic_intent: str
+    execution_channel: str
+    payload_data: dict[str, Any]
+    payload_digest: str
+    action_digest: str
+    issued_at: float
+    expires_at: float
+    mode: str = "live"
+    envelope_mac: str = ""
 
 
 @dataclass(frozen=True)
@@ -93,3 +135,7 @@ class ActionExecutionRecord:
     expires_at: float = 0.0
     action_digest: str = ""
     dispatch_mac: str = ""
+    operation_id: str = ""
+    device_id: str = ""
+    driver_generation: int = 0
+    world_revision: int = 0

@@ -10,6 +10,9 @@ from hbllm.hcir.grounding.contracts.actions import (
     SymbolicActionIntent,
 )
 
+MAX_TRAJECTORY_WAYPOINTS: int = 256
+MAX_STEP_DISTANCE: float = 10_000.0
+
 
 @runtime_checkable
 class ActionRenderer(Protocol):
@@ -75,18 +78,22 @@ class KinematicRenderer:
                 f"KinematicRenderer requires finite 'current_position' for {intent.intent_id} (MM-022)"
             )
         speed = float(intent.parameters.get("speed", 1.0))
-        if not math.isfinite(speed):
+        if not math.isfinite(speed) or speed <= 0.0:
             raise ValueError(
-                f"KinematicRenderer requires finite 'speed' for {intent.intent_id} (MM-022)"
+                f"KinematicRenderer requires finite positive 'speed' for {intent.intent_id} (MM-022)"
             )
 
         dx = target_pos[0] - curr_pos[0]
         dy = target_pos[1] - curr_pos[1]
         dist = math.sqrt(dx * dx + dy * dy)
+        if not math.isfinite(dist) or dist > MAX_STEP_DISTANCE:
+            raise ValueError(
+                f"KinematicRenderer step distance {dist:.2f} exceeds MAX_STEP_DISTANCE {MAX_STEP_DISTANCE} (MM-022)"
+            )
         duration = dist / max(0.1, speed)
 
-        # Generate linear interpolation waypoints
-        num_waypoints = max(2, int(dist * 2))
+        # Generate bounded linear interpolation waypoints
+        num_waypoints = min(MAX_TRAJECTORY_WAYPOINTS, max(2, int(dist * 2)))
         waypoints = [
             (
                 curr_pos[0] + (dx * i) / (num_waypoints - 1),
@@ -299,9 +306,9 @@ class DiscreteDeviceRenderer:
                 f"DiscreteDeviceRenderer requires numeric 'speed' for {intent.intent_id}"
             )
         speed = float(raw_speed)
-        if not math.isfinite(speed):
+        if not math.isfinite(speed) or speed < 0.0:
             raise ValueError(
-                f"DiscreteDeviceRenderer requires finite 'speed' for {intent.intent_id}"
+                f"DiscreteDeviceRenderer requires finite non-negative 'speed' for {intent.intent_id}"
             )
         payload_data = {
             "command": intent.action_type.lower(),

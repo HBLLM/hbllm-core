@@ -1120,10 +1120,6 @@ class CorticalGroundingBridge:
                 dev_key = f"e_device_{observed_device_id}" if observed_device_id else ""
                 if dev_key and dev_key in effective_world_state["tracked_entities"]:
                     target_id = dev_key
-                else:
-                    active = self.tracker.get_active_candidates()
-                    if len(active) == 1:
-                        target_id = active[0].candidate_ref.id
             if not target_id:
                 return _reject_without_intent(
                     [f"Target entity required for action '{act_type}' (MM-022)"]
@@ -1211,9 +1207,15 @@ class CorticalGroundingBridge:
             )
             if resolved_target is not None:
                 render_ctx["target_position"] = resolved_target
-            resolved_curr = self._finite_coords(
-                params.get("current_position")
-            ) or self._finite_coords(target_info.get("position"))
+            resolved_curr = (
+                self._finite_coords(params.get("current_position"))
+                or self._finite_coords(effective_world_state.get("device_position"))
+                or self._finite_coords(
+                    (effective_world_state["tracked_entities"].get("e_avatar") or {}).get(
+                        "position"
+                    )
+                )
+            )
             if resolved_curr is not None:
                 render_ctx["current_position"] = resolved_curr
         elif renderer is self.gui_renderer:
@@ -1264,6 +1266,12 @@ class CorticalGroundingBridge:
 
         self.state.last_dispatched_intent = intent
         self.state.last_execution_record = exec_record
+        if len(self.state.pending_execution_records) >= 64:
+            oldest_key = next(iter(self.state.pending_execution_records))
+            self.state.pending_execution_records.pop(oldest_key, None)
+            self.state.pending_intents.pop(oldest_key, None)
+        self.state.pending_intents[intent.intent_id] = intent
+        self.state.pending_execution_records[intent.intent_id] = exec_record
 
         # Generate forward predictions strictly from entities with grounded finite positions
         active_entities: dict[str, dict[str, Any]] = {}
@@ -1303,12 +1311,19 @@ class CorticalGroundingBridge:
         self,
         post_observation: dict[str, Any],
         driver_feedback: Any | None = None,
+        *,
+        intent_id: str | None = None,
     ) -> ActionExecutionRecord | None:
         """Verifies whether the dispatched action actually produced the expected real-world outcome."""
-        if not self.state.last_execution_record or not self.state.last_dispatched_intent:
+        if intent_id is not None:
+            curr_record = self.state.pending_execution_records.get(intent_id)
+            curr_intent = self.state.pending_intents.get(intent_id)
+        else:
+            curr_record = self.state.last_execution_record
+            curr_intent = self.state.last_dispatched_intent
+        if not curr_record or not curr_intent:
             return None
 
-        curr_record = self.state.last_execution_record
         if curr_record.state in (ActionLifecycleState.COMPLETED, ActionLifecycleState.FAILED):
             return curr_record
 
@@ -1329,20 +1344,30 @@ class CorticalGroundingBridge:
             reported = self.gateway.report_execution(curr_record, success=success)
             if reported.state != ActionLifecycleState.EXECUTION_REPORTED:
                 # Fail-closed: do not pass FAILED records into verify_outcome (raises ValueError).
-                self.state.last_execution_record = reported
+                self.state.pending_execution_records[curr_intent.intent_id] = reported
+                if (
+                    self.state.last_dispatched_intent
+                    and self.state.last_dispatched_intent.intent_id == curr_intent.intent_id
+                ):
+                    self.state.last_execution_record = reported
                 return reported
 
         # Verify post-observation against expectations
         verified = self.gateway.verify_outcome(
             record=reported,
-            intent=self.state.last_dispatched_intent,
+            intent=curr_intent,
             post_observation=post_observation,
         )
 
         if verified.state == ActionLifecycleState.COMPLETED and verified.outcome_verified:
             self.state.verified_outcomes_count += 1
 
-        self.state.last_execution_record = verified
+        self.state.pending_execution_records[curr_intent.intent_id] = verified
+        if (
+            self.state.last_dispatched_intent
+            and self.state.last_dispatched_intent.intent_id == curr_intent.intent_id
+        ):
+            self.state.last_execution_record = verified
         return verified
 
     # ─────────────────────────────────────────────────────────────────────────

@@ -35,6 +35,8 @@ class CorticalGroundingState:
     active_predictions: dict[str, PredictedEntityState] = field(default_factory=dict)
     last_dispatched_intent: SymbolicActionIntent | None = None
     last_execution_record: ActionExecutionRecord | None = None
+    pending_intents: dict[str, SymbolicActionIntent] = field(default_factory=dict)
+    pending_execution_records: dict[str, ActionExecutionRecord] = field(default_factory=dict)
     last_surprise_alerts: list[GroundingSurpriseAlert] = field(default_factory=list)
     pending_epistemic_goals: list[GoalProposal] = field(default_factory=list)
     last_feature_vectors: list[PerceptualFeatureVector] = field(default_factory=list)

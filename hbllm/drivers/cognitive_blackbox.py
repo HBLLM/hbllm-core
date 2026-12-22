@@ -172,6 +172,7 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
         self._cognitive_systems: dict[str, Any] = {}
         self._observation_adapter: Any | None = None
         self._observed_sources: set[str] = set()
+        self._trusted_gateway: Any | None = None
 
         if system is not None:
             self._cognitive_systems["default"] = system
@@ -228,6 +229,8 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
                     enable_grounding=self._enable_grounding,
                 )
             )
+            if self._trusted_gateway is not None and system.engine.grounding_bridge is not None:
+                system.engine.grounding_bridge.gateway = self._trusted_gateway
             self._cognitive_systems[source_id] = system
             self._epistemic_engines[source_id] = system.engine
         return self._cognitive_systems[source_id]
@@ -1685,6 +1688,10 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
         - Target / receptacle classifications (interaction outcomes)
         """
         state = self.get_state(source_id)
+        info = feedback.info or {}
+        if info.get("action_rejected_by_gateway") is True or info.get("driver_dispatched") is False:
+            state.last_action_blocked = True
+            return
         state.total_reward += feedback.reward
 
         # Report execution outcome to SGE grounding bridge strictly for dispatched correlated actions

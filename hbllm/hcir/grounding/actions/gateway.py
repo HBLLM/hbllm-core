@@ -15,6 +15,7 @@ from typing import Any
 from hbllm.hcir.grounding.contracts.actions import (
     ActionExecutionRecord,
     ActionValidationResult,
+    ExecutionEnvelope,
     RenderedActionPayload,
     SymbolicActionIntent,
 )
@@ -158,19 +159,41 @@ class ActionValidationGateway:
             if not self._check_precondition(pre, target_info or {}, world_state):
                 rejection_reasons.append(f"Unsatisfied precondition: {pre}")
 
-        # Check 3: Safety and Physical Feasibility
+        # Check 3: Safety and Physical Feasibility (whole-path constraint proof)
+        import math as _math
+
         speed = float(payload.payload_data.get("speed", 1.0))
-        if speed > self._max_velocity:
+        if not _math.isfinite(speed) or speed < 0.0:
+            rejection_reasons.append(f"Requested speed {speed!r} must be finite and non-negative")
+        elif speed > self._max_velocity:
             rejection_reasons.append(
                 f"Requested speed {speed:.2f} exceeds maximum safety limit {self._max_velocity}"
             )
 
         forbidden_regions = world_state.get("forbidden_regions", [])
-        target_coords = payload.payload_data.get("target_coordinates")
-        if target_coords and self._in_forbidden_region(target_coords, forbidden_regions):
-            rejection_reasons.append(
-                f"Target coordinates {target_coords} are in a restricted/forbidden safety region"
-            )
+        if forbidden_regions:
+            waypoints = payload.payload_data.get("trajectory_waypoints") or ()
+            violated_coord: Any | None = None
+            for wp in waypoints:
+                if self._in_forbidden_region(wp, forbidden_regions):
+                    violated_coord = wp
+                    break
+            target_coords = payload.payload_data.get("target_coordinates")
+            if violated_coord is None and target_coords:
+                if self._in_forbidden_region(target_coords, forbidden_regions):
+                    violated_coord = target_coords
+            if violated_coord is not None:
+                rejection_reasons.append(
+                    f"Target/trajectory coordinates {violated_coord} enter a restricted/forbidden safety region"
+                )
+
+        if "expected_world_revision" in intent.context and "world_revision" in world_state:
+            exp_rev = int(intent.context["expected_world_revision"])
+            cur_rev = int(world_state["world_revision"])
+            if exp_rev != cur_rev:
+                rejection_reasons.append(
+                    f"Stale world_revision: expected {exp_rev}, current {cur_rev}"
+                )
 
         # Check 4: Constitutional / Irreversibility Check
         if intent.action_type.upper() in ("DELETE", "DESTROY", "PURGE", "OVERWRITE_ALL"):
@@ -400,6 +423,143 @@ class ActionValidationGateway:
         self._consumed_dispatch_set.add(record.validation_id)
         return True, ""
 
+    def _compute_envelope_mac(self, env: ExecutionEnvelope) -> str:
+        body = {
+            "operation_id": env.operation_id,
+            "intent_id": env.intent_id,
+            "payload_id": env.payload_id,
+            "validation_id": env.validation_id,
+            "tenant_id": env.tenant_id,
+            "principal_id": env.principal_id,
+            "actor_id": env.actor_id,
+            "device_id": env.device_id,
+            "driver_generation": env.driver_generation,
+            "world_revision": env.world_revision,
+            "action_id": env.action_id,
+            "semantic_intent": env.semantic_intent,
+            "execution_channel": env.execution_channel,
+            "payload_digest": env.payload_digest,
+            "action_digest": env.action_digest,
+            "issued_at": env.issued_at,
+            "expires_at": env.expires_at,
+            "mode": env.mode,
+        }
+        canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), default=repr).encode(
+            "utf-8"
+        )
+        return hmac.new(self._hmac_secret, canonical, hashlib.sha256).hexdigest()
+
+    def issue_execution_envelope(
+        self,
+        *,
+        record: ActionExecutionRecord,
+        payload: RenderedActionPayload,
+        device_id: str,
+        driver_generation: int,
+        world_revision: int,
+        action_id: Any,
+        semantic_intent: str,
+        action_digest: str,
+        actor_id: str = "",
+        mode: str = "live",
+    ) -> ExecutionEnvelope:
+        """Mint an immutable gateway-signed ExecutionEnvelope binding payload to target device."""
+        import copy as _copy
+
+        if record.state != ActionLifecycleState.DISPATCHED:
+            raise ValueError(
+                f"Cannot issue ExecutionEnvelope from non-dispatched state {record.state.value}"
+            )
+        op_id = record.operation_id or f"op_{uuid.uuid4().hex[:16]}"
+        env = ExecutionEnvelope(
+            operation_id=op_id,
+            intent_id=record.intent_id,
+            payload_id=record.payload_id,
+            validation_id=record.validation_id,
+            tenant_id=record.tenant_id or "default",
+            principal_id=record.principal_id or "",
+            actor_id=str(actor_id or record.principal_id or "system"),
+            device_id=str(device_id),
+            driver_generation=int(driver_generation),
+            world_revision=int(world_revision),
+            action_id=action_id,
+            semantic_intent=str(semantic_intent or ""),
+            execution_channel=payload.execution_channel,
+            payload_data=_copy.deepcopy(payload.payload_data),
+            payload_digest=record.payload_digest or self._payload_digest(payload),
+            action_digest=str(action_digest),
+            issued_at=record.dispatched_at or time.time(),
+            expires_at=record.expires_at or (time.time() + self._validation_ttl_s),
+            mode=str(mode or "live"),
+        )
+        return ExecutionEnvelope(
+            operation_id=env.operation_id,
+            intent_id=env.intent_id,
+            payload_id=env.payload_id,
+            validation_id=env.validation_id,
+            tenant_id=env.tenant_id,
+            principal_id=env.principal_id,
+            actor_id=env.actor_id,
+            device_id=env.device_id,
+            driver_generation=env.driver_generation,
+            world_revision=env.world_revision,
+            action_id=env.action_id,
+            semantic_intent=env.semantic_intent,
+            execution_channel=env.execution_channel,
+            payload_data=env.payload_data,
+            payload_digest=env.payload_digest,
+            action_digest=env.action_digest,
+            issued_at=env.issued_at,
+            expires_at=env.expires_at,
+            mode=env.mode,
+            envelope_mac=self._compute_envelope_mac(env),
+        )
+
+    def verify_execution_envelope(
+        self,
+        envelope: ExecutionEnvelope | None,
+        *,
+        device_id: str,
+        driver_generation: int,
+        action_digest: str,
+        tenant_id: str = "default",
+        principal_id: str = "",
+        require_live: bool = True,
+        now: float | None = None,
+    ) -> tuple[bool, str]:
+        """Verify HMAC, expiry, scope, device/generation, mode, and live action digest."""
+        if not isinstance(envelope, ExecutionEnvelope):
+            return False, "Missing ExecutionEnvelope"
+        expected_mac = self._compute_envelope_mac(envelope)
+        if not envelope.envelope_mac or not hmac.compare_digest(
+            envelope.envelope_mac, expected_mac
+        ):
+            return False, "ExecutionEnvelope MAC invalid or missing"
+        if require_live and envelope.mode != "live":
+            return False, f"ExecutionEnvelope mode '{envelope.mode}' cannot execute live"
+        eff_now = time.time() if now is None else float(now)
+        if envelope.expires_at <= 0.0 or eff_now > envelope.expires_at:
+            return False, "ExecutionEnvelope expired"
+        if envelope.device_id != device_id:
+            return False, f"ExecutionEnvelope device '{envelope.device_id}' != '{device_id}'"
+        if int(envelope.driver_generation) != int(driver_generation):
+            return (
+                False,
+                f"ExecutionEnvelope driver_generation {envelope.driver_generation} != {driver_generation}",
+            )
+        eff_tenant = str(tenant_id or "default")
+        if envelope.tenant_id != eff_tenant:
+            return False, f"ExecutionEnvelope tenant '{envelope.tenant_id}' != '{eff_tenant}'"
+        eff_principal = str(principal_id or "")
+        if envelope.principal_id != eff_principal:
+            return (
+                False,
+                f"ExecutionEnvelope principal '{envelope.principal_id}' != '{eff_principal}'",
+            )
+        if not hmac.compare_digest(envelope.action_digest, str(action_digest)):
+            return False, "Action payload digest mismatches ExecutionEnvelope"
+        return True, ""
+
     def report_execution(
         self,
         record: ActionExecutionRecord,
@@ -493,10 +653,17 @@ class ActionValidationGateway:
         else:
             has_target_evidence = isinstance(target_obs, dict) and bool(target_obs)
             explicit_success = post_observation.get("success")
-            if explicit_success is False or (
-                not has_target_evidence and explicit_success is not True
-            ):
-                mismatches.append("No verifiable post-observation evidence for action outcome")
+            is_non_spatial = record.execution_channel in (
+                "noop_channel",
+                "discrete_device_actuator",
+                "speech_tts_channel",
+            )
+            if explicit_success is False:
+                mismatches.append("Actuator/post-observation explicitly reported failure")
+            elif not has_target_evidence and not (is_non_spatial and explicit_success is True):
+                mismatches.append(
+                    "No verifiable target post-observation evidence for action outcome"
+                )
 
         if not mismatches:
             return ActionExecutionRecord(

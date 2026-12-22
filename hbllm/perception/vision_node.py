@@ -260,19 +260,18 @@ class VisionNode(Node):
             except Exception as e:
                 logger.error("Rust captioning failed: %s. Falling back...", e)
 
-        import io
         import os
 
-        from PIL import Image  # type: ignore
+        from hbllm.perception.safe_image import safe_open_image_bytes, safe_open_image_path
 
         # Handle hex encoded data or path
         try:
             if os.path.exists(path_or_hex):
-                image = Image.open(path_or_hex).convert("RGB")
+                image = safe_open_image_path(path_or_hex, convert_mode="RGB")
             else:
-                image = Image.open(io.BytesIO(bytes.fromhex(path_or_hex))).convert("RGB")
+                image = safe_open_image_bytes(bytes.fromhex(path_or_hex), convert_mode="RGB")
         except Exception:
-            image = Image.open(path_or_hex).convert("RGB")
+            image = safe_open_image_path(path_or_hex, convert_mode="RGB")
 
         if self.pipeline:
             res = self.pipeline(image)
@@ -381,15 +380,14 @@ class VisionNode(Node):
 
         # Fallback: try pytesseract image_to_data for word-level bounding boxes
         try:
-            import io
-
             import pytesseract  # type: ignore
-            from PIL import Image
+
+            from hbllm.perception.safe_image import safe_open_image_bytes, safe_open_image_path
 
             if len(path_or_hex) > 512:
-                image = Image.open(io.BytesIO(bytes.fromhex(path_or_hex)))
+                image = safe_open_image_bytes(bytes.fromhex(path_or_hex))
             else:
-                image = Image.open(path_or_hex)
+                image = safe_open_image_path(path_or_hex)
 
             data_dict = pytesseract.image_to_data(image, output_type=pytesseract.Output.DICT)
             texts = data_dict.get("text", [])

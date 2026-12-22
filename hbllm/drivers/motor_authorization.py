@@ -143,21 +143,37 @@ def report_motor_execution_outcome(
     *,
     bridge: Any,
 ) -> None:
-    """Report execution outcome to SGE grounding bridge strictly for correlated dispatches."""
+    """Report execution outcome strictly for correlated, genuinely dispatched operations."""
     from hbllm.hcir.grounding.contracts.enums import ActionLifecycleState
 
-    if not (feedback.info or {}).get("driver_dispatched", True) or bridge is None:
+    info = feedback.info or {}
+    if not bool(info.get("driver_dispatched", False)) or bridge is None:
+        return
+    tok = action.authorization_token
+    tok_intent_id = getattr(tok, "intent_id", None) if tok is not None else None
+    tok_val_id = getattr(tok, "validation_id", None) if tok is not None else None
+    if not tok_intent_id or not tok_val_id:
         return
     try:
-        rec = bridge.state.last_execution_record
-        tok = action.authorization_token
-        tok_matches = tok is None or getattr(tok, "intent_id", None) == getattr(
-            rec, "intent_id", None
-        )
-        if rec is not None and rec.state == ActionLifecycleState.DISPATCHED and tok_matches:
-            bridge.state.last_execution_record = bridge.gateway.report_execution(
-                rec,
-                success=feedback.success,
-            )
+        pending = getattr(bridge.state, "pending_execution_records", None)
+        rec = pending.get(tok_intent_id) if isinstance(pending, dict) else None
+        if rec is None:
+            last_rec = bridge.state.last_execution_record
+            if last_rec is not None and last_rec.intent_id == tok_intent_id:
+                rec = last_rec
+        if (
+            rec is not None
+            and rec.state == ActionLifecycleState.DISPATCHED
+            and rec.intent_id == tok_intent_id
+            and rec.validation_id == tok_val_id
+        ):
+            reported = bridge.gateway.report_execution(rec, success=bool(feedback.success))
+            if isinstance(pending, dict):
+                pending[tok_intent_id] = reported
+            if (
+                bridge.state.last_execution_record is not None
+                and bridge.state.last_execution_record.intent_id == tok_intent_id
+            ):
+                bridge.state.last_execution_record = reported
     except Exception as exc:
         logger.warning("SGE gateway report_execution error: %s", exc)

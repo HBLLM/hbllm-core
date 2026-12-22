@@ -11,7 +11,6 @@ HCIR ``TransactionOperation``s without ever mutating graphs directly.
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import math
 import uuid
@@ -20,7 +19,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
-from PIL import Image
 
 from hbllm.hcir.graph import HCIREdge
 from hbllm.hcir.grounding.contracts.motion_scene import (
@@ -53,6 +51,7 @@ from hbllm.hcir.nodes import (
 )
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import Provenance, Scope
+from hbllm.perception.safe_image import safe_open_image_bytes
 
 
 @dataclass(frozen=True)
@@ -240,7 +239,7 @@ def _extract_tracks_from_frames(
         return []
 
     _, first_png = ordered[0]
-    img_w, img_h = Image.open(io.BytesIO(first_png)).size
+    img_w, img_h = safe_open_image_bytes(first_png).size
     diag = math.hypot(float(img_w), float(img_h))
     max_dist = max(48.0, diag * 0.25)
 
@@ -254,7 +253,9 @@ def _extract_tracks_from_frames(
     for frame_idx, (ts, raw_png) in enumerate(ordered):
         t_cur = float(ts)
         if compensate_camera_motion:
-            curr_gray = np.asarray(Image.open(io.BytesIO(raw_png)).convert("L"), dtype=np.float64)
+            curr_gray = np.asarray(
+                safe_open_image_bytes(raw_png, convert_mode="L"), dtype=np.float64
+            )
             if prev_gray is not None:
                 dx, dy = _estimate_frame_shift_phase_corr(prev_gray, curr_gray)
                 cum_dx += dx

@@ -48,6 +48,7 @@ from hbllm.hcir.nodes import (
 )
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import Provenance, Scope
+from hbllm.perception.safe_image import safe_open_image_bytes
 
 
 @dataclass(frozen=True)
@@ -185,7 +186,7 @@ def _extract_primitives_python(
     """Pure-Python parity fallback mirroring ``hbllm_perception_rs.extract_visual_primitives``."""
     if min_area < 1 or max_regions < 1:
         raise ValueError("min_area and max_regions must be >= 1")
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
+    img = safe_open_image_bytes(image_bytes, convert_mode="RGBA")
     arr = np.asarray(img, dtype=np.uint8)
     h, w, _ = arr.shape
     if w == 0 or h == 0:
@@ -766,7 +767,7 @@ def _drop_antialias_border_shells(prims: list[RawPrimitive]) -> list[RawPrimitiv
 
 def _normalize_illumination_rgba(image_bytes: bytes) -> bytes:
     """Remove slow 2D lighting gradients/vignettes via border quadratic surface fit + 3x3 median."""
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
+    img = safe_open_image_bytes(image_bytes, convert_mode="RGBA")
     filtered = img.filter(ImageFilter.MedianFilter(size=3))
     arr = np.asarray(filtered, dtype=np.float32)
     h, w, _ = arr.shape
@@ -844,7 +845,7 @@ class ImageToSymbolicDeRenderer:
         proc_bytes = (
             _normalize_illumination_rgba(image_bytes) if normalize_illumination else image_bytes
         )
-        img = Image.open(io.BytesIO(proc_bytes)).convert("RGBA")
+        img = safe_open_image_bytes(proc_bytes, convert_mode="RGBA")
         img_w, img_h = img.size
         arr = np.asarray(img, dtype=np.uint8)
         bg_r, bg_g, bg_b = _estimate_background_rgb(arr)
