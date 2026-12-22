@@ -275,3 +275,20 @@
   - `hbllm kernel status`: **`ONLINE (verified=True)`, `7` verification stages, `4` memory tiers, `0` divergences**
   - `iiec validate`: **`valid=true`, `protocol_id=iiec_dev_v2`, digest `90575aab53341510743d2c2dbc9c36f5af225435290165b6c0ab6052ca1bfc76`**
   - `AGENTS.md`: **`22,379` bytes (`< 24,576`)**
+
+### Re-Audit `eb3f9f46` & `dc1f77d4` Closure — Motor Authority, Durable Ledger, Pre-Reasoning ACL & Pillow Security (`dc1f77d4` → `ce710782`)
+
+- **Historical Remote CI Runs:**
+  - `c786f70c` (`run 50925073908` / job `157209983191`): Unit Tests **`3,894 passed, 0 failed`**; Integration Tests **`12 failed, 77 passed`** (`MM-022`/`CU-R07` motor bridge chain).
+  - `eb3f9f46` (`run 50933703919`): Unit Tests **`3,899 passed, 30 skipped, 2 deselected`**; Integration Tests **`12 failed, 77 passed`**.
+  - `dc1f77d4` (`run 50942498193` / job `157261809943`): Rust PASS, Ruff lint/format PASS, **`pip-audit` FAIL (`Pillow 13.0.0`, `CVE-2026-137940`)**, Python suites skipped.
+- **`dc1f77d4` (17 files, `+1369/-145`):** Pre-commit PASS (`mypy .` 0 issues across `1,226` files, 0 Bandit warnings); local `tests/integration/`: **`88 passed, 2 skipped, 0 failed` in `142.57s`**; `diagnostics` `10/10` crates / `0` divergences; `kernel status` `ONLINE (verified=True)`; `iiec validate` `valid=true` (`iiec_dev_v2`).
+- **`ce710782` (`FINAL_CODE_SHA`, 25 files, `+1675/-110`):**
+  - Pre-commit: Ruff lint PASS, Ruff format PASS (`23 files already formatted`), full `mypy .` PASS (`Success: no issues found in 1228 source files`), Bandit PASS (`0` warnings).
+  - **Full `tests/integration/` on `ce710782`:** **`89 passed, 2 skipped, 2 warnings in 104.33s (0:01:44)`** (all 12 prior CI integration failures resolved + spy/async/ledger/non-polluting tests passing).
+  - **Affected 222-test unit sweep (pre-commit):** initial `220 passed, 2 failed` (`175.55s`) → fixed empty-ACL `abstained=True` in `large_io_service.py` & `DecompressionBombError -> ValueError` in `safe_image.py` → rerun **`2 passed in 8.78s`**; `test_grounded_device_manager.py` updated direct-update test with explicit `driver_dispatched=True` → **`13 passed in 16.57s`**.
+  - `hbllm diagnostics`: **`10/10` Rust crates compiled, `4` memory tiers active, `0` divergences**.
+  - `hbllm kernel status`: **`ONLINE (verified=True)`, `7` verification stages, `4` memory tiers, `0` divergences**.
+  - `benchmarks.iiec.runner validate`: **`valid=true`, `protocol_id=iiec_dev_v2`, digest `90575aab53341510743d2c2dbc9c36f5af225435290165b6c0ab6052ca1bfc76`**.
+  - `AGENTS.md`: **`22,379` bytes (`< 24,576`)**.
+  - `pip-audit` (`Pillow==13.0.0`, unsuppressed): **`CVE-2026-137940`** (`last_affected: 13.0.0`, fix `13.1.0` not yet on PyPI); mitigated in runtime via `safe_image.py` and `0` `ImageMath` usage (`docs/security/pillow-cve-2026-137940-advisory.md`).
