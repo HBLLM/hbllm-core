@@ -263,3 +263,15 @@
 - **Pre-commit:** Ruff lint PASS, Ruff format PASS (`14 files already formatted`), `mypy .` PASS (`Success: no issues found in 1225 source files`), Bandit PASS (`0` warnings).
 - **19-path affected pytest sweep (`446` collected):** initial run `441 passed, 1 skipped (E24), 4 failed in 409.35s` → fixed `_canonical_entity_digest` CAS (no `.version` on `ConceptNode`), `getattr(api_req, "headers", None)`, `offline_consolidation_batch_intent` assertion, `hbllm.serving.auth.JWTAuthMiddleware` import, and `edge.properties["scope"]` validation → targeted reruns **`3 passed, 1 failed in 17.29s` → `1 passed in 92.42s`** (`0` remaining failures).
 - **Post-docs-commit checks:** recorded verbatim via `verify_cu_coverage.py`, `--strict-release`, `test_e22`, `hbllm diagnostics`, `hbllm kernel status`, and `wc -c AGENTS.md`.
+
+### Re-Audit `c786f70c` Data-Loss, Safety & Production-Boundary Closure (`81dd5ab8`)
+
+- **`81dd5ab83de4580614b858eeb1a526e99217730d`** — `fix(cu): close c786f70c re-audit voice loss, replay/CAS/collection ACL, per-batch CAS rollback & host-oracle gate` (14 files, `+741/-124`).
+- **Pre-commit:** Ruff lint PASS, Ruff format PASS (`14 files already formatted`), `mypy .` PASS (`Success: no issues found in 1225 source files`), Bandit PASS (`0` warnings).
+- **19-path affected pytest sweep (`451` collected, pre-commit):** initial `449 passed, 1 skipped (E24), 1 failed in 357.09s` (`test_f04` read-only `/v1/tasks/propose` cancel release) → restored `release_incomplete` for read-only `/v1/tasks/propose` while retaining `store.complete` CAS check → rerun **`1 passed in 20.92s`**.
+- **Fresh single-SHA checks on `81dd5ab8`:**
+  - `test_cu_integrated_runtime_acceptance.py`: **`29 passed, 1 warning in 86.49s (0:01:26)`**
+  - `hbllm diagnostics`: **`10/10` Rust crates compiled, `4` memory tiers active, `0` divergences**
+  - `hbllm kernel status`: **`ONLINE (verified=True)`, `7` verification stages, `4` memory tiers, `0` divergences**
+  - `iiec validate`: **`valid=true`, `protocol_id=iiec_dev_v2`, digest `90575aab53341510743d2c2dbc9c36f5af225435290165b6c0ab6052ca1bfc76`**
+  - `AGENTS.md`: **`22,379` bytes (`< 24,576`)**
