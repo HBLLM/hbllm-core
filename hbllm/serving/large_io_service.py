@@ -932,6 +932,35 @@ class LargeIOService:
             "doc_metadata": dict(m.doc_metadata),
         }
 
+    def _get_owned_doc_ids(self, tenant_id: str, principal_id: str) -> set[str]:
+        """Return doc_ids durably owned by *principal_id* within *tenant_id* (CU-R04/CU-005)."""
+        clean_pid = str(principal_id or "").strip()
+        if not clean_pid:
+            return set()
+        if isinstance(self.span_store, PostgresSpanStore):
+            raise PermissionError(
+                "Durable principal ownership requires SQLite owner store; "
+                "Postgres owner table unsupported in local_single_writer profile"
+            )
+        if self._owner_db_path:
+            from hbllm.persistence.sqlite_profiles import open_connection
+
+            with closing(
+                open_connection(self._owner_db_path, profile="event_log", isolation_level=None)
+            ) as conn:
+                rows = conn.execute(
+                    "SELECT doc_id FROM large_io_doc_owners "
+                    "WHERE tenant_id = ? AND owner_principal_id = ?",
+                    (tenant_id, clean_pid),
+                ).fetchall()
+            return {str(r[0]) for r in rows}
+        with self._lock:
+            return {
+                doc_id
+                for (tid, doc_id), owner in self._doc_owners.items()
+                if tid == tenant_id and owner == clean_pid
+            }
+
     def list_collection_documents(
         self,
         *,
@@ -941,9 +970,12 @@ class LargeIOService:
         as_of_date: str | None = None,
         include_superseded: bool = True,
         authorized_project_ids: Sequence[str] | None = None,
+        principal_id: str = "",
     ) -> list[dict[str, Any]]:
         """Return authoritative ``DocumentManifest`` summaries for a collection."""
         self._check_project_auth(project_id, authorized_project_ids)
+        clean_pid = str(principal_id or "").strip()
+        owned_doc_ids = self._get_owned_doc_ids(tenant_id, clean_pid) if clean_pid else None
         manifests = self.span_store.list_documents(
             tenant_id,
             project_id=project_id,
@@ -952,6 +984,8 @@ class LargeIOService:
             as_of_date=as_of_date,
             include_superseded=include_superseded,
         )
+        if owned_doc_ids is not None:
+            manifests = [m for m in manifests if m.doc_id in owned_doc_ids]
         return [self._manifest_to_dict(m) for m in manifests]
 
     def ingest_collection_document(
@@ -1120,9 +1154,12 @@ class LargeIOService:
         authorized_project_ids: Sequence[str] | None = None,
         tolerance_policy: AcceptanceTolerancePolicy | None = None,
         use_transducer: bool = False,
+        principal_id: str = "",
     ) -> dict[str, Any]:
         """Run a multi-document hydrated evidence query with deterministic replay tracking."""
         self._check_project_auth(project_id, authorized_project_ids)
+        clean_pid = str(principal_id or "").strip()
+        owned_doc_ids = self._get_owned_doc_ids(tenant_id, clean_pid) if clean_pid else None
         nav_mode = (
             mode if isinstance(mode, NavigatorTaskMode) else NavigatorTaskMode(str(mode).lower())
         )
@@ -1154,10 +1191,15 @@ class LargeIOService:
             authorized_project_ids=authorized_project_ids,
             include_superseded=True,
         )
+        if owned_doc_ids is not None:
+            manifests = [m for m in manifests if m.doc_id in owned_doc_ids]
         manifest_by_id = {m.doc_id: m for m in manifests}
 
         hydrated_items: list[dict[str, Any]] = []
+        raw_items_count = len(bundle.items)
         for it in bundle.items:
+            if owned_doc_ids is not None and it.doc_id not in owned_doc_ids:
+                continue
             m = manifest_by_id.get(it.doc_id)
             meta = m.doc_metadata if m is not None else {}
             probe_byte = (
@@ -1191,6 +1233,13 @@ class LargeIOService:
             )
 
         raw_classified = bundle.provenance_summary.get("classified_conflicts", ())
+        if owned_doc_ids is not None:
+            raw_classified = tuple(
+                cf
+                for cf in raw_classified
+                if str(cf.get("doc_a", "")) in owned_doc_ids
+                and str(cf.get("doc_b", "")) in owned_doc_ids
+            )
         conflicts = [
             self._serialize_classified_conflict(
                 tenant_id=tenant_id,
@@ -1201,16 +1250,34 @@ class LargeIOService:
             )
             for cf in raw_classified
         ]
-        reasoning_paths = [
-            [[str(src), str(rel), str(dst)] for src, rel, dst in path]
-            for path in bundle.graph_paths
-        ]
+        enum_records = list(bundle.enumerated_records)
+        if owned_doc_ids is not None:
+            enum_records = [r for r in enum_records if str(r.get("doc_id", "")) in owned_doc_ids]
+        acl_filtered_all = (
+            owned_doc_ids is not None
+            and raw_items_count > 0
+            and not hydrated_items
+            and not conflicts
+            and not enum_records
+        )
+        reasoning_paths = (
+            []
+            if (owned_doc_ids is not None and not hydrated_items)
+            else [
+                [[str(src), str(rel), str(dst)] for src, rel, dst in path]
+                for path in bundle.graph_paths
+            ]
+        )
 
         tokens_used = 0
         provider_id = "pure-hcir"
-        confidence = float(bundle.confidence)
-        if bundle.abstained:
-            answer_text = f"[ABSTAINED] {bundle.abstention_reason}"
+        abstained = bundle.abstained or acl_filtered_all
+        abstention_reason = (
+            "no_authorized_evidence_for_principal" if acl_filtered_all else bundle.abstention_reason
+        )
+        confidence = 0.0 if acl_filtered_all else float(bundle.confidence)
+        if abstained:
+            answer_text = f"[ABSTAINED] {abstention_reason}"
         else:
             brief_lines = [
                 f"[{item['doc_id']}@{item['revision_id']}] {item['excerpt'].strip()}"
@@ -1220,11 +1287,11 @@ class LargeIOService:
                 brief_lines.append(
                     f"[{cf['conflict_class']}] {cf['doc_a']} vs {cf['doc_b']}: {cf['lineage_explanation']}"
                 )
-            if not brief_lines and bundle.enumerated_records:
-                brief_lines = [
-                    f"[ENUM {rec['doc_id']}] {rec['line']}" for rec in bundle.enumerated_records
-                ]
-            answer_text = "\n".join(brief_lines) or bundle.render_compact_brief(max_chars=4000)
+            if not brief_lines and enum_records:
+                brief_lines = [f"[ENUM {rec['doc_id']}] {rec['line']}" for rec in enum_records]
+            answer_text = "\n".join(brief_lines) or (
+                bundle.render_compact_brief(max_chars=4000) if owned_doc_ids is None else ""
+            )
 
             if use_transducer and self._cognition_provider is not None:
                 req = CognitionRequest(
@@ -1261,14 +1328,14 @@ class LargeIOService:
             "as_of_date": as_of_date,
             "mode": nav_mode.value,
             "answer": answer_text,
-            "abstained": bundle.abstained,
-            "abstention_reason": bundle.abstention_reason,
+            "abstained": abstained,
+            "abstention_reason": abstention_reason,
             "confidence": round(confidence, 4),
             "provider_used": provider_id,
             "evidence": hydrated_items,
             "reasoning_paths": reasoning_paths,
             "conflicts": conflicts,
-            "enumerated_records": list(bundle.enumerated_records),
+            "enumerated_records": enum_records,
             "metrics": {
                 "latency_ms": latency_ms,
                 "partitions_scanned": bundle.partitions_scanned,

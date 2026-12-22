@@ -246,6 +246,144 @@ class TestCognitiveBlackboxGrounding:
             == ActionLifecycleState.EXECUTION_REPORTED
         )
 
+    def test_spy_driver_blocks_unauthorized_tampered_replayed_and_missing_target_sends(
+        self,
+    ) -> None:
+        """Spy driver proves 0 sends on denial/tamper/replay/missing-target and 1 send when authorized."""
+        from hbllm.hcir.grounding.contracts.enums import ActionLifecycleState
+
+        class _SpyDriver(BaseDriver):
+            def __init__(self, name: str, actions: list[DriverAction]) -> None:
+                super().__init__(name=name, capabilities={DriverCapability.DISCRETE_ACTIONS})
+                self._actions = actions
+                self.sends: list[DriverAction] = []
+
+            def connect(self, target: object) -> bool:
+                self.is_connected = True
+                return True
+
+            def disconnect(self) -> None:
+                self.is_connected = False
+
+            def get_inputs(self) -> DriverInput:
+                return DriverInput(
+                    raw_data=np.zeros((4, 4), dtype=int),
+                    modality=DriverModality.GRID_2D,
+                    source_id=self.name,
+                    metadata={"entities": [{"id": "obj", "position": (2.0, 2.0), "color": 1.0}]},
+                )
+
+            def get_action_list(self, inputs: DriverInput) -> list[DriverAction]:
+                return list(self._actions)
+
+            def send_output(self, action: DriverAction) -> object:
+                self.sends.append(action)
+                return {"status": "ok"}
+
+            def process_feedback(self, raw_result: object) -> DriverFeedback:
+                return DriverFeedback(success=True, raw_response=raw_result)
+
+        # 1. Excessive speed denied by gateway -> 0 sends
+        dm_bad_speed = DriverManager()
+        cb_bad_speed = CognitiveBlackbox()
+        dm_bad_speed.set_cognitive_engine(cb_bad_speed)
+        spy_speed = _SpyDriver(
+            "spy_speed",
+            [DriverAction(action_id=1, parameters={"speed": 999.0})],
+        )
+        dm_bad_speed.register(spy_speed)
+        dm_bad_speed.bind(spy_speed.name, target="world")
+        fb_speed = dm_bad_speed.execute_cognitive_step()
+        assert fb_speed.success is False
+        assert fb_speed.info["action_rejected_by_gateway"] is True
+        assert fb_speed.info["driver_dispatched"] is False
+        assert len(spy_speed.sends) == 0
+
+        # 2. Kinematic MOVE without explicit target_id/target_position -> renderer fails closed, 0 sends
+        dm_missing = DriverManager()
+        cb_missing = CognitiveBlackbox()
+        dm_missing.set_cognitive_engine(cb_missing)
+        spy_missing = _SpyDriver(
+            "spy_missing",
+            [DriverAction(action_id=2, semantic_intent="MOVE", parameters={"speed": 1.0})],
+        )
+        dm_missing.register(spy_missing)
+        dm_missing.bind(spy_missing.name, target="world")
+        fb_missing = dm_missing.execute_cognitive_step()
+        assert fb_missing.success is False
+        assert len(spy_missing.sends) == 0
+
+        # 3. Unsupported action (undeclared SLAM) -> 0 sends
+        dm_unsup = DriverManager()
+        cb_unsup = CognitiveBlackbox()
+        dm_unsup.set_cognitive_engine(cb_unsup)
+        bridge_unsup = cb_unsup.get_epistemic_engine("spy_unsup").grounding_bridge
+        assert bridge_unsup is not None
+        act_unsup, rej_unsup = bridge_unsup.process_motor(
+            proposed_action="SLAM",
+            action_data={"target_id": "e_obj", "speed": 1.0},
+            world_state={
+                "tracked_entities": {"e_obj": {"confidence": 0.95, "position": (1.0, 1.0)}}
+            },
+        )
+        assert act_unsup is None and rej_unsup is not None
+        assert rej_unsup["action_rejected_by_gateway"] is True
+
+        # 4. Authorized single send, replay blocked (0 extra sends), tamper blocked (0 sends), feedback correlated
+        dm_ok = DriverManager()
+        cb_ok = CognitiveBlackbox()
+        dm_ok.set_cognitive_engine(cb_ok)
+        spy_ok = _SpyDriver(
+            "spy_ok",
+            [DriverAction(action_id=1, parameters={"speed": 0.5})],
+        )
+        dm_ok.register(spy_ok)
+        dm_ok.bind(spy_ok.name, target="world")
+        fb_ok = dm_ok.execute_cognitive_step()
+        assert fb_ok.success is True
+        assert fb_ok.info["driver_dispatched"] is True
+        assert len(spy_ok.sends) == 1
+
+        bridge_ok = cb_ok.get_epistemic_engine("spy_ok").grounding_bridge
+        assert bridge_ok is not None
+        assert bridge_ok.state.last_execution_record is not None
+        assert (
+            bridge_ok.state.last_execution_record.state == ActionLifecycleState.EXECUTION_REPORTED
+        )
+        verified = bridge_ok.verify_post_action_outcome({"success": True})
+        assert verified is not None
+        assert verified.state == ActionLifecycleState.COMPLETED
+
+        # Replaying the already-consumed action token must fail closed
+        replayed_ok, replay_err = cb_ok.verify_and_consume_dispatch(
+            spy_ok.sends[0], source_id="spy_ok"
+        )
+        assert replayed_ok is False and replay_err
+
+        # Tampering parameters after decide() must fail closed
+        tampered = cb_ok.decide(
+            [DriverAction(action_id=1, parameters={"speed": 0.5})], source_id="spy_ok"
+        )
+        tampered.parameters["speed"] = 50.0
+        tamper_ok, tamper_err = cb_ok.verify_and_consume_dispatch(tampered, source_id="spy_ok")
+        assert tamper_ok is False and "digest" in tamper_err.lower()
+
+        # MIMO path also blocks denied driver without blocking authorized sibling
+        dm_mimo = DriverManager()
+        cb_mimo = CognitiveBlackbox()
+        dm_mimo.set_cognitive_engine(cb_mimo)
+        spy_m_ok = _SpyDriver("mimo_ok", [DriverAction(action_id=1, parameters={"speed": 0.5})])
+        spy_m_bad = _SpyDriver("mimo_bad", [DriverAction(action_id=1, parameters={"speed": 999.0})])
+        dm_mimo.register(spy_m_ok)
+        dm_mimo.register(spy_m_bad)
+        dm_mimo.bind_concurrent(spy_m_ok.name, target="world")
+        dm_mimo.bind_concurrent(spy_m_bad.name, target="world")
+        mimo_res = dm_mimo.execute_mimo_step()
+        assert mimo_res["mimo_ok"].success is True
+        assert mimo_res["mimo_bad"].success is False
+        assert len(spy_m_ok.sends) == 1
+        assert len(spy_m_bad.sends) == 0
+
 
 class TestDeviceBridgeModalities:
     """Tests DeviceBridge modality inference for SGE."""

@@ -55,6 +55,37 @@ class ActionValidationGateway:
             consumed_store if consumed_store is not None else set()
         )
         self._external_consumed_store = consumed_store is not None
+        self._consumed_dispatches: deque[str] = deque(maxlen=4096)
+        self._consumed_dispatch_set: set[str] = set()
+
+    @staticmethod
+    def compute_action_digest(
+        action_id: Any, semantic_intent: str, parameters: dict[str, Any]
+    ) -> str:
+        """Compute canonical SHA-256 digest binding a DriverAction to gateway authorization."""
+        body = {
+            "action_id": action_id,
+            "semantic_intent": str(semantic_intent or ""),
+            "parameters": parameters,
+        }
+        canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), default=repr)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def _compute_dispatch_mac(self, record: ActionExecutionRecord) -> str:
+        body = {
+            "intent_id": record.intent_id,
+            "payload_id": record.payload_id,
+            "validation_id": record.validation_id,
+            "payload_digest": record.payload_digest,
+            "tenant_id": record.tenant_id,
+            "principal_id": record.principal_id,
+            "execution_channel": record.execution_channel,
+            "dispatched_at": record.dispatched_at,
+            "expires_at": record.expires_at,
+            "action_digest": record.action_digest,
+        }
+        canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hmac.new(self._hmac_secret, canonical, hashlib.sha256).hexdigest()
 
     def _compute_validation_mac(self, val: ActionValidationResult) -> str:
         body = {
@@ -207,6 +238,7 @@ class ActionValidationGateway:
         approval_ticket_id: str = "",
         tenant_id: str = "default",
         principal_id: str = "",
+        action_digest: str = "",
     ) -> ActionExecutionRecord:
         """Transitions action to DISPATCHED state if bound, unexpired, unused, and authorized."""
         now = time.time()
@@ -290,12 +322,83 @@ class ActionValidationGateway:
             )
 
         self._record_consumed_validation(validation.validation_id)
-        return ActionExecutionRecord(
+        rec = ActionExecutionRecord(
             intent_id=intent.intent_id,
             payload_id=payload.payload_id,
             state=ActionLifecycleState.DISPATCHED,
             dispatched_at=now,
+            validation_id=validation.validation_id,
+            payload_digest=validation.payload_digest,
+            tenant_id=validation.tenant_id,
+            principal_id=validation.principal_id,
+            execution_channel=payload.execution_channel,
+            expires_at=validation.expires_at,
+            action_digest=str(action_digest or ""),
         )
+        return ActionExecutionRecord(
+            intent_id=rec.intent_id,
+            payload_id=rec.payload_id,
+            state=rec.state,
+            dispatched_at=rec.dispatched_at,
+            validation_id=rec.validation_id,
+            payload_digest=rec.payload_digest,
+            tenant_id=rec.tenant_id,
+            principal_id=rec.principal_id,
+            execution_channel=rec.execution_channel,
+            expires_at=rec.expires_at,
+            action_digest=rec.action_digest,
+            dispatch_mac=self._compute_dispatch_mac(rec),
+        )
+
+    def consume_actuator_dispatch(
+        self,
+        record: ActionExecutionRecord | None,
+        *,
+        action_digest: str = "",
+        tenant_id: str = "default",
+        principal_id: str = "",
+        now: float | None = None,
+    ) -> tuple[bool, str]:
+        """Verify and consume a single-use gateway-signed actuator dispatch receipt."""
+        if not isinstance(record, ActionExecutionRecord):
+            return False, "Missing gateway-signed ActionExecutionRecord"
+        if record.state != ActionLifecycleState.DISPATCHED:
+            return False, f"Receipt state is {record.state.value}, expected dispatched"
+        if not record.validation_id:
+            return False, "Receipt missing validation_id"
+        if record.validation_id not in self._consumed_validation_set:
+            return False, "Receipt validation_id was not dispatched by this gateway"
+        if record.validation_id in self._consumed_dispatch_set:
+            return False, f"Receipt '{record.validation_id}' already consumed for actuator dispatch"
+        expected_mac = self._compute_dispatch_mac(record)
+        if not record.dispatch_mac or not hmac.compare_digest(record.dispatch_mac, expected_mac):
+            return False, "Receipt dispatch_mac invalid or missing"
+        eff_now = time.time() if now is None else float(now)
+        if record.expires_at <= 0.0 or eff_now > record.expires_at:
+            return False, "Receipt expired prior to actuator dispatch"
+        eff_tenant = str(tenant_id or "default")
+        if record.tenant_id != eff_tenant:
+            return (
+                False,
+                f"Receipt tenant '{record.tenant_id}' mismatches dispatch tenant '{eff_tenant}'",
+            )
+        eff_principal = str(principal_id or "")
+        if record.principal_id != eff_principal:
+            return (
+                False,
+                f"Receipt principal '{record.principal_id}' mismatches dispatch principal '{eff_principal}'",
+            )
+        eff_digest = str(action_digest or "")
+        if (record.action_digest or eff_digest) and not hmac.compare_digest(
+            record.action_digest, eff_digest
+        ):
+            return False, "Action payload digest mismatches signed gateway receipt"
+        if len(self._consumed_dispatches) == self._consumed_dispatches.maxlen:
+            evicted = self._consumed_dispatches.popleft()
+            self._consumed_dispatch_set.discard(evicted)
+        self._consumed_dispatches.append(record.validation_id)
+        self._consumed_dispatch_set.add(record.validation_id)
+        return True, ""
 
     def report_execution(
         self,
@@ -318,6 +421,14 @@ class ActionValidationGateway:
                 dispatched_at=record.dispatched_at,
                 reported_at=now,
                 error_message=actuator_message or "Actuator reported execution failure",
+                validation_id=record.validation_id,
+                payload_digest=record.payload_digest,
+                tenant_id=record.tenant_id,
+                principal_id=record.principal_id,
+                execution_channel=record.execution_channel,
+                expires_at=record.expires_at,
+                action_digest=record.action_digest,
+                dispatch_mac=record.dispatch_mac,
             )
 
         return ActionExecutionRecord(
@@ -326,6 +437,14 @@ class ActionValidationGateway:
             state=ActionLifecycleState.EXECUTION_REPORTED,
             dispatched_at=record.dispatched_at,
             reported_at=now,
+            validation_id=record.validation_id,
+            payload_digest=record.payload_digest,
+            tenant_id=record.tenant_id,
+            principal_id=record.principal_id,
+            execution_channel=record.execution_channel,
+            expires_at=record.expires_at,
+            action_digest=record.action_digest,
+            dispatch_mac=record.dispatch_mac,
         )
 
     def verify_outcome(
@@ -353,6 +472,14 @@ class ActionValidationGateway:
                     f"Outcome verification failed: record.intent_id {record.intent_id} "
                     f"!= intent.intent_id {intent.intent_id}"
                 ),
+                validation_id=record.validation_id,
+                payload_digest=record.payload_digest,
+                tenant_id=record.tenant_id,
+                principal_id=record.principal_id,
+                execution_channel=record.execution_channel,
+                expires_at=record.expires_at,
+                action_digest=record.action_digest,
+                dispatch_mac=record.dispatch_mac,
             )
 
         target_id = intent.target_ref.id
@@ -381,6 +508,14 @@ class ActionValidationGateway:
                 verified_at=now,
                 outcome_verified=True,
                 surprise_detected=False,
+                validation_id=record.validation_id,
+                payload_digest=record.payload_digest,
+                tenant_id=record.tenant_id,
+                principal_id=record.principal_id,
+                execution_channel=record.execution_channel,
+                expires_at=record.expires_at,
+                action_digest=record.action_digest,
+                dispatch_mac=record.dispatch_mac,
             )
         else:
             return ActionExecutionRecord(
@@ -393,6 +528,14 @@ class ActionValidationGateway:
                 outcome_verified=False,
                 surprise_detected=True,
                 error_message=f"Outcome verification failed: {'; '.join(mismatches)}",
+                validation_id=record.validation_id,
+                payload_digest=record.payload_digest,
+                tenant_id=record.tenant_id,
+                principal_id=record.principal_id,
+                execution_channel=record.execution_channel,
+                expires_at=record.expires_at,
+                action_digest=record.action_digest,
+                dispatch_mac=record.dispatch_mac,
             )
 
     @staticmethod

@@ -233,7 +233,6 @@ class KernelServices:
     durable_learning_required: bool = False
     durable_learning_available: bool = False
     receipt_ledger: ExecutionReceiptLedger = field(default_factory=ExecutionReceiptLedger)
-    _event_bus_authority_token: str | None = field(default=None, repr=False)
 
     def issue_event_bus_admin_grant(
         self,
@@ -241,15 +240,16 @@ class KernelServices:
         principal_id: str = "system_kernel",
         reason: str = "internal",
         ttl_s: float | None = None,
+        authority_token: str | None = None,
     ) -> Any:
-        """Issue an admin EventBus grant using this kernel's bound authority token (CU-R11)."""
-        if not self._event_bus_authority_token:
-            raise PermissionError("KernelServices event_bus authority token not bound")
+        """Issue an admin EventBus grant; caller MUST supply the valid authority token (CU-R11)."""
+        if not authority_token:
+            raise PermissionError("Caller authority_token required to issue EventBus admin grant")
         return self.event_bus.issue_admin_grant(
             principal_id=principal_id,
             reason=reason,
             ttl_s=ttl_s,
-            authority_token=self._event_bus_authority_token,
+            authority_token=authority_token,
         )
 
     @property
@@ -269,6 +269,10 @@ class KernelServices:
                 raise AssertionError(
                     "KernelServices cannot be initialized with an unverified TransactionManager"
                 )
+
+        # Ensure event_bus always has an authority token bound (fail-closed, CU-R11).
+        if getattr(self.event_bus, "_authority_token", None) is None:
+            self.event_bus._authority_token = secrets.token_urlsafe(24)
 
         # Guarantee the TM publishes lifecycle events on the shared bus so that
         # ``WAIT event_type="transaction.*"`` can resolve.
@@ -324,6 +328,7 @@ class KernelServices:
         durable_learning_available: bool | None = None,
         require_context: bool = False,
         require_envelope: bool = False,
+        event_bus_authority_token: str | None = None,
     ) -> KernelServices:
         """Create a fully provisioned KernelServices instance with verified pipeline, executor, and telemetry.
 
@@ -383,7 +388,7 @@ class KernelServices:
         for stage in pipeline:
             if isinstance(stage, (ScopeVerifier, ConstitutionalVerifier)):
                 stage.authority_registry = registry
-        eb_authority_token = secrets.token_urlsafe(24)
+        eb_authority_token = event_bus_authority_token or secrets.token_urlsafe(24)
         event_bus = KernelEventBus(authority_token=eb_authority_token)
         receipt_ledger = ExecutionReceiptLedger()
         tx_mgr = TransactionManager(
@@ -799,7 +804,6 @@ class KernelServices:
             durable_learning_required=eff_durable_required,
             durable_learning_available=eff_durable_avail,
             receipt_ledger=receipt_ledger,
-            _event_bus_authority_token=eb_authority_token,
         )
         if planning_executors:
             from hbllm.hcir.counterfactual_planner import CounterfactualPlanner

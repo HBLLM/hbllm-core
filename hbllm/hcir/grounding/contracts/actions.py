@@ -85,3 +85,11 @@ class ActionExecutionRecord:
     outcome_verified: bool = False
     surprise_detected: bool = False
     error_message: str = ""
+    validation_id: str = ""
+    payload_digest: str = ""
+    tenant_id: str = ""
+    principal_id: str = ""
+    execution_channel: str = ""
+    expires_at: float = 0.0
+    action_digest: str = ""
+    dispatch_mac: str = ""

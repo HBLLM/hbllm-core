@@ -883,6 +883,9 @@ async def _reserve_idempotency(
                 payload_digest=request_digest,
                 principal_id=principal_id,
                 actor_ref=principal_id,
+                legacy_scope_prefix=(
+                    "oai_chat" if not session_id and route_scope == "oai_chat" else ""
+                ),
             )
             if state == "forbidden":
                 raise HTTPException(

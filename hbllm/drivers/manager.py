@@ -434,6 +434,16 @@ class DriverManager:
 
     # ── Cognitive Step Execution ──────────────────────────────────────────
 
+    def _authorize_driver_dispatch(
+        self, agent: Any, selected_action: DriverAction, *, source_id: str
+    ) -> tuple[bool, str]:
+        """Require signed single-use gateway authorization before calling driver.send_output."""
+        if hasattr(agent, "verify_and_consume_dispatch"):
+            return tuple(agent.verify_and_consume_dispatch(selected_action, source_id=source_id))
+        if getattr(self, "_require_gateway_authorization", False):
+            return False, "Agent lacks gateway dispatch authorization"
+        return True, ""
+
     def execute_cognitive_step(self, cognitive_agent: Any = None) -> DriverFeedback:
         """Execute a single canonical cognitive-driver step.
 
@@ -494,11 +504,34 @@ class DriverManager:
                 "plan_next_driver_action, or plan_next_action"
             )
 
-        # 5. Output dispatch
+        # 5. Gateway Authorization & Output dispatch (0 sends on denial/failure/stale receipt)
+        authorized, denial_reason = self._authorize_driver_dispatch(
+            agent, selected_action, source_id=driver.name
+        )
+        if not authorized:
+            feedback = DriverFeedback(
+                success=False,
+                info={
+                    "action_rejected_by_gateway": True,
+                    "rejection_reason": denial_reason,
+                    "driver_dispatched": False,
+                },
+            )
+            if hasattr(agent, "update") and hasattr(agent, "observe"):
+                agent.update(selected_action, feedback, source_id=driver.name)
+            return feedback
+
         raw_result = driver.send_output(selected_action)
 
-        # 6. Feedback normalization
-        feedback: DriverFeedback = driver.process_feedback(raw_result)
+        # 6. Feedback normalization with authorization correlation
+        feedback = driver.process_feedback(raw_result)
+        auth_meta = getattr(selected_action, "authorization_metadata", None) or {}
+        if isinstance(feedback.info, dict):
+            feedback.info.setdefault("driver_dispatched", True)
+            if auth_meta.get("intent_id"):
+                feedback.info.setdefault("intent_id", auth_meta["intent_id"])
+            if auth_meta.get("payload_id"):
+                feedback.info.setdefault("payload_id", auth_meta["payload_id"])
 
         # 7. Core learns from action-outcome pair
         if hasattr(agent, "update") and hasattr(agent, "observe"):
@@ -561,8 +594,31 @@ class DriverManager:
             available_actions = driver.get_action_list(driver_input)
             selected_action = agent.decide(available_actions, source_id=name)
 
+            authorized, denial_reason = self._authorize_driver_dispatch(
+                agent, selected_action, source_id=name
+            )
+            if not authorized:
+                feedback = DriverFeedback(
+                    success=False,
+                    info={
+                        "action_rejected_by_gateway": True,
+                        "rejection_reason": denial_reason,
+                        "driver_dispatched": False,
+                    },
+                )
+                agent.update(selected_action, feedback, source_id=name)
+                results[name] = feedback
+                continue
+
             raw_result = driver.send_output(selected_action)
             feedback = driver.process_feedback(raw_result)
+            auth_meta = getattr(selected_action, "authorization_metadata", None) or {}
+            if isinstance(feedback.info, dict):
+                feedback.info.setdefault("driver_dispatched", True)
+                if auth_meta.get("intent_id"):
+                    feedback.info.setdefault("intent_id", auth_meta["intent_id"])
+                if auth_meta.get("payload_id"):
+                    feedback.info.setdefault("payload_id", auth_meta["payload_id"])
             agent.update(selected_action, feedback, source_id=name)
             results[name] = feedback
 

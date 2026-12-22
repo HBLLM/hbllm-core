@@ -171,6 +171,7 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
         self._epistemic_engines: dict[str, AutonomousEpistemicEngine] = {}
         self._cognitive_systems: dict[str, Any] = {}
         self._observation_adapter: Any | None = None
+        self._observed_sources: set[str] = set()
 
         if system is not None:
             self._cognitive_systems["default"] = system
@@ -466,6 +467,7 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
 
         if perception_data is not None:
             self._source_perception_data[source_id] = perception_data
+        self._observed_sources.add(source_id)
 
         # Use registered lifter to convert raw data → internal entities
         entities: list[SpatialEntity] | list[Any] = []
@@ -624,21 +626,43 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
         entity_graph: EntityGraph | None = None,
     ) -> DriverAction:
         """Plan next action from internal state and validate through SGE motor gateway."""
-        chosen = self._decide_internal(
+        from hbllm.drivers.motor_authorization import authorize_motor_decision
+
+        raw_chosen = self._decide_internal(
             available_actions, source_id=source_id, entity_graph=entity_graph
         )
         try:
-            epistemic_engine = self.get_epistemic_engine(source_id)
-            bridge = epistemic_engine.grounding_bridge
-            if bridge is not None:
-                bridge.process_motor(
-                    ctx=None,
-                    proposed_action=chosen.action_id,
-                    action_data=chosen.parameters,
-                )
+            bridge = self.get_epistemic_engine(source_id).grounding_bridge
         except Exception as exc:
-            logger.debug("SGE grounding_bridge.process_motor error: %s", exc)
-        return chosen
+            logger.warning("SGE grounding_bridge lookup error: %s", exc)
+            bridge = None
+        return authorize_motor_decision(
+            raw_chosen,
+            available_actions=available_actions,
+            bridge=bridge,
+            source_id=source_id,
+            observed_sources=self._observed_sources,
+            tenant_id=str(getattr(self.workspace, "tenant_id", "") or "default"),
+        )
+
+    def verify_and_consume_dispatch(
+        self,
+        action: DriverAction,
+        *,
+        source_id: str = "default",
+        tenant_id: str = "",
+        principal_id: str = "",
+    ) -> tuple[bool, str]:
+        """Verify and consume single-use gateway authorization before physical actuator send."""
+        from hbllm.drivers.motor_authorization import verify_and_consume_motor_dispatch
+
+        bridge = self.get_epistemic_engine(source_id).grounding_bridge
+        return verify_and_consume_motor_dispatch(
+            action,
+            bridge=bridge,
+            tenant_id=str(tenant_id or getattr(self.workspace, "tenant_id", "") or "default"),
+            principal_id=principal_id,
+        )
 
     def _decide_internal(
         self,
@@ -1663,18 +1687,15 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
         state = self.get_state(source_id)
         state.total_reward += feedback.reward
 
-        # Report execution outcome to SGE grounding bridge
+        # Report execution outcome to SGE grounding bridge strictly for dispatched correlated actions
+        from hbllm.drivers.motor_authorization import report_motor_execution_outcome
+
         try:
-            epistemic_engine = self.get_epistemic_engine(source_id)
-            bridge = epistemic_engine.grounding_bridge
-            if bridge is not None and bridge.state.last_execution_record is not None:
-                reported = bridge.gateway.report_execution(
-                    bridge.state.last_execution_record,
-                    success=feedback.success,
-                )
-                bridge.state.last_execution_record = reported
+            report_motor_execution_outcome(
+                action, feedback, bridge=self.get_epistemic_engine(source_id).grounding_bridge
+            )
         except Exception as exc:
-            logger.debug("SGE gateway report_execution error: %s", exc)
+            logger.warning("SGE gateway report_execution error: %s", exc)
 
         # Empirical trial-and-error learning from feedback info
         info = feedback.info or {}

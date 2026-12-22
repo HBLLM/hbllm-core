@@ -2459,10 +2459,19 @@ async def test_cu_r02_r11_mm035_production_wiring() -> None:
     assert is_edge_visible(e_bad_scope, Scope(tenant_id="t1"), principal_id="alice") is False
 
     ws = HCIRWorkspaceState(tenant_id="t_kbus")
-    services = KernelServices.create_default(workspace=ws)
+    eb_secret = "cu_r11_test_event_bus_secret"
+    services = KernelServices.create_default(workspace=ws, event_bus_authority_token=eb_secret)
     with pytest.raises(PermissionError):
         services.event_bus.issue_admin_grant(principal_id="rogue", reason="bypass")
-    g = services.issue_event_bus_admin_grant(principal_id="kernel_ops", reason="audit")
+    with pytest.raises(PermissionError):
+        services.issue_event_bus_admin_grant(principal_id="rogue", reason="missing_token")
+    with pytest.raises(PermissionError):
+        services.issue_event_bus_admin_grant(
+            principal_id="rogue", reason="bad_token", authority_token="wrong"
+        )
+    g = services.issue_event_bus_admin_grant(
+        principal_id="kernel_ops", reason="audit", authority_token=eb_secret
+    )
     assert g.principal_id == "kernel_ops"
 
     fuser = PerceptionFuser(window_seconds=2.0)
@@ -2477,3 +2486,228 @@ async def test_cu_r02_r11_mm035_production_wiring() -> None:
     )
     fuser._prune_window()
     assert len(fuser._window) == 0
+
+
+def test_eb3f9f46_section3_residuals_oracle_idempotency_acl_voice_and_kbus(
+    tmp_path: Path,
+) -> None:
+    """Guard all five Section 3 residuals from the eb3f9f46 re-audit."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from hbllm.hcir.kernel.capability_resolver import CapabilityResolver
+    from hbllm.hcir.kernel.scheduler import KernelInstructionScheduler
+    from hbllm.hcir.kernel.services import KernelServices
+    from hbllm.hcir.kernel.transaction_manager import TransactionManager
+    from hbllm.hcir.planning.output_compiler import IndependentExecutionVerifier
+    from hbllm.hcir.stores.task_idempotency_store import TaskIdempotencyStore
+    from hbllm.network.messages import Message, MessageType
+    from hbllm.perception.voice_stream_bridge import VoiceStreamBridge
+    from hbllm.serving.large_io_service import LargeIOService
+
+    # 1. CU-R12: legacy test_code= cannot spoof host_independent_oracle
+    with pytest.raises(ValueError, match="approved substantive"):
+        IndependentExecutionVerifier(
+            verifier_id="cu_r12_spoof_test",
+            test_code="def test_x(): pass\n",
+            oracle_kind="host_independent_oracle",
+        )
+    legacy_v = IndependentExecutionVerifier(
+        verifier_id="cu_r12_legacy_test",
+        test_code="def test_x(): pass\n",
+        oracle_kind="custom_spoof_label",
+    )
+    assert legacy_v._oracle_kind == "legacy_single_interpreter_structural"
+
+    # 2. CU-R04: upgrade-safe lookup finds legacy oai_chat:<session> completed/unknown rows
+    idem_store = TaskIdempotencyStore(tmp_path / "idem_upgrade.db")
+    st, _ = idem_store.reserve_or_get(
+        tenant_id="t_upg",
+        site_scope="oai_chat:sess_old",
+        run_id="idem-1",
+        payload_digest="dig-1",
+        principal_id="alice",
+        actor_ref="alice",
+    )
+    assert st == "reserved"
+    assert idem_store.complete(
+        tenant_id="t_upg",
+        site_scope="oai_chat:sess_old",
+        run_id="idem-1",
+        payload_digest="dig-1",
+        response={"ok": True, "source": "legacy"},
+        principal_id="alice",
+        actor_ref="alice",
+    )
+    st_replay, cached = idem_store.reserve_or_get(
+        tenant_id="t_upg",
+        site_scope="oai_chat",
+        run_id="idem-1",
+        payload_digest="dig-1",
+        principal_id="alice",
+        actor_ref="alice",
+        legacy_scope_prefix="oai_chat",
+    )
+    assert st_replay == "completed"
+    assert cached == {"ok": True, "source": "legacy"}
+    st_forb, _ = idem_store.reserve_or_get(
+        tenant_id="t_upg",
+        site_scope="oai_chat",
+        run_id="idem-1",
+        payload_digest="dig-1",
+        principal_id="bob",
+        actor_ref="bob",
+        legacy_scope_prefix="oai_chat",
+    )
+    assert st_forb == "forbidden"
+    st_conf, _ = idem_store.reserve_or_get(
+        tenant_id="t_upg",
+        site_scope="oai_chat",
+        run_id="idem-1",
+        payload_digest="dig-different",
+        principal_id="alice",
+        actor_ref="alice",
+        legacy_scope_prefix="oai_chat",
+    )
+    assert st_conf == "conflict"
+
+    # 3. CU-R04 / CU-005: query_collection & list_collection_documents enforce principal ACL
+    lio = LargeIOService(
+        rehydrate_on_boot=False,
+        db_path=str(tmp_path / "doc_owners.db"),
+    )
+    try:
+        lio.ingest_collection_document(
+            tenant_id="t_acl",
+            project_id="p_shared",
+            collection_id="c_shared",
+            doc_id="alice_secret",
+            content="# Secret\nAlice API launch code is ORION-9988.\n",
+            principal_id="alice",
+            approval_status="approved",
+        )
+        alice_docs = lio.list_collection_documents(
+            tenant_id="t_acl",
+            project_id="p_shared",
+            collection_id="c_shared",
+            principal_id="alice",
+        )
+        bob_docs = lio.list_collection_documents(
+            tenant_id="t_acl",
+            project_id="p_shared",
+            collection_id="c_shared",
+            principal_id="bob",
+        )
+        assert [d["doc_id"] for d in alice_docs] == ["alice_secret"]
+        assert bob_docs == []
+
+        bob_res = asyncio.run(
+            lio.query_collection(
+                tenant_id="t_acl",
+                project_id="p_shared",
+                collection_id="c_shared",
+                query="ORION-9988",
+                principal_id="bob",
+            )
+        )
+        assert bob_res["abstained"] is True
+        assert bob_res["evidence"] == []
+        assert "ORION-9988" not in bob_res["answer"]
+
+        alice_res = asyncio.run(
+            lio.query_collection(
+                tenant_id="t_acl",
+                project_id="p_shared",
+                collection_id="c_shared",
+                query="ORION-9988",
+                principal_id="alice",
+            )
+        )
+        assert alice_res["abstained"] is False
+        assert len(alice_res["evidence"]) >= 1
+    finally:
+        lio.close()
+
+    # 4. MM-032: VoiceStreamBridge late-fragment rejection, concurrent-end race & per-turn state
+    published: list[tuple[str, Message]] = []
+
+    class _FakeBus:
+        async def subscribe(self, topic: str, handler: Any) -> None:
+            del topic, handler
+
+        async def publish(self, topic: str, msg: Message) -> None:
+            await asyncio.sleep(0)
+            published.append((topic, msg))
+
+    bridge = VoiceStreamBridge()
+    bridge.bus = _FakeBus()  # type: ignore[assignment]
+
+    async def _run_voice() -> None:
+        await bridge.on_fragment(
+            SimpleNamespace(
+                text="Turn one starts now. ",
+                session_id="s1",
+                tenant_id="t1",
+                principal_id="u1",
+                turn_id="turn_1",
+                event_id="e1",
+            )
+        )
+        await bridge.on_fragment(
+            SimpleNamespace(
+                text="Turn two stays active here. ",
+                session_id="s1",
+                tenant_id="t1",
+                principal_id="u1",
+                turn_id="turn_2",
+                event_id="e2",
+            )
+        )
+        end_msg = Message(
+            type=MessageType.EVENT,
+            source_node_id="expr",
+            tenant_id="t1",
+            session_id="s1",
+            topic="sensory.stream.end",
+            payload={"principal_id": "u1", "turn_id": "turn_1"},
+        )
+        await asyncio.gather(bridge._on_stream_end(end_msg), bridge._on_stream_end(end_msg))
+        finals_t1 = [
+            m
+            for t, m in published
+            if t == "sensory.audio.out.stream"
+            and m.payload.get("turn_id") == "turn_1"
+            and m.payload.get("is_final")
+        ]
+        assert len(finals_t1) == 1
+        # Turn 2 must still be active after turn 1 ended
+        assert bridge.is_active("s1", tenant_id="t1", principal_id="u1") is True
+        # Late fragment for terminated turn_1 must be dropped
+        before = len(published)
+        await bridge.on_fragment(
+            SimpleNamespace(
+                text="This late fragment must be ignored completely.",
+                session_id="s1",
+                tenant_id="t1",
+                principal_id="u1",
+                turn_id="turn_1",
+                event_id="e_late",
+            )
+        )
+        assert len(published) == before
+
+    asyncio.run(_run_voice())
+
+    # 5. CU-R11: direct KernelServices(...) binds default event_bus fail-closed
+    ws_direct = HCIRWorkspaceState(tenant_id="t_direct")
+    tx_direct = TransactionManager(ws_direct)
+    svc_direct = KernelServices(
+        workspace=ws_direct,
+        transaction_manager=tx_direct,
+        capability_resolver=CapabilityResolver(),
+        scheduler=KernelInstructionScheduler(),
+    )
+    with pytest.raises(PermissionError):
+        svc_direct.event_bus.issue_admin_grant(principal_id="rogue", reason="unbound")
+    with pytest.raises(PermissionError):
+        svc_direct.issue_event_bus_admin_grant(principal_id="rogue", reason="no_proof")

@@ -16,8 +16,10 @@ from hbllm.hcir.grounding.actions.gateway import ActionValidationGateway
 from hbllm.hcir.grounding.actions.renderers import (
     ActionRenderer,
     DialogueRenderer,
+    DiscreteDeviceRenderer,
     GuiRenderer,
     KinematicRenderer,
+    NoOpRenderer,
 )
 from hbllm.hcir.grounding.bus.observation_bus import ObservationBus
 from hbllm.hcir.grounding.bus.policies import ChannelPolicy
@@ -181,6 +183,8 @@ class CorticalGroundingBridge:
         self.renderer: ActionRenderer = KinematicRenderer()
         self.gui_renderer = GuiRenderer()
         self.dialogue_renderer = DialogueRenderer()
+        self.noop_renderer = NoOpRenderer()
+        self.discrete_renderer = DiscreteDeviceRenderer()
 
         self.state = CorticalGroundingState()
         self._committed_beliefs: dict[str, tuple[str, float]] = {}
@@ -989,28 +993,86 @@ class CorticalGroundingBridge:
     # Stage 3: Cortical Motor -> ActionValidationGateway
     # ─────────────────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _finite_coords(raw: Any, min_len: int = 2) -> tuple[float, ...] | None:
+        """Return tuple of finite floats when *raw* is a valid coordinate sequence."""
+        if not isinstance(raw, (tuple, list)) or len(raw) < min_len:
+            return None
+        coords: list[float] = []
+        for item in raw:
+            if isinstance(item, bool) or not isinstance(item, (int, float)):
+                return None
+            val = float(item)
+            if not math.isfinite(val):
+                return None
+            coords.append(val)
+        return tuple(coords)
+
     def process_motor(
         self,
         ctx: Any | None = None,
         proposed_action: Any = None,
         action_data: dict[str, Any] | None = None,
         world_state: dict[str, Any] | None = None,
+        *,
+        tenant_id: str = "",
+        principal_id: str = "",
+        action_context: dict[str, Any] | None = None,
     ) -> tuple[Any, dict[str, Any] | None]:
         """Stage 3: Validates proposed cortical action through ActionValidationGateway."""
+        del ctx
         if proposed_action is None:
             return None, None
 
-        act_type = str(proposed_action)
-        params = dict(action_data or {})
-        target_id = params.get("target_id")
+        act_type = str(proposed_action).strip()
+        if not act_type:
+            return None, None
 
-        effective_world_state = world_state or {}
+        params = dict(action_data or {})
+        act_ctx = dict(action_context or {})
+        target_id = params.get("target_id")
+        eff_tenant = str(
+            tenant_id
+            or act_ctx.get("tenant_id")
+            or (world_state or {}).get("tenant_id")
+            or self.workspace.tenant_id
+            or "default"
+        )
+        eff_principal = str(
+            principal_id
+            or act_ctx.get("principal_id")
+            or (world_state or {}).get("principal_id")
+            or ""
+        )
+
+        effective_world_state = dict(world_state or {})
         if "tracked_entities" not in effective_world_state:
             active_cands = self.tracker.get_active_candidates()
             tracked: dict[str, Any] = {}
             for c in active_cands:
-                pos = c.spatial_trajectory[-1] if c.spatial_trajectory else (0.0, 0.0)
-                info = {"confidence": 0.95, "position": pos}
+                pos = (
+                    self._finite_coords(c.spatial_trajectory[-1]) if c.spatial_trajectory else None
+                )
+                raw_conf = (
+                    c.properties.get("confidence") if isinstance(c.properties, dict) else None
+                )
+                if (
+                    raw_conf is not None
+                    and not isinstance(raw_conf, bool)
+                    and isinstance(raw_conf, (int, float))
+                    and math.isfinite(float(raw_conf))
+                ):
+                    conf = float(raw_conf)
+                elif c.spatial_trajectory:
+                    conf = min(0.95, 0.55 + 0.1 * len(c.spatial_trajectory))
+                else:
+                    conf = 0.5
+                info: dict[str, Any] = {"confidence": conf, "position": pos}
+                if isinstance(c.properties, dict):
+                    if "bbox" in c.properties:
+                        info["bbox"] = c.properties["bbox"]
+                    if "element_bbox" in c.properties:
+                        info["element_bbox"] = c.properties["element_bbox"]
                 tracked[c.candidate_ref.id] = info
                 if c.grounded_entity_ref:
                     tracked[c.grounded_entity_ref.id] = info
@@ -1021,30 +1083,75 @@ class CorticalGroundingBridge:
                         tracked[raw_id] = info
                         if not raw_id.startswith("e_"):
                             tracked[f"e_{raw_id}"] = info
-            if "e_avatar" not in tracked:
-                tracked["e_avatar"] = {"confidence": 1.0, "position": (0.0, 0.0)}
+            observed_device_id = str(act_ctx.get("observed_device_id") or "").strip()
+            if act_ctx.get("discrete_action_declared") and observed_device_id:
+                dev_key = f"e_device_{observed_device_id}"
+                if dev_key not in tracked:
+                    tracked[dev_key] = {
+                        "confidence": 1.0,
+                        "position": None,
+                        "device_bound": True,
+                    }
             effective_world_state["tracked_entities"] = tracked
 
+        def _reject_without_intent(reasons: list[str]) -> tuple[None, dict[str, Any]]:
+            self.state.rejected_actions_count += 1
+            self.state.last_dispatched_intent = None
+            self.state.last_execution_record = ActionExecutionRecord(
+                intent_id=f"intent_rejected_{self.state.step_counter}_{uuid.uuid4().hex[:4]}",
+                payload_id="payload_rejected",
+                state=ActionLifecycleState.FAILED,
+                dispatched_at=time.time(),
+                error_message="; ".join(reasons),
+            )
+            logger.warning(
+                "Action %s rejected before dispatch: %s",
+                act_type,
+                reasons,
+            )
+            return None, {
+                "action_rejected_by_gateway": True,
+                "rejection_reasons": list(reasons),
+            }
+
         if not target_id:
-            # Fallback to first tracked entity or default self-avatar
-            active = self.tracker.get_active_candidates()
-            target_id = active[0].candidate_ref.id if active else "e_avatar"
+            if act_ctx.get("discrete_action_declared"):
+                observed_device_id = str(act_ctx.get("observed_device_id") or "").strip()
+                dev_key = f"e_device_{observed_device_id}" if observed_device_id else ""
+                if dev_key and dev_key in effective_world_state["tracked_entities"]:
+                    target_id = dev_key
+                else:
+                    active = self.tracker.get_active_candidates()
+                    if len(active) == 1:
+                        target_id = active[0].candidate_ref.id
+            if not target_id:
+                return _reject_without_intent(
+                    [f"Target entity required for action '{act_type}' (MM-022)"]
+                )
 
-        if target_id.startswith("ecand_"):
-            target_ref = EntityCandidateRef(target_id)
-        elif target_id.startswith("e_"):
-            target_ref = GroundedEntityRef(target_id)
+        target_id_str = str(target_id)
+        if target_id_str.startswith("ecand_"):
+            target_ref: EntityCandidateRef | GroundedEntityRef = EntityCandidateRef(target_id_str)
+        elif target_id_str.startswith("e_"):
+            target_ref = GroundedEntityRef(target_id_str)
         else:
-            target_ref = GroundedEntityRef(f"e_{target_id}")
+            target_ref = GroundedEntityRef(f"e_{target_id_str}")
 
-        # Ensure target_ref is present in tracked_entities for gateway verification
-        if target_ref.id not in effective_world_state["tracked_entities"]:
-            # Check if underlying id is present
-            if target_id in effective_world_state["tracked_entities"]:
-                effective_world_state["tracked_entities"][target_ref.id] = effective_world_state[
-                    "tracked_entities"
-                ][target_id]
+        # Alias only when the underlying target_id is genuinely present in tracked_entities.
+        if (
+            target_ref.id not in effective_world_state["tracked_entities"]
+            and target_id_str in effective_world_state["tracked_entities"]
+        ):
+            effective_world_state["tracked_entities"][target_ref.id] = effective_world_state[
+                "tracked_entities"
+            ][target_id_str]
 
+        intent_context: dict[str, Any] = {
+            **act_ctx,
+            "step": self.state.step_counter,
+            "tenant_id": eff_tenant,
+            "principal_id": eff_principal,
+        }
         intent = SymbolicActionIntent(
             intent_id=f"intent_act_{self.state.step_counter}_{uuid.uuid4().hex[:4]}",
             action_type=act_type,
@@ -1052,56 +1159,129 @@ class CorticalGroundingBridge:
             parameters=params,
             preconditions=tuple(params.get("preconditions", ())),
             expected_outcomes=tuple(params.get("expected_outcomes", ())),
-            context={"step": self.state.step_counter},
+            context=intent_context,
         )
 
-        renderer: ActionRenderer = self.renderer
-        if self.gui_renderer.can_render(intent):
-            renderer = self.gui_renderer
-        elif self.dialogue_renderer.can_render(intent):
-            renderer = self.dialogue_renderer
+        def _reject_motor(
+            reasons: list[str], *, payload_id: str = "payload_rejected"
+        ) -> tuple[None, dict[str, Any]]:
+            self.state.rejected_actions_count += 1
+            self.state.last_dispatched_intent = None
+            self.state.last_execution_record = ActionExecutionRecord(
+                intent_id=intent.intent_id,
+                payload_id=payload_id,
+                state=ActionLifecycleState.FAILED,
+                dispatched_at=time.time(),
+                error_message="; ".join(reasons),
+            )
+            logger.warning(
+                "Action %s rejected by ActionValidationGateway: %s",
+                act_type,
+                reasons,
+            )
+            return None, {
+                "action_rejected_by_gateway": True,
+                "rejection_reasons": list(reasons),
+            }
 
-        payload = renderer.render(
-            intent,
-            context={
-                "speed": params.get("speed", 1.0),
-                "target_coordinates": params.get("target_coordinates"),
-            },
-        )
+        renderer: ActionRenderer | None = None
+        for candidate_renderer in (
+            self.noop_renderer,
+            self.renderer,
+            self.gui_renderer,
+            self.dialogue_renderer,
+            self.discrete_renderer,
+        ):
+            if candidate_renderer.can_render(intent):
+                renderer = candidate_renderer
+                break
+
+        if renderer is None:
+            return _reject_motor(
+                [f"Unsupported action_type '{act_type}': no authorized renderer available"]
+            )
+
+        render_ctx: dict[str, Any] = {"speed": params.get("speed", 1.0)}
+        target_info = effective_world_state["tracked_entities"].get(target_ref.id) or {}
+        if renderer is self.renderer:
+            resolved_target = (
+                self._finite_coords(params.get("target_position"))
+                or self._finite_coords(params.get("target_coordinates"))
+                or self._finite_coords(target_info.get("position"))
+            )
+            if resolved_target is not None:
+                render_ctx["target_position"] = resolved_target
+            resolved_curr = self._finite_coords(
+                params.get("current_position")
+            ) or self._finite_coords(target_info.get("position"))
+            if resolved_curr is not None:
+                render_ctx["current_position"] = resolved_curr
+        elif renderer is self.gui_renderer:
+            resolved_bbox = (
+                self._finite_coords(params.get("element_bbox"), 4)
+                or self._finite_coords(target_info.get("element_bbox"), 4)
+                or self._finite_coords(target_info.get("bbox"), 4)
+            )
+            if resolved_bbox is not None and resolved_bbox[2] > 0.0 and resolved_bbox[3] > 0.0:
+                render_ctx["element_bbox"] = resolved_bbox
+        elif renderer is self.dialogue_renderer:
+            render_ctx.update(params)
+
+        try:
+            payload = renderer.render(intent, context=render_ctx)
+        except (ValueError, TypeError) as exc:
+            return _reject_motor([str(exc)])
 
         # Execute Gateway Authorization
         val_result: ActionValidationResult = self.gateway.validate_action(
             intent=intent,
             payload=payload,
             world_state=effective_world_state,
+            tenant_id=eff_tenant,
+            principal_id=eff_principal,
+            approval_ticket_id=str(params.get("approval_ticket_id", "")),
         )
 
         if not val_result.is_authorized:
-            self.state.rejected_actions_count += 1
-            logger.warning(
-                "Action %s rejected by ActionValidationGateway: %s",
-                act_type,
-                val_result.rejection_reasons,
-            )
-            return None, {
-                "action_rejected_by_gateway": True,
-                "rejection_reasons": list(val_result.rejection_reasons),
-            }
+            return _reject_motor(list(val_result.rejection_reasons), payload_id=payload.payload_id)
 
         # Dispatch
-        exec_record = self.gateway.dispatch_action(intent, payload, val_result)
+        exec_record = self.gateway.dispatch_action(
+            intent,
+            payload,
+            val_result,
+            tenant_id=eff_tenant,
+            principal_id=eff_principal,
+            human_confirmed=bool(params.get("human_confirmed", False)),
+            approval_ticket_id=str(params.get("approval_ticket_id", "")),
+            action_digest=str(act_ctx.get("action_digest", "")),
+        )
+        if exec_record.state != ActionLifecycleState.DISPATCHED:
+            return _reject_motor(
+                [exec_record.error_message or "Gateway dispatch failed"],
+                payload_id=payload.payload_id,
+            )
+
         self.state.last_dispatched_intent = intent
         self.state.last_execution_record = exec_record
 
-        # Generate forward predictions for next cycle assimilation (WP3: velocity-aware kinematic simulation)
-        active_entities = {}
+        # Generate forward predictions strictly from entities with grounded finite positions
+        active_entities: dict[str, dict[str, Any]] = {}
         for c in self.tracker.get_active_candidates():
             traj = c.spatial_trajectory
-            pos = traj[-1] if traj else (0.0, 0.0)
+            if not traj:
+                continue
+            pos = self._finite_coords(traj[-1])
+            if pos is None:
+                continue
             if len(traj) >= 2:
-                vel = (traj[-1][0] - traj[-2][0], traj[-1][1] - traj[-2][1])
+                prev_pos = self._finite_coords(traj[-2])
+                if prev_pos is not None and len(prev_pos) == len(pos):
+                    vel = tuple(pos[i] - prev_pos[i] for i in range(len(pos)))
+                else:
+                    vel = tuple(0.0 for _ in pos)
             else:
-                vel = (0.0, 0.0)
+                vel = tuple(0.0 for _ in pos)
             active_entities[c.candidate_ref.id] = {
                 "ref": c.candidate_ref,
                 "position": pos,
@@ -1128,22 +1308,30 @@ class CorticalGroundingBridge:
         if not self.state.last_execution_record or not self.state.last_dispatched_intent:
             return None
 
-        # Fail-closed unless explicit confirmation of success is observed
-        success = False
-        if driver_feedback is not None:
-            try:
-                success = bool(driver_feedback.success)
-            except AttributeError:
-                success = False
-        elif isinstance(post_observation, dict) and "success" in post_observation:
-            success = bool(post_observation["success"])
+        curr_record = self.state.last_execution_record
+        if curr_record.state in (ActionLifecycleState.COMPLETED, ActionLifecycleState.FAILED):
+            return curr_record
 
-        # Report execution completed with actual feedback
-        reported = self.gateway.report_execution(self.state.last_execution_record, success=success)
-        if reported.state != ActionLifecycleState.EXECUTION_REPORTED:
-            # Fail-closed: do not pass FAILED records into verify_outcome (raises ValueError).
-            self.state.last_execution_record = reported
-            return reported
+        if curr_record.state == ActionLifecycleState.EXECUTION_REPORTED:
+            reported = curr_record
+        else:
+            # Fail-closed unless explicit confirmation of success is observed
+            success = False
+            if driver_feedback is not None:
+                try:
+                    success = bool(driver_feedback.success)
+                except AttributeError:
+                    success = False
+            elif isinstance(post_observation, dict) and "success" in post_observation:
+                success = bool(post_observation["success"])
+
+            # Report execution completed with actual feedback
+            reported = self.gateway.report_execution(curr_record, success=success)
+            if reported.state != ActionLifecycleState.EXECUTION_REPORTED:
+                # Fail-closed: do not pass FAILED records into verify_outcome (raises ValueError).
+                self.state.last_execution_record = reported
+                return reported
+
         # Verify post-observation against expectations
         verified = self.gateway.verify_outcome(
             record=reported,

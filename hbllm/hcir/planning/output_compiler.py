@@ -508,9 +508,14 @@ class IndependentExecutionVerifier:
                 else oracle_kind
             )
         else:
+            if oracle_kind in _APPROVED_SUBSTANTIVE_ORACLES:
+                raise ValueError(
+                    "Legacy test_code verifier cannot claim an approved substantive "
+                    "oracle_kind; supply structured oracle_cases instead"
+                )
             self._cases = ()
             self._test_manifest_digest = hashlib.sha256(test_code.encode("utf-8")).hexdigest()
-            self._oracle_kind = oracle_kind
+            self._oracle_kind = "legacy_single_interpreter_structural"
         self._timeout_s = max(0.5, min(float(timeout_s), 30.0))
         self._max_memory_mb = max(32, min(int(max_memory_mb), 512))
         self._max_cpu_seconds = max(1, min(int(max_cpu_seconds), 15))

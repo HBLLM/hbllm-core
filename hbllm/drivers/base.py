@@ -118,6 +118,8 @@ class DriverAction:
     semantic_intent: str = ""
     parameters: dict[str, Any] = field(default_factory=dict)
     confidence: float = 1.0
+    authorization_token: Any = None
+    authorization_metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
