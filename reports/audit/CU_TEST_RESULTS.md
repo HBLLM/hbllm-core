@@ -292,3 +292,17 @@
   - `benchmarks.iiec.runner validate`: **`valid=true`, `protocol_id=iiec_dev_v2`, digest `90575aab53341510743d2c2dbc9c36f5af225435290165b6c0ab6052ca1bfc76`**.
   - `AGENTS.md`: **`22,379` bytes (`< 24,576`)**.
   - `pip-audit` (`Pillow==13.0.0`, unsuppressed): **`CVE-2026-137940`** (`last_affected: 13.0.0`, fix `13.1.0` not yet on PyPI); mitigated in runtime via `safe_image.py` and `0` `ImageMath` usage (`docs/security/pillow-cve-2026-137940-advisory.md`).
+
+### Re-Audit `e479e6b4` P0 Bypass Closure (`6c432235`)
+
+- **Remote CI on `e479e6b4` (`run 50978601052` / job `157380988308`):** Rust PASS, Ruff lint/format PASS (`1,709` files), `pip-audit` FAIL (`Pillow 13.0.0`, `CVE-2026-137940`), Python suites skipped.
+- **`6c432235` (`FINAL_CODE_SHA`, 11 files, `+1109/-173`):**
+  - Pre-commit: Ruff lint PASS, Ruff format PASS (`11 files already formatted`), full `mypy .` PASS (`Success: no issues found in 1228 source files`), Bandit PASS (`0` warnings).
+  - **Full `tests/integration/ -rs`:** **`90 passed, 2 skipped, 2 warnings in 230.59s (0:03:50)`**. Exact skipped tests:
+    - `tests/integration/test_postgres_stores_live.py:48`: `Requires live PostgreSQL via HBLLM_DATABASE_URL and psycopg/psycopg2 installed`
+    - `tests/integration/test_postgres_stores_live.py:79`: `Requires live PostgreSQL via HBLLM_DATABASE_URL and psycopg/psycopg2 installed`
+  - **Affected 223-test unit suite:** **`223 passed, 1 warning in 142.36s (0:02:22)`**.
+  - `hbllm diagnostics`: **`10/10` Rust crates compiled, `4` memory tiers active, `0` divergences**.
+  - `hbllm kernel status`: **`ONLINE (verified=True)`, `7` verification stages, `4` memory tiers, `0` divergences**.
+  - `benchmarks.iiec.runner validate`: **`valid=true`, `protocol_id=iiec_dev_v2`, digest `90575aab53341510743d2c2dbc9c36f5af225435290165b6c0ab6052ca1bfc76`**.
+  - `AGENTS.md`: **`22,379` bytes (`< 24,576`)**.
