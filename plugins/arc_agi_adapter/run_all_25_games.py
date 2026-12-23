@@ -463,6 +463,7 @@ def run_all_25_games(
             agent.ACTIONS_PER_LEVEL = max_level_steps
         cognitive_engine = CognitiveAgentAdapter(agent)
 
+        quarantined_unknown = False
         for attempt in range(retries + 1):
             attempts_taken += 1
             if attempt > 0:
@@ -543,6 +544,7 @@ def run_all_25_games(
                         err_detail,
                     )
                     telemetry.stop(STOP_RUNNER_EXCEPTION, step, err_detail)
+                    quarantined_unknown = True
                     break
                 game_steps += 1
                 current_level_steps += 1
@@ -745,7 +747,7 @@ def run_all_25_games(
                 best_elapsed = round(elapsed, 2)
                 best_telemetry = telemetry
 
-            if is_win:
+            if is_win or quarantined_unknown:
                 break
             elif attempt < retries:
                 print(

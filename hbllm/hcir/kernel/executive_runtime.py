@@ -943,6 +943,7 @@ class ExecutiveRuntime:
         intents: dict[str, dict[str, Any]] = {}
         batches_by_run: dict[str, dict[int, dict[str, Any]]] = {}
         terminal_runs: set[str] = set()
+        quarantined_state: dict[str, bool] = {}
         for ev in journal.replay(from_seq=0):
             data = getattr(ev, "data", None)
             if not isinstance(data, dict):
@@ -964,12 +965,16 @@ class ExecutiveRuntime:
                 batches_by_run.setdefault(run_id, {})[b_idx] = dict(data)
             elif ev_name == "offline_consolidation_completed":
                 terminal_runs.add(run_id)
-            elif ev_name in (
-                "offline_consolidation_partial_or_failed",
-                "offline_consolidation_recovered",
-            ):
+            elif ev_name == "offline_consolidation_recovered":
                 if data.get("reconciled") is True and data.get("requires_reconciliation") is False:
                     terminal_runs.add(run_id)
+            elif ev_name == "offline_consolidation_partial_or_failed":
+                if data.get("requires_reconciliation") is False and (
+                    data.get("reconciled") is True or data.get("partial_writes_occurred") is False
+                ):
+                    terminal_runs.add(run_id)
+            elif ev_name == "offline_consolidation_quarantined":
+                quarantined_state[run_id] = bool(data.get("has_uncertain_batch"))
 
         recovered_runs: list[str] = []
         for run_id, intent_data in intents.items():
@@ -1005,7 +1010,7 @@ class ExecutiveRuntime:
                     },
                 )
                 recovered_runs.append(run_id)
-            else:
+            elif quarantined_state.get(run_id) != has_uncertain:
                 self._record_journal_event(
                     author="offline_consolidation",
                     session_id=self._session_id,

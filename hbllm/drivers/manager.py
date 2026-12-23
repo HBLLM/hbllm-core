@@ -719,6 +719,34 @@ class DriverManager:
         feedback.info["operation_state"] = "reported" if feedback.success else "failed"
         return True, feedback
 
+    def _revalidate_before_send(
+        self,
+        driver_name: str,
+        envelope: ExecutionEnvelope,
+        *,
+        tenant_id: str,
+        principal_id: str,
+    ) -> DriverFeedback | None:
+        """Final unified pre-send ACL/revocation/generation gate shared by all dispatch paths."""
+        re_ok, re_err = self._check_device_scope_authorized(
+            driver_name, str(tenant_id or "default"), str(principal_id or "")
+        )
+        if not re_ok or self._driver_generations.get(driver_name, 0) != envelope.driver_generation:
+            self._gateway.revoke_operation(envelope.operation_id)
+            self._effect_ledger.mark_unknown(
+                envelope.operation_id, reason=re_err or "generation changed before send"
+            )
+            return DriverFeedback(
+                success=False,
+                info={
+                    "action_rejected_by_gateway": True,
+                    "rejection_reason": re_err or "Device generation changed before dispatch",
+                    "driver_dispatched": False,
+                    "operation_state": "denied",
+                },
+            )
+        return None
+
     async def dispatch_action_async(
         self,
         driver_name: str,
@@ -757,23 +785,11 @@ class DriverManager:
             return feedback
 
         # Re-check live device scope & generation immediately before transport effect.
-        re_ok, re_err = self._check_device_scope_authorized(
-            driver_name, str(tenant_id or "default"), str(principal_id or "")
+        pre_send_denial = self._revalidate_before_send(
+            driver_name, envelope, tenant_id=tenant_id, principal_id=principal_id
         )
-        if not re_ok or self._driver_generations.get(driver_name, 0) != envelope.driver_generation:
-            self._gateway.revoke_operation(envelope.operation_id)
-            self._effect_ledger.mark_unknown(
-                envelope.operation_id, reason=re_err or "generation changed before send"
-            )
-            return DriverFeedback(
-                success=False,
-                info={
-                    "action_rejected_by_gateway": True,
-                    "rejection_reason": re_err or "Device generation changed before dispatch",
-                    "driver_dispatched": False,
-                    "operation_state": "denied",
-                },
-            )
+        if pre_send_denial is not None:
+            return pre_send_denial
 
         try:
             raw_feedback = await driver.handle_action(dispatched_action)
@@ -1015,6 +1031,12 @@ class DriverManager:
                 agent.update(selected_action, feedback, source_id=driver.name)
             return feedback
 
+        pre_send_denial = self._revalidate_before_send(
+            driver.name, envelope, tenant_id=eff_tenant, principal_id=eff_principal
+        )
+        if pre_send_denial is not None:
+            return pre_send_denial
+
         try:
             raw_result = driver.send_output(dispatched_action)
             raw_feedback = driver.process_feedback(raw_result)
@@ -1122,6 +1144,13 @@ class DriverManager:
                 )
                 agent.update(selected_action, feedback, source_id=name)
                 results[name] = feedback
+                continue
+
+            pre_send_denial = self._revalidate_before_send(
+                name, envelope, tenant_id=eff_tenant, principal_id=eff_principal
+            )
+            if pre_send_denial is not None:
+                results[name] = pre_send_denial
                 continue
 
             try:

@@ -8,6 +8,7 @@ and ``bounded_llm`` mode (when an optional ``CognitionProvider`` such as
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
 import threading
@@ -19,6 +20,8 @@ from pathlib import Path
 from typing import Any
 
 from hbllm.hcir.memory.hierarchical_index import CandidateClaimExtractor, HierarchicalCorpusIndex
+
+logger = logging.getLogger(__name__)
 from hbllm.hcir.planning.contract_registry import ContractRegistry
 from hbllm.hcir.planning.output_compiler import (
     ArtifactBlueprint,
@@ -1168,6 +1171,8 @@ class LargeIOService:
 
         # Stage replacement under a temporary doc_id so failure leaves existing live doc untouched.
         stage_doc_id: str | None = None
+        backup_content: str | None = None
+        backup_visibility: str | None = None
         if existing is not None:
             stage_doc_id = f"__stage_{uuid.uuid4().hex[:10]}_{doc_id}"
             try:
@@ -1195,62 +1200,143 @@ class LargeIOService:
             finally:
                 self.span_store.delete_document(tenant_id, stage_doc_id)
 
-        if clean_vis:
-            self._set_doc_visibility(tenant_id, doc_id, clean_vis)
-        if existing is not None:
-            self.hybrid_index.remove_document(tenant_id, doc_id)
-            self.hierarchical_index.remove_document(tenant_id, doc_id)
-            self.span_store.delete_document(tenant_id, doc_id)
-            self.claim_store.delete_document_claims(tenant_id, doc_id)
+            # Capture recoverable backup of prior revision before destructive live swap.
+            try:
+                old_spans = self.span_store.list_document_spans(tenant_id, doc_id)
+                if old_spans:
+                    raw_parts: list[bytes] = []
+                    for sp in sorted(old_spans, key=lambda s: int(getattr(s, "ordinal", 0))):
+                        chunk = self.span_store.read_span_bytes(
+                            tenant_id, sp.span_id, include_overlap=False
+                        )
+                        if chunk is None:
+                            raw_parts = []
+                            break
+                        raw_parts.append(chunk)
+                    if raw_parts:
+                        backup_content = b"".join(raw_parts).decode("utf-8")
+            except Exception as exc:
+                logger.debug("Backup capture skipped for '%s': %s", doc_id, exc)
+                backup_content = None
+            with self._lock:
+                backup_visibility = self._doc_visibility.get((tenant_id, doc_id))
 
-        manifest: DocumentManifest = ingest_text(
-            self.span_store,
-            content,
-            tenant_id=tenant_id,
-            doc_id=doc_id,
-            target_span_bytes=target_span_bytes,
-            min_span_bytes=min_span_bytes,
-            overlap_bytes=overlap_bytes,
-            workspace=self._workspace,
-            hybrid_index=self.hybrid_index,
-            claim_store=self.claim_store,
-            project_id=project_id,
-            collection_id=collection_id,
-            revision_id=revision_id,
-            doc_lineage_id=doc_lineage_id or doc_id,
-            effective_from=effective_from,
-            effective_until=effective_until,
-            approval_status=resolved_status,
-            approved_at=approved_at,
-            supersedes_doc_id=supersedes_doc_id,
-            amends_doc_id=amends_doc_id,
-            amended_clauses=tuple(amended_clauses),
-            doc_metadata=dict(doc_metadata) if doc_metadata is not None else None,
-        )
+        live_deleted = False
+        try:
+            if existing is not None:
+                self.hybrid_index.remove_document(tenant_id, doc_id)
+                self.hierarchical_index.remove_document(tenant_id, doc_id)
+                self.span_store.delete_document(tenant_id, doc_id)
+                self.claim_store.delete_document_claims(tenant_id, doc_id)
+                live_deleted = True
 
-        col_manifests = self.span_store.list_documents(
-            tenant_id,
-            project_id=project_id,
-            collection_id=collection_id,
-            authorized_project_ids=authorized_project_ids,
-            include_superseded=True,
-        )
-        indexed_claims = index_document_claims(
-            self.span_store,
-            self.claim_store,
-            tenant_id=tenant_id,
-            doc_id=doc_id,
-            doc_ids_in_collection=frozenset(m.doc_id for m in col_manifests),
-        )
-        if rebuild_collection_graph:
-            self.hierarchical_index.build_collection_from_span_store(
+            if clean_vis:
+                self._set_doc_visibility(tenant_id, doc_id, clean_vis)
+
+            manifest: DocumentManifest = ingest_text(
                 self.span_store,
+                content,
                 tenant_id=tenant_id,
+                doc_id=doc_id,
+                target_span_bytes=target_span_bytes,
+                min_span_bytes=min_span_bytes,
+                overlap_bytes=overlap_bytes,
+                workspace=self._workspace,
+                hybrid_index=self.hybrid_index,
+                claim_store=self.claim_store,
+                project_id=project_id,
+                collection_id=collection_id,
+                revision_id=revision_id,
+                doc_lineage_id=doc_lineage_id or doc_id,
+                effective_from=effective_from,
+                effective_until=effective_until,
+                approval_status=resolved_status,
+                approved_at=approved_at,
+                supersedes_doc_id=supersedes_doc_id,
+                amends_doc_id=amends_doc_id,
+                amended_clauses=tuple(amended_clauses),
+                doc_metadata=dict(doc_metadata) if doc_metadata is not None else None,
+            )
+
+            col_manifests = self.span_store.list_documents(
+                tenant_id,
                 project_id=project_id,
                 collection_id=collection_id,
                 authorized_project_ids=authorized_project_ids,
-                candidate_extractor=self._candidate_extractor,
+                include_superseded=True,
             )
+            indexed_claims = index_document_claims(
+                self.span_store,
+                self.claim_store,
+                tenant_id=tenant_id,
+                doc_id=doc_id,
+                doc_ids_in_collection=frozenset(m.doc_id for m in col_manifests),
+            )
+            if rebuild_collection_graph:
+                self.hierarchical_index.build_collection_from_span_store(
+                    self.span_store,
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                    collection_id=collection_id,
+                    authorized_project_ids=authorized_project_ids,
+                    candidate_extractor=self._candidate_extractor,
+                )
+        except Exception:
+            if existing is not None and live_deleted and backup_content is not None:
+                try:
+                    self.span_store.delete_document(tenant_id, doc_id)
+                except Exception as del_exc:
+                    logger.debug(
+                        "Cleanup delete during rollback skipped for '%s': %s", doc_id, del_exc
+                    )
+                try:
+                    if backup_visibility:
+                        self._set_doc_visibility(tenant_id, doc_id, backup_visibility)
+                    ingest_text(
+                        self.span_store,
+                        backup_content,
+                        tenant_id=tenant_id,
+                        doc_id=doc_id,
+                        target_span_bytes=target_span_bytes,
+                        min_span_bytes=min_span_bytes,
+                        overlap_bytes=overlap_bytes,
+                        workspace=self._workspace,
+                        hybrid_index=self.hybrid_index,
+                        claim_store=self.claim_store,
+                        project_id=existing.project_id,
+                        collection_id=existing.collection_id,
+                        revision_id=existing.revision_id,
+                        doc_lineage_id=existing.doc_lineage_id,
+                        effective_from=existing.effective_from,
+                        effective_until=existing.effective_until,
+                        approval_status=existing.approval_status,
+                        approved_at=existing.approved_at,
+                        supersedes_doc_id=existing.supersedes_doc_id,
+                        amends_doc_id=existing.amends_doc_id,
+                        amended_clauses=existing.amended_clauses,
+                        doc_metadata=dict(existing.doc_metadata)
+                        if existing.doc_metadata is not None
+                        else None,
+                    )
+                    restore_manifests = self.span_store.list_documents(
+                        tenant_id,
+                        project_id=existing.project_id,
+                        collection_id=existing.collection_id,
+                        include_superseded=True,
+                    )
+                    index_document_claims(
+                        self.span_store,
+                        self.claim_store,
+                        tenant_id=tenant_id,
+                        doc_id=doc_id,
+                        doc_ids_in_collection=frozenset(m.doc_id for m in restore_manifests),
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to restore prior document revision '%s' after replacement failure",
+                        doc_id,
+                    )
+            raise
 
         existing_cols = {
             (c["project_id"], c["collection_id"])
@@ -1716,6 +1802,20 @@ class LargeIOService:
             doc_revs = (
                 rec.get("doc_revisions") if isinstance(rec.get("doc_revisions"), dict) else {}
             )
+            referenced_docs.update(str(k) for k in doc_revs.keys() if k)
+
+            def _collect_path_docs(obj: Any) -> None:
+                if isinstance(obj, str):
+                    prefix = f"doc::{tenant_id}::"
+                    if obj.startswith(prefix):
+                        did = obj[len(prefix) :].split("::", 1)[0].strip()
+                        if did:
+                            referenced_docs.add(did)
+                elif isinstance(obj, (list, tuple)):
+                    for elem in obj:
+                        _collect_path_docs(elem)
+
+            _collect_path_docs(rec.get("reasoning_paths") or ())
             for ref_doc in referenced_docs:
                 if ref_doc not in auth_docs or (tenant_id, ref_doc) in self._doc_tombstones:
                     raise PermissionError(

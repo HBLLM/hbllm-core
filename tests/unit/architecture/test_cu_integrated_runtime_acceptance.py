@@ -3557,7 +3557,7 @@ def test_d4fe5dc5_recovery_quarantines_uncertain_consolidation_without_losing_ru
         len(q1) == 1 and q1[0]["reconciled"] is False and q1[0]["requires_reconciliation"] is True
     )
 
-    # Second scan: STILL sees unresolved run (never lost!)
+    # Second scan: STILL unresolved (not recovered), and quarantine event is idempotent (no dup log growth)
     assert runtime.recover_incomplete_consolidations() == []
     evs2 = [
         ev.data
@@ -3565,4 +3565,150 @@ def test_d4fe5dc5_recovery_quarantines_uncertain_consolidation_without_losing_ru
         if ev.data.get("event") == "offline_consolidation_quarantined"
         and ev.data.get("consolidation_run_id") == "cons_uncertain_01"
     ]
-    assert len(evs2) == 2
+    assert len(evs2) == 1
+
+
+def test_6134c865_late_replace_rollback_full_replay_reauth_and_zero_effect_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0 #1/#2 + recovery follow-up (6134c865): restore on late failure, block revoked reasoning_paths, no quarantine on zero-effect rejection."""
+    import asyncio
+
+    import hbllm.serving.large_io_service as lio_mod
+    from hbllm.hcir.cognitive_journal import CognitiveEvent, CognitiveJournal
+    from hbllm.hcir.kernel.executive_runtime import ExecutiveRuntime
+    from hbllm.hcir.kernel.services import KernelServices
+    from hbllm.hcir.semantic_normalizer import CognitiveEventKind
+    from hbllm.hcir.stores import InMemoryEventStore
+    from hbllm.hcir.workspace import HCIRWorkspaceState
+
+    # 1. Late replacement failure restores prior live revision, content, and private visibility
+    lio = lio_mod.LargeIOService(rehydrate_on_boot=False, db_path=str(tmp_path / "late_rep.db"))
+    try:
+        orig = lio.ingest_collection_document(
+            tenant_id="t_late",
+            project_id="p1",
+            collection_id="c1",
+            doc_id="draft_late",
+            content="# Alpha\nOriginal pressure limit is 14 bar.\n",
+            revision_id="rev-1",
+            principal_id="alice",
+            visibility="private",
+            approval_status="draft",
+        )
+        orig_hash = orig["content_hash"]
+        real_ingest_text = lio_mod.ingest_text
+        fail_once = {"armed": True}
+
+        def _flaky_ingest_text(store: Any, content: Any, **kw: Any) -> Any:
+            if kw.get("doc_id") == "draft_late" and fail_once["armed"]:
+                fail_once["armed"] = False
+                raise OSError("injected late publication failure")
+            return real_ingest_text(store, content, **kw)
+
+        monkeypatch.setattr(lio_mod, "ingest_text", _flaky_ingest_text)
+        with pytest.raises(OSError, match="injected late publication failure"):
+            lio.ingest_collection_document(
+                tenant_id="t_late",
+                project_id="p1",
+                collection_id="c1",
+                doc_id="draft_late",
+                content="# Alpha\nBroken replacement 99 bar.\n",
+                revision_id="rev-2",
+                principal_id="alice",
+                visibility="public",
+                approval_status="draft",
+            )
+        restored = lio.span_store.get_document_manifest("t_late", "draft_late")
+        assert restored is not None
+        assert restored.revision_id == "rev-1"
+        assert restored.content_hash == orig_hash
+        alice_q = asyncio.run(
+            lio.query_collection(
+                tenant_id="t_late",
+                project_id="p1",
+                collection_id="c1",
+                query="pressure limit bar",
+                principal_id="alice",
+                require_principal=True,
+            )
+        )
+        assert "14 bar" in alice_q["answer"]
+        bob_q = asyncio.run(
+            lio.query_collection(
+                tenant_id="t_late",
+                project_id="p1",
+                collection_id="c1",
+                query="pressure limit bar",
+                principal_id="bob",
+                require_principal=True,
+            )
+        )
+        assert bob_q["abstained"] is True
+
+        # 2. Replay rejects revoked graph-only dependency in reasoning_paths & doc_revisions
+        lio.audit_store.save_execution(
+            "t_late",
+            "exec_path_revoked",
+            "p1",
+            "c1",
+            "linked query",
+            "local",
+            1.0,
+            {
+                "execution_id": "exec_path_revoked",
+                "project_id": "p1",
+                "principal_id": "alice",
+                "evidence": [{"doc_id": "draft_late"}],
+                "reasoning_paths": [
+                    [["doc::t_late::draft_late", "link", "doc::t_late::revoked_x"]]
+                ],
+                "doc_revisions": {
+                    "draft_late": {"revision_id": "rev-1", "content_hash": orig_hash},
+                    "revoked_x": {"revision_id": "rev-1", "content_hash": "old"},
+                },
+            },
+        )
+        with pytest.raises(PermissionError, match="revoked or unauthorized"):
+            lio.get_execution_record(
+                tenant_id="t_late",
+                execution_id="exec_path_revoked",
+                principal_id="alice",
+                require_principal=True,
+            )
+    finally:
+        lio.close()
+
+    # 3. Confirmed zero-effect partial_or_failed is terminal (not quarantined repeatedly)
+    ws = HCIRWorkspaceState(tenant_id="default")
+    journal = CognitiveJournal(InMemoryEventStore())
+    services = KernelServices.create_default(workspace=ws)
+    services.cognitive_journal = journal
+    runtime = ExecutiveRuntime(services)
+    for ev_data in (
+        {"event": "offline_consolidation_intent", "consolidation_run_id": "cons_clean_reject"},
+        {
+            "event": "offline_consolidation_batch_intent",
+            "consolidation_run_id": "cons_clean_reject",
+            "batch_index": 0,
+        },
+        {
+            "event": "offline_consolidation_partial_or_failed",
+            "consolidation_run_id": "cons_clean_reject",
+            "partial_writes_occurred": False,
+            "reconciled": False,
+            "requires_reconciliation": False,
+        },
+    ):
+        journal.record(
+            CognitiveEvent(
+                kind=CognitiveEventKind.COGNITIVE_STATE_CHANGED,
+                author="offline_consolidation",
+                data=ev_data,
+            )
+        )
+    assert runtime.recover_incomplete_consolidations() == []
+    assert not any(
+        ev.data.get("event") == "offline_consolidation_quarantined"
+        for ev in journal.replay(from_seq=0)
+    )
