@@ -1699,7 +1699,7 @@ tests/unit/hcir/test_audio_stage1_emergent_perception.py,2a107cf0e55863be1b99b1e
 tests/unit/hcir/test_audio_stage2_motif_discovery_and_exp_b.py,b1f23817c5c09fd45634d87637b6141150de52f1,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
 tests/unit/hcir/test_audio_stage3_causal_grounding_prediction_and_exp_c.py,1e37208201ec91e401f7acc95ebb3ca26db1e9f6,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
 tests/unit/hcir/test_audio_v2_hub_security.py,34c7d08ce2ad42d9a8cd30c4d571a8f3b47c931f,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
-tests/unit/hcir/test_audit_hb059_hb083.py,cc61015e8065ca74e8936ec0315e17f729d8099b,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
+tests/unit/hcir/test_audit_hb059_hb083.py,460a8d7042153acbb8cd30acffd44606f3d13cd1,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
 tests/unit/hcir/test_audit_hb084_hb098.py,8ae77632a492e3d45f377310cb8eb0ea3e9dfda3,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
 tests/unit/hcir/test_audit_hb099_hb139.py,35cfb48dc475a161ee9b310b76bbaa25feb2f9e1,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
 tests/unit/hcir/test_audit_hb102_hb118.py,c1c85ab49d11ed43528ce57018f18a4979989b25,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
