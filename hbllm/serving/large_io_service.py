@@ -503,37 +503,70 @@ class LargeIOService:
         principal_id: str = "",
     ) -> dict[str, Any]:
         """Stream input into P0 VerbatimSpanStore + HybridSpanIndex + P1 HierarchicalCorpusIndex."""
-        self._claim_or_verify_owner(tenant_id, doc_id, principal_id, allow_claim=True)
+        if (tenant_id, doc_id) in self._doc_tombstones:
+            raise ValueError(
+                f"Document '{doc_id}' was previously forgotten; ingest under a new doc_id"
+            )
+        existing = self.span_store.get_document_manifest(tenant_id, doc_id)
+        if existing is not None:
+            self._claim_or_verify_owner(tenant_id, doc_id, principal_id, allow_claim=False)
+            if existing.is_immutable:
+                raise ValueError(
+                    f"Document '{doc_id}' (revision '{existing.revision_id}') is immutable "
+                    f"with status '{existing.approval_status.value}'; ingest a new doc_id/revision instead"
+                )
+        else:
+            self._claim_or_verify_owner(tenant_id, doc_id, principal_id, allow_claim=True)
         resolved_ws = workspace if workspace is not None else self._workspace
-        # Reset existing doc index entries deterministically on re-ingest
+
+        # Stage the full input stream under an isolated ID so interruption/failure never deletes live data.
+        stage_doc_id = f"__stage_{uuid.uuid4().hex[:10]}_{doc_id}"
+        try:
+            if isinstance(content, (str, bytes)):
+                ingest_text(
+                    self.span_store,
+                    content,
+                    tenant_id=tenant_id,
+                    doc_id=stage_doc_id,
+                    target_span_bytes=target_span_bytes,
+                    min_span_bytes=min_span_bytes,
+                    overlap_bytes=overlap_bytes,
+                )
+            else:
+                ingest_stream(
+                    self.span_store,
+                    content,
+                    tenant_id=tenant_id,
+                    doc_id=stage_doc_id,
+                    target_span_bytes=target_span_bytes,
+                    min_span_bytes=min_span_bytes,
+                    overlap_bytes=overlap_bytes,
+                )
+            manifest = self.span_store.swap_document_from_stage(
+                tenant_id,
+                stage_doc_id,
+                doc_id,
+                expected_revision_id=existing.revision_id if existing is not None else None,
+                expected_content_hash=existing.content_hash if existing is not None else None,
+            )
+        finally:
+            self.span_store.delete_document(tenant_id, stage_doc_id)
+
+        # Refresh secondary indexes only AFTER the atomic span-store swap commits.
         self.hybrid_index.remove_document(tenant_id, doc_id)
         self.hierarchical_index.remove_document(tenant_id, doc_id)
-        self.span_store.delete_document(tenant_id, doc_id)
-
-        if isinstance(content, (str, bytes)):
-            manifest = ingest_text(
-                self.span_store,
-                content,
-                tenant_id=tenant_id,
-                doc_id=doc_id,
-                target_span_bytes=target_span_bytes,
-                min_span_bytes=min_span_bytes,
-                overlap_bytes=overlap_bytes,
-                workspace=resolved_ws,
-                hybrid_index=self.hybrid_index,
-            )
-        else:
-            manifest = ingest_stream(
-                self.span_store,
-                content,
-                tenant_id=tenant_id,
-                doc_id=doc_id,
-                target_span_bytes=target_span_bytes,
-                min_span_bytes=min_span_bytes,
-                overlap_bytes=overlap_bytes,
-                workspace=resolved_ws,
-                hybrid_index=self.hybrid_index,
-            )
+        for sp in self.span_store.list_document_spans(tenant_id, doc_id):
+            txt = self.span_store.read_span_bytes(tenant_id, sp.span_id, include_overlap=True)
+            if txt is not None:
+                self.hybrid_index.upsert_span(
+                    tenant_id=tenant_id,
+                    span_id=sp.span_id,
+                    doc_id=doc_id,
+                    ordinal=sp.ordinal,
+                    text=txt.decode("utf-8", errors="replace"),
+                    symbols=sp.symbols,
+                    section_path=sp.section_path,
+                )
 
         ext = candidate_extractor if candidate_extractor is not None else self._candidate_extractor
         cmap = self.hierarchical_index.build_from_span_store(
@@ -1169,91 +1202,18 @@ class LargeIOService:
         else:
             self._claim_or_verify_owner(tenant_id, doc_id, principal_id, allow_claim=True)
 
-        # Stage replacement under a temporary doc_id so failure leaves existing live doc untouched.
-        stage_doc_id: str | None = None
-        backup_content: str | None = None
-        backup_visibility: str | None = None
-        if existing is not None:
-            stage_doc_id = f"__stage_{uuid.uuid4().hex[:10]}_{doc_id}"
-            try:
-                ingest_text(
-                    self.span_store,
-                    content,
-                    tenant_id=tenant_id,
-                    doc_id=stage_doc_id,
-                    target_span_bytes=target_span_bytes,
-                    min_span_bytes=min_span_bytes,
-                    overlap_bytes=overlap_bytes,
-                    project_id=project_id,
-                    collection_id=collection_id,
-                    revision_id=revision_id,
-                    doc_lineage_id=doc_lineage_id or doc_id,
-                    effective_from=effective_from,
-                    effective_until=effective_until,
-                    approval_status=resolved_status,
-                    approved_at=approved_at,
-                    supersedes_doc_id=supersedes_doc_id,
-                    amends_doc_id=amends_doc_id,
-                    amended_clauses=tuple(amended_clauses),
-                    doc_metadata=dict(doc_metadata) if doc_metadata is not None else None,
-                )
-            finally:
-                self.span_store.delete_document(tenant_id, stage_doc_id)
-
-            # Capture recoverable backup of prior revision BEFORE any destructive live swap.
-            # Abort immediately if the existing revision cannot be backed up completely.
-            try:
-                old_spans = self.span_store.list_document_spans(tenant_id, doc_id)
-                if not old_spans:
-                    raise RuntimeError(
-                        f"Cannot replace '{doc_id}': prior document spans unavailable for backup"
-                    )
-                raw_parts: list[bytes] = []
-                for sp in sorted(old_spans, key=lambda s: int(getattr(s, "ordinal", 0))):
-                    chunk = self.span_store.read_span_bytes(
-                        tenant_id, sp.span_id, include_overlap=False
-                    )
-                    if chunk is None:
-                        raise RuntimeError(
-                            f"Cannot replace '{doc_id}': span '{sp.span_id}' unreadable for backup"
-                        )
-                    raw_parts.append(chunk)
-                backup_content = b"".join(raw_parts).decode("utf-8")
-                if not backup_content:
-                    raise RuntimeError(
-                        f"Cannot replace '{doc_id}': captured backup content is empty"
-                    )
-            except Exception as backup_exc:
-                raise RuntimeError(
-                    f"Aborting replacement of '{doc_id}' before mutation: backup failed ({backup_exc})"
-                ) from backup_exc
-            with self._lock:
-                backup_visibility = self._doc_visibility.get((tenant_id, doc_id))
-
-        live_deleted = False
+        # Stage replacement completely under an isolated doc_id, keeping live_doc_id untouched
+        # (exact span IDs, chunk layout, content_hash & bytes) on any failure or process crash.
+        stage_doc_id = f"__stage_{uuid.uuid4().hex[:10]}_{doc_id}"
         try:
-            if existing is not None:
-                # Arm rollback BEFORE the first destructive operation (index/span/claim/visibility).
-                live_deleted = True
-                self.hybrid_index.remove_document(tenant_id, doc_id)
-                self.hierarchical_index.remove_document(tenant_id, doc_id)
-                self.span_store.delete_document(tenant_id, doc_id)
-                self.claim_store.delete_document_claims(tenant_id, doc_id)
-
-            if clean_vis:
-                self._set_doc_visibility(tenant_id, doc_id, clean_vis)
-
-            manifest: DocumentManifest = ingest_text(
+            ingest_text(
                 self.span_store,
                 content,
                 tenant_id=tenant_id,
-                doc_id=doc_id,
+                doc_id=stage_doc_id,
                 target_span_bytes=target_span_bytes,
                 min_span_bytes=min_span_bytes,
                 overlap_bytes=overlap_bytes,
-                workspace=self._workspace,
-                hybrid_index=self.hybrid_index,
-                claim_store=self.claim_store,
                 project_id=project_id,
                 collection_id=collection_id,
                 revision_id=revision_id,
@@ -1267,86 +1227,62 @@ class LargeIOService:
                 amended_clauses=tuple(amended_clauses),
                 doc_metadata=dict(doc_metadata) if doc_metadata is not None else None,
             )
+            if existing is not None:
+                # Clear old derived claims/indexes BEFORE atomic swap; if any step fails or crashes,
+                # live_doc_id in span_store remains 100% untouched with exact original span IDs & digest.
+                self.claim_store.delete_document_claims(tenant_id, doc_id)
+                self.hybrid_index.remove_document(tenant_id, doc_id)
+                self.hierarchical_index.remove_document(tenant_id, doc_id)
 
-            col_manifests = self.span_store.list_documents(
+            manifest: DocumentManifest = self.span_store.swap_document_from_stage(
                 tenant_id,
+                stage_doc_id,
+                doc_id,
+                expected_revision_id=existing.revision_id if existing is not None else None,
+                expected_content_hash=existing.content_hash if existing is not None else None,
+            )
+        finally:
+            self.span_store.delete_document(tenant_id, stage_doc_id)
+
+        if clean_vis:
+            self._set_doc_visibility(tenant_id, doc_id, clean_vis)
+
+        for sp in self.span_store.list_document_spans(tenant_id, doc_id):
+            txt = self.span_store.read_span_bytes(tenant_id, sp.span_id, include_overlap=True)
+            if txt is not None:
+                self.hybrid_index.upsert_span(
+                    tenant_id=tenant_id,
+                    span_id=sp.span_id,
+                    doc_id=doc_id,
+                    ordinal=sp.ordinal,
+                    text=txt.decode("utf-8", errors="replace"),
+                    symbols=sp.symbols,
+                    section_path=sp.section_path,
+                )
+
+        col_manifests = self.span_store.list_documents(
+            tenant_id,
+            project_id=project_id,
+            collection_id=collection_id,
+            authorized_project_ids=authorized_project_ids,
+            include_superseded=True,
+        )
+        indexed_claims = index_document_claims(
+            self.span_store,
+            self.claim_store,
+            tenant_id=tenant_id,
+            doc_id=doc_id,
+            doc_ids_in_collection=frozenset(m.doc_id for m in col_manifests),
+        )
+        if rebuild_collection_graph:
+            self.hierarchical_index.build_collection_from_span_store(
+                self.span_store,
+                tenant_id=tenant_id,
                 project_id=project_id,
                 collection_id=collection_id,
                 authorized_project_ids=authorized_project_ids,
-                include_superseded=True,
+                candidate_extractor=self._candidate_extractor,
             )
-            indexed_claims = index_document_claims(
-                self.span_store,
-                self.claim_store,
-                tenant_id=tenant_id,
-                doc_id=doc_id,
-                doc_ids_in_collection=frozenset(m.doc_id for m in col_manifests),
-            )
-            if rebuild_collection_graph:
-                self.hierarchical_index.build_collection_from_span_store(
-                    self.span_store,
-                    tenant_id=tenant_id,
-                    project_id=project_id,
-                    collection_id=collection_id,
-                    authorized_project_ids=authorized_project_ids,
-                    candidate_extractor=self._candidate_extractor,
-                )
-        except Exception:
-            if existing is not None and live_deleted and backup_content is not None:
-                try:
-                    self.span_store.delete_document(tenant_id, doc_id)
-                except Exception as del_exc:
-                    logger.debug(
-                        "Cleanup delete during rollback skipped for '%s': %s", doc_id, del_exc
-                    )
-                try:
-                    if backup_visibility:
-                        self._set_doc_visibility(tenant_id, doc_id, backup_visibility)
-                    ingest_text(
-                        self.span_store,
-                        backup_content,
-                        tenant_id=tenant_id,
-                        doc_id=doc_id,
-                        target_span_bytes=target_span_bytes,
-                        min_span_bytes=min_span_bytes,
-                        overlap_bytes=overlap_bytes,
-                        workspace=self._workspace,
-                        hybrid_index=self.hybrid_index,
-                        claim_store=self.claim_store,
-                        project_id=existing.project_id,
-                        collection_id=existing.collection_id,
-                        revision_id=existing.revision_id,
-                        doc_lineage_id=existing.doc_lineage_id,
-                        effective_from=existing.effective_from,
-                        effective_until=existing.effective_until,
-                        approval_status=existing.approval_status,
-                        approved_at=existing.approved_at,
-                        supersedes_doc_id=existing.supersedes_doc_id,
-                        amends_doc_id=existing.amends_doc_id,
-                        amended_clauses=existing.amended_clauses,
-                        doc_metadata=dict(existing.doc_metadata)
-                        if existing.doc_metadata is not None
-                        else None,
-                    )
-                    restore_manifests = self.span_store.list_documents(
-                        tenant_id,
-                        project_id=existing.project_id,
-                        collection_id=existing.collection_id,
-                        include_superseded=True,
-                    )
-                    index_document_claims(
-                        self.span_store,
-                        self.claim_store,
-                        tenant_id=tenant_id,
-                        doc_id=doc_id,
-                        doc_ids_in_collection=frozenset(m.doc_id for m in restore_manifests),
-                    )
-                except Exception:
-                    logger.exception(
-                        "Failed to restore prior document revision '%s' after replacement failure",
-                        doc_id,
-                    )
-            raise
 
         existing_cols = {
             (c["project_id"], c["collection_id"])

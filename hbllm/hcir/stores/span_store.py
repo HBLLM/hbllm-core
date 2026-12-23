@@ -27,7 +27,7 @@ import zlib
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -884,6 +884,54 @@ class InMemorySpanStore(ISpanStore):
             self._docs.pop((tenant_id, doc_id), None)
             return len(ids)
 
+    def swap_document_from_stage(
+        self,
+        tenant_id: str,
+        stage_doc_id: str,
+        live_doc_id: str,
+        *,
+        expected_revision_id: str | None = None,
+        expected_content_hash: str | None = None,
+    ) -> DocumentManifest:
+        """Atomically promote a completely staged document to *live_doc_id*."""
+        with self._lock:
+            staged_m = self._docs.get((tenant_id, stage_doc_id))
+            if staged_m is None:
+                raise ValueError(f"Staged document '{stage_doc_id}' not found")
+            live_m = self._docs.get((tenant_id, live_doc_id))
+            if expected_revision_id is not None and (
+                live_m is None or live_m.revision_id != expected_revision_id
+            ):
+                raise ValueError(
+                    f"Concurrent modification conflict on '{live_doc_id}': expected revision '{expected_revision_id}'"
+                )
+            if expected_content_hash is not None and (
+                live_m is None or live_m.content_hash != expected_content_hash
+            ):
+                raise ValueError(
+                    f"Concurrent modification conflict on '{live_doc_id}': content hash mismatch"
+                )
+            old_ids = self._doc_order.pop((tenant_id, live_doc_id), [])
+            for sid in old_ids:
+                self._spans.pop((tenant_id, sid), None)
+            stage_ids = self._doc_order.pop((tenant_id, stage_doc_id), [])
+            new_ids: list[str] = []
+            for sid in stage_ids:
+                sp, can_b, ctx_b = self._spans.pop((tenant_id, sid))
+                new_sid = f"{live_doc_id}::s{sp.ordinal:06d}"
+                new_ref = f"memory://hcir_spans/{tenant_id}/{live_doc_id}/{new_sid}#{sp.content_hash[:16]}"
+                new_sp = sp.model_copy(
+                    update={"span_id": new_sid, "doc_id": live_doc_id, "content_ref": new_ref}
+                )
+                self._spans[(tenant_id, new_sid)] = (new_sp, can_b, ctx_b)
+                new_ids.append(new_sid)
+            new_ids.sort(key=lambda s: self._spans[(tenant_id, s)][0].ordinal)
+            self._doc_order[(tenant_id, live_doc_id)] = new_ids
+            self._docs.pop((tenant_id, stage_doc_id), None)
+            promoted = replace(staged_m, doc_id=live_doc_id)
+            self._docs[(tenant_id, live_doc_id)] = promoted
+            return promoted
+
     def list_all_documents(self) -> list[tuple[str, str]]:
         with self._lock:
             return sorted(self._docs.keys())
@@ -1387,6 +1435,112 @@ class SQLiteSpanStore(ISpanStore):
             )
             self._maybe_commit(conn)
             return int(cur.rowcount)
+
+    def swap_document_from_stage(
+        self,
+        tenant_id: str,
+        stage_doc_id: str,
+        live_doc_id: str,
+        *,
+        expected_revision_id: str | None = None,
+        expected_content_hash: str | None = None,
+    ) -> DocumentManifest:
+        """Atomically promote staged document rows to *live_doc_id* in ONE SQLite transaction."""
+        with self._conn() as conn:
+            if conn.in_transaction:
+                conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                staged_row = conn.execute(
+                    f"SELECT {_DOCUMENT_SELECT_COLS} FROM hcir_documents WHERE tenant_id = ? AND doc_id = ?",  # nosec B608
+                    (tenant_id, stage_doc_id),
+                ).fetchone()
+                if staged_row is None:
+                    raise ValueError(f"Staged document '{stage_doc_id}' not found")
+                staged_m = _row_to_manifest(staged_row)
+
+                if expected_revision_id is not None or expected_content_hash is not None:
+                    live_row = conn.execute(
+                        f"SELECT {_DOCUMENT_SELECT_COLS} FROM hcir_documents WHERE tenant_id = ? AND doc_id = ?",  # nosec B608
+                        (tenant_id, live_doc_id),
+                    ).fetchone()
+                    live_m = _row_to_manifest(live_row) if live_row is not None else None
+                    if expected_revision_id is not None and (
+                        live_m is None or live_m.revision_id != expected_revision_id
+                    ):
+                        raise ValueError(
+                            f"Concurrent modification conflict on '{live_doc_id}': expected revision '{expected_revision_id}'"
+                        )
+                    if expected_content_hash is not None and (
+                        live_m is None or live_m.content_hash != expected_content_hash
+                    ):
+                        raise ValueError(
+                            f"Concurrent modification conflict on '{live_doc_id}': content hash mismatch"
+                        )
+
+                conn.execute(
+                    "DELETE FROM hcir_spans WHERE tenant_id = ? AND doc_id = ?",
+                    (tenant_id, live_doc_id),
+                )
+                conn.execute(
+                    "DELETE FROM hcir_documents WHERE tenant_id = ? AND doc_id = ?",
+                    (tenant_id, live_doc_id),
+                )
+
+                stage_spans = conn.execute(
+                    "SELECT span_id, ordinal, byte_start, byte_end, context_byte_start, "
+                    "context_byte_end, char_len, token_estimate, content_hash, "
+                    "section_path_json, symbols_json, canonical_bytes, context_bytes, created_at "
+                    "FROM hcir_spans WHERE tenant_id = ? AND doc_id = ? ORDER BY ordinal ASC",
+                    (tenant_id, stage_doc_id),
+                ).fetchall()
+                for srow in stage_spans:
+                    ordinal = int(srow[1])
+                    span_hash = str(srow[8])
+                    new_sid = f"{live_doc_id}::s{ordinal:06d}"
+                    new_ref = (
+                        f"sqlite://hcir_spans/{tenant_id}/{live_doc_id}/{new_sid}#{span_hash[:16]}"
+                    )
+                    conn.execute(
+                        "INSERT INTO hcir_spans ("
+                        "tenant_id, span_id, doc_id, ordinal, byte_start, byte_end, "
+                        "context_byte_start, context_byte_end, char_len, token_estimate, "
+                        "content_hash, section_path_json, symbols_json, content_ref, "
+                        "canonical_bytes, context_bytes, created_at"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            tenant_id,
+                            new_sid,
+                            live_doc_id,
+                            ordinal,
+                            int(srow[2]),
+                            int(srow[3]),
+                            int(srow[4]),
+                            int(srow[5]),
+                            int(srow[6]),
+                            int(srow[7]),
+                            span_hash,
+                            srow[9],
+                            srow[10],
+                            new_ref,
+                            srow[11],
+                            srow[12],
+                            float(srow[13]),
+                        ),
+                    )
+                conn.execute(
+                    "DELETE FROM hcir_spans WHERE tenant_id = ? AND doc_id = ?",
+                    (tenant_id, stage_doc_id),
+                )
+                conn.execute(
+                    "UPDATE hcir_documents SET doc_id = ? WHERE tenant_id = ? AND doc_id = ?",
+                    (live_doc_id, tenant_id, stage_doc_id),
+                )
+                conn.commit()
+                return replace(staged_m, doc_id=live_doc_id)
+            except Exception:
+                conn.rollback()
+                raise
 
     def list_all_documents(self) -> list[tuple[str, str]]:
         with self._conn() as conn:

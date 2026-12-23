@@ -3600,8 +3600,9 @@ def test_6134c865_late_replace_rollback_full_replay_reauth_and_zero_effect_termi
         real_ingest_text = lio_mod.ingest_text
         fail_once = {"armed": True}
 
+        # 1. Late replacement failure during atomic swap leaves prior revision, content, spans & visibility untouched
         def _flaky_ingest_text(store: Any, content: Any, **kw: Any) -> Any:
-            if kw.get("doc_id") == "draft_late" and fail_once["armed"]:
+            if str(kw.get("doc_id", "")).startswith("__stage_") and fail_once["armed"]:
                 fail_once["armed"] = False
                 raise OSError("injected late publication failure")
             return real_ingest_text(store, content, **kw)
@@ -3732,28 +3733,9 @@ def test_6134c865_late_replace_rollback_full_replay_reauth_and_zero_effect_termi
                 require_principal=True,
             )
 
-        # 2d. de622cea P0: backup failure aborts BEFORE any deletion; claim-delete failure restores old doc
-        real_read_span = lio.span_store.read_span_bytes
-
-        def _broken_backup(*args: Any, **kwargs: Any) -> Any:
-            raise OSError("backup unavailable")
-
-        monkeypatch.setattr(lio.span_store, "read_span_bytes", _broken_backup)
-        with pytest.raises(RuntimeError, match="Aborting replacement"):
-            lio.ingest_collection_document(
-                tenant_id="t_late",
-                project_id="p1",
-                collection_id="c1",
-                doc_id="draft_late",
-                content="# Alpha\nShould never delete.\n",
-                revision_id="rev-3",
-                principal_id="alice",
-                approval_status="draft",
-            )
-        monkeypatch.setattr(lio.span_store, "read_span_bytes", real_read_span)
-        after_backup_fail = lio.span_store.get_document_manifest("t_late", "draft_late")
-        assert after_backup_fail is not None and after_backup_fail.content_hash == orig_hash
-
+        # 2d. c4c59c00 P0: claim-delete failure with resized chunks preserves EXACT span count & digest;
+        # standalone ingest_document interrupted stream preserves original doc completely.
+        orig_spans = lio.span_store.list_document_spans("t_late", "draft_late")
         real_del_claims = lio.claim_store.delete_document_claims
         claim_fail = {"armed": True}
 
@@ -3770,15 +3752,36 @@ def test_6134c865_late_replace_rollback_full_replay_reauth_and_zero_effect_termi
                 project_id="p1",
                 collection_id="c1",
                 doc_id="draft_late",
-                content="# Alpha\nShould restore after claim failure.\n",
+                content="# Alpha\nShould preserve exact layout on claim failure.\n",
                 revision_id="rev-4",
                 principal_id="alice",
                 approval_status="draft",
+                target_span_bytes=512,
+                min_span_bytes=128,
             )
         after_claim_fail = lio.span_store.get_document_manifest("t_late", "draft_late")
+        after_spans = lio.span_store.list_document_spans("t_late", "draft_late")
         assert after_claim_fail is not None
         assert after_claim_fail.revision_id == "rev-1"
         assert after_claim_fail.content_hash == orig_hash
+        assert [s.span_id for s in after_spans] == [s.span_id for s in orig_spans]
+
+        # 2e. Standalone ingest_document interrupted stream never deletes live doc
+        def _broken_stream() -> Any:
+            yield b"partial input chunk"
+            raise OSError("stream interrupted")
+
+        with pytest.raises(OSError, match="stream interrupted"):
+            lio.ingest_document(
+                tenant_id="t_late",
+                doc_id="draft_late",
+                content=_broken_stream(),
+                principal_id="alice",
+            )
+        after_stream = lio.span_store.get_document_manifest("t_late", "draft_late")
+        assert after_stream is not None
+        assert after_stream.revision_id == "rev-1"
+        assert after_stream.content_hash == orig_hash
     finally:
         lio.close()
 
