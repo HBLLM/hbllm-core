@@ -1404,7 +1404,42 @@ class LargeIOService:
         clean_pid = str(principal_id or "").strip()
         if require_principal and not clean_pid:
             raise PermissionError("Authenticated principal_id required")
-        owned_doc_ids = self._get_owned_doc_ids(tenant_id, clean_pid) if clean_pid else None
+        same_db = (
+            bool(self._owner_db_path)
+            and getattr(self.span_store, "_db_path", None) == self._owner_db_path
+        )
+        pre_snap_by_id: dict[str, tuple[str, str]] | None = None
+        if clean_pid:
+            if same_db and hasattr(self.span_store, "list_documents_for_principal"):
+                pre_manifests = self.span_store.list_documents_for_principal(
+                    tenant_id,
+                    clean_pid,
+                    project_id=project_id,
+                    collection_id=collection_id,
+                    authorized_project_ids=authorized_project_ids,
+                    include_superseded=True,
+                )
+                pre_manifests = [
+                    m for m in pre_manifests if (tenant_id, m.doc_id) not in self._doc_tombstones
+                ]
+                owned_doc_ids: set[str] | None = {m.doc_id for m in pre_manifests}
+                pre_snap_by_id = {m.doc_id: (m.revision_id, m.content_hash) for m in pre_manifests}
+            else:
+                owned_doc_ids = self._get_owned_doc_ids(tenant_id, clean_pid)
+                pre_docs = self.span_store.list_documents(
+                    tenant_id,
+                    project_id=project_id,
+                    collection_id=collection_id,
+                    authorized_project_ids=authorized_project_ids,
+                    include_superseded=True,
+                )
+                pre_snap_by_id = {
+                    m.doc_id: (m.revision_id, m.content_hash)
+                    for m in pre_docs
+                    if m.doc_id in owned_doc_ids
+                }
+        else:
+            owned_doc_ids = None
         nav_mode = (
             mode if isinstance(mode, NavigatorTaskMode) else NavigatorTaskMode(str(mode).lower())
         )
@@ -1430,15 +1465,39 @@ class LargeIOService:
             authorized_doc_ids=frozenset(owned_doc_ids) if owned_doc_ids is not None else None,
         )
 
-        manifests = self.span_store.list_documents(
-            tenant_id,
-            project_id=project_id,
-            collection_id=collection_id,
-            authorized_project_ids=authorized_project_ids,
-            include_superseded=True,
-        )
-        if owned_doc_ids is not None:
-            manifests = [m for m in manifests if m.doc_id in owned_doc_ids]
+        if clean_pid:
+            if same_db and hasattr(self.span_store, "list_documents_for_principal"):
+                manifests = self.span_store.list_documents_for_principal(
+                    tenant_id,
+                    clean_pid,
+                    project_id=project_id,
+                    collection_id=collection_id,
+                    authorized_project_ids=authorized_project_ids,
+                    include_superseded=True,
+                )
+                manifests = [
+                    m for m in manifests if (tenant_id, m.doc_id) not in self._doc_tombstones
+                ]
+                post_owned_ids: set[str] | None = {m.doc_id for m in manifests}
+            else:
+                post_owned_ids = self._get_owned_doc_ids(tenant_id, clean_pid)
+                manifests = self.span_store.list_documents(
+                    tenant_id,
+                    project_id=project_id,
+                    collection_id=collection_id,
+                    authorized_project_ids=authorized_project_ids,
+                    include_superseded=True,
+                )
+                manifests = [m for m in manifests if m.doc_id in post_owned_ids]
+            owned_doc_ids = post_owned_ids
+        else:
+            manifests = self.span_store.list_documents(
+                tenant_id,
+                project_id=project_id,
+                collection_id=collection_id,
+                authorized_project_ids=authorized_project_ids,
+                include_superseded=True,
+            )
         manifest_by_id = {m.doc_id: m for m in manifests}
 
         hydrated_items: list[dict[str, Any]] = []
@@ -1498,9 +1557,6 @@ class LargeIOService:
         enum_records = list(bundle.enumerated_records)
         if owned_doc_ids is not None:
             enum_records = [r for r in enum_records if str(r.get("doc_id", "")) in owned_doc_ids]
-        acl_filtered_all = (
-            owned_doc_ids is not None and not hydrated_items and not conflicts and not enum_records
-        )
         reasoning_paths = (
             []
             if (owned_doc_ids is not None and not hydrated_items)
@@ -1508,6 +1564,41 @@ class LargeIOService:
                 [[str(src), str(rel), str(dst)] for src, rel, dst in path]
                 for path in bundle.graph_paths
             ]
+        )
+        # Revalidate that every referenced document remained authorized AND unchanged
+        # (revision_id, content_hash) across navigation/hydration before building output,
+        # invoking any reasoning provider, or persisting the audit record (11e4465a P0).
+        if pre_snap_by_id is not None and owned_doc_ids is not None:
+            ref_ids: set[str] = set()
+            for it_d in hydrated_items:
+                if it_d.get("doc_id"):
+                    ref_ids.add(str(it_d["doc_id"]))
+            for cf_d in conflicts:
+                if cf_d.get("doc_a"):
+                    ref_ids.add(str(cf_d["doc_a"]))
+                if cf_d.get("doc_b"):
+                    ref_ids.add(str(cf_d["doc_b"]))
+            for er_d in enum_records:
+                if er_d.get("doc_id"):
+                    ref_ids.add(str(er_d["doc_id"]))
+            snapshot_stale = False
+            for rid in ref_ids:
+                cur_m = manifest_by_id.get(rid)
+                if (
+                    rid not in owned_doc_ids
+                    or (tenant_id, rid) in self._doc_tombstones
+                    or cur_m is None
+                    or pre_snap_by_id.get(rid) != (cur_m.revision_id, cur_m.content_hash)
+                ):
+                    snapshot_stale = True
+                    break
+            if snapshot_stale:
+                hydrated_items = []
+                conflicts = []
+                enum_records = []
+                reasoning_paths = []
+        acl_filtered_all = (
+            owned_doc_ids is not None and not hydrated_items and not conflicts and not enum_records
         )
 
         tokens_used = 0

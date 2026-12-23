@@ -4060,6 +4060,65 @@ def test_9fb7bc3f_swap_prevents_approval_and_create_races_and_hides_stage(tmp_pa
                 == []
             )
             lio_v2._get_owned_doc_ids = orig_get_owned  # type: ignore[method-assign]
+
+            # 6. 11e4465a P0: concurrent public->private swap during query_collection
+            # navigation MUST discard stale/private results before answer, provider, or audit save.
+            import asyncio
+
+            lio_v2.ingest_collection_document(
+                tenant_id="t_v",
+                project_id="p1",
+                collection_id="c1",
+                doc_id="query_race_doc",
+                content="A complete line of public data.\n",
+                revision_id="r1",
+                principal_id="alice",
+                visibility="public",
+                approval_status="draft",
+            )
+            orig_nav = lio_v2.navigator.navigate_collection
+
+            def _interleaved_nav(**kw: Any) -> Any:
+                writer = LargeIOService(rehydrate_on_boot=False, db_path=db_vis)
+                try:
+                    writer.ingest_collection_document(
+                        tenant_id="t_v",
+                        project_id="p1",
+                        collection_id="c1",
+                        doc_id="query_race_doc",
+                        content="PRIVATE_R2_SECRET_LINE\n",
+                        revision_id="r2",
+                        principal_id="alice",
+                        visibility="private",
+                        approval_status="draft",
+                    )
+                finally:
+                    writer.close()
+                return orig_nav(**kw)
+
+            lio_v2.navigator.navigate_collection = _interleaved_nav  # type: ignore[method-assign]
+            try:
+                q_bob = asyncio.run(
+                    lio_v2.query_collection(
+                        tenant_id="t_v",
+                        project_id="p1",
+                        collection_id="c1",
+                        query="list lines",
+                        mode="global_enumeration",
+                        enum_pattern=".+",
+                        principal_id="bob",
+                        require_principal=True,
+                    )
+                )
+            finally:
+                lio_v2.navigator.navigate_collection = orig_nav  # type: ignore[method-assign]
+            assert "PRIVATE_R2_SECRET_LINE" not in q_bob["answer"]
+            assert q_bob["abstained"] is True
+            assert q_bob["evidence"] == []
+            assert q_bob["enumerated_records"] == []
+            saved_bob = lio_v2.audit_store.get_execution("t_v", q_bob["execution_id"])
+            assert saved_bob is not None
+            assert "PRIVATE_R2_SECRET_LINE" not in str(saved_bob)
         finally:
             lio_v2.close()
 
