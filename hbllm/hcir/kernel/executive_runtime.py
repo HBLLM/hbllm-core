@@ -943,7 +943,7 @@ class ExecutiveRuntime:
         intents: dict[str, dict[str, Any]] = {}
         batches_by_run: dict[str, dict[int, dict[str, Any]]] = {}
         terminal_runs: set[str] = set()
-        quarantined_state: dict[str, bool] = {}
+        quarantined_state: dict[str, tuple[bool, tuple[int, ...]]] = {}
         for ev in journal.replay(from_seq=0):
             data = getattr(ev, "data", None)
             if not isinstance(data, dict):
@@ -974,7 +974,13 @@ class ExecutiveRuntime:
                 ):
                     terminal_runs.add(run_id)
             elif ev_name == "offline_consolidation_quarantined":
-                quarantined_state[run_id] = bool(data.get("has_uncertain_batch"))
+                raw_idxs = data.get("batch_indices") or ()
+                norm_idxs = (
+                    tuple(sorted(int(i) for i in raw_idxs))
+                    if isinstance(raw_idxs, (list, tuple))
+                    else ()
+                )
+                quarantined_state[run_id] = (bool(data.get("has_uncertain_batch")), norm_idxs)
 
         recovered_runs: list[str] = []
         for run_id, intent_data in intents.items():
@@ -985,6 +991,8 @@ class ExecutiveRuntime:
             committed_tx_ids = [str(b.get("tx_id") or "") for b in batch_entries if b.get("tx_id")]
             pre_digest = str(intent_data.get("pre_snapshot_digest") or "")
             has_uncertain = any(b.get("uncertain") is True for b in batch_entries)
+            batch_indices = tuple(sorted(batch_map))
+            q_sig = (has_uncertain, batch_indices)
             if not batch_entries or has_uncertain:
                 reconciled = False
             else:
@@ -1010,7 +1018,7 @@ class ExecutiveRuntime:
                     },
                 )
                 recovered_runs.append(run_id)
-            elif quarantined_state.get(run_id) != has_uncertain:
+            elif quarantined_state.get(run_id) != q_sig:
                 self._record_journal_event(
                     author="offline_consolidation",
                     session_id=self._session_id,
@@ -1019,6 +1027,7 @@ class ExecutiveRuntime:
                         "consolidation_run_id": run_id,
                         "pre_snapshot_digest": pre_digest,
                         "batches_found": len(batch_entries),
+                        "batch_indices": list(batch_indices),
                         "has_uncertain_batch": has_uncertain,
                         "reconciled": False,
                         "requires_reconciliation": True,

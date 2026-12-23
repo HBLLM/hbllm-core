@@ -347,6 +347,15 @@ class EffectOperationLedger:
             error_message=reason,
         )
 
+    def mark_denied(self, operation_id: str, *, reason: str) -> bool:
+        """Transition a confirmed never-sent RESERVED operation to DENIED."""
+        return self._cas_transition(
+            operation_id,
+            (OperationLifecycleState.RESERVED.value,),
+            OperationLifecycleState.DENIED.value,
+            error_message=reason,
+        )
+
     def mark_reported(
         self,
         operation_id: str,

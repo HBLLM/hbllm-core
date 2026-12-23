@@ -1200,35 +1200,45 @@ class LargeIOService:
             finally:
                 self.span_store.delete_document(tenant_id, stage_doc_id)
 
-            # Capture recoverable backup of prior revision before destructive live swap.
+            # Capture recoverable backup of prior revision BEFORE any destructive live swap.
+            # Abort immediately if the existing revision cannot be backed up completely.
             try:
                 old_spans = self.span_store.list_document_spans(tenant_id, doc_id)
-                if old_spans:
-                    raw_parts: list[bytes] = []
-                    for sp in sorted(old_spans, key=lambda s: int(getattr(s, "ordinal", 0))):
-                        chunk = self.span_store.read_span_bytes(
-                            tenant_id, sp.span_id, include_overlap=False
+                if not old_spans:
+                    raise RuntimeError(
+                        f"Cannot replace '{doc_id}': prior document spans unavailable for backup"
+                    )
+                raw_parts: list[bytes] = []
+                for sp in sorted(old_spans, key=lambda s: int(getattr(s, "ordinal", 0))):
+                    chunk = self.span_store.read_span_bytes(
+                        tenant_id, sp.span_id, include_overlap=False
+                    )
+                    if chunk is None:
+                        raise RuntimeError(
+                            f"Cannot replace '{doc_id}': span '{sp.span_id}' unreadable for backup"
                         )
-                        if chunk is None:
-                            raw_parts = []
-                            break
-                        raw_parts.append(chunk)
-                    if raw_parts:
-                        backup_content = b"".join(raw_parts).decode("utf-8")
-            except Exception as exc:
-                logger.debug("Backup capture skipped for '%s': %s", doc_id, exc)
-                backup_content = None
+                    raw_parts.append(chunk)
+                backup_content = b"".join(raw_parts).decode("utf-8")
+                if not backup_content:
+                    raise RuntimeError(
+                        f"Cannot replace '{doc_id}': captured backup content is empty"
+                    )
+            except Exception as backup_exc:
+                raise RuntimeError(
+                    f"Aborting replacement of '{doc_id}' before mutation: backup failed ({backup_exc})"
+                ) from backup_exc
             with self._lock:
                 backup_visibility = self._doc_visibility.get((tenant_id, doc_id))
 
         live_deleted = False
         try:
             if existing is not None:
+                # Arm rollback BEFORE the first destructive operation (index/span/claim/visibility).
+                live_deleted = True
                 self.hybrid_index.remove_document(tenant_id, doc_id)
                 self.hierarchical_index.remove_document(tenant_id, doc_id)
                 self.span_store.delete_document(tenant_id, doc_id)
                 self.claim_store.delete_document_claims(tenant_id, doc_id)
-                live_deleted = True
 
             if clean_vis:
                 self._set_doc_visibility(tenant_id, doc_id, clean_vis)
@@ -1821,17 +1831,20 @@ class LargeIOService:
                     raise PermissionError(
                         "Execution replay denied: referenced evidence revoked or unauthorized"
                     )
-                if ref_doc in doc_revs:
-                    live_m = self.span_store.get_document_manifest(tenant_id, ref_doc)
-                    snap = doc_revs[ref_doc]
-                    if (
-                        live_m is None
-                        or live_m.revision_id != snap.get("revision_id")
-                        or live_m.content_hash != snap.get("content_hash")
-                    ):
-                        raise PermissionError(
-                            "Execution replay denied: referenced document revision/content changed"
-                        )
+                if ref_doc not in doc_revs:
+                    raise PermissionError(
+                        "Execution replay denied: missing document revision snapshot"
+                    )
+                live_m = self.span_store.get_document_manifest(tenant_id, ref_doc)
+                snap = doc_revs[ref_doc]
+                if (
+                    live_m is None
+                    or live_m.revision_id != snap.get("revision_id")
+                    or live_m.content_hash != snap.get("content_hash")
+                ):
+                    raise PermissionError(
+                        "Execution replay denied: referenced document revision/content changed"
+                    )
         return rec
 
 

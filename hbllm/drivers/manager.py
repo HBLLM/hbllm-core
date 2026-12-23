@@ -733,14 +733,24 @@ class DriverManager:
         )
         if not re_ok or self._driver_generations.get(driver_name, 0) != envelope.driver_generation:
             self._gateway.revoke_operation(envelope.operation_id)
-            self._effect_ledger.mark_unknown(
-                envelope.operation_id, reason=re_err or "generation changed before send"
-            )
+            reason = re_err or "Device generation changed before dispatch"
+            if not self._effect_ledger.mark_denied(envelope.operation_id, reason=reason):
+                self._effect_ledger.mark_unknown(envelope.operation_id, reason=reason)
+                return DriverFeedback(
+                    success=False,
+                    info={
+                        "action_rejected_by_gateway": True,
+                        "rejection_reason": reason,
+                        "driver_dispatched": False,
+                        "operation_state": "unknown",
+                        "reconciliation_required": True,
+                    },
+                )
             return DriverFeedback(
                 success=False,
                 info={
                     "action_rejected_by_gateway": True,
-                    "rejection_reason": re_err or "Device generation changed before dispatch",
+                    "rejection_reason": reason,
                     "driver_dispatched": False,
                     "operation_state": "denied",
                 },

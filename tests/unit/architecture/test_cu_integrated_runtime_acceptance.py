@@ -3676,6 +3676,109 @@ def test_6134c865_late_replace_rollback_full_replay_reauth_and_zero_effect_termi
                 principal_id="alice",
                 require_principal=True,
             )
+
+        # 2b. Path-only revoked dependency (NOT listed in doc_revisions) MUST also be rejected
+        lio.audit_store.save_execution(
+            "t_late",
+            "exec_path_only_revoked",
+            "p1",
+            "c1",
+            "path only query",
+            "local",
+            1.0,
+            {
+                "execution_id": "exec_path_only_revoked",
+                "project_id": "p1",
+                "principal_id": "alice",
+                "evidence": [{"doc_id": "draft_late"}],
+                "reasoning_paths": [
+                    [["doc::t_late::draft_late", "link", "doc::t_late::revoked_only_path"]]
+                ],
+                "doc_revisions": {
+                    "draft_late": {"revision_id": "rev-1", "content_hash": orig_hash},
+                },
+            },
+        )
+        with pytest.raises(PermissionError, match="revoked or unauthorized"):
+            lio.get_execution_record(
+                tenant_id="t_late",
+                execution_id="exec_path_only_revoked",
+                principal_id="alice",
+                require_principal=True,
+            )
+
+        # 2c. Missing doc_revisions snapshot for owned doc fails closed
+        lio.audit_store.save_execution(
+            "t_late",
+            "exec_missing_snap",
+            "p1",
+            "c1",
+            "missing snap query",
+            "local",
+            1.0,
+            {
+                "execution_id": "exec_missing_snap",
+                "project_id": "p1",
+                "principal_id": "alice",
+                "evidence": [{"doc_id": "draft_late"}],
+                "doc_revisions": {},
+            },
+        )
+        with pytest.raises(PermissionError, match="missing document revision snapshot"):
+            lio.get_execution_record(
+                tenant_id="t_late",
+                execution_id="exec_missing_snap",
+                principal_id="alice",
+                require_principal=True,
+            )
+
+        # 2d. de622cea P0: backup failure aborts BEFORE any deletion; claim-delete failure restores old doc
+        real_read_span = lio.span_store.read_span_bytes
+
+        def _broken_backup(*args: Any, **kwargs: Any) -> Any:
+            raise OSError("backup unavailable")
+
+        monkeypatch.setattr(lio.span_store, "read_span_bytes", _broken_backup)
+        with pytest.raises(RuntimeError, match="Aborting replacement"):
+            lio.ingest_collection_document(
+                tenant_id="t_late",
+                project_id="p1",
+                collection_id="c1",
+                doc_id="draft_late",
+                content="# Alpha\nShould never delete.\n",
+                revision_id="rev-3",
+                principal_id="alice",
+                approval_status="draft",
+            )
+        monkeypatch.setattr(lio.span_store, "read_span_bytes", real_read_span)
+        after_backup_fail = lio.span_store.get_document_manifest("t_late", "draft_late")
+        assert after_backup_fail is not None and after_backup_fail.content_hash == orig_hash
+
+        real_del_claims = lio.claim_store.delete_document_claims
+        claim_fail = {"armed": True}
+
+        def _flaky_del_claims(*args: Any, **kwargs: Any) -> Any:
+            if claim_fail["armed"]:
+                claim_fail["armed"] = False
+                raise OSError("claim store failure")
+            return real_del_claims(*args, **kwargs)
+
+        monkeypatch.setattr(lio.claim_store, "delete_document_claims", _flaky_del_claims)
+        with pytest.raises(OSError, match="claim store failure"):
+            lio.ingest_collection_document(
+                tenant_id="t_late",
+                project_id="p1",
+                collection_id="c1",
+                doc_id="draft_late",
+                content="# Alpha\nShould restore after claim failure.\n",
+                revision_id="rev-4",
+                principal_id="alice",
+                approval_status="draft",
+            )
+        after_claim_fail = lio.span_store.get_document_manifest("t_late", "draft_late")
+        assert after_claim_fail is not None
+        assert after_claim_fail.revision_id == "rev-1"
+        assert after_claim_fail.content_hash == orig_hash
     finally:
         lio.close()
 
