@@ -273,7 +273,7 @@ hbllm/drivers/blackbox_state.py,a17bfb6d001b6b52a5ccd217b796aca92efac8b3,prod_co
 hbllm/drivers/cognitive_blackbox.py,88e740da5c5fe7fbaefd595b3a409734c1679367,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/drivers/discovery.py,067d002c4ec92882e762e5872277fe073922beaa,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/drivers/knowledge_graph.py,590cd1c1485ab5e63f43bab5e0345d2587e43af9,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
-hbllm/drivers/manager.py,ad75507f516a1f82ac7a61f441bce168659616a0,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
+hbllm/drivers/manager.py,7212d05e0e98499a4475571d2701c02da1d5473a,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/drivers/motor_authorization.py,6a7c9f5e1cfdecf119d24f4dd29f4a6797972277,code,drivers,true,runtime_motor_authority,delta_review_ce710782,REVIEWED,MM-022;CU-R07,tests/integration/drivers/test_grounded_device_manager.py,Added in dc1f77d4/ce710782 re-audit closure
 hbllm/drivers/network_driver.py,7a563b37742c726640a0dd2ab3910791d9a555d2,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/drivers/node.py,7eb9a50c8835e4f7cb450299e6f6b76114e6ba44,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
@@ -453,7 +453,7 @@ hbllm/hcir/kernel/consensus_engine.py,64565d3d1ce14e90c960859a79b4a21e11ed6cfa,p
 hbllm/hcir/kernel/contracts.py,65e12819e4f72f41801469ffb438eb9374b34596,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/hcir/kernel/event_bus.py,9845d80b13ce1d3734fb591d8656d6d133fe054b,prod_core,core,true,core cognitive module,modified_and_verified_in_C1,VERIFIED,CU-023,tests/unit/architecture/test_cu_c1_authority.py,
 hbllm/hcir/kernel/executive_controller.py,ca102e01c75356bfd804b12cec2f620fadd1aaa5,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
-hbllm/hcir/kernel/executive_runtime.py,dbe7a512ce841a1c5fcd4a72fcc5e5bb1ac26a41,prod_core,core,true,core cognitive module,targeted_source_read_C0,FINDING_OPEN,CU-017,tests/unit/architecture/test_cu_baseline_probes.py,
+hbllm/hcir/kernel/executive_runtime.py,03f8f50793671bb6622d83f5d9d006d1117d8228,prod_core,core,true,core cognitive module,targeted_source_read_C0,FINDING_OPEN,CU-017,tests/unit/architecture/test_cu_baseline_probes.py,
 hbllm/hcir/kernel/executor.py,fd1eedacf8c842240e96371e04bc6b49d5b6b949,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/hcir/kernel/governance/constitutional_verifier.py,10b95f33c1994fbe4df3a5a669d4d7bd39501d1d,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/hcir/kernel/governance/epistemic_gate.py,1d2d34724fa01b72699b98da29b3b4f28014387f,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
@@ -660,7 +660,7 @@ hbllm/hcir/spatial_entities.py,0f8bdaea65535cfedbe4dc2048e67f2c88ef34c5,prod_cor
 hbllm/hcir/stdlib.py,85f91f896fe62a26c2f9c5d6f9e8e51e204f3377,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/hcir/stores/__init__.py,7b4c99d75214b080cabc4dbfd57b56a04cbb6e7c,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/hcir/stores/claim_store.py,45a1297bcde7ee6c07b6125f2d8b637d49956a85,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
-hbllm/hcir/stores/effect_operation_ledger.py,4eb1901c6d97b3e44fa732b14943669c010bb4fb,code,hcir_stores,true,durable_effect_ledger,delta_review_ce710782,REVIEWED,MM-022;CU-R07,tests/integration/drivers/test_grounded_device_manager.py,Added in dc1f77d4/ce710782 re-audit closure
+hbllm/hcir/stores/effect_operation_ledger.py,60d80e9d93713cabd0f6033e717863acc08fa498,code,hcir_stores,true,durable_effect_ledger,delta_review_ce710782,REVIEWED,MM-022;CU-R07,tests/integration/drivers/test_grounded_device_manager.py,Added in dc1f77d4/ce710782 re-audit closure
 hbllm/hcir/stores/evidence_audit_store.py,cf51091fec0114263d1d1fea8ea6ef1c91ce6189,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/hcir/stores/hybrid_span_index.py,2fc6d4b1dda1f89cf78ae382ccde891ac86a5df8,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/hcir/stores/json_graph_store.py,950437a7299850368cd5cad6f195fa259272bda6,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
@@ -872,7 +872,7 @@ hbllm/serving/deps.py,ae9b0241df50b7da9f26401902184e7baec05e2e,prod_serving,serv
 hbllm/serving/device_bridge.py,a537e994702200755ee0e03223327fe6cebe8cc1,prod_serving,serving,true,serving entrypoint/runtime,git_ls_files_inventory,INVENTORIED,,,
 hbllm/serving/document_extractors.py,1dd2533aaa693117313deeaafd65065892f3729a,prod_serving,serving,true,serving entrypoint/runtime,modified_and_verified_in_C5,VERIFIED,CU-026,tests/unit/architecture/test_cu_c5_chat_io_artifacts.py,
 hbllm/serving/errors.py,4187aeb1c4f2e5bd4cd31bf7cf07c6157c3e2b92,prod_serving,serving,true,serving entrypoint/runtime,git_ls_files_inventory,INVENTORIED,,,
-hbllm/serving/large_io_service.py,fb4d0275e1537a9eb0beccd647a21307eceae13a,prod_serving,serving,true,serving entrypoint/runtime,modified_and_verified_in_C5,VERIFIED,CU-005,tests/unit/architecture/test_cu_c5_chat_io_artifacts.py,
+hbllm/serving/large_io_service.py,e8c71789ea03effc0a200c4749920316b58ea468,prod_serving,serving,true,serving entrypoint/runtime,modified_and_verified_in_C5,VERIFIED,CU-005,tests/unit/architecture/test_cu_c5_chat_io_artifacts.py,
 hbllm/serving/launcher.py,89deed7d8352b0f46787bfeef5c46dfcc102bf01,prod_serving,serving,true,serving entrypoint/runtime,git_ls_files_inventory,INVENTORIED,,,
 hbllm/serving/mcp_server.py,f157b35107044005c6693c90f50c72556ffdf74b,prod_serving,serving,true,serving entrypoint/runtime,git_ls_files_inventory,INVENTORIED,,,
 hbllm/serving/middleware/__init__.py,fee512e6191547bd20c6a524e3853a0ef995a035,prod_serving,serving,true,serving entrypoint/runtime,git_ls_files_inventory,INVENTORIED,,,
@@ -1370,7 +1370,7 @@ reports/audit/CU_ARCHITECTURE.md,2e296f5cfe2b3b05fe71de864092083e10e7f786,audit_
 reports/audit/CU_CAPABILITY_CONTRACT_MATRIX.csv,bd9f373fbb4bf686165354f983c8dd8269e12a31,audit_report,audit,true,audit artifact,authored_in_C0,REVIEWED,,,
 reports/audit/CU_ENTRYPOINT_MATRIX.csv,b7bb2c85a5114cea5a96886c28eb41d3f9e707ef,audit_report,audit,true,audit artifact,authored_in_C0,REVIEWED,,,
 reports/audit/CU_FILE_COVERAGE_LEDGER.csv,SELF,audit_report,audit,true,audit artifact,authored_in_C0,REVIEWED,,,
-reports/audit/CU_FINDING_REGISTER.csv,c5c83253f756953c790908b657144d4100fa3a1c,audit_report,audit,true,audit artifact,modified_and_verified_in_C5,VERIFIED,,,
+reports/audit/CU_FINDING_REGISTER.csv,323c784f4501d02e7321eb15d6ff5c58819671c2,audit_report,audit,true,audit artifact,modified_and_verified_in_C5,VERIFIED,,,
 reports/audit/CU_INTEGRATED_EVALUATION.json,816aad3d0a602b203d311de3b83d7e3639a31a1f,audit,cu_c9,true,C9 release deliverable,release_verification,VERIFIED,,,
 reports/audit/CU_MIGRATION_AND_COMPATIBILITY.md,16acfc69ccd5e2222d04f3908997b6cbcca37449,audit,cu_c9,true,C9 release deliverable,release_verification,VERIFIED,,,
 reports/audit/CU_RELEASE_REPORT.md,15e8b65d1fa4d2416158a74ee3825ecdf9471187,audit,cu_c9,true,C9 release deliverable,release_verification,VERIFIED,,,
@@ -1623,7 +1623,7 @@ tests/unit/architecture/test_cu_c5_chat_io_artifacts.py,9a33d3f5ab43647f1d9652c3
 tests/unit/architecture/test_cu_c6_c7_c8_lifecycle.py,727b08ab5f1479da3dbc924f0b854fd9d0b2a96e,test,cu_c6_c8,true,added in C6-C8,implementation_and_test,VERIFIED,,tests/unit/architecture/test_cu_c6_c7_c8_lifecycle.py,
 tests/unit/architecture/test_cu_e01_e41_acceptance.py,d835c44d7a592ed022a64372b8dcf3a47251e8c9,test,cu_c6_c8,true,added in C6-C8,implementation_and_test,VERIFIED,,tests/unit/architecture/test_cu_e01_e41_acceptance.py,
 tests/unit/architecture/test_cu_followup_residuals.py,763b23a73117868cbff92a899e602e7a88d6bb4b,test,qa,true,Follow-up re-audit residual closure,line_review_and_test,REVIEWED,CU-R02;CU-R03;CU-R04;CU-R05;CU-R06;CU-R07;CU-R08;CU-R09;CU-R10;CU-R11;CU-R12,tests/unit/architecture/test_cu_followup_residuals.py,Added in follow-up re-audit closure
-tests/unit/architecture/test_cu_integrated_runtime_acceptance.py,ac9923da39ff01fba94fd809e3d11e2df9af8fb5,test,architecture,true,Added during 148630be/5320dd44 re-audit closure,authored_and_executed,VERIFIED,CU-R02..CU-R12;MM-006..MM-047,tests/unit/architecture/test_cu_integrated_runtime_acceptance.py,Synced at 5320dd44
+tests/unit/architecture/test_cu_integrated_runtime_acceptance.py,cb9132cee8bd4481d0bb4cc0c625438283d46386,test,architecture,true,Added during 148630be/5320dd44 re-audit closure,authored_and_executed,VERIFIED,CU-R02..CU-R12;MM-006..MM-047,tests/unit/architecture/test_cu_integrated_runtime_acceptance.py,Synced at 5320dd44
 tests/unit/architecture/test_cu_q2_evidence_effects.py,85328354e17495aa2073bda718474c956e0dc02e,test,cu_q2,true,added in Q2,implementation_and_test,VERIFIED,CU-R05;CU-R08;CU-R09;CU-R10;MM-011;MM-014;MM-023;MM-040,tests/unit/architecture/test_cu_q2_evidence_effects.py,
 tests/unit/architecture/test_cu_q3_output_and_perception.py,b338dc21b963130390f3e605e87997cb893beb06,test,qa,true,Q3-Q4 re-audit closure,line_review_and_test,REVIEWED,CU-R12;CU-025;MM-027;MM-018;MM-046,tests/unit/architecture/test_cu_q3_output_and_perception.py,Added in Q3-Q4 re-audit closure
 tests/unit/architecture/test_cu_reaudit_probes.py,53e22f8a42697ae9b26eb518a2014d1d50aac535,test,cu_q0_q1,true,added in Q0-Q1,implementation_and_test,VERIFIED,CU-R02..CU-R11,tests/unit/architecture/test_cu_reaudit_probes.py,
