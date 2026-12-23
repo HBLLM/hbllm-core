@@ -306,3 +306,23 @@
   - `hbllm kernel status`: **`ONLINE (verified=True)`, `7` verification stages, `4` memory tiers, `0` divergences**.
   - `benchmarks.iiec.runner validate`: **`valid=true`, `protocol_id=iiec_dev_v2`, digest `90575aab53341510743d2c2dbc9c36f5af225435290165b6c0ab6052ca1bfc76`**.
   - `AGENTS.md`: **`22,379` bytes (`< 24,576`)**.
+
+### Full Closure & Verification Wave (`f425ebf8`)
+
+- **`f425ebf8880033fbfae11054fa76f981134ec49d`** — `fix(cu): close remaining safe_image, bridge, tombstone, studio snapshot & consolidation recovery gaps` (11 files, `+478/-106`).
+- **Pre-commit:** Ruff lint PASS, Ruff format PASS, full `mypy .` PASS (`Success: no issues found in 1228 source files`), Bandit PASS (`0` warnings).
+- **Targeted 84-test suite (pre-ratchet fix):** **`84 passed, 1 warning in 56.59s`**; after 1-line `bridge.py` 3-arg `getattr` ratchet fix: **`7 passed, 35 deselected, 1 warning in 53.56s`**.
+- **Full `tests/integration/ -rs` on `f425ebf8`:** **`90 passed, 2 skipped, 2 warnings in 65.32s (0:01:05)`**. Exact skips:
+  - `tests/integration/test_postgres_stores_live.py:48`: `Requires live PostgreSQL via HBLLM_DATABASE_URL and psycopg/psycopg2 installed`
+  - `tests/integration/test_postgres_stores_live.py:79`: `Requires live PostgreSQL via HBLLM_DATABASE_URL and psycopg/psycopg2 installed`
+- **Full `tests/unit/ -rs -q` on `f425ebf8`:** **`3,583 passed, 1 failed, 4 skipped, 81 warnings in 737.88s (0:12:17)`**.
+  - Sole failure: `tests/unit/architecture/test_cu_e01_e41_acceptance.py::test_e22_coverage_verifier_integrity_and_iiec_confidence_kind` (11 stale blob SHAs awaiting docs refresh for `f425ebf8`).
+  - Exact skips:
+    - `tests/unit/hcir/test_modular_mimo_solver.py:8`: `Legacy inductive_learner was purged in favor of Cognitive USB driver`
+    - `tests/unit/hcir/test_skill_acquisition.py:28`: `Legacy arc_skills were purged in favor of Cognitive USB driver`
+    - `tests/unit/architecture/test_cu_e01_e41_acceptance.py:926`: `BLOCKED_ENV (LOCAL_SINGLE_WRITER_ONLY): missing target tools: docker, psql, pg_isready`
+    - `tests/unit/plugins/test_plugin_bundle.py:429`: `sentinel-shield plugin not available`
+- **Rust CI parity on `f425ebf8`:** `cargo fmt --all -- --check` PASS, `cargo clippy --workspace -- -D warnings` PASS, `cargo test --workspace --no-default-features` **`154 passed, 0 failed`** (10 crates, 20 blocks: 10 unit + 10 doc-test).
+- **Wheel build & clean import smoke on `f425ebf8`:** `hbllm-0.1.0-py3-none-any.whl` (`3,138,041` B, `sha256=a667ee73f882756da0331ba65aebd8721800e721bb68c311bb775a9ad9835cf9`), `WHEEL_IMPORT_OK`.
+- **Runtime & protocol checks on `f425ebf8`:** `hbllm diagnostics` `10/10` crates / `4` tiers / `0` divergences; `hbllm kernel status` `ONLINE (verified=True)` / `7` stages / `0` divergences; `iiec_dev_v1.json` `valid=true` (`iiec_dev_v2`, digest `90575aab53341510743d2c2dbc9c36f5af225435290165b6c0ab6052ca1bfc76`); `AGENTS.md` `22,379` B.
+- **Pillow check (`2026-12-23`):** `pip index versions Pillow` still lists `LATEST: 13.0.0` (no `>=13.1.0` fix published on PyPI yet; `CVE-2026-137940` remains `BLOCKED_UPSTREAM` with `pip-audit` unsuppressed).
