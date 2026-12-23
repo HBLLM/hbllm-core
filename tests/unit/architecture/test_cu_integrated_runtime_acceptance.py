@@ -3985,6 +3985,81 @@ def test_9fb7bc3f_swap_prevents_approval_and_create_races_and_hides_stage(tmp_pa
                 require_principal=True,
             )
             assert [d["revision_id"] for d in alice_docs] == ["r2"]
+
+            # 5. 812cba82 P0: single joined SQLite snapshot prevents reader TOCTOU leak
+            # even when a writer commits public->private concurrently with listing.
+            lio_v2.ingest_collection_document(
+                tenant_id="t_v",
+                project_id="p1",
+                collection_id="c1",
+                doc_id="race_list_doc",
+                content="# Public\nPublic r1.\n",
+                doc_metadata={"label": "public-r1"},
+                revision_id="r1",
+                principal_id="alice",
+                visibility="public",
+                approval_status="draft",
+            )
+            # Calling list_collection_documents MUST NOT call _get_owned_doc_ids separately
+            # when sharing the SQLite DB with span_store (single atomic joined statement).
+            orig_get_owned = lio_v2._get_owned_doc_ids
+            lio_v2._get_owned_doc_ids = lambda *a, **kw: (_ for _ in ()).throw(  # type: ignore[method-assign]
+                AssertionError("list_collection_documents must use joined snapshot, not two reads")
+            )
+            bob_joined = lio_v2.list_collection_documents(
+                tenant_id="t_v",
+                project_id="p1",
+                collection_id="c1",
+                principal_id="bob",
+                require_principal=True,
+            )
+            assert [(d["doc_id"], d["revision_id"]) for d in bob_joined] == [
+                ("race_list_doc", "r1")
+            ]
+            # Writer commits private r2 -> bob sees [] on joined snapshot, alice sees r2
+            lio_v2.ingest_collection_document(
+                tenant_id="t_v",
+                project_id="p1",
+                collection_id="c1",
+                doc_id="race_list_doc",
+                content="# Private\nPrivate r2 secret.\n",
+                doc_metadata={"label": "private-r2"},
+                revision_id="r2",
+                principal_id="alice",
+                visibility="private",
+                approval_status="draft",
+            )
+            assert (
+                lio_v2.list_collection_documents(
+                    tenant_id="t_v",
+                    project_id="p1",
+                    collection_id="c1",
+                    principal_id="bob",
+                    require_principal=True,
+                )
+                == []
+            )
+            # Unowned manifest fails closed (excluded by INNER JOIN)
+            ingest_text(
+                lio_v2.span_store,
+                "unowned row",
+                tenant_id="t_v",
+                doc_id="unowned_doc",
+                project_id="p1",
+                collection_id="c1",
+                approval_status=ApprovalStatus.DRAFT,
+            )
+            assert (
+                lio_v2.list_collection_documents(
+                    tenant_id="t_v",
+                    project_id="p1",
+                    collection_id="c1",
+                    principal_id="bob",
+                    require_principal=True,
+                )
+                == []
+            )
+            lio_v2._get_owned_doc_ids = orig_get_owned  # type: ignore[method-assign]
         finally:
             lio_v2.close()
 

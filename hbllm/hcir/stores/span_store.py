@@ -1440,6 +1440,54 @@ class SQLiteSpanStore(ISpanStore):
             include_superseded=include_superseded,
         )
 
+    def list_documents_for_principal(
+        self,
+        tenant_id: str,
+        principal_id: str,
+        *,
+        project_id: str | None = None,
+        collection_id: str | None = None,
+        authorized_project_ids: Sequence[str] | None = None,
+        doc_lineage_id: str | None = None,
+        approval_statuses: Sequence[ApprovalStatus | str] | None = None,
+        as_of_date: str | None = None,
+        include_superseded: bool = True,
+    ) -> list[DocumentManifest]:
+        """Atomically read active manifests & owner ACL in ONE joined SQLite snapshot statement."""
+        clean_pid = str(principal_id or "").strip()
+        if not clean_pid:
+            return []
+        qualified_cols = ", ".join(f"d.{c.strip()}" for c in _DOCUMENT_SELECT_COLS.split(","))
+        with self._conn() as conn:
+            has_owners = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='large_io_doc_owners'"
+            ).fetchone()
+            if has_owners is None:
+                return []
+            rows = conn.execute(
+                f"""
+                SELECT {qualified_cols}
+                FROM hcir_documents d
+                INNER JOIN large_io_doc_owners o
+                    ON o.tenant_id = d.tenant_id AND o.doc_id = d.doc_id
+                WHERE d.tenant_id = ?
+                  AND substr(d.doc_id, 1, 8) != '__stage_'
+                  AND (o.owner_principal_id = ? OR o.visibility = 'public')
+                """,  # nosec B608
+                (tenant_id, clean_pid),
+            ).fetchall()
+        manifests = [_row_to_manifest(r) for r in rows]
+        return _filter_manifests_for_query(
+            manifests,
+            project_id=project_id,
+            collection_id=collection_id,
+            authorized_project_ids=authorized_project_ids,
+            doc_lineage_id=doc_lineage_id,
+            approval_statuses=approval_statuses,
+            as_of_date=as_of_date,
+            include_superseded=include_superseded,
+        )
+
     def delete_document_spans_from(self, tenant_id: str, doc_id: str, from_ordinal: int) -> int:
         with self._conn() as conn:
             cur = conn.execute(

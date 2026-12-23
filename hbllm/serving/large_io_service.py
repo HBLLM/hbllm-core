@@ -1126,6 +1126,25 @@ class LargeIOService:
         clean_pid = str(principal_id or "").strip()
         if require_principal and not clean_pid:
             raise PermissionError("Authenticated principal_id required")
+        same_db = (
+            bool(self._owner_db_path)
+            and getattr(self.span_store, "_db_path", None) == self._owner_db_path
+        )
+        if clean_pid and same_db and hasattr(self.span_store, "list_documents_for_principal"):
+            manifests = self.span_store.list_documents_for_principal(
+                tenant_id,
+                clean_pid,
+                project_id=project_id,
+                collection_id=collection_id,
+                authorized_project_ids=authorized_project_ids,
+                as_of_date=as_of_date,
+                include_superseded=include_superseded,
+            )
+            return [
+                self._manifest_to_dict(m)
+                for m in manifests
+                if (tenant_id, m.doc_id) not in self._doc_tombstones
+            ]
         owned_doc_ids = self._get_owned_doc_ids(tenant_id, clean_pid) if clean_pid else None
         manifests = self.span_store.list_documents(
             tenant_id,
