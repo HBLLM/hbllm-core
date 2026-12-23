@@ -746,7 +746,6 @@ async def de_render_motion_clip(request: Request, body: MotionDeRenderRequest) -
         timestamp_s=body.timestamp_s,
         frame_id=body.frame_id,
     )
-    ws = _resolve_active_workspace(tenant_id)
     de_renderer = VideoMotionToSymbolicDeRenderer()
 
     try:
@@ -754,7 +753,11 @@ async def de_render_motion_clip(request: Request, body: MotionDeRenderRequest) -
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Motion de-render failed: {exc}") from exc
 
-    from hbllm.serving.studio.helpers import commit_studio_request_operations_async
+    from hbllm.serving.auth import extract_principal_context
+    from hbllm.serving.studio.helpers import (
+        commit_studio_request_operations_async,
+        read_studio_snapshot_on_tenant,
+    )
 
     commit_res = await commit_studio_request_operations_async(
         de_res.operations,
@@ -766,36 +769,42 @@ async def de_render_motion_clip(request: Request, body: MotionDeRenderRequest) -
     if not commit_res.is_committed:
         raise HTTPException(status_code=422, detail="Symbolic motion commit rejected by verifier")
 
-    patch = _motion_projector.project_diff(
-        ws.graph,
-        tenant_id=tenant_id,
-        scene_id=body.scene_id,
-        full=True,
-    )
-    _motion_hub.enqueue_patch(patch)
-    await _motion_hub.flush_now(tenant_id, body.scene_id)
-
     eval_tracks: tuple[MotionTrackInput, ...] = tracks
     if body.verify and not eval_tracks and frames_png:
         eval_tracks = tuple(
             _extract_tracks_from_frames(frames_png, scene_id=body.scene_id, use_native=True)
         )
 
-    ver_info: dict[str, Any] | None = None
-    if body.verify and eval_tracks:
-        ver = _motion_projector.verify_analysis_by_synthesis(
-            eval_tracks,
-            ws.graph,
+    def _project_and_verify(_sys: Any, frozen: Any, _p: Any) -> tuple[Any, dict[str, Any] | None]:
+        p_out = _motion_projector.project_diff(
+            frozen,
             tenant_id=tenant_id,
             scene_id=body.scene_id,
-            threshold=body.threshold,
+            full=True,
         )
-        ver_info = {
-            "residual": ver.residual,
-            "passed": ver.passed,
-            "threshold": ver.threshold,
-            "metrics": ver.metrics.to_dict() if ver.metrics is not None else None,
-        }
+        v_info: dict[str, Any] | None = None
+        if body.verify and eval_tracks:
+            ver = _motion_projector.verify_analysis_by_synthesis(
+                eval_tracks,
+                frozen,
+                tenant_id=tenant_id,
+                scene_id=body.scene_id,
+                threshold=body.threshold,
+            )
+            v_info = {
+                "residual": ver.residual,
+                "passed": ver.passed,
+                "threshold": ver.threshold,
+                "metrics": ver.metrics.to_dict() if ver.metrics is not None else None,
+            }
+        return p_out, v_info
+
+    caller_principal = extract_principal_context(request)
+    patch, ver_info = await read_studio_snapshot_on_tenant(
+        tenant_id, caller_principal, _project_and_verify
+    )
+    _motion_hub.enqueue_patch(patch)
+    await _motion_hub.flush_now(tenant_id, body.scene_id)
 
     return {
         "ok": True,

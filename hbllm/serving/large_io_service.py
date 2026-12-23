@@ -1040,22 +1040,6 @@ class LargeIOService:
                         "DELETE FROM large_io_doc_owners WHERE tenant_id = ? AND doc_id = ?",
                         (tenant_id, doc_id),
                     )
-                    conn.execute("COMMIT")
-                except Exception:
-                    conn.execute("ROLLBACK")
-                    raise
-        with self._lock:
-            self._doc_owners.pop((tenant_id, doc_id), None)
-            self._doc_visibility.pop((tenant_id, doc_id), None)
-            self._doc_tombstones.add((tenant_id, doc_id))
-        if self._owner_db_path:
-            from hbllm.persistence.sqlite_profiles import open_connection
-
-            with closing(
-                open_connection(self._owner_db_path, profile="event_log", isolation_level=None)
-            ) as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                try:
                     conn.execute(
                         "INSERT OR REPLACE INTO large_io_doc_tombstones "
                         "(tenant_id, doc_id, forgotten_by, forgotten_at) VALUES (?, ?, ?, ?)",
@@ -1065,6 +1049,10 @@ class LargeIOService:
                 except Exception:
                     conn.execute("ROLLBACK")
                     raise
+        with self._lock:
+            self._doc_owners.pop((tenant_id, doc_id), None)
+            self._doc_visibility.pop((tenant_id, doc_id), None)
+            self._doc_tombstones.add((tenant_id, doc_id))
         return deleted
 
     def revoke_public_visibility(

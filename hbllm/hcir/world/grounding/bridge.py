@@ -1319,8 +1319,23 @@ class CorticalGroundingBridge:
             curr_record = self.state.pending_execution_records.get(intent_id)
             curr_intent = self.state.pending_intents.get(intent_id)
         else:
-            curr_record = self.state.last_execution_record
-            curr_intent = self.state.last_dispatched_intent
+            active_dispatched = [
+                (iid, rec)
+                for iid, rec in self.state.pending_execution_records.items()
+                if rec.state == ActionLifecycleState.DISPATCHED
+            ]
+            if len(active_dispatched) > 1:
+                logger.warning(
+                    "Refusing ambiguous verify_post_action_outcome without intent_id: %d active DISPATCHED records",
+                    len(active_dispatched),
+                )
+                return None
+            if len(active_dispatched) == 1:
+                only_iid, curr_record = active_dispatched[0]
+                curr_intent = self.state.pending_intents.get(only_iid)
+            else:
+                curr_record = self.state.last_execution_record
+                curr_intent = self.state.last_dispatched_intent
         if not curr_record or not curr_intent:
             return None
 
@@ -1334,9 +1349,19 @@ class CorticalGroundingBridge:
             success = False
             if driver_feedback is not None:
                 try:
-                    success = bool(driver_feedback.success)
+                    fb_info = driver_feedback.info
                 except AttributeError:
+                    fb_info = None
+                if isinstance(fb_info, dict) and (
+                    fb_info.get("driver_dispatched") is False
+                    or fb_info.get("operation_state") in ("unknown", "denied")
+                ):
                     success = False
+                else:
+                    try:
+                        success = bool(driver_feedback.success)
+                    except AttributeError:
+                        success = False
             elif isinstance(post_observation, dict) and "success" in post_observation:
                 success = bool(post_observation["success"])
 

@@ -45,6 +45,7 @@ from hbllm.hcir.nodes import (
 )
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import Provenance, Scope
+from hbllm.perception.safe_image import safe_open_image_bytes
 
 
 @dataclass(frozen=True)
@@ -181,8 +182,8 @@ def _resolve_base_shape(graph: CognitiveGraph, node: PhysicalEntityNode) -> Shap
 
 
 def _compute_residual_python(image_a_bytes: bytes, image_b_bytes: bytes) -> float:
-    img_a = Image.open(io.BytesIO(image_a_bytes)).convert("RGBA")
-    img_b = Image.open(io.BytesIO(image_b_bytes)).convert("RGBA")
+    img_a = safe_open_image_bytes(image_a_bytes, convert_mode="RGBA")
+    img_b = safe_open_image_bytes(image_b_bytes, convert_mode="RGBA")
     if img_a.size != img_b.size:
         img_b = img_b.resize(img_a.size, Image.Resampling.BILINEAR)
     arr_a = np.asarray(img_a, dtype=np.int16)[:, :, :3]
@@ -572,7 +573,7 @@ class SymbolicSceneProjector:
         use_native: bool = True,
     ) -> SynthesisVerificationResult:
         """Re-render the symbolic graph and emit 4-channel verification + ``PredictionErrorNode`` if exceeded."""
-        orig_img = Image.open(io.BytesIO(original_image_bytes)).convert("RGBA")
+        orig_img = safe_open_image_bytes(original_image_bytes, convert_mode="RGBA")
         w, h = orig_img.size
         arr = np.asarray(orig_img, dtype=np.uint8)
         bg_r, bg_g, bg_b = _estimate_background_rgb(arr)

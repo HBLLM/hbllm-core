@@ -142,18 +142,22 @@ def report_motor_execution_outcome(
     feedback: DriverFeedback,
     *,
     bridge: Any,
-) -> None:
+) -> Any:
     """Report execution outcome strictly for correlated, genuinely dispatched operations."""
     from hbllm.hcir.grounding.contracts.enums import ActionLifecycleState
 
     info = feedback.info or {}
-    if not bool(info.get("driver_dispatched", False)) or bridge is None:
-        return
+    if (
+        not bool(info.get("driver_dispatched", False))
+        or info.get("operation_state") in ("unknown", "denied")
+        or bridge is None
+    ):
+        return None
     tok = action.authorization_token
     tok_intent_id = getattr(tok, "intent_id", None) if tok is not None else None
     tok_val_id = getattr(tok, "validation_id", None) if tok is not None else None
     if not tok_intent_id or not tok_val_id:
-        return
+        return None
     try:
         pending = getattr(bridge.state, "pending_execution_records", None)
         rec = pending.get(tok_intent_id) if isinstance(pending, dict) else None
@@ -175,5 +179,7 @@ def report_motor_execution_outcome(
                 and bridge.state.last_execution_record.intent_id == tok_intent_id
             ):
                 bridge.state.last_execution_record = reported
+            return reported
     except Exception as exc:
         logger.warning("SGE gateway report_execution error: %s", exc)
+    return None

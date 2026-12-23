@@ -716,7 +716,6 @@ async def de_render_sensory_packet(
     """De-render a universal ``SensoryPacket`` into HCIR, project telemetry, and verify."""
     tenant_id = get_tenant_id(request)
     pkt = SensoryPacket.from_dict(body.packet)
-    ws = _resolve_active_workspace(tenant_id)
     de_renderer = SensoryToSymbolicDeRenderer()
 
     try:
@@ -724,7 +723,11 @@ async def de_render_sensory_packet(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Sensory de-render failed: {exc}") from exc
 
-    from hbllm.serving.studio.helpers import commit_studio_request_operations_async
+    from hbllm.serving.auth import extract_principal_context
+    from hbllm.serving.studio.helpers import (
+        commit_studio_request_operations_async,
+        read_studio_snapshot_on_tenant,
+    )
 
     commit_res = await commit_studio_request_operations_async(
         de_res.operations,
@@ -736,52 +739,58 @@ async def de_render_sensory_packet(
     if not commit_res.is_committed:
         raise HTTPException(status_code=422, detail="Symbolic sensory commit rejected by verifier")
 
-    patch = _sensory_projector.project_diff(
-        ws.graph,
-        tenant_id=tenant_id,
-        scene_id=body.scene_id,
-        full=True,
+    def _project_and_verify(_sys: Any, frozen: Any, _p: Any) -> tuple[Any, dict[str, Any]]:
+        p_out = _sensory_projector.project_diff(
+            frozen,
+            tenant_id=tenant_id,
+            scene_id=body.scene_id,
+            full=True,
+        )
+        v_results: dict[str, Any] = {}
+        if body.verify:
+            for ch_id, samples in pkt.signals_1d.items():
+                if not samples:
+                    continue
+                spec = pkt.channels.get(ch_id)
+                sr = float(spec.sample_rate_hz) if spec else 100.0
+                v = _sensory_projector.verify_signal_analysis_by_synthesis(
+                    samples,
+                    frozen,
+                    tenant_id=tenant_id,
+                    channel_id=ch_id,
+                    scene_id=body.scene_id,
+                    sample_rate_hz=sr,
+                    threshold=body.threshold,
+                )
+                v_results[ch_id] = {
+                    "residual": v.residual,
+                    "passed": v.passed,
+                    "metrics": v.metrics.to_dict() if v.metrics is not None else None,
+                }
+            for ch_id, mat in pkt.fields_2d.items():
+                if not mat:
+                    continue
+                v = _sensory_projector.verify_field_analysis_by_synthesis(
+                    mat,
+                    frozen,
+                    tenant_id=tenant_id,
+                    channel_id=ch_id,
+                    scene_id=body.scene_id,
+                    threshold=body.threshold,
+                )
+                v_results[ch_id] = {
+                    "residual": v.residual,
+                    "passed": v.passed,
+                    "metrics": v.metrics.to_dict() if v.metrics is not None else None,
+                }
+        return p_out, v_results
+
+    caller_principal = extract_principal_context(request)
+    patch, ver_results = await read_studio_snapshot_on_tenant(
+        tenant_id, caller_principal, _project_and_verify
     )
     _sensory_hub.enqueue_patch(patch)
     await _sensory_hub.flush_now(tenant_id, body.scene_id)
-
-    ver_results: dict[str, Any] = {}
-    if body.verify:
-        for ch_id, samples in pkt.signals_1d.items():
-            if not samples:
-                continue
-            spec = pkt.channels.get(ch_id)
-            sr = float(spec.sample_rate_hz) if spec else 100.0
-            v = _sensory_projector.verify_signal_analysis_by_synthesis(
-                samples,
-                ws.graph,
-                tenant_id=tenant_id,
-                channel_id=ch_id,
-                scene_id=body.scene_id,
-                sample_rate_hz=sr,
-                threshold=body.threshold,
-            )
-            ver_results[ch_id] = {
-                "residual": v.residual,
-                "passed": v.passed,
-                "metrics": v.metrics.to_dict() if v.metrics is not None else None,
-            }
-        for ch_id, mat in pkt.fields_2d.items():
-            if not mat:
-                continue
-            v = _sensory_projector.verify_field_analysis_by_synthesis(
-                mat,
-                ws.graph,
-                tenant_id=tenant_id,
-                channel_id=ch_id,
-                scene_id=body.scene_id,
-                threshold=body.threshold,
-            )
-            ver_results[ch_id] = {
-                "residual": v.residual,
-                "passed": v.passed,
-                "metrics": v.metrics.to_dict() if v.metrics is not None else None,
-            }
 
     return {
         "ok": True,

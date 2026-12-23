@@ -3109,3 +3109,258 @@ def test_e479e6b4_safe_image_concurrency_and_evidence_lifecycle_atomicity(
             )
     finally:
         lio.close()
+
+
+def test_safe_image_no_raw_pil_open_outside_guard() -> None:
+    """Static AST invariant: zero direct Image.open calls outside hbllm/perception/safe_image.py."""
+    import ast
+
+    repo_root = Path(__file__).resolve().parents[3]
+    allowed = repo_root / "hbllm" / "perception" / "safe_image.py"
+    violations: list[str] = []
+    for base in (repo_root / "hbllm", repo_root / "plugins"):
+        if not base.exists():
+            continue
+        for py_file in base.rglob("*.py"):
+            if py_file == allowed:
+                continue
+            src = py_file.read_text(encoding="utf-8")
+            if ".open(" not in src or ("Image" not in src and "PILImage" not in src):
+                continue
+            tree = ast.parse(src, filename=str(py_file))
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "open"
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in ("Image", "PILImage")
+                ):
+                    violations.append(f"{py_file.relative_to(repo_root)}:{node.lineno}")
+    assert violations == [], f"Raw Image.open call(s) outside safe_image.py: {violations}"
+
+
+def test_bridge_interleaved_ambiguity_and_motor_outcome_guards() -> None:
+    """Interleaved DISPATCHED records refuse ambiguous fallback; unknown/denied feedback fails closed."""
+    from hbllm.drivers.base import DriverAction, DriverFeedback
+    from hbllm.drivers.motor_authorization import report_motor_execution_outcome
+    from hbllm.hcir.grounding.contracts.actions import (
+        ActionExecutionRecord,
+        SymbolicActionIntent,
+    )
+    from hbllm.hcir.grounding.contracts.enums import ActionLifecycleState
+    from hbllm.hcir.grounding.contracts.references import GroundedEntityRef
+    from hbllm.hcir.world.grounding.bridge import CorticalGroundingBridge
+
+    bridge = CorticalGroundingBridge()
+    i1 = SymbolicActionIntent(
+        intent_id="int_1", action_type="noop", target_ref=GroundedEntityRef("e_a")
+    )
+    i2 = SymbolicActionIntent(
+        intent_id="int_2", action_type="noop", target_ref=GroundedEntityRef("e_b")
+    )
+    r1 = ActionExecutionRecord(
+        intent_id="int_1",
+        payload_id="p_1",
+        state=ActionLifecycleState.DISPATCHED,
+        validation_id="v_1",
+        execution_channel="noop_channel",
+    )
+    r2 = ActionExecutionRecord(
+        intent_id="int_2",
+        payload_id="p_2",
+        state=ActionLifecycleState.DISPATCHED,
+        validation_id="v_2",
+        execution_channel="noop_channel",
+    )
+    bridge.state.pending_intents = {"int_1": i1, "int_2": i2}
+    bridge.state.pending_execution_records = {"int_1": r1, "int_2": r2}
+    bridge.state.last_dispatched_intent = i2
+    bridge.state.last_execution_record = r2
+
+    # Ambiguous without intent_id -> refuses fallback to last_execution_record
+    assert bridge.verify_post_action_outcome({"success": True}) is None
+
+    # Explicit unknown/denied driver_feedback forces FAILED even if success=True
+    denied_fb = DriverFeedback(
+        success=True, info={"driver_dispatched": False, "operation_state": "denied"}
+    )
+    res_denied = bridge.verify_post_action_outcome(
+        {"success": True}, driver_feedback=denied_fb, intent_id="int_1"
+    )
+    assert res_denied is not None and res_denied.state == ActionLifecycleState.FAILED
+
+    # report_motor_execution_outcome rejects unknown/denied and returns typed record on valid dispatch
+    act2 = DriverAction(
+        action_id="noop", semantic_intent="noop", parameters={}, authorization_token=r2
+    )
+    assert (
+        report_motor_execution_outcome(
+            act2,
+            DriverFeedback(
+                success=True, info={"driver_dispatched": True, "operation_state": "unknown"}
+            ),
+            bridge=bridge,
+        )
+        is None
+    )
+    reported = report_motor_execution_outcome(
+        act2,
+        DriverFeedback(
+            success=True, info={"driver_dispatched": True, "operation_state": "reported"}
+        ),
+        bridge=bridge,
+    )
+    assert reported is not None and reported.state == ActionLifecycleState.EXECUTION_REPORTED
+
+
+def test_large_io_forget_tombstone_survives_reload(tmp_path: Path) -> None:
+    """Atomic forget tombstone persists across LargeIOService reload and blocks replay/conflict."""
+    import asyncio
+
+    from hbllm.serving.large_io_service import LargeIOService
+
+    db_path = str(tmp_path / "tombstone_reload.db")
+    lio1 = LargeIOService(rehydrate_on_boot=False, db_path=db_path)
+    try:
+        lio1.ingest_collection_document(
+            tenant_id="t_tb",
+            project_id="p1",
+            collection_id="c1",
+            doc_id="doc_a",
+            content="# Alpha\nCooling valve setpoint is 12 bar.\n",
+            principal_id="alice",
+            approval_status="approved",
+        )
+        lio1.ingest_collection_document(
+            tenant_id="t_tb",
+            project_id="p1",
+            collection_id="c1",
+            doc_id="doc_b",
+            content="# Beta\nCooling valve setpoint is 18 bar.\n",
+            principal_id="alice",
+            approval_status="approved",
+        )
+        q_res = asyncio.run(
+            lio1.query_collection(
+                tenant_id="t_tb",
+                project_id="p1",
+                collection_id="c1",
+                query="Cooling valve setpoint bar",
+                principal_id="alice",
+                require_principal=True,
+            )
+        )
+        conflicts = lio1.list_collection_conflicts(
+            tenant_id="t_tb",
+            project_id="p1",
+            collection_id="c1",
+            principal_id="alice",
+            require_principal=True,
+        )
+        assert lio1.forget_collection_document(
+            tenant_id="t_tb", doc_id="doc_a", principal_id="alice", require_principal=True
+        )
+    finally:
+        lio1.close()
+
+    lio2 = LargeIOService(rehydrate_on_boot=False, db_path=db_path)
+    try:
+        assert ("t_tb", "doc_a") in lio2._doc_tombstones
+        with pytest.raises(PermissionError):
+            lio2.get_execution_record(
+                tenant_id="t_tb",
+                execution_id=q_res["execution_id"],
+                principal_id="alice",
+                require_principal=True,
+            )
+        if conflicts:
+            with pytest.raises(PermissionError):
+                lio2.get_known_conflict(
+                    tenant_id="t_tb",
+                    conflict_id=conflicts[0]["conflict_id"],
+                    principal_id="alice",
+                    require_principal=True,
+                )
+    finally:
+        lio2.close()
+
+
+def test_executive_runtime_recover_incomplete_consolidations() -> None:
+    """ExecutiveRuntime.recover_incomplete_consolidations rolls back orphan intent batches."""
+    from hbllm.hcir.cognitive_journal import CognitiveEvent, CognitiveJournal
+    from hbllm.hcir.kernel.executive_runtime import (
+        ExecutiveRuntime,
+        _canonical_entity_digest,
+    )
+    from hbllm.hcir.kernel.services import KernelServices
+    from hbllm.hcir.nodes import ConceptNode
+    from hbllm.hcir.semantic_normalizer import CognitiveEventKind
+    from hbllm.hcir.stores import InMemoryEventStore
+    from hbllm.hcir.transactions import TransactionOp, TransactionOperation
+    from hbllm.hcir.types import Scope
+    from hbllm.hcir.workspace import HCIRWorkspaceState
+
+    ws = HCIRWorkspaceState(tenant_id="default")
+    journal = CognitiveJournal(InMemoryEventStore())
+    services = KernelServices.create_default(workspace=ws)
+    services.cognitive_journal = journal
+    runtime = ExecutiveRuntime(services)
+
+    added = ConceptNode(
+        id="orphan_cons_node_1",
+        label="orphan",
+        definition="left behind by crashed consolidation",
+        domain="cognitive_maintenance",
+        scope=Scope(tenant_id="default"),
+    )
+    tx = ws.commit_operations(
+        [
+            TransactionOperation(
+                op=TransactionOp.UPSERT_NODE,
+                node_id=added.id,
+                node_data=added.model_dump(),
+            )
+        ],
+        author="offline_consolidation",
+    )
+    assert tx.is_committed
+
+    journal.record(
+        CognitiveEvent(
+            kind=CognitiveEventKind.COGNITIVE_STATE_CHANGED,
+            author="offline_consolidation",
+            data={
+                "event": "offline_consolidation_intent",
+                "consolidation_run_id": "cons_crash_01",
+                "pre_snapshot_digest": "",
+                "batches_total": 1,
+                "op_count": 1,
+            },
+        )
+    )
+    journal.record(
+        CognitiveEvent(
+            kind=CognitiveEventKind.COGNITIVE_STATE_CHANGED,
+            author="offline_consolidation",
+            data={
+                "event": "offline_consolidation_batch_committed",
+                "consolidation_run_id": "cons_crash_01",
+                "tx_id": tx.id,
+                "added_node_ids": [added.id],
+                "added_edge_ids": [],
+                "prev_nodes": {},
+                "prev_edges": {},
+                "post_node_digests": {added.id: _canonical_entity_digest(added)},
+                "post_edge_digests": {},
+            },
+        )
+    )
+
+    recovered = runtime.recover_incomplete_consolidations()
+    assert recovered == ["cons_crash_01"]
+    assert ws.get_node(added.id) is None
+    events = [ev.data.get("event") for ev in journal.replay(from_seq=0)]
+    assert "offline_consolidation_recovered" in events
+    # Idempotent on subsequent calls
+    assert runtime.recover_incomplete_consolidations() == []

@@ -243,9 +243,13 @@ class SigLIPVisionProvider:
         if isinstance(image, np.ndarray):
             return PILImage.fromarray(image).convert("RGB")
         if isinstance(image, bytes):
-            return PILImage.open(BytesIO(image)).convert("RGB")
+            from hbllm.perception.safe_image import safe_open_image_bytes
+
+            return safe_open_image_bytes(image, convert_mode="RGB")
         if isinstance(image, pathlib.Path):
-            return PILImage.open(image).convert("RGB")
+            from hbllm.perception.safe_image import safe_open_image_path
+
+            return safe_open_image_path(image, convert_mode="RGB")
         msg = f"Unsupported image type: {type(image)}"
         raise TypeError(msg)
 

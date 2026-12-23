@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import io
 from collections.abc import Mapping, Sequence
 from typing import Any
-
-from PIL import Image
 
 from hbllm.hcir.graph import CognitiveGraph
 from hbllm.hcir.grounding.contracts.scene import (
@@ -16,6 +13,7 @@ from hbllm.hcir.grounding.contracts.scene import (
 )
 from hbllm.hcir.grounding.scene.de_renderer import _extract_primitives
 from hbllm.hcir.nodes import EntityLifecycle, HCIREdgeType, PhysicalEntityNode
+from hbllm.perception.safe_image import safe_open_image_bytes
 
 _TOPOLOGY_EDGE_TYPES: frozenset[HCIREdgeType] = frozenset(
     {
@@ -96,7 +94,7 @@ def evaluate_visual_verification(
     """Compute 4 independent error channels: pixel, geometry, topology, and optional semantic error."""
     from hbllm.hcir.grounding.scene.projector import _compute_residual
 
-    img = Image.open(io.BytesIO(original_image_bytes)).convert("RGBA")
+    img = safe_open_image_bytes(original_image_bytes, convert_mode="RGBA")
     img_w, img_h = img.size
 
     pixel_error = float(
