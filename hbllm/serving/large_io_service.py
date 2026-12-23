@@ -1129,29 +1129,80 @@ class LargeIOService:
     ) -> dict[str, Any]:
         """Ingest an enterprise document into an authorized collection with immutability & owner ACL."""
         self._check_project_auth(project_id, authorized_project_ids)
+        # Validate tombstone, approval_status, visibility, and content BEFORE any state mutation.
+        if (tenant_id, doc_id) in self._doc_tombstones:
+            raise ValueError(
+                f"Document '{doc_id}' was previously forgotten; ingest under a new doc_id"
+            )
+        resolved_status = (
+            approval_status
+            if isinstance(approval_status, ApprovalStatus)
+            else ApprovalStatus(str(approval_status).strip().lower())
+        )
+        clean_vis = ""
+        if visibility:
+            raw_vis = str(visibility).strip().lower()
+            if raw_vis not in ("private", "public"):
+                raise ValueError(
+                    f"Unsupported visibility '{visibility}'; use 'private' or 'public'"
+                )
+            clean_vis = raw_vis
+        if isinstance(content, bytes):
+            content.decode("utf-8")
+        elif not isinstance(content, str):
+            raise TypeError(f"Document content must be str or bytes, got {type(content).__name__}")
+        if not (content.strip() if isinstance(content, str) else content.strip()):
+            raise ValueError(f"Document '{doc_id}' content must be non-empty")
+
         existing = self.span_store.get_document_manifest(tenant_id, doc_id)
         if existing is not None:
-            # Verify ownership and immutability BEFORE mutating visibility or deleting old data.
+            # Verify ownership and immutability BEFORE staging, visibility mutation, or deletion.
             self._claim_or_verify_owner(tenant_id, doc_id, principal_id, allow_claim=False)
             if existing.is_immutable:
                 raise ValueError(
                     f"Document '{doc_id}' (revision '{existing.revision_id}') is immutable "
                     f"with status '{existing.approval_status.value}'; ingest a new doc_id/revision instead"
                 )
-        self._claim_or_verify_owner(tenant_id, doc_id, principal_id, allow_claim=True)
-        if visibility:
-            self._set_doc_visibility(tenant_id, doc_id, visibility)
+        else:
+            self._claim_or_verify_owner(tenant_id, doc_id, principal_id, allow_claim=True)
+
+        # Stage replacement under a temporary doc_id so failure leaves existing live doc untouched.
+        stage_doc_id: str | None = None
+        if existing is not None:
+            stage_doc_id = f"__stage_{uuid.uuid4().hex[:10]}_{doc_id}"
+            try:
+                ingest_text(
+                    self.span_store,
+                    content,
+                    tenant_id=tenant_id,
+                    doc_id=stage_doc_id,
+                    target_span_bytes=target_span_bytes,
+                    min_span_bytes=min_span_bytes,
+                    overlap_bytes=overlap_bytes,
+                    project_id=project_id,
+                    collection_id=collection_id,
+                    revision_id=revision_id,
+                    doc_lineage_id=doc_lineage_id or doc_id,
+                    effective_from=effective_from,
+                    effective_until=effective_until,
+                    approval_status=resolved_status,
+                    approved_at=approved_at,
+                    supersedes_doc_id=supersedes_doc_id,
+                    amends_doc_id=amends_doc_id,
+                    amended_clauses=tuple(amended_clauses),
+                    doc_metadata=dict(doc_metadata) if doc_metadata is not None else None,
+                )
+            finally:
+                self.span_store.delete_document(tenant_id, stage_doc_id)
+
+        if clean_vis:
+            self._set_doc_visibility(tenant_id, doc_id, clean_vis)
         if existing is not None:
             self.hybrid_index.remove_document(tenant_id, doc_id)
             self.hierarchical_index.remove_document(tenant_id, doc_id)
             self.span_store.delete_document(tenant_id, doc_id)
             self.claim_store.delete_document_claims(tenant_id, doc_id)
 
-        resolved_status = (
-            approval_status
-            if isinstance(approval_status, ApprovalStatus)
-            else ApprovalStatus(str(approval_status).strip().lower())
-        )
         manifest: DocumentManifest = ingest_text(
             self.span_store,
             content,

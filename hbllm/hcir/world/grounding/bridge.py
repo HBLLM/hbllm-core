@@ -1319,19 +1319,20 @@ class CorticalGroundingBridge:
             curr_record = self.state.pending_execution_records.get(intent_id)
             curr_intent = self.state.pending_intents.get(intent_id)
         else:
-            active_dispatched = [
+            active_pending = [
                 (iid, rec)
                 for iid, rec in self.state.pending_execution_records.items()
-                if rec.state == ActionLifecycleState.DISPATCHED
+                if rec.state
+                in (ActionLifecycleState.DISPATCHED, ActionLifecycleState.EXECUTION_REPORTED)
             ]
-            if len(active_dispatched) > 1:
+            if len(active_pending) > 1:
                 logger.warning(
-                    "Refusing ambiguous verify_post_action_outcome without intent_id: %d active DISPATCHED records",
-                    len(active_dispatched),
+                    "Refusing ambiguous verify_post_action_outcome without intent_id: %d active pending records",
+                    len(active_pending),
                 )
                 return None
-            if len(active_dispatched) == 1:
-                only_iid, curr_record = active_dispatched[0]
+            if len(active_pending) == 1:
+                only_iid, curr_record = active_pending[0]
                 curr_intent = self.state.pending_intents.get(only_iid)
             else:
                 curr_record = self.state.last_execution_record

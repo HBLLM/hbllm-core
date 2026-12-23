@@ -3364,3 +3364,205 @@ def test_executive_runtime_recover_incomplete_consolidations() -> None:
     assert "offline_consolidation_recovered" in events
     # Idempotent on subsequent calls
     assert runtime.recover_incomplete_consolidations() == []
+
+
+def test_d4fe5dc5_failed_mutable_doc_replacement_preserves_old_doc_and_tombstone_blocks_reingest(
+    tmp_path: Path,
+) -> None:
+    """P0 #2 (d4fe5dc5): invalid replacement leaves prior doc/visibility/index untouched; tombstone blocks reuse."""
+    import asyncio
+
+    from hbllm.serving.large_io_service import LargeIOService
+
+    lio = LargeIOService(rehydrate_on_boot=False, db_path=str(tmp_path / "mut_replace.db"))
+    try:
+        orig = lio.ingest_collection_document(
+            tenant_id="t_rep",
+            project_id="p1",
+            collection_id="c1",
+            doc_id="mut_doc",
+            content="# Draft\nInitial setpoint is 10 bar.\n",
+            revision_id="rev-1",
+            principal_id="alice",
+            visibility="private",
+            approval_status="draft",
+        )
+        orig_hash = orig["content_hash"]
+
+        # 1. Invalid approval_status with visibility="public" MUST fail before any mutation
+        with pytest.raises(ValueError):
+            lio.ingest_collection_document(
+                tenant_id="t_rep",
+                project_id="p1",
+                collection_id="c1",
+                doc_id="mut_doc",
+                content="# Draft\nChanged setpoint is 99 bar.\n",
+                revision_id="rev-2",
+                principal_id="alice",
+                visibility="public",
+                approval_status="bogus_status",
+            )
+        # 2. Invalid visibility MUST fail before any mutation
+        with pytest.raises(ValueError, match="Unsupported visibility"):
+            lio.ingest_collection_document(
+                tenant_id="t_rep",
+                project_id="p1",
+                collection_id="c1",
+                doc_id="mut_doc",
+                content="# Draft\nChanged setpoint is 99 bar.\n",
+                revision_id="rev-2",
+                principal_id="alice",
+                visibility="world",
+                approval_status="draft",
+            )
+        # 3. Empty content with visibility="public" MUST fail before any mutation
+        with pytest.raises(ValueError, match="non-empty"):
+            lio.ingest_collection_document(
+                tenant_id="t_rep",
+                project_id="p1",
+                collection_id="c1",
+                doc_id="mut_doc",
+                content="   ",
+                revision_id="rev-2",
+                principal_id="alice",
+                visibility="public",
+                approval_status="draft",
+            )
+
+        # Verify old manifest, content hash, revision, index search, and private visibility intact
+        manifest = lio.span_store.get_document_manifest("t_rep", "mut_doc")
+        assert manifest is not None
+        assert manifest.revision_id == "rev-1"
+        assert manifest.content_hash == orig_hash
+        alice_q = asyncio.run(
+            lio.query_collection(
+                tenant_id="t_rep",
+                project_id="p1",
+                collection_id="c1",
+                query="setpoint bar",
+                principal_id="alice",
+                require_principal=True,
+            )
+        )
+        assert "10 bar" in alice_q["answer"]
+        bob_q = asyncio.run(
+            lio.query_collection(
+                tenant_id="t_rep",
+                project_id="p1",
+                collection_id="c1",
+                query="setpoint bar",
+                principal_id="bob",
+                require_principal=True,
+            )
+        )
+        assert bob_q["abstained"] is True
+
+        # 4. Forgotten doc_id cannot be silently reused
+        assert lio.forget_collection_document(
+            tenant_id="t_rep", doc_id="mut_doc", principal_id="alice", require_principal=True
+        )
+        with pytest.raises(ValueError, match="previously forgotten"):
+            lio.ingest_collection_document(
+                tenant_id="t_rep",
+                project_id="p1",
+                collection_id="c1",
+                doc_id="mut_doc",
+                content="# New\nFresh setpoint 50 bar.\n",
+                principal_id="alice",
+                approval_status="draft",
+            )
+    finally:
+        lio.close()
+
+
+def test_d4fe5dc5_recovery_quarantines_uncertain_consolidation_without_losing_run() -> None:
+    """P0 #3 (d4fe5dc5): uncertain/intent-only run is quarantined, never dropped or global-rolled back."""
+    from hbllm.hcir.cognitive_journal import CognitiveEvent, CognitiveJournal
+    from hbllm.hcir.kernel.executive_runtime import ExecutiveRuntime
+    from hbllm.hcir.kernel.services import KernelServices
+    from hbllm.hcir.semantic_normalizer import CognitiveEventKind
+    from hbllm.hcir.stores import InMemoryEventStore
+    from hbllm.hcir.workspace import HCIRWorkspaceState
+
+    ws = HCIRWorkspaceState(tenant_id="default")
+    rollback_calls: list[str] = []
+
+    def _fake_rollback(digest: str) -> bool:
+        rollback_calls.append(digest)
+        return False
+
+    ws.rollback_to_snapshot = _fake_rollback  # type: ignore[method-assign]
+
+    journal = CognitiveJournal(InMemoryEventStore())
+    services = KernelServices.create_default(workspace=ws)
+    services.cognitive_journal = journal
+    runtime = ExecutiveRuntime(services)
+
+    journal.record(
+        CognitiveEvent(
+            kind=CognitiveEventKind.COGNITIVE_STATE_CHANGED,
+            author="offline_consolidation",
+            data={
+                "event": "offline_consolidation_intent",
+                "consolidation_run_id": "cons_uncertain_01",
+                "pre_snapshot_digest": "snap_abc",
+                "batches_total": 1,
+                "op_count": 2,
+            },
+        )
+    )
+    journal.record(
+        CognitiveEvent(
+            kind=CognitiveEventKind.COGNITIVE_STATE_CHANGED,
+            author="offline_consolidation",
+            data={
+                "event": "offline_consolidation_batch_intent",
+                "consolidation_run_id": "cons_uncertain_01",
+                "batch_index": 0,
+                "added_node_ids": ["n_maybe"],
+                "added_edge_ids": [],
+                "prev_nodes": {},
+                "prev_edges": {},
+            },
+        )
+    )
+    journal.record(
+        CognitiveEvent(
+            kind=CognitiveEventKind.COGNITIVE_STATE_CHANGED,
+            author="offline_consolidation",
+            data={
+                "event": "offline_consolidation_batch_uncertain",
+                "consolidation_run_id": "cons_uncertain_01",
+                "batch_index": 0,
+                "added_node_ids": ["n_maybe"],
+                "added_edge_ids": [],
+                "prev_nodes": {},
+                "prev_edges": {},
+                "uncertain": True,
+            },
+        )
+    )
+
+    # First scan: NOT returned as recovered, NO global rollback, quarantined event emitted
+    assert runtime.recover_incomplete_consolidations() == []
+    assert rollback_calls == []
+    evs1 = [
+        ev.data
+        for ev in journal.replay(from_seq=0)
+        if ev.data.get("consolidation_run_id") == "cons_uncertain_01"
+    ]
+    assert not any(d.get("event") == "offline_consolidation_recovered" for d in evs1)
+    q1 = [d for d in evs1 if d.get("event") == "offline_consolidation_quarantined"]
+    assert (
+        len(q1) == 1 and q1[0]["reconciled"] is False and q1[0]["requires_reconciliation"] is True
+    )
+
+    # Second scan: STILL sees unresolved run (never lost!)
+    assert runtime.recover_incomplete_consolidations() == []
+    evs2 = [
+        ev.data
+        for ev in journal.replay(from_seq=0)
+        if ev.data.get("event") == "offline_consolidation_quarantined"
+        and ev.data.get("consolidation_run_id") == "cons_uncertain_01"
+    ]
+    assert len(evs2) == 2

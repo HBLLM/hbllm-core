@@ -1700,17 +1700,20 @@ class CognitiveBlackbox(BlackboxPersistenceMixin, BlackboxActionMixin):
         ):
             state.last_action_blocked = True
             return
-        state.total_reward += feedback.reward
-
         # Report execution outcome to SGE grounding bridge strictly for dispatched correlated actions
         from hbllm.drivers.motor_authorization import report_motor_execution_outcome
 
+        bridge = self.get_epistemic_engine(source_id).grounding_bridge
+        reported_rec = None
         try:
-            report_motor_execution_outcome(
-                action, feedback, bridge=self.get_epistemic_engine(source_id).grounding_bridge
-            )
+            reported_rec = report_motor_execution_outcome(action, feedback, bridge=bridge)
         except Exception as exc:
             logger.warning("SGE gateway report_execution error: %s", exc)
+        if action.authorization_token is not None and bridge is not None and reported_rec is None:
+            state.last_action_blocked = True
+            return
+
+        state.total_reward += feedback.reward
 
         # Empirical trial-and-error learning from feedback info
         info = feedback.info or {}

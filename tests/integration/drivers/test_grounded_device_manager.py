@@ -520,6 +520,8 @@ class TestCognitiveBlackboxGrounding:
         import asyncio
         from pathlib import Path
 
+        import pytest
+
         from hbllm.hcir.grounding.actions.gateway import ActionValidationGateway
         from hbllm.hcir.grounding.actions.renderers import KinematicRenderer
         from hbllm.hcir.grounding.contracts.actions import (
@@ -744,6 +746,148 @@ class TestCognitiveBlackboxGrounding:
             env_ok, device_id="acl_dev", driver_generation=0, action_digest="dig"
         )
         assert rev_ok is False and "revoked" in rev_err.lower()
+
+    def test_d4fe5dc5_revoked_device_scope_ownership_and_volatile_ledger(
+        self, tmp_path: object
+    ) -> None:
+        """P0 #1 (d4fe5dc5): revoked scope NEVER becomes unscoped; ownership change bumps gen; ':memory:' rejected."""
+        import asyncio
+        from pathlib import Path
+
+        import pytest
+
+        from hbllm.drivers.base import (
+            BaseDriver,
+            DriverAction,
+            DriverCapability,
+            DriverFeedback,
+            DriverInput,
+            DriverModality,
+        )
+        from hbllm.drivers.cognitive_blackbox import CognitiveBlackbox
+        from hbllm.drivers.manager import DriverManager
+
+        class _RevSpyDriver(BaseDriver):
+            def __init__(self, name: str) -> None:
+                super().__init__(name=name, capabilities={DriverCapability.DISCRETE_ACTIONS})
+                self.sends: list[DriverAction] = []
+                self.is_connected = True
+
+            def connect(self, target: object) -> bool:
+                self.is_connected = True
+                return True
+
+            def disconnect(self) -> None:
+                self.is_connected = False
+
+            def get_inputs(self) -> DriverInput:
+                return DriverInput(
+                    raw_data={}, modality=DriverModality.STRUCTURED, source_id=self.name
+                )
+
+            def get_action_list(self, inputs: DriverInput) -> list[DriverAction]:
+                return [DriverAction(action_id=1, semantic_intent="PING")]
+
+            def send_output(self, action: DriverAction) -> object:
+                self.sends.append(action)
+                return {"ok": True}
+
+            def process_feedback(self, raw_result: object) -> DriverFeedback:
+                return DriverFeedback(success=True, reward=1.0, raw_response=raw_result)
+
+        # 1. require_durable_ledger rejects None and ":memory:"
+        with pytest.raises(ValueError, match="Durable"):
+            DriverManager(effect_ledger_path=None, require_durable_ledger=True)
+        with pytest.raises(ValueError, match="Durable"):
+            DriverManager(effect_ledger_path=":memory:", require_durable_ledger=True)
+
+        ledger_path = Path(str(tmp_path)) / "rev_scope.db"
+        dm = DriverManager(
+            effect_ledger_path=ledger_path,
+            require_durable_ledger=True,
+            require_device_scope=True,
+        )
+        cb = CognitiveBlackbox()
+        dm.set_cognitive_engine(cb)
+        spy = _RevSpyDriver("rev_dev")
+        dm.register(spy)
+        dm.bind("rev_dev", target="world")
+
+        # 2. Unregistered device denied when require_device_scope=True
+        fb_unreg = asyncio.run(
+            dm.dispatch_action_async(
+                "rev_dev",
+                DriverAction(action_id=1, semantic_intent="PING"),
+                tenant_id="t1",
+                principal_id="alice",
+            )
+        )
+        assert fb_unreg.success is False and len(spy.sends) == 0
+
+        # 3. Register alice -> bob denied, alice allowed (1 send)
+        dm.register_device_scope("rev_dev", tenant_id="t1", principal_id="alice")
+        fb_bob_pre = asyncio.run(
+            dm.dispatch_action_async(
+                "rev_dev",
+                DriverAction(action_id=1, semantic_intent="PING"),
+                tenant_id="t1",
+                principal_id="bob",
+            )
+        )
+        assert fb_bob_pre.success is False and len(spy.sends) == 0
+        fb_alice = asyncio.run(
+            dm.dispatch_action_async(
+                "rev_dev",
+                DriverAction(action_id=1, semantic_intent="PING"),
+                tenant_id="t1",
+                principal_id="alice",
+            )
+        )
+        assert fb_alice.success is True and len(spy.sends) == 1
+        old_env = spy.sends[0].execution_envelope
+        assert old_env is not None
+
+        # 4. Revoke scope -> BOTH bob AND alice denied (NEVER falls back to unscoped!), 0 extra sends
+        dm.revoke_device_scope("rev_dev")
+        for pid in ("alice", "bob"):
+            fb_rev = asyncio.run(
+                dm.dispatch_action_async(
+                    "rev_dev",
+                    DriverAction(action_id=1, semantic_intent="PING"),
+                    tenant_id="t1",
+                    principal_id=pid,
+                )
+            )
+            assert fb_rev.success is False
+            assert "revoked" in fb_rev.info["rejection_reason"].lower()
+        assert len(spy.sends) == 1
+
+        # 5. Reassign to bob -> generation bumped, alice's old approval invalid, bob allowed once
+        dm.register_device_scope("rev_dev", tenant_id="t1", principal_id="bob")
+        fb_old_env = asyncio.run(
+            dm.dispatch_action_async(
+                "rev_dev",
+                DriverAction(action_id=1, semantic_intent="PING", execution_envelope=old_env),
+                tenant_id="t1",
+                principal_id="bob",
+            )
+        )
+        assert fb_old_env.success is False and len(spy.sends) == 1
+        fb_bob_new = asyncio.run(
+            dm.dispatch_action_async(
+                "rev_dev",
+                DriverAction(action_id=1, semantic_intent="PING"),
+                tenant_id="t1",
+                principal_id="bob",
+            )
+        )
+        assert fb_bob_new.success is True and len(spy.sends) == 2
+
+        # 6. Also enforce revocation on execute_cognitive_step (direct single-driver path)
+        dm.revoke_device_scope("rev_dev")
+        fb_single = dm.execute_cognitive_step(cb, principal_id="bob")
+        assert fb_single.success is False and len(spy.sends) == 2
+        assert "revoked" in fb_single.info["rejection_reason"].lower()
 
 
 class TestDeviceBridgeModalities:

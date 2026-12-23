@@ -66,9 +66,17 @@ class DriverManager:
         gateway: ActionValidationGateway | None = None,
         effect_ledger_path: str | Path | None = None,
         require_durable_ledger: bool = False,
+        require_device_scope: bool = False,
     ) -> None:
-        if require_durable_ledger and effect_ledger_path is None:
-            raise ValueError("Durable effect_ledger_path required when require_durable_ledger=True")
+        clean_ledger_path = (
+            str(effect_ledger_path).strip() if effect_ledger_path is not None else ""
+        )
+        if require_durable_ledger and (
+            effect_ledger_path is None or clean_ledger_path in ("", ":memory:")
+        ):
+            raise ValueError(
+                "Durable non-volatile effect_ledger_path required when require_durable_ledger=True"
+            )
         self._drivers: dict[str, BaseDriver] = {}
         self._active_driver: BaseDriver | None = None
 
@@ -80,11 +88,13 @@ class DriverManager:
         # Manager-owned trusted execution authority (MM-022 / CU-R07)
         self._gateway: ActionValidationGateway = gateway or ActionValidationGateway()
         self._effect_ledger = EffectOperationLedger(db_path=effect_ledger_path)
-        if effect_ledger_path is not None and str(effect_ledger_path) != ":memory:":
+        if effect_ledger_path is not None and clean_ledger_path not in ("", ":memory:"):
             self._effect_ledger.recover_inflight_operations()
         self._driver_generations: dict[str, int] = {}
         self._world_revisions: dict[str, int] = {}
         self._device_scopes: dict[str, tuple[str, str]] = {}
+        self._revoked_device_scopes: set[str] = set()
+        self._require_device_scope: bool = bool(require_device_scope)
         self._observed_devices: set[str] = set()
         self._noop_renderer = NoOpRenderer()
         self._kinematic_renderer = KinematicRenderer()
@@ -103,20 +113,54 @@ class DriverManager:
     def register_device_scope(
         self, driver_name: str, *, tenant_id: str, principal_id: str = ""
     ) -> None:
-        """Bind *driver_name* to an owning (tenant_id, principal_id) ACL scope."""
+        """Bind *driver_name* to an owning (tenant_id, principal_id) ACL scope.
+
+        Reassigning ownership bumps ``driver_generation`` to invalidate prior approvals.
+        """
         clean_t = str(tenant_id or "").strip()
         if not clean_t:
             raise ValueError("tenant_id must be non-empty")
-        self._device_scopes[driver_name] = (clean_t, str(principal_id or "").strip())
+        new_scope = (clean_t, str(principal_id or "").strip())
+        prev_scope = self._device_scopes.get(driver_name)
+        if prev_scope is not None and prev_scope != new_scope:
+            self._driver_generations[driver_name] = self._driver_generations.get(driver_name, 0) + 1
+        self._device_scopes[driver_name] = new_scope
+        self._revoked_device_scopes.discard(driver_name)
 
     def get_device_scope(self, driver_name: str) -> tuple[str, str] | None:
         """Return registered (tenant_id, principal_id) scope for *driver_name*, if any."""
         return self._device_scopes.get(driver_name)
 
     def revoke_device_scope(self, driver_name: str) -> None:
-        """Remove registered ACL scope and bump generation for *driver_name*."""
+        """Revoke ACL scope for *driver_name*, quarantine it as revoked & bump generation."""
         self._device_scopes.pop(driver_name, None)
+        self._revoked_device_scopes.add(driver_name)
         self._driver_generations[driver_name] = self._driver_generations.get(driver_name, 0) + 1
+
+    def _check_device_scope_authorized(
+        self, driver_name: str, tenant_id: str, principal_id: str
+    ) -> tuple[bool, str]:
+        """Single live ACL check shared by proposal, reservation, and pre-send revalidation."""
+        if driver_name in self._revoked_device_scopes:
+            return (
+                False,
+                f"Device '{driver_name}' scope has been revoked; re-register scope before dispatch",
+            )
+        dev_scope = self._device_scopes.get(driver_name)
+        if dev_scope is None:
+            if self._require_device_scope:
+                return (
+                    False,
+                    f"Device '{driver_name}' has no registered tenant/principal scope",
+                )
+            return True, ""
+        owner_tenant, owner_principal = dev_scope
+        if owner_tenant != tenant_id or (owner_principal and owner_principal != principal_id):
+            return (
+                False,
+                f"Principal '{principal_id}' in tenant '{tenant_id}' not authorized for device '{driver_name}'",
+            )
+        return True, ""
 
     @property
     def observation_adapter(self) -> Any:
@@ -437,16 +481,12 @@ class DriverManager:
         eff_tenant = str(tenant_id or "default")
         eff_principal = str(principal_id or "")
 
-        # 2. Enforce registered device tenant/principal ACL if scoped.
-        dev_scope = self._device_scopes.get(driver.name)
-        if dev_scope is not None:
-            owner_tenant, owner_principal = dev_scope
-            if owner_tenant != eff_tenant or (owner_principal and owner_principal != eff_principal):
-                return (
-                    None,
-                    None,
-                    f"Principal '{eff_principal}' in tenant '{eff_tenant}' not authorized for device '{driver.name}'",
-                )
+        # 2. Enforce registered/revoked device tenant/principal ACL (revoked NEVER becomes unscoped).
+        scope_ok, scope_err = self._check_device_scope_authorized(
+            driver.name, eff_tenant, eff_principal
+        )
+        if not scope_ok:
+            return None, None, scope_err
 
         gen = self._driver_generations.get(driver.name, 0)
         world_rev = self._world_revisions.get(driver.name, 0)
@@ -716,6 +756,25 @@ class DriverManager:
                     await res
             return feedback
 
+        # Re-check live device scope & generation immediately before transport effect.
+        re_ok, re_err = self._check_device_scope_authorized(
+            driver_name, str(tenant_id or "default"), str(principal_id or "")
+        )
+        if not re_ok or self._driver_generations.get(driver_name, 0) != envelope.driver_generation:
+            self._gateway.revoke_operation(envelope.operation_id)
+            self._effect_ledger.mark_unknown(
+                envelope.operation_id, reason=re_err or "generation changed before send"
+            )
+            return DriverFeedback(
+                success=False,
+                info={
+                    "action_rejected_by_gateway": True,
+                    "rejection_reason": re_err or "Device generation changed before dispatch",
+                    "driver_dispatched": False,
+                    "operation_state": "denied",
+                },
+            )
+
         try:
             raw_feedback = await driver.handle_action(dispatched_action)
             ok, feedback = self._stamp_authoritative_feedback(
@@ -870,7 +929,9 @@ class DriverManager:
 
     # ── Cognitive Step Execution ──────────────────────────────────────────
 
-    def execute_cognitive_step(self, cognitive_agent: Any = None) -> DriverFeedback:
+    def execute_cognitive_step(
+        self, cognitive_agent: Any = None, *, principal_id: str = ""
+    ) -> DriverFeedback:
         """Execute a single canonical cognitive-driver step.
 
         1. Ingest input: raw observation from active driver
@@ -933,10 +994,12 @@ class DriverManager:
         # 5. Manager-owned Gateway Authorization & Durable Reservation (0 sends on denial/replay/stale)
         self._world_revisions[driver.name] = self._world_revisions.get(driver.name, 0) + 1
         eff_tenant = str(getattr(getattr(agent, "workspace", None), "tenant_id", "") or "default")
+        eff_principal = str(principal_id or getattr(agent, "principal_id", "") or "")
         envelope, dispatched_action, denial_reason = self._authorize_and_reserve_envelope(
             driver,
             selected_action,
             tenant_id=eff_tenant,
+            principal_id=eff_principal,
             available_actions=available_actions,
         )
         if envelope is None or dispatched_action is None:
@@ -992,7 +1055,7 @@ class DriverManager:
 
         return feedback
 
-    def execute_mimo_step(self) -> dict[str, DriverFeedback]:
+    def execute_mimo_step(self, *, principal_id: str = "") -> dict[str, DriverFeedback]:
         """Execute cognitive step across ALL active drivers simultaneously (MIMO mode).
 
         1. Gather raw observations from all active drivers
@@ -1040,10 +1103,12 @@ class DriverManager:
             eff_tenant = str(
                 getattr(getattr(agent, "workspace", None), "tenant_id", "") or "default"
             )
+            eff_principal = str(principal_id or getattr(agent, "principal_id", "") or "")
             envelope, dispatched_action, denial_reason = self._authorize_and_reserve_envelope(
                 driver,
                 selected_action,
                 tenant_id=eff_tenant,
+                principal_id=eff_principal,
                 available_actions=available_actions,
             )
             if envelope is None or dispatched_action is None:

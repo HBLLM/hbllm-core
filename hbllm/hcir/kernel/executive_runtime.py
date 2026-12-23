@@ -924,7 +924,13 @@ class ExecutiveRuntime:
             return False
 
     def recover_incomplete_consolidations(self) -> list[str]:
-        """Scan cognitive_journal for incomplete consolidation runs and reconcile them (CU-R08)."""
+        """Scan cognitive_journal for incomplete consolidation runs and reconcile them (CU-R08).
+
+        Reconstructs per-batch state from intent, commit, uncertainty, and reconciliation
+        events. Runs with uncertain/intent-only batches or failed reconciliation are
+        quarantined (NOT marked terminal or returned as recovered) so subsequent scans
+        keep unresolved work observable without calling global snapshot rollback.
+        """
         journal = self._services.cognitive_journal
         if journal is None or not callable(getattr(journal, "replay", None)):
             return []
@@ -935,15 +941,8 @@ class ExecutiveRuntime:
             return []
 
         intents: dict[str, dict[str, Any]] = {}
-        batches_by_run: dict[str, list[dict[str, Any]]] = {}
+        batches_by_run: dict[str, dict[int, dict[str, Any]]] = {}
         terminal_runs: set[str] = set()
-        terminal_events = frozenset(
-            {
-                "offline_consolidation_completed",
-                "offline_consolidation_partial_or_failed",
-                "offline_consolidation_recovered",
-            }
-        )
         for ev in journal.replay(from_seq=0):
             data = getattr(ev, "data", None)
             if not isinstance(data, dict):
@@ -954,39 +953,72 @@ class ExecutiveRuntime:
                 continue
             if ev_name == "offline_consolidation_intent":
                 intents[run_id] = data
+            elif ev_name == "offline_consolidation_batch_intent":
+                b_idx = int(data.get("batch_index", len(batches_by_run.get(run_id, {}))))
+                batches_by_run.setdefault(run_id, {}).setdefault(b_idx, {**data, "uncertain": True})
+            elif ev_name == "offline_consolidation_batch_uncertain":
+                b_idx = int(data.get("batch_index", len(batches_by_run.get(run_id, {}))))
+                batches_by_run.setdefault(run_id, {})[b_idx] = {**data, "uncertain": True}
             elif ev_name == "offline_consolidation_batch_committed":
-                batches_by_run.setdefault(run_id, []).append(data)
-            elif ev_name in terminal_events:
+                b_idx = int(data.get("batch_index", len(batches_by_run.get(run_id, {}))))
+                batches_by_run.setdefault(run_id, {})[b_idx] = dict(data)
+            elif ev_name == "offline_consolidation_completed":
                 terminal_runs.add(run_id)
+            elif ev_name in (
+                "offline_consolidation_partial_or_failed",
+                "offline_consolidation_recovered",
+            ):
+                if data.get("reconciled") is True and data.get("requires_reconciliation") is False:
+                    terminal_runs.add(run_id)
 
         recovered_runs: list[str] = []
         for run_id, intent_data in intents.items():
             if run_id in terminal_runs:
                 continue
-            batch_entries = batches_by_run.get(run_id, [])
+            batch_map = batches_by_run.get(run_id, {})
+            batch_entries = [batch_map[k] for k in sorted(batch_map)]
             committed_tx_ids = [str(b.get("tx_id") or "") for b in batch_entries if b.get("tx_id")]
             pre_digest = str(intent_data.get("pre_snapshot_digest") or "")
-            reconciled = self.reconcile_partial_consolidation(
-                dest_ws,
-                consolidation_run_id=run_id,
-                pre_snapshot_digest=pre_digest,
-                committed_tx_ids=committed_tx_ids,
-                batch_entries=batch_entries,
-                grant=grant,
-            )
-            self._record_journal_event(
-                author="offline_consolidation",
-                session_id=self._session_id,
-                data={
-                    "event": "offline_consolidation_recovered",
-                    "consolidation_run_id": run_id,
-                    "pre_snapshot_digest": pre_digest,
-                    "batches_found": len(batch_entries),
-                    "reconciled": reconciled,
-                    "requires_reconciliation": not reconciled,
-                },
-            )
-            recovered_runs.append(run_id)
+            has_uncertain = any(b.get("uncertain") is True for b in batch_entries)
+            if not batch_entries or has_uncertain:
+                reconciled = False
+            else:
+                reconciled = self.reconcile_partial_consolidation(
+                    dest_ws,
+                    consolidation_run_id=run_id,
+                    pre_snapshot_digest=pre_digest,
+                    committed_tx_ids=committed_tx_ids,
+                    batch_entries=batch_entries,
+                    grant=grant,
+                )
+            if reconciled:
+                self._record_journal_event(
+                    author="offline_consolidation",
+                    session_id=self._session_id,
+                    data={
+                        "event": "offline_consolidation_recovered",
+                        "consolidation_run_id": run_id,
+                        "pre_snapshot_digest": pre_digest,
+                        "batches_found": len(batch_entries),
+                        "reconciled": True,
+                        "requires_reconciliation": False,
+                    },
+                )
+                recovered_runs.append(run_id)
+            else:
+                self._record_journal_event(
+                    author="offline_consolidation",
+                    session_id=self._session_id,
+                    data={
+                        "event": "offline_consolidation_quarantined",
+                        "consolidation_run_id": run_id,
+                        "pre_snapshot_digest": pre_digest,
+                        "batches_found": len(batch_entries),
+                        "has_uncertain_batch": has_uncertain,
+                        "reconciled": False,
+                        "requires_reconciliation": True,
+                    },
+                )
         return recovered_runs
 
     async def start_autonomous_loop(
