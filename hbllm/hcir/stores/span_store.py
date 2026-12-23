@@ -894,6 +894,9 @@ class InMemorySpanStore(ISpanStore):
         expected_revision_id: str | None = None,
         expected_content_hash: str | None = None,
         expected_approval_status: ApprovalStatus | None = None,
+        visibility: str | None = None,
+        owner_principal_id: str | None = None,
+        sync_owner_table: bool = False,
     ) -> DocumentManifest:
         """Atomically promote a completely staged document to *live_doc_id*."""
         if stage_doc_id == live_doc_id:
@@ -1421,7 +1424,7 @@ class SQLiteSpanStore(ISpanStore):
                 f"""
                 SELECT {_DOCUMENT_SELECT_COLS}
                 FROM hcir_documents
-                WHERE tenant_id = ? AND doc_id NOT LIKE '__stage_%'
+                WHERE tenant_id = ? AND substr(doc_id, 1, 8) != '__stage_'
                 """,  # nosec B608
                 (tenant_id,),
             ).fetchall()
@@ -1469,6 +1472,9 @@ class SQLiteSpanStore(ISpanStore):
         expected_revision_id: str | None = None,
         expected_content_hash: str | None = None,
         expected_approval_status: ApprovalStatus | None = None,
+        visibility: str | None = None,
+        owner_principal_id: str | None = None,
+        sync_owner_table: bool = False,
     ) -> DocumentManifest:
         """Atomically promote staged document rows to *live_doc_id* in ONE SQLite transaction."""
         if stage_doc_id == live_doc_id:
@@ -1579,6 +1585,37 @@ class SQLiteSpanStore(ISpanStore):
                     "UPDATE hcir_documents SET doc_id = ? WHERE tenant_id = ? AND doc_id = ?",
                     (live_doc_id, tenant_id, stage_doc_id),
                 )
+                if sync_owner_table and visibility:
+                    vis = "public" if str(visibility).strip().lower() == "public" else "private"
+                    has_owners = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='large_io_doc_owners'"
+                    ).fetchone()
+                    if has_owners is not None:
+                        own_row = conn.execute(
+                            "SELECT owner_principal_id FROM large_io_doc_owners "
+                            "WHERE tenant_id = ? AND doc_id = ?",
+                            (tenant_id, live_doc_id),
+                        ).fetchone()
+                        clean_owner = str(owner_principal_id or "").strip()
+                        if own_row is None:
+                            if clean_owner:
+                                conn.execute(
+                                    "INSERT INTO large_io_doc_owners "
+                                    "(tenant_id, doc_id, owner_principal_id, visibility, updated_at) "
+                                    "VALUES (?, ?, ?, ?, ?)",
+                                    (tenant_id, live_doc_id, clean_owner, vis, time.time()),
+                                )
+                        else:
+                            stored_owner = str(own_row[0] or "")
+                            if clean_owner and stored_owner and stored_owner != clean_owner:
+                                raise PermissionError(
+                                    f"Owner mismatch during atomic swap of '{live_doc_id}'"
+                                )
+                            conn.execute(
+                                "UPDATE large_io_doc_owners SET visibility = ?, updated_at = ? "
+                                "WHERE tenant_id = ? AND doc_id = ?",
+                                (vis, time.time(), tenant_id, live_doc_id),
+                            )
                 conn.commit()
                 return replace(staged_m, doc_id=live_doc_id)
             except Exception:
@@ -1588,7 +1625,9 @@ class SQLiteSpanStore(ISpanStore):
     def list_all_documents(self) -> list[tuple[str, str]]:
         with self._conn() as conn:
             rows = conn.execute(
-                "SELECT tenant_id, doc_id FROM hcir_documents ORDER BY tenant_id, doc_id"
+                "SELECT tenant_id, doc_id FROM hcir_documents "
+                "WHERE substr(doc_id, 1, 8) != '__stage_' "
+                "ORDER BY tenant_id, doc_id"
             ).fetchall()
             return [(str(r[0]), str(r[1])) for r in rows]
 

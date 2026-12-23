@@ -3901,16 +3901,93 @@ def test_9fb7bc3f_swap_prevents_approval_and_create_races_and_hides_stage(tmp_pa
             == b"draft original"
         )
 
-        # 3. Orphan __stage_* docs are hidden from list_documents & same-ID swap is rejected
-        ingest_text(
-            lio_a.span_store,
-            "orphan stage",
-            tenant_id="t_r",
-            doc_id="__stage_deadbeef_d_a",
-            approval_status=ApprovalStatus.DRAFT,
-        )
-        listed_ids = [m.doc_id for m in lio_a.span_store.list_documents("t_r")]
-        assert listed_ids == ["d_a"]
+        # 3. Orphan __stage_* docs are hidden from BOTH list_documents & list_all_documents,
+        # while lookalike user IDs (e.g. abstageX1) remain visible in SQLite & InMemory!
+        from hbllm.hcir.stores.span_store import InMemorySpanStore
+
+        for st_obj in (SQLiteSpanStore(str(tmp_path / "lookalike.db")), InMemorySpanStore()):
+            for key in ("abstageX1", "__stage_test", "normal"):
+                ingest_text(st_obj, "test", tenant_id="t_l", doc_id=key)
+            assert sorted(m.doc_id for m in st_obj.list_documents("t_l")) == [
+                "abstageX1",
+                "normal",
+            ]
+            assert sorted(d for _, d in st_obj.list_all_documents()) == [
+                "abstageX1",
+                "normal",
+            ]
+            if isinstance(st_obj, SQLiteSpanStore):
+                st_obj.close()
+
+        # 4. 2e1b4c2c P0: public r1 -> private r2 with post-swap claim cleanup failure
+        # MUST NOT expose private r2 to principal bob in collection listing after reload!
+        db_vis = str(tmp_path / "vis_atomic.db")
+        lio_v1 = LargeIOService(rehydrate_on_boot=False, db_path=db_vis)
+        try:
+            lio_v1.ingest_collection_document(
+                tenant_id="t_v",
+                project_id="p1",
+                collection_id="c1",
+                doc_id="shared_to_priv",
+                content="# Public\nOld public revision.\n",
+                revision_id="r1",
+                principal_id="alice",
+                visibility="public",
+                approval_status="draft",
+            )
+            assert any(
+                d["doc_id"] == "shared_to_priv"
+                for d in lio_v1.list_collection_documents(
+                    tenant_id="t_v",
+                    project_id="p1",
+                    collection_id="c1",
+                    principal_id="bob",
+                    require_principal=True,
+                )
+            )
+            real_dc = lio_v1.claim_store.delete_document_claims
+
+            def _boom_dc(*args: Any, **kwargs: Any) -> Any:
+                raise OSError("claim cleanup crash after swap")
+
+            lio_v1.claim_store.delete_document_claims = _boom_dc  # type: ignore[method-assign]
+            with pytest.raises(OSError, match="claim cleanup crash"):
+                lio_v1.ingest_collection_document(
+                    tenant_id="t_v",
+                    project_id="p1",
+                    collection_id="c1",
+                    doc_id="shared_to_priv",
+                    content="# Private\nNew private secret revision.\n",
+                    revision_id="r2",
+                    principal_id="alice",
+                    visibility="private",
+                    approval_status="draft",
+                )
+            lio_v1.claim_store.delete_document_claims = real_dc  # type: ignore[method-assign]
+        finally:
+            lio_v1.close()
+
+        lio_v2 = LargeIOService(rehydrate_on_boot=False, db_path=db_vis)
+        try:
+            bob_docs = lio_v2.list_collection_documents(
+                tenant_id="t_v",
+                project_id="p1",
+                collection_id="c1",
+                principal_id="bob",
+                require_principal=True,
+            )
+            assert bob_docs == []
+            alice_docs = lio_v2.list_collection_documents(
+                tenant_id="t_v",
+                project_id="p1",
+                collection_id="c1",
+                principal_id="alice",
+                require_principal=True,
+            )
+            assert [d["revision_id"] for d in alice_docs] == ["r2"]
+        finally:
+            lio_v2.close()
+
         with pytest.raises(ValueError, match="must differ"):
             lio_a.span_store.swap_document_from_stage("t_r", "d_a", "d_a")
     finally:
