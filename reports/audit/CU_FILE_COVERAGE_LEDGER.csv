@@ -981,7 +981,7 @@ plugins/arc_agi_adapter/morphology_arc.py,40ecd53513b8d1f7d11c4fe9e5d4fd1b193cdd
 plugins/arc_agi_adapter/my_agent.py,cf5f752cc7a24d9dd66daee959ea44757a06a66d,plugin,plugins,true,plugin/adapter,git_ls_files_inventory,INVENTORIED,,,
 plugins/arc_agi_adapter/plugin.json,60f81abe76ce11cf1c37a4b1a44db1a934f1a654,plugin,plugins,true,plugin/adapter,git_ls_files_inventory,INVENTORIED,,,
 plugins/arc_agi_adapter/replay.py,725d29ddd6790bc7f8802db09fba63794f8c2147,plugin,plugins,true,plugin/adapter,git_ls_files_inventory,INVENTORIED,,,
-plugins/arc_agi_adapter/run_all_25_games.py,a6ff6f934ab0ff45e90187ce9613204c7f9f8677,plugin,plugins,true,plugin/adapter,git_ls_files_inventory,INVENTORIED,,,
+plugins/arc_agi_adapter/run_all_25_games.py,3edc653a8335077083ac724a365ac9213453550d,plugin,plugins,true,plugin/adapter,git_ls_files_inventory,INVENTORIED,,,
 plugins/arc_agi_adapter/run_local_suite.py,ba762517ffef095b257af5a3bb6a603be2e609c6,plugin,plugins,true,plugin/adapter,git_ls_files_inventory,INVENTORIED,,,
 plugins/arc_agi_adapter/scorecard.py,b683e2ca6f5b3367fb3ad156f40da2e8eae01cf3,plugin,plugins,true,plugin/adapter,git_ls_files_inventory,INVENTORIED,,,
 plugins/arc_agi_adapter/seeds/arc_training_priors.hcir.yaml,829d88365a1b0096587c4030a9eae0549a4711df,plugin,plugins,true,plugin/adapter,git_ls_files_inventory,INVENTORIED,,,

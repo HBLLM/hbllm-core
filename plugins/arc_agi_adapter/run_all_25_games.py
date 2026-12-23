@@ -529,9 +529,23 @@ def run_all_25_games(
                     telemetry.stop(STOP_RUNNER_EXCEPTION, step, repr(e))
                     break
                 cycle_ms = (time.perf_counter() - _t_step) * 1000.0
+                info = feedback.info or {}
+                if (
+                    info.get("operation_state") == "unknown"
+                    and info.get("reconciliation_required") is True
+                ):
+                    err_detail = str(info.get("error") or "unknown driver/transport failure")
+                    logger.error(
+                        "execute_cognitive_step quarantined uncertain outcome (game=%s attempt=%d step=%d): %s",
+                        gid,
+                        attempt,
+                        step,
+                        err_detail,
+                    )
+                    telemetry.stop(STOP_RUNNER_EXCEPTION, step, err_detail)
+                    break
                 game_steps += 1
                 current_level_steps += 1
-                info = feedback.info
                 lvl = int(info.get("levels_completed", 0))
                 state_str = str(info.get("state", "RUNNING"))
 
