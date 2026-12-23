@@ -546,8 +546,10 @@ class LargeIOService:
                 tenant_id,
                 stage_doc_id,
                 doc_id,
+                expect_absent=existing is None,
                 expected_revision_id=existing.revision_id if existing is not None else None,
                 expected_content_hash=existing.content_hash if existing is not None else None,
+                expected_approval_status=existing.approval_status if existing is not None else None,
             )
         finally:
             self.span_store.delete_document(tenant_id, stage_doc_id)
@@ -1227,22 +1229,24 @@ class LargeIOService:
                 amended_clauses=tuple(amended_clauses),
                 doc_metadata=dict(doc_metadata) if doc_metadata is not None else None,
             )
-            if existing is not None:
-                # Clear old derived claims/indexes BEFORE atomic swap; if any step fails or crashes,
-                # live_doc_id in span_store remains 100% untouched with exact original span IDs & digest.
-                self.claim_store.delete_document_claims(tenant_id, doc_id)
-                self.hybrid_index.remove_document(tenant_id, doc_id)
-                self.hierarchical_index.remove_document(tenant_id, doc_id)
-
             manifest: DocumentManifest = self.span_store.swap_document_from_stage(
                 tenant_id,
                 stage_doc_id,
                 doc_id,
+                expect_absent=existing is None,
                 expected_revision_id=existing.revision_id if existing is not None else None,
                 expected_content_hash=existing.content_hash if existing is not None else None,
+                expected_approval_status=existing.approval_status if existing is not None else None,
             )
         finally:
             self.span_store.delete_document(tenant_id, stage_doc_id)
+
+        if existing is not None:
+            # Refresh derived claims/indexes strictly AFTER atomic swap succeeds so a
+            # conflicted/rejected writer NEVER deletes the active document's claims or indexes.
+            self.claim_store.delete_document_claims(tenant_id, doc_id)
+            self.hybrid_index.remove_document(tenant_id, doc_id)
+            self.hierarchical_index.remove_document(tenant_id, doc_id)
 
         if clean_vis:
             self._set_doc_visibility(tenant_id, doc_id, clean_vis)

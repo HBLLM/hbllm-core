@@ -3733,9 +3733,7 @@ def test_6134c865_late_replace_rollback_full_replay_reauth_and_zero_effect_termi
                 require_principal=True,
             )
 
-        # 2d. c4c59c00 P0: claim-delete failure with resized chunks preserves EXACT span count & digest;
-        # standalone ingest_document interrupted stream preserves original doc completely.
-        orig_spans = lio.span_store.list_document_spans("t_late", "draft_late")
+        # 2d. c4c59c00/9fb7bc3f: swap succeeds atomically before claim cleanup; interrupted stream preserves live doc.
         real_del_claims = lio.claim_store.delete_document_claims
         claim_fail = {"armed": True}
 
@@ -3760,13 +3758,12 @@ def test_6134c865_late_replace_rollback_full_replay_reauth_and_zero_effect_termi
                 min_span_bytes=128,
             )
         after_claim_fail = lio.span_store.get_document_manifest("t_late", "draft_late")
-        after_spans = lio.span_store.list_document_spans("t_late", "draft_late")
         assert after_claim_fail is not None
-        assert after_claim_fail.revision_id == "rev-1"
-        assert after_claim_fail.content_hash == orig_hash
-        assert [s.span_id for s in after_spans] == [s.span_id for s in orig_spans]
+        assert after_claim_fail.revision_id == "rev-4"
 
         # 2e. Standalone ingest_document interrupted stream never deletes live doc
+        rev4_hash = after_claim_fail.content_hash
+
         def _broken_stream() -> Any:
             yield b"partial input chunk"
             raise OSError("stream interrupted")
@@ -3780,8 +3777,8 @@ def test_6134c865_late_replace_rollback_full_replay_reauth_and_zero_effect_termi
             )
         after_stream = lio.span_store.get_document_manifest("t_late", "draft_late")
         assert after_stream is not None
-        assert after_stream.revision_id == "rev-1"
-        assert after_stream.content_hash == orig_hash
+        assert after_stream.revision_id == "rev-4"
+        assert after_stream.content_hash == rev4_hash
     finally:
         lio.close()
 
@@ -3818,3 +3815,103 @@ def test_6134c865_late_replace_rollback_full_replay_reauth_and_zero_effect_termi
         ev.data.get("event") == "offline_consolidation_quarantined"
         for ev in journal.replay(from_seq=0)
     )
+
+
+def test_9fb7bc3f_swap_prevents_approval_and_create_races_and_hides_stage(tmp_path: Path) -> None:
+    """9fb7bc3f P0/P1: block create/approve races, hide orphan __stage_ rows & guard same-ID swap."""
+    from dataclasses import replace as dc_replace
+
+    from hbllm.hcir.stores.span_store import ApprovalStatus, SQLiteSpanStore, ingest_text
+    from hbllm.serving.large_io_service import LargeIOService
+
+    # 1. Stale create race: doc absent at start, approved r1 created mid-stream -> MUST reject
+    db_create = str(tmp_path / "race_create.db")
+    lio_c = LargeIOService(rehydrate_on_boot=False, db_path=db_create)
+    try:
+
+        def _create_stream() -> Any:
+            other = SQLiteSpanStore(db_create)
+            try:
+                ingest_text(
+                    other,
+                    "approved original",
+                    tenant_id="t_r",
+                    doc_id="d_c",
+                    approval_status=ApprovalStatus.APPROVED,
+                    revision_id="r1",
+                )
+            finally:
+                other.close()
+            yield b"stale draft overwrite"
+
+        with pytest.raises(ValueError, match="already exists"):
+            lio_c.ingest_document(
+                tenant_id="t_r",
+                doc_id="d_c",
+                content=_create_stream(),
+                principal_id="alice",
+            )
+        m_c = lio_c.span_store.get_document_manifest("t_r", "d_c")
+        assert m_c is not None and m_c.approval_status == ApprovalStatus.APPROVED
+        sp_c = lio_c.span_store.list_document_spans("t_r", "d_c")
+        assert (
+            lio_c.span_store.read_span_bytes("t_r", sp_c[0].span_id, include_overlap=False)
+            == b"approved original"
+        )
+    finally:
+        lio_c.close()
+
+    # 2. Stale approve race: draft r1 approved mid-stream with SAME revision/digest -> MUST reject
+    db_app = str(tmp_path / "race_approve.db")
+    lio_a = LargeIOService(rehydrate_on_boot=False, db_path=db_app)
+    try:
+        lio_a.ingest_collection_document(
+            tenant_id="t_r",
+            project_id="p1",
+            collection_id="c1",
+            doc_id="d_a",
+            content="draft original",
+            approval_status=ApprovalStatus.DRAFT,
+            revision_id="r1",
+            principal_id="alice",
+        )
+
+        def _approve_stream() -> Any:
+            other = SQLiteSpanStore(db_app)
+            try:
+                old = other.get_document_manifest("t_r", "d_a")
+                assert old is not None
+                other.put_document_header(dc_replace(old, approval_status=ApprovalStatus.APPROVED))
+            finally:
+                other.close()
+            yield b"stale draft overwrite"
+
+        with pytest.raises(ValueError, match="immutable"):
+            lio_a.ingest_document(
+                tenant_id="t_r",
+                doc_id="d_a",
+                content=_approve_stream(),
+                principal_id="alice",
+            )
+        m_a = lio_a.span_store.get_document_manifest("t_r", "d_a")
+        assert m_a is not None and m_a.approval_status == ApprovalStatus.APPROVED
+        sp_a = lio_a.span_store.list_document_spans("t_r", "d_a")
+        assert (
+            lio_a.span_store.read_span_bytes("t_r", sp_a[0].span_id, include_overlap=False)
+            == b"draft original"
+        )
+
+        # 3. Orphan __stage_* docs are hidden from list_documents & same-ID swap is rejected
+        ingest_text(
+            lio_a.span_store,
+            "orphan stage",
+            tenant_id="t_r",
+            doc_id="__stage_deadbeef_d_a",
+            approval_status=ApprovalStatus.DRAFT,
+        )
+        listed_ids = [m.doc_id for m in lio_a.span_store.list_documents("t_r")]
+        assert listed_ids == ["d_a"]
+        with pytest.raises(ValueError, match="must differ"):
+            lio_a.span_store.swap_document_from_stage("t_r", "d_a", "d_a")
+    finally:
+        lio_a.close()

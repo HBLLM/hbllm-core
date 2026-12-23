@@ -890,15 +890,34 @@ class InMemorySpanStore(ISpanStore):
         stage_doc_id: str,
         live_doc_id: str,
         *,
+        expect_absent: bool = False,
         expected_revision_id: str | None = None,
         expected_content_hash: str | None = None,
+        expected_approval_status: ApprovalStatus | None = None,
     ) -> DocumentManifest:
         """Atomically promote a completely staged document to *live_doc_id*."""
+        if stage_doc_id == live_doc_id:
+            raise ValueError("stage_doc_id and live_doc_id must differ")
         with self._lock:
             staged_m = self._docs.get((tenant_id, stage_doc_id))
             if staged_m is None:
                 raise ValueError(f"Staged document '{stage_doc_id}' not found")
             live_m = self._docs.get((tenant_id, live_doc_id))
+            if expect_absent and live_m is not None:
+                raise ValueError(
+                    f"Concurrent creation conflict on '{live_doc_id}': document already exists"
+                )
+            if live_m is not None and live_m.is_immutable:
+                raise ValueError(
+                    f"Document '{live_doc_id}' is immutable ({live_m.approval_status.value}); cannot overwrite"
+                )
+            if expected_approval_status is not None and (
+                live_m is None or live_m.approval_status != expected_approval_status
+            ):
+                raise ValueError(
+                    f"Concurrent modification conflict on '{live_doc_id}': "
+                    f"expected approval_status '{expected_approval_status.value}'"
+                )
             if expected_revision_id is not None and (
                 live_m is None or live_m.revision_id != expected_revision_id
             ):
@@ -934,7 +953,7 @@ class InMemorySpanStore(ISpanStore):
 
     def list_all_documents(self) -> list[tuple[str, str]]:
         with self._lock:
-            return sorted(self._docs.keys())
+            return sorted(k for k in self._docs.keys() if not k[1].startswith("__stage_"))
 
     def list_documents(
         self,
@@ -949,7 +968,11 @@ class InMemorySpanStore(ISpanStore):
         include_superseded: bool = True,
     ) -> list[DocumentManifest]:
         with self._lock:
-            manifests = [m for (t_id, _), m in self._docs.items() if t_id == tenant_id]
+            manifests = [
+                m
+                for (t_id, d_id), m in self._docs.items()
+                if t_id == tenant_id and not d_id.startswith("__stage_")
+            ]
         return _filter_manifests_for_query(
             manifests,
             project_id=project_id,
@@ -1398,7 +1421,7 @@ class SQLiteSpanStore(ISpanStore):
                 f"""
                 SELECT {_DOCUMENT_SELECT_COLS}
                 FROM hcir_documents
-                WHERE tenant_id = ?
+                WHERE tenant_id = ? AND doc_id NOT LIKE '__stage_%'
                 """,  # nosec B608
                 (tenant_id,),
             ).fetchall()
@@ -1442,13 +1465,19 @@ class SQLiteSpanStore(ISpanStore):
         stage_doc_id: str,
         live_doc_id: str,
         *,
+        expect_absent: bool = False,
         expected_revision_id: str | None = None,
         expected_content_hash: str | None = None,
+        expected_approval_status: ApprovalStatus | None = None,
     ) -> DocumentManifest:
         """Atomically promote staged document rows to *live_doc_id* in ONE SQLite transaction."""
+        if stage_doc_id == live_doc_id:
+            raise ValueError("stage_doc_id and live_doc_id must differ")
         with self._conn() as conn:
             if conn.in_transaction:
-                conn.commit()
+                raise RuntimeError(
+                    "swap_document_from_stage cannot run inside an active uncommitted caller transaction"
+                )
             conn.execute("BEGIN IMMEDIATE")
             try:
                 staged_row = conn.execute(
@@ -1459,24 +1488,38 @@ class SQLiteSpanStore(ISpanStore):
                     raise ValueError(f"Staged document '{stage_doc_id}' not found")
                 staged_m = _row_to_manifest(staged_row)
 
-                if expected_revision_id is not None or expected_content_hash is not None:
-                    live_row = conn.execute(
-                        f"SELECT {_DOCUMENT_SELECT_COLS} FROM hcir_documents WHERE tenant_id = ? AND doc_id = ?",  # nosec B608
-                        (tenant_id, live_doc_id),
-                    ).fetchone()
-                    live_m = _row_to_manifest(live_row) if live_row is not None else None
-                    if expected_revision_id is not None and (
-                        live_m is None or live_m.revision_id != expected_revision_id
-                    ):
-                        raise ValueError(
-                            f"Concurrent modification conflict on '{live_doc_id}': expected revision '{expected_revision_id}'"
-                        )
-                    if expected_content_hash is not None and (
-                        live_m is None or live_m.content_hash != expected_content_hash
-                    ):
-                        raise ValueError(
-                            f"Concurrent modification conflict on '{live_doc_id}': content hash mismatch"
-                        )
+                live_row = conn.execute(
+                    f"SELECT {_DOCUMENT_SELECT_COLS} FROM hcir_documents WHERE tenant_id = ? AND doc_id = ?",  # nosec B608
+                    (tenant_id, live_doc_id),
+                ).fetchone()
+                live_m = _row_to_manifest(live_row) if live_row is not None else None
+                if expect_absent and live_m is not None:
+                    raise ValueError(
+                        f"Concurrent creation conflict on '{live_doc_id}': document already exists"
+                    )
+                if live_m is not None and live_m.is_immutable:
+                    raise ValueError(
+                        f"Document '{live_doc_id}' is immutable ({live_m.approval_status.value}); cannot overwrite"
+                    )
+                if expected_approval_status is not None and (
+                    live_m is None or live_m.approval_status != expected_approval_status
+                ):
+                    raise ValueError(
+                        f"Concurrent modification conflict on '{live_doc_id}': "
+                        f"expected approval_status '{expected_approval_status.value}'"
+                    )
+                if expected_revision_id is not None and (
+                    live_m is None or live_m.revision_id != expected_revision_id
+                ):
+                    raise ValueError(
+                        f"Concurrent modification conflict on '{live_doc_id}': expected revision '{expected_revision_id}'"
+                    )
+                if expected_content_hash is not None and (
+                    live_m is None or live_m.content_hash != expected_content_hash
+                ):
+                    raise ValueError(
+                        f"Concurrent modification conflict on '{live_doc_id}': content hash mismatch"
+                    )
 
                 conn.execute(
                     "DELETE FROM hcir_spans WHERE tenant_id = ? AND doc_id = ?",
