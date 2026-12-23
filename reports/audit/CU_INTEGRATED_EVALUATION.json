@@ -3,9 +3,9 @@
   "program": "HBLLM Full Cognitive Module Unification (Consolidated v2 + Re-Audit Closure)",
   "branch": "feat/cognitive-contract-unification",
   "base_commit": "a9839785c730a691b459a08a57d1381c1b402f26",
-  "code_commit_sha": "f425ebf8880033fbfae11054fa76f981134ec49d",
-  "prior_reaudit_sha": "e479e6b4b825121ace96853a3e64e919ac195423",
-  "prior_code_commit_sha": "6c4322356c391071019de89cc1485dac146b03fd",
+  "code_commit_sha": "d77be984f9d38a231fa6e31d0e0ef05d759b0722",
+  "prior_reaudit_sha": "d4fe5dc5292df42e1a864d7ba7efe75f7a71e785",
+  "prior_code_commit_sha": "f425ebf8880033fbfae11054fa76f981134ec49d",
   "deployment_profile": "LOCAL_SINGLE_WRITER_ONLY",
   "release_recommendation": "HOLD_FULL_UNIFICATION_MERGE",
   "independent_external_certification": false,
@@ -31,23 +31,31 @@
     "xfailed_remaining": 0
   },
   "verification_gates": {
-    "mypy_full_repo": { "commit_sha": "f425ebf8880033fbfae11054fa76f981134ec49d", "files_checked": 1228, "issues": 0, "status": "PASS" },
-    "ruff_and_bandit_pre_commit": { "commit_sha": "f425ebf8880033fbfae11054fa76f981134ec49d", "warnings": 0, "status": "PASS" },
-    "diagnostics": { "commit_sha": "f425ebf8880033fbfae11054fa76f981134ec49d", "rust_crates_compiled": 10, "memory_tiers_active": 4, "divergences": 0, "status": "PASS" },
-    "kernel_status": { "commit_sha": "f425ebf8880033fbfae11054fa76f981134ec49d", "verified": true, "stages": 7, "divergences": 0, "status": "PASS" },
+    "mypy_full_repo": { "commit_sha": "d77be984f9d38a231fa6e31d0e0ef05d759b0722", "files_checked": 1228, "issues": 0, "status": "PASS" },
+    "ruff_and_bandit_pre_commit": { "commit_sha": "d77be984f9d38a231fa6e31d0e0ef05d759b0722", "warnings": 0, "status": "PASS" },
+    "diagnostics": { "commit_sha": "d77be984f9d38a231fa6e31d0e0ef05d759b0722", "rust_crates_compiled": 10, "memory_tiers_active": 4, "divergences": 0, "status": "PASS" },
+    "kernel_status": { "commit_sha": "d77be984f9d38a231fa6e31d0e0ef05d759b0722", "verified": true, "stages": 7, "divergences": 0, "status": "PASS" },
     "iiec_validate": { "commit_sha": "f425ebf8880033fbfae11054fa76f981134ec49d", "protocol_id": "iiec_dev_v2", "digest": "90575aab53341510743d2c2dbc9c36f5af225435290165b6c0ab6052ca1bfc76", "valid": true, "status": "PASS" },
-    "agents_md_bytes": { "commit_sha": "f425ebf8880033fbfae11054fa76f981134ec49d", "bytes": 22379, "limit": 24576, "status": "PASS" },
+    "agents_md_bytes": { "commit_sha": "d77be984f9d38a231fa6e31d0e0ef05d759b0722", "bytes": 22379, "limit": 24576, "status": "PASS" },
     "pytest_integration_full": {
-      "commit_sha": "f425ebf8880033fbfae11054fa76f981134ec49d",
-      "passed": 90,
+      "commit_sha": "d77be984f9d38a231fa6e31d0e0ef05d759b0722",
+      "passed": 91,
       "skipped": 2,
       "failed": 0,
       "warnings": 2,
-      "duration_s": 65.32,
+      "duration_s": 216.9,
       "skip_details": [
         "tests/integration/test_postgres_stores_live.py:48: Requires live PostgreSQL via HBLLM_DATABASE_URL and psycopg/psycopg2 installed",
         "tests/integration/test_postgres_stores_live.py:79: Requires live PostgreSQL via HBLLM_DATABASE_URL and psycopg/psycopg2 installed"
       ],
+      "status": "PASS"
+    },
+    "pytest_affected_unit_suite_d77be984": {
+      "commit_sha": "d77be984f9d38a231fa6e31d0e0ef05d759b0722",
+      "passed": 69,
+      "failed": 0,
+      "warnings": 1,
+      "duration_s": 123.1,
       "status": "PASS"
     },
     "pytest_unit_full": {

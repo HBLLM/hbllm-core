@@ -326,3 +326,15 @@
 - **Wheel build & clean import smoke on `f425ebf8`:** `hbllm-0.1.0-py3-none-any.whl` (`3,138,041` B, `sha256=a667ee73f882756da0331ba65aebd8721800e721bb68c311bb775a9ad9835cf9`), `WHEEL_IMPORT_OK`.
 - **Runtime & protocol checks on `f425ebf8`:** `hbllm diagnostics` `10/10` crates / `4` tiers / `0` divergences; `hbllm kernel status` `ONLINE (verified=True)` / `7` stages / `0` divergences; `iiec_dev_v1.json` `valid=true` (`iiec_dev_v2`, digest `90575aab53341510743d2c2dbc9c36f5af225435290165b6c0ab6052ca1bfc76`); `AGENTS.md` `22,379` B.
 - **Pillow check (`2026-12-23`):** `pip index versions Pillow` still lists `LATEST: 13.0.0` (no `>=13.1.0` fix published on PyPI yet; `CVE-2026-137940` remains `BLOCKED_UPSTREAM` with `pip-audit` unsuppressed).
+
+### Re-Audit `d4fe5dc5` P0 Closure & Split CI Audit (`d77be984`)
+
+- **Remote CI on `d4fe5dc5` (`run 51306498667` / job `158494390615`):** Rust PASS, Ruff PASS (`1,709` files), `pip-audit` FAIL (`Pillow 13.0.0`, `CVE-2026-137940`), Python suites skipped.
+- **`d77be984f9d38a231fa6e31d0e0ef05d759b0722`** — `fix(cu): close d4fe5dc5 P0s (revoked scope, staged doc replace, uncertain recovery & split pip-audit job)` (8 files, `+594/-77`).
+- **Pre-commit:** Ruff lint PASS, Ruff format PASS (`7 files already formatted`), full `mypy .` PASS (`Success: no issues found in 1228 source files`), Bandit PASS (`0` warnings).
+- **Full `tests/integration/ -rs` on `d77be984`:** **`91 passed, 2 skipped, 2 warnings in 216.90s (0:03:36)`**. Exact skips:
+  - `tests/integration/test_postgres_stores_live.py:48`: `Requires live PostgreSQL via HBLLM_DATABASE_URL and psycopg/psycopg2 installed`
+  - `tests/integration/test_postgres_stores_live.py:79`: `Requires live PostgreSQL via HBLLM_DATABASE_URL and psycopg/psycopg2 installed`
+- **Affected unit suite (`test_cu_integrated_runtime_acceptance`, `test_cu_c6_c7_c8_lifecycle`, `test_structural_debt_ratchet`, `test_driver_manager`) on `d77be984`:** **`69 passed, 1 warning in 123.10s (0:02:03)`**.
+- **Runtime checks on `d77be984`:** `hbllm diagnostics` `10/10` Rust crates / `4` tiers / `0` divergences; `hbllm kernel status` `ONLINE (verified=True)` / `7` stages / `0` divergences; `AGENTS.md` `22,379` B (`< 24,576`).
+- **CI change:** decoupled `pip-audit` into standalone required-red `dependency-audit` job gating `docs-deploy`/`docker` while unblocking `wheel-smoke`/`test`/`integration` (zero CVEs ignored).
