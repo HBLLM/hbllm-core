@@ -4855,3 +4855,123 @@ def test_732d454b_two_connection_tokenization_race_retains_newer_generation(
             assert len(idx_r.query(tenant_id="t_2c", query_text="sunflower")) == 1
         finally:
             idx_r.close()
+
+
+def test_d2184e11_batch_rollback_and_cache_invalidation(tmp_path: Path) -> None:
+    """d2184e11 P1s: batch rollback leaves clean tx; local & cross-conn cache invalidation."""
+    import sqlite3
+
+    from hbllm.hcir.stores.hybrid_span_index import HybridSpanIndex
+
+    # 1. Batch rollback followed by next_batch, next_single, and standalone_failure
+    for case in ("next_batch", "next_single", "standalone_failure"):
+        db_file = tmp_path / f"batch_{case}.idx"
+        idx = HybridSpanIndex(use_native=False, disk_index_path=db_file)
+        try:
+            idx.upsert_span(
+                tenant_id="t",
+                doc_id="d",
+                span_id="d::s000000",
+                ordinal=0,
+                text="original",
+                doc_generation=1,
+            )
+            conn = idx._backend._conn
+            assert conn is not None
+            conn.execute(
+                "CREATE TEMP TRIGGER sim_fail BEFORE INSERT ON hybrid_spans "
+                "WHEN NEW.doc_id='stop' BEGIN SELECT RAISE(ABORT,'simulated failure'); END"
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="simulated failure"):
+                if case == "standalone_failure":
+                    idx.upsert_span(
+                        tenant_id="t",
+                        doc_id="stop",
+                        span_id="stop::s000000",
+                        ordinal=0,
+                        text="other",
+                        doc_generation=1,
+                    )
+                else:
+                    with idx.batch_writes():
+                        idx.upsert_span(
+                            tenant_id="t",
+                            doc_id="d",
+                            span_id="d::s000000",
+                            ordinal=0,
+                            text="aborted",
+                            doc_generation=2,
+                        )
+                        idx.upsert_span(
+                            tenant_id="t",
+                            doc_id="stop",
+                            span_id="stop::s000000",
+                            ordinal=0,
+                            text="other",
+                            doc_generation=1,
+                        )
+            assert conn.in_transaction is False
+            if case == "next_batch":
+                with idx.batch_writes():
+                    idx.upsert_span(
+                        tenant_id="t",
+                        doc_id="ok",
+                        span_id="ok::s000000",
+                        ordinal=0,
+                        text="accepted",
+                        doc_generation=1,
+                    )
+            else:
+                idx.upsert_span(
+                    tenant_id="t",
+                    doc_id="ok",
+                    span_id="ok::s000000",
+                    ordinal=0,
+                    text="accepted",
+                    doc_generation=1,
+                )
+        finally:
+            idx.close()
+
+        reopen = HybridSpanIndex(use_native=False, disk_index_path=db_file)
+        try:
+            assert len(reopen.query(tenant_id="t", query_text="original")) == 1
+            assert len(reopen.query(tenant_id="t", query_text="aborted")) == 0
+            assert len(reopen.query(tenant_id="t", query_text="accepted")) == 1
+        finally:
+            reopen.close()
+
+    # 2. Cache invalidation on same handle AND second open reader without reopening
+    vis_file = tmp_path / "cache_vis.idx"
+    writer = HybridSpanIndex(use_native=False, disk_index_path=vis_file)
+    reader = HybridSpanIndex(use_native=False, disk_index_path=vis_file)
+    try:
+        assert len(writer.query(tenant_id="t_vis", query_text="sunflower")) == 0
+        assert len(reader.query(tenant_id="t_vis", query_text="sunflower")) == 0
+        writer.upsert_span(
+            tenant_id="t_vis",
+            doc_id="d1",
+            span_id="d1::s000000",
+            ordinal=0,
+            text="sunflower",
+            doc_generation=1,
+        )
+        assert len(writer.query(tenant_id="t_vis", query_text="sunflower")) == 1
+        assert len(reader.query(tenant_id="t_vis", query_text="sunflower")) == 1
+        assert len(reader.query(tenant_id="t_other", query_text="sunflower")) == 0
+        writer.remove_document("t_vis", "d1", doc_generation=2)
+        assert len(writer.query(tenant_id="t_vis", query_text="sunflower")) == 0
+        assert len(reader.query(tenant_id="t_vis", query_text="sunflower")) == 0
+        writer.upsert_span(
+            tenant_id="t_vis",
+            doc_id="d1",
+            span_id="d1::s000000",
+            ordinal=0,
+            text="lavender",
+            doc_generation=3,
+        )
+        assert len(writer.query(tenant_id="t_vis", query_text="lavender")) == 1
+        assert len(reader.query(tenant_id="t_vis", query_text="lavender")) == 1
+    finally:
+        reader.close()
+        writer.close()

@@ -500,6 +500,7 @@ class PythonHybridSpanIndex:
         self._tenant_stats_cache: dict[str, tuple[int, int]] = {}
         self._term_df_cache: dict[tuple[str, str], int] = {}
         self._total_active_cache: int | None = None
+        self._last_data_version: int | None = None
         self._doc_generations: dict[tuple[str, str], int] = {}
         if self._disk_path is not None:
             self._conn = open_connection(
@@ -589,9 +590,19 @@ class PythonHybridSpanIndex:
 
     @contextmanager
     def batch_writes(self) -> Iterator[None]:
-        """Group multiple span upserts/updates into a single SQLite commit."""
+        """Group multiple span upserts/updates into a single SQLite tx (savepoint if nested)."""
+        sp_name: str | None = None
+        owns_tx = False
         with self._lock:
             self._batch_depth += 1
+            depth = self._batch_depth
+            if self._conn is not None:
+                if self._conn.in_transaction or depth > 1:
+                    sp_name = f"hbllm_batch_sp_{depth}"
+                    self._conn.execute(f"SAVEPOINT {sp_name}")
+                else:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    owns_tx = True
         completed = False
         try:
             yield
@@ -599,9 +610,25 @@ class PythonHybridSpanIndex:
         finally:
             with self._lock:
                 self._batch_depth = max(0, self._batch_depth - 1)
-                if completed and self._batch_depth == 0 and self._conn is not None:
-                    self._invalidate_disk_caches()
-                    self._conn.commit()
+                if self._conn is not None:
+                    try:
+                        if completed:
+                            if sp_name is not None:
+                                self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                            elif owns_tx:
+                                self._conn.commit()
+                        else:
+                            if sp_name is not None:
+                                self._conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                                self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                            elif owns_tx and self._conn.in_transaction:
+                                self._conn.rollback()
+                    except Exception:
+                        if owns_tx and self._conn.in_transaction:
+                            self._conn.rollback()
+                        raise
+                    finally:
+                        self._invalidate_disk_caches()
 
     def close(self) -> None:
         with self._lock:
@@ -754,6 +781,7 @@ class PythonHybridSpanIndex:
                         )
                     if started_tx:
                         self._conn.commit()
+                        self._invalidate_disk_caches(tenant_id)
                     return
                 except Exception:
                     if started_tx:
@@ -831,6 +859,7 @@ class PythonHybridSpanIndex:
                     if not rows:
                         if started_tx:
                             self._conn.commit()
+                            self._invalidate_disk_caches(tenant_id)
                         return 0
                     rowids = [int(r[0]) for r in rows]
                     sids = [str(r[1]) for r in rows]
@@ -864,6 +893,7 @@ class PythonHybridSpanIndex:
                         )
                     if started_tx:
                         self._conn.commit()
+                        self._invalidate_disk_caches(tenant_id)
                     return len(sids)
                 except Exception:
                     if started_tx:
@@ -1018,6 +1048,11 @@ class PythonHybridSpanIndex:
         doc_set = frozenset(doc_ids) if doc_ids is not None else None
         if doc_set is not None and not doc_set:
             return []
+        dv_row = self._conn.execute("PRAGMA data_version").fetchone()
+        cur_dv = int(dv_row[0]) if dv_row is not None else None
+        if cur_dv is not None and cur_dv != self._last_data_version:
+            self._invalidate_disk_caches()
+            self._last_data_version = cur_dv
         cached_stats = self._tenant_stats_cache.get(tenant_id)
         if cached_stats is not None:
             active_count, total_doc_len = cached_stats
