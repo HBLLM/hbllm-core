@@ -590,26 +590,26 @@ class PythonHybridSpanIndex:
 
     @contextmanager
     def batch_writes(self) -> Iterator[None]:
-        """Group multiple span upserts/updates into a single SQLite tx (savepoint if nested)."""
-        sp_name: str | None = None
-        owns_tx = False
+        """Group multiple span upserts/updates into one exclusive SQLite tx (savepoint if nested)."""
         with self._lock:
-            self._batch_depth += 1
-            depth = self._batch_depth
+            sp_name: str | None = None
+            owns_tx = False
+            prev_depth = self._batch_depth
+            next_depth = prev_depth + 1
             if self._conn is not None:
-                if self._conn.in_transaction or depth > 1:
-                    sp_name = f"hbllm_batch_sp_{depth}"
+                if self._conn.in_transaction or next_depth > 1:
+                    sp_name = f"hbllm_batch_sp_{next_depth}"
                     self._conn.execute(f"SAVEPOINT {sp_name}")
                 else:
                     self._conn.execute("BEGIN IMMEDIATE")
                     owns_tx = True
-        completed = False
-        try:
-            yield
-            completed = True
-        finally:
-            with self._lock:
-                self._batch_depth = max(0, self._batch_depth - 1)
+            self._batch_depth = next_depth
+            completed = False
+            try:
+                yield
+                completed = True
+            finally:
+                self._batch_depth = prev_depth
                 if self._conn is not None:
                     try:
                         if completed:
@@ -1517,12 +1517,13 @@ class HybridSpanIndex:
     @contextmanager
     def batch_writes(self) -> Iterator[None]:
         """Batch underlying index commits across multi-span / multi-doc ingestion."""
-        batch_fn = getattr(self._backend, "batch_writes", None)
-        if callable(batch_fn):
-            with batch_fn():
-                yield
-            return
-        yield
+        with self._lock:
+            batch_fn = getattr(self._backend, "batch_writes", None)
+            if callable(batch_fn):
+                with batch_fn():
+                    yield
+                return
+            yield
 
     def _encode_batch(self, texts: Sequence[str]) -> list[list[float]]:
         if self._dense_encoder is None or not texts:

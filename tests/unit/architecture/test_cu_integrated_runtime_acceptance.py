@@ -4975,3 +4975,92 @@ def test_d2184e11_batch_rollback_and_cache_invalidation(tmp_path: Path) -> None:
     finally:
         reader.close()
         writer.close()
+
+
+def test_c0f0a2af_batch_busy_entry_and_thread_isolation(tmp_path: Path) -> None:
+    """c0f0a2af P1s: exception-safe batch entry + exclusive thread ownership on shared handle."""
+    import sqlite3
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from hbllm.hcir.stores.hybrid_span_index import HybridSpanIndex
+
+    for case in ("busy_entry", "thread_rollback", "nested", "outer"):
+        idx_file = tmp_path / f"c0f0_{case}.idx"
+        idx = HybridSpanIndex(use_native=False, disk_index_path=idx_file)
+        conn = idx._backend._conn
+        assert conn is not None
+
+        def _put(doc_id: str, gen: int, word: str, _idx: HybridSpanIndex = idx) -> None:
+            _idx.upsert_span(
+                tenant_id="t",
+                doc_id=doc_id,
+                span_id=f"{doc_id}::s000000",
+                ordinal=0,
+                text=word,
+                doc_generation=gen,
+            )
+
+        try:
+            if case == "busy_entry":
+                conn.execute("PRAGMA busy_timeout=50")
+                blocker = sqlite3.connect(idx_file)
+                try:
+                    blocker.execute("BEGIN IMMEDIATE")
+                    with pytest.raises(sqlite3.OperationalError, match="locked"):
+                        with idx.batch_writes():
+                            raise AssertionError("unexpected batch entry")
+                finally:
+                    blocker.rollback()
+                    blocker.close()
+                assert idx._backend._batch_depth == 0
+                assert conn.in_transaction is False
+                _put("ok", 1, "accepted")
+            elif case == "thread_rollback":
+                started = threading.Event()
+                finished = threading.Event()
+
+                def _independent_write() -> None:
+                    started.set()
+                    _put("ok", 1, "accepted")
+                    finished.set()
+
+                with ThreadPoolExecutor(1) as pool:
+                    with pytest.raises(ValueError, match="cancel first batch"):
+                        with idx.batch_writes():
+                            _put("bad", 1, "aborted")
+                            fut = pool.submit(_independent_write)
+                            assert started.wait(2.0)
+                            # Must NOT complete inside the first thread's uncommitted batch.
+                            assert finished.wait(0.2) is False
+                            raise ValueError("cancel first batch")
+                    fut.result(timeout=5.0)
+            elif case == "nested":
+                with idx.batch_writes():
+                    _put("ok", 1, "accepted")
+                    try:
+                        with idx.batch_writes():
+                            _put("bad", 1, "aborted")
+                            raise ValueError("inner abort")
+                    except ValueError:
+                        pass
+            else:
+                conn.execute("BEGIN IMMEDIATE")
+                with idx.batch_writes():
+                    _put("bad", 1, "aborted")
+                assert conn.in_transaction is True
+                conn.rollback()
+                _put("ok", 1, "accepted")
+
+            assert conn.in_transaction is False
+            assert idx._backend._batch_depth == 0
+        finally:
+            idx.close()
+
+        for _ in range(2):
+            reopen = HybridSpanIndex(use_native=False, disk_index_path=idx_file)
+            try:
+                assert len(reopen.query(tenant_id="t", query_text="accepted")) == 1
+                assert len(reopen.query(tenant_id="t", query_text="aborted")) == 0
+            finally:
+                reopen.close()
