@@ -15,6 +15,7 @@ pub mod authority;
 pub mod contracts;
 pub mod ontology;
 pub mod publication;
+pub mod runtime;
 pub mod store;
 
 pub use authority::{
@@ -34,4 +35,5 @@ pub use publication::{
     DerivedWorkTicket, DocumentState, DurableIndexReceipt, ProjectionKind, PublicationLedger,
     PublishOutcome,
 };
+pub use runtime::{ProjectionTransformer, WorkspaceRuntime};
 pub use store::{DurablePublicationStore, DurableWorkspaceStore, LoadedSnapshot};

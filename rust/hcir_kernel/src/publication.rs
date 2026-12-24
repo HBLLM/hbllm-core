@@ -72,6 +72,7 @@ pub enum PublishOutcome {
 /// Proves the derived output bytes were actually computed and committed before clearing `pending`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DurableIndexReceipt {
+    adapter_id: String,
     ticket: DerivedWorkTicket,
     output_digest: String,
     artifact_path: Option<std::path::PathBuf>,
@@ -80,19 +81,26 @@ pub struct DurableIndexReceipt {
 }
 
 impl DurableIndexReceipt {
-    /// Construct a verified receipt by reading and hashing the **actual durable file on disk**.
-    /// Rejects missing, empty, or unreadable files.
-    pub fn from_persisted_file(
+    /// Construct a verified receipt bound to a specific storage adapter ID by reading
+    /// and hashing the **actual durable file on disk**. Rejects missing, empty, or
+    /// unreadable files (items 3, 4, 5).
+    pub fn from_persisted_file_for_adapter(
+        adapter_id: impl Into<String>,
         ticket: &DerivedWorkTicket,
         rendered_payload: &str,
         path: &std::path::Path,
     ) -> Result<Self, KernelError> {
+        let adapter_id = adapter_id.into();
+        if adapter_id.is_empty() {
+            return Err(KernelError::Conflict);
+        }
         let meta = std::fs::metadata(path).map_err(|e| KernelError::Io(e.to_string()))?;
         if !meta.is_file() || meta.len() == 0 {
             return Err(KernelError::Conflict);
         }
         let persisted_bytes = std::fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
         Ok(Self {
+            adapter_id,
             ticket: ticket.clone(),
             output_digest: blake3::hash(rendered_payload.as_bytes())
                 .to_hex()
@@ -101,6 +109,46 @@ impl DurableIndexReceipt {
             persisted_bytes_len: persisted_bytes.len(),
             persisted_digest: blake3::hash(&persisted_bytes).to_hex().to_string(),
         })
+    }
+
+    /// Construct a verified receipt by reading and hashing the **actual durable file on disk**.
+    /// Rejects missing, empty, or unreadable files.
+    pub fn from_persisted_file(
+        ticket: &DerivedWorkTicket,
+        rendered_payload: &str,
+        path: &std::path::Path,
+    ) -> Result<Self, KernelError> {
+        Self::from_persisted_file_for_adapter("file-backed/1.0", ticket, rendered_payload, path)
+    }
+
+    /// Strict persistent verification: requires an on-disk `artifact_path`, exact
+    /// `expected_adapter_id`, matching `ticket` and `output_digest`, and matching
+    /// on-disk file length + BLAKE3 digest. Unbacked byte-only receipts are rejected.
+    pub fn verify_persistent(
+        &self,
+        expected_adapter_id: &str,
+        expected_ticket: &DerivedWorkTicket,
+        rendered_payload: &str,
+    ) -> Result<(), KernelError> {
+        let Some(ref path) = self.artifact_path else {
+            return Err(KernelError::Conflict);
+        };
+        if self.adapter_id != expected_adapter_id || &self.ticket != expected_ticket {
+            return Err(KernelError::Conflict);
+        }
+        let expected_out = blake3::hash(rendered_payload.as_bytes())
+            .to_hex()
+            .to_string();
+        if self.output_digest != expected_out {
+            return Err(KernelError::Conflict);
+        }
+        let bytes = std::fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
+        if bytes.len() != self.persisted_bytes_len
+            || blake3::hash(&bytes).to_hex().as_str() != self.persisted_digest.as_str()
+        {
+            return Err(KernelError::Conflict);
+        }
+        Ok(())
     }
 
     /// Re-verify that an artifact-backed receipt's on-disk file still exists and matches
@@ -117,8 +165,8 @@ impl DurableIndexReceipt {
         Ok(())
     }
 
-    /// Construct a verified receipt binding `ticket`, `rendered_payload`, and the
-    /// actual persisted snapshot bytes written to durable storage.
+    /// Construct an ephemeral/test receipt from raw bytes. Rejected by
+    /// `DurableIndexReceipt::verify_persistent` because it carries no on-disk artifact.
     pub fn from_persisted_bytes(
         ticket: &DerivedWorkTicket,
         rendered_payload: &str,
@@ -128,6 +176,7 @@ impl DurableIndexReceipt {
             return Err(KernelError::Conflict);
         }
         Ok(Self {
+            adapter_id: "ephemeral-bytes/1.0".to_string(),
             ticket: ticket.clone(),
             output_digest: blake3::hash(rendered_payload.as_bytes())
                 .to_hex()
@@ -136,6 +185,10 @@ impl DurableIndexReceipt {
             persisted_bytes_len: persisted_bytes.len(),
             persisted_digest: blake3::hash(persisted_bytes).to_hex().to_string(),
         })
+    }
+
+    pub fn adapter_id(&self) -> &str {
+        &self.adapter_id
     }
 
     pub fn artifact_path(&self) -> Option<&std::path::Path> {

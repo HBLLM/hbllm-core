@@ -7,7 +7,7 @@
 | Crate | Pure-Rust Modules | Python Binding Layer | Status | Remaining Python-Gated Computation |
 | :--- | :--- | :--- | :--- | :--- |
 | `hcir_graph` | `chunk`, `fold_events`, `graph`, `hash`, `algorithms` | `python.rs` | ✅ **FULL** | None |
-| `hcir_kernel` | `authority`, `contracts`, `ontology`, `publication`, `store`, `bin/hcir-fixture-runner` | *(none — pure Rust)* | ✅ **FULL** | None |
+| `hcir_kernel` | `authority`, `contracts`, `ontology`, `publication`, `runtime`, `store`, `bin/hcir-fixture-runner` | *(none — pure Rust)* | ✅ **FULL** | None |
 | `data_tools` | `clean`, `dedup` | `python.rs` | ✅ **FULL** | None |
 | `tokenizer` | `trainer`, `vocab` | `python.rs` | ✅ **FULL** | None |
 | `structure_matcher` | `matcher` | `mod python` | ✅ **FULL** | None |

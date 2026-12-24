@@ -103,6 +103,9 @@ struct SnapshotBody {
     storage_version: String,
     capability_abi_version: String,
     owner_partition: Partition,
+    /// Monotonic transaction revision captured inside the same `HostState` lock.
+    #[serde(default)]
+    tx_revision: u64,
     /// Item 2: Canonical graph hash bound inside the snapshot integrity envelope.
     graph_canonical_hash: String,
     optional_extensions: BTreeMap<String, String>,
@@ -131,7 +134,7 @@ fn digest_body(body: &SnapshotBody) -> Result<String, KernelError> {
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
-fn acquire_os_lock(path: &Path) -> Result<File, KernelError> {
+pub(crate) fn acquire_os_lock(path: &Path) -> Result<File, KernelError> {
     let lock_path = path.with_extension("lock");
     if let Some(parent) = lock_path.parent() {
         fs::create_dir_all(parent).map_err(|e| KernelError::Io(e.to_string()))?;
@@ -257,6 +260,151 @@ impl DurableWorkspaceStore {
         )
     }
 
+    /// Workspace-owned consistent snapshot save (items 1, 2, 9, 10).
+    /// Captures graph, `tx_revision`, publication ledger, pending work, tombstones,
+    /// and unknown schema extensions atomically from ONE `HostState` lock acquisition.
+    /// No independently supplied `PublicationLedger` or extensions parameter exists.
+    pub fn save_owned(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        expected_disk_digest: Option<&str>,
+    ) -> Result<(String, String), KernelError> {
+        let _lock = acquire_os_lock(path)?;
+        host.check_handle_live(ws)?;
+        if path.exists() {
+            let expected = expected_disk_digest.ok_or(KernelError::StaleRevision)?;
+            let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
+            let current: PersistedSnapshot =
+                serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
+            if current.payload_digest != expected {
+                return Err(KernelError::StaleRevision);
+            }
+        } else if expected_disk_digest.is_some() {
+            return Err(KernelError::StaleRevision);
+        }
+        let capture = host.capture_workspace_snapshot(ws)?;
+        if !capture
+            .publication
+            .verify_all_belong_to(&ws.partition_key())
+        {
+            return Err(KernelError::Denied);
+        }
+
+        let graph_canonical_hash = capture.graph.canonical_hash();
+        let mut nodes: Vec<CanonicalNode> = capture
+            .graph
+            .nodes
+            .keys()
+            .filter_map(|k| capture.graph.nodes.get(k).cloned().map(CanonicalNode::from))
+            .collect();
+        nodes.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let mut edges: Vec<CanonicalEdge> = capture
+            .graph
+            .edges
+            .keys()
+            .filter_map(|k| capture.graph.edges.get(k).cloned().map(CanonicalEdge::from))
+            .collect();
+        edges.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let body = SnapshotBody {
+            schema_version: SCHEMA_VERSION.to_string(),
+            codec_version: CODEC_VERSION.to_string(),
+            storage_version: STORAGE_VERSION.to_string(),
+            capability_abi_version: CAPABILITY_ABI_VERSION.to_string(),
+            owner_partition: capture.owner_partition,
+            tx_revision: capture.tx_revision,
+            graph_canonical_hash: graph_canonical_hash.clone(),
+            optional_extensions: capture.optional_extensions,
+            required_features: capture.required_features,
+            graph: PersistedGraph { nodes, edges },
+            publication: capture.publication,
+        };
+        let payload_digest = digest_body(&body)?;
+        let snap = PersistedSnapshot {
+            body,
+            payload_digest: payload_digest.clone(),
+        };
+        let bytes =
+            serde_json::to_vec_pretty(&snap).map_err(|e| KernelError::Codec(e.to_string()))?;
+        let tmp_path = write_staged_synced(path, &bytes)?;
+
+        if let Err(err) = host.check_handle_live(ws) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        fs::rename(&tmp_path, path).map_err(|e| KernelError::Io(e.to_string()))?;
+        sync_parent_dir(path)?;
+        Ok((graph_canonical_hash, payload_digest))
+    }
+
+    /// Restore a verified workspace-owned snapshot atomically into `ws`'s partition.
+    /// Returns `(graph_hash, disk_payload_digest, tx_revision)`.
+    pub fn restore_owned(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        expected_tx_revision: Option<u64>,
+        supported_features: &BTreeSet<String>,
+    ) -> Result<(String, String, u64), KernelError> {
+        let _lock = acquire_os_lock(path)?;
+        host.check_handle_live(ws)?;
+        let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
+        let snap: PersistedSnapshot =
+            serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
+
+        let computed = digest_body(&snap.body)?;
+        if computed != snap.payload_digest {
+            return Err(KernelError::Conflict);
+        }
+
+        let env = Envelope {
+            schema_version: snap.body.schema_version,
+            codec_version: snap.body.codec_version,
+            storage_version: snap.body.storage_version,
+            capability_abi_version: snap.body.capability_abi_version,
+            payload_json: String::new(),
+            optional_extensions: snap.body.optional_extensions.clone(),
+            required_features: snap.body.required_features.clone(),
+        };
+        env.validate(supported_features)?;
+
+        let mut graph = GraphState::new();
+        for node in snap.body.graph.nodes {
+            graph = graph.with_node_added(FastNode::from(node));
+        }
+        for edge in snap.body.graph.edges {
+            graph = graph.with_edge_added(FastEdge::from(edge));
+        }
+
+        if graph.canonical_hash() != snap.body.graph_canonical_hash {
+            return Err(KernelError::Conflict);
+        }
+        if !snap
+            .body
+            .publication
+            .verify_all_belong_to(&ws.partition_key())
+        {
+            return Err(KernelError::Denied);
+        }
+
+        let tx_rev = snap.body.tx_revision;
+        let graph_hash = host.restore_workspace_snapshot(
+            ws,
+            crate::authority::WorkspaceSnapshotCapture {
+                owner_partition: snap.body.owner_partition,
+                graph,
+                tx_revision: tx_rev,
+                publication: snap.body.publication,
+                optional_extensions: snap.body.optional_extensions,
+                required_features: snap.body.required_features,
+            },
+            expected_tx_revision,
+        )?;
+        Ok((graph_hash, snap.payload_digest, tx_rev))
+    }
+
     fn write_snapshot_locked(
         path: &Path,
         host: &Host,
@@ -292,6 +440,7 @@ impl DurableWorkspaceStore {
             storage_version: STORAGE_VERSION.to_string(),
             capability_abi_version: CAPABILITY_ABI_VERSION.to_string(),
             owner_partition,
+            tx_revision: host.tx_revision(ws)?,
             graph_canonical_hash: graph_canonical_hash.clone(),
             optional_extensions,
             required_features,

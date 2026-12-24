@@ -192,7 +192,12 @@ fn main() -> ExitCode {
                     let bytes = args[4].as_bytes();
                     std::fs::write(&artifact_path, bytes)
                         .map_err(|e| KernelError::Io(e.to_string()))?;
-                    DurableIndexReceipt::from_persisted_bytes(t, &args[4], bytes)
+                    DurableIndexReceipt::from_persisted_file_for_adapter(
+                        "fixture-runner/1.0",
+                        t,
+                        &args[4],
+                        &artifact_path,
+                    )
                 },
             )
             .unwrap();
@@ -235,7 +240,12 @@ fn main() -> ExitCode {
                     let bytes = payload.as_bytes();
                     std::fs::write(artifact_path, bytes)
                         .map_err(|e| KernelError::Io(e.to_string()))?;
-                    DurableIndexReceipt::from_persisted_bytes(t, payload, bytes)
+                    DurableIndexReceipt::from_persisted_file_for_adapter(
+                        "fixture-runner/1.0",
+                        t,
+                        payload,
+                        artifact_path,
+                    )
                 })
                 .unwrap();
             println!("{recovered}");

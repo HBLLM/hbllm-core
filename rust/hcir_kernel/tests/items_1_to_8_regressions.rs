@@ -30,22 +30,23 @@ fn item1_canonical_snapshot_bytes_are_deterministic_across_hashmap_orders() {
     let s1 = dir.join("s1.json");
     let s2 = dir.join("s2.json");
 
-    let host = Host::new();
-    host.set_access("t1", "w1", "u1", true).unwrap();
-    host.set_access("t1", "w2", "u1", true).unwrap();
-    let ws1 = host.open("t1", "w1", "u1").unwrap();
-    let ws2 = host.open("t1", "w1", "u1").unwrap();
+    let host1 = Host::new();
+    host1.set_access("t1", "w1", "u1", true).unwrap();
+    let ws1 = host1.open("t1", "w1", "u1").unwrap();
 
     ws1.commit_port()
         .upsert_node(node_with_props("n1", &[("z", "9"), ("a", "1"), ("m", "5")]))
         .unwrap();
-    DurableWorkspaceStore::save(&s1, &host, &ws1, &PublicationLedger::new()).unwrap();
+    DurableWorkspaceStore::save(&s1, &host1, &ws1, &PublicationLedger::new()).unwrap();
 
-    // Insert same properties in opposite order and save again -> identical bytes & digest.
+    // Independent host with identical partition & tx_revision=1, opposite HashMap insertion order.
+    let host2 = Host::new();
+    host2.set_access("t1", "w1", "u1", true).unwrap();
+    let ws2 = host2.open("t1", "w1", "u1").unwrap();
     ws2.commit_port()
         .upsert_node(node_with_props("n1", &[("m", "5"), ("z", "9"), ("a", "1")]))
         .unwrap();
-    DurableWorkspaceStore::save(&s2, &host, &ws2, &PublicationLedger::new()).unwrap();
+    DurableWorkspaceStore::save(&s2, &host2, &ws2, &PublicationLedger::new()).unwrap();
 
     let b1 = std::fs::read(&s1).unwrap();
     let b2 = std::fs::read(&s2).unwrap();

@@ -7,13 +7,15 @@
 //! - Revoking and regranting increments `GrantEpoch`, so old handles remain
 //!   permanently denied.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use hbllm_hcir_graph::{FastEdge, FastNode, GraphState};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+
+use crate::publication::{DerivedWorkTicket, ProjectionKind, PublicationLedger, PublishOutcome};
 
 static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -99,10 +101,34 @@ impl std::fmt::Display for KernelError {
 
 impl std::error::Error for KernelError {}
 
+/// Single authoritative per-workspace state owned inside `Host`'s mutex.
+/// Graph, transaction position, publication ledger (generations, pending work,
+/// visible projections, tombstones), and schema extensions always move together
+/// under ONE transaction boundary.
+#[derive(Clone, Default)]
+pub(crate) struct PartitionState {
+    pub(crate) graph: GraphState,
+    pub(crate) tx_revision: u64,
+    pub(crate) publication: PublicationLedger,
+    pub(crate) optional_extensions: BTreeMap<String, String>,
+    pub(crate) required_features: BTreeSet<String>,
+}
+
+/// Consistent snapshot captured from a single `HostState` lock acquisition.
+#[derive(Clone)]
+pub(crate) struct WorkspaceSnapshotCapture {
+    pub(crate) owner_partition: Partition,
+    pub(crate) graph: GraphState,
+    pub(crate) tx_revision: u64,
+    pub(crate) publication: PublicationLedger,
+    pub(crate) optional_extensions: BTreeMap<String, String>,
+    pub(crate) required_features: BTreeSet<String>,
+}
+
 #[derive(Default)]
 struct HostState {
     grants: BTreeMap<Partition, (GrantEpoch, bool)>,
-    graphs: BTreeMap<Partition, GraphState>,
+    partitions: BTreeMap<Partition, PartitionState>,
 }
 
 /// Administrative host boundary. Never exposed to plugins or cognitive code.
@@ -204,12 +230,76 @@ impl Host {
         }
         let st = self.state.lock();
         check_grant(&st, &ws.partition, ws.epoch)?;
-        let graph = st
-            .graphs
+        let ps = st
+            .partitions
             .get(&ws.partition)
-            .cloned()
             .ok_or(KernelError::Denied)?;
-        Ok((ws.partition.clone(), graph))
+        Ok((ws.partition.clone(), ps.graph.clone()))
+    }
+
+    /// Atomically capture graph, tx_revision, publication ledger, tombstones, pending work,
+    /// and schema extensions from ONE `HostState` lock acquisition.
+    pub(crate) fn capture_workspace_snapshot(
+        &self,
+        ws: &WorkspaceHandle,
+    ) -> Result<WorkspaceSnapshotCapture, KernelError> {
+        if ws.host_id != self.host_id {
+            return Err(KernelError::Denied);
+        }
+        let st = self.state.lock();
+        check_grant(&st, &ws.partition, ws.epoch)?;
+        let ps = st
+            .partitions
+            .get(&ws.partition)
+            .ok_or(KernelError::Denied)?;
+        Ok(WorkspaceSnapshotCapture {
+            owner_partition: ws.partition.clone(),
+            graph: ps.graph.clone(),
+            tx_revision: ps.tx_revision,
+            publication: ps.publication.clone(),
+            optional_extensions: ps.optional_extensions.clone(),
+            required_features: ps.required_features.clone(),
+        })
+    }
+
+    /// Restore a verified consistent snapshot into `ws`'s partition.
+    /// Enforces host match, live grant epoch, owner match, and mandatory
+    /// `expected_tx_revision` when replacing an already-populated partition.
+    pub(crate) fn restore_workspace_snapshot(
+        &self,
+        ws: &WorkspaceHandle,
+        snap: WorkspaceSnapshotCapture,
+        expected_tx_revision: Option<u64>,
+    ) -> Result<String, KernelError> {
+        if ws.host_id != self.host_id || snap.owner_partition != ws.partition {
+            return Err(KernelError::Denied);
+        }
+        let mut st = self.state.lock();
+        check_grant(&st, &ws.partition, ws.epoch)?;
+        if let Some(existing) = st.partitions.get(&ws.partition) {
+            match expected_tx_revision {
+                Some(exp) if existing.tx_revision == exp => {}
+                Some(_) | None => return Err(KernelError::StaleRevision),
+            }
+        }
+        if !snap
+            .publication
+            .verify_all_belong_to(&ws.partition.canonical_id())
+        {
+            return Err(KernelError::Denied);
+        }
+        let hash = snap.graph.canonical_hash();
+        st.partitions.insert(
+            ws.partition.clone(),
+            PartitionState {
+                graph: snap.graph,
+                tx_revision: snap.tx_revision,
+                publication: snap.publication,
+                optional_extensions: snap.optional_extensions,
+                required_features: snap.required_features,
+            },
+        );
+        Ok(hash)
     }
 
     /// Import a verified graph state into the workspace's own partition (M02).
@@ -228,18 +318,130 @@ impl Host {
         check_grant(&st, &ws.partition, ws.epoch)?;
         if let Some(exp) = expected_current_hash {
             let current_hash = st
-                .graphs
+                .partitions
                 .get(&ws.partition)
-                .cloned()
-                .unwrap_or_default()
-                .canonical_hash();
+                .map(|p| p.graph.canonical_hash())
+                .unwrap_or_else(|| GraphState::default().canonical_hash());
             if current_hash != exp {
                 return Err(KernelError::StaleRevision);
             }
         }
         let hash = graph.canonical_hash();
-        st.graphs.insert(ws.partition.clone(), graph);
+        let ps = st.partitions.entry(ws.partition.clone()).or_default();
+        ps.graph = graph;
+        ps.tx_revision = ps
+            .tx_revision
+            .checked_add(1)
+            .ok_or(KernelError::Exhausted)?;
         Ok(hash)
+    }
+
+    /// Read-only inspection of the workspace's current transaction revision.
+    pub fn tx_revision(&self, ws: &WorkspaceHandle) -> Result<u64, KernelError> {
+        if ws.host_id != self.host_id {
+            return Err(KernelError::Denied);
+        }
+        let st = self.state.lock();
+        check_grant(&st, &ws.partition, ws.epoch)?;
+        Ok(st
+            .partitions
+            .get(&ws.partition)
+            .map_or(0, |p| p.tx_revision))
+    }
+
+    /// Read-only inspection of pending publication tickets owned by `ws`.
+    pub fn pending_tickets(
+        &self,
+        ws: &WorkspaceHandle,
+    ) -> Result<Vec<DerivedWorkTicket>, KernelError> {
+        if ws.host_id != self.host_id {
+            return Err(KernelError::Denied);
+        }
+        let st = self.state.lock();
+        check_grant(&st, &ws.partition, ws.epoch)?;
+        let pkey = ws.partition.canonical_id();
+        Ok(st
+            .partitions
+            .get(&ws.partition)
+            .map_or_else(Vec::new, |p| p.publication.pending_tickets_for(&pkey)))
+    }
+
+    /// Read-only lookup of live document payload for a pending ticket inside `ws`.
+    pub(crate) fn live_payload_for(
+        &self,
+        ws: &WorkspaceHandle,
+        doc_id: &str,
+    ) -> Result<Option<String>, KernelError> {
+        if ws.host_id != self.host_id {
+            return Err(KernelError::Denied);
+        }
+        let st = self.state.lock();
+        check_grant(&st, &ws.partition, ws.epoch)?;
+        let pkey = ws.partition.canonical_id();
+        Ok(st
+            .partitions
+            .get(&ws.partition)
+            .and_then(|p| p.publication.get(&pkey, doc_id))
+            .and_then(|d| d.live_payload.clone()))
+    }
+
+    /// Read-only approval check (phase 1) against the workspace-owned publication ledger.
+    pub(crate) fn begin_publish_checked(
+        &self,
+        ws: &WorkspaceHandle,
+        ticket: &DerivedWorkTicket,
+        rendered_payload: &str,
+    ) -> Result<PublishOutcome, KernelError> {
+        if ws.host_id != self.host_id || ticket.partition_key != ws.partition.canonical_id() {
+            return Err(KernelError::Denied);
+        }
+        let st = self.state.lock();
+        check_grant(&st, &ws.partition, ws.epoch)?;
+        let Some(ps) = st.partitions.get(&ws.partition) else {
+            return Ok(PublishOutcome::Superseded);
+        };
+        Ok(ps.publication.begin_publish(ticket, rendered_payload))
+    }
+
+    /// Phase 2 confirmation against the workspace-owned publication ledger (bumps `tx_revision`).
+    pub(crate) fn confirm_publish_checked(
+        &self,
+        ws: &WorkspaceHandle,
+        ticket: &DerivedWorkTicket,
+        rendered_payload: &str,
+    ) -> Result<PublishOutcome, KernelError> {
+        if ws.host_id != self.host_id || ticket.partition_key != ws.partition.canonical_id() {
+            return Err(KernelError::Denied);
+        }
+        let mut st = self.state.lock();
+        check_grant(&st, &ws.partition, ws.epoch)?;
+        let Some(ps) = st.partitions.get_mut(&ws.partition) else {
+            return Ok(PublishOutcome::Superseded);
+        };
+        let out = ps.publication.publish_projection(ticket, rendered_payload);
+        if out == PublishOutcome::Published {
+            ps.tx_revision = ps
+                .tx_revision
+                .checked_add(1)
+                .ok_or(KernelError::Exhausted)?;
+        }
+        Ok(out)
+    }
+
+    /// Read-only access to the workspace's preserved optional schema extensions.
+    pub fn optional_extensions(
+        &self,
+        ws: &WorkspaceHandle,
+    ) -> Result<BTreeMap<String, String>, KernelError> {
+        if ws.host_id != self.host_id {
+            return Err(KernelError::Denied);
+        }
+        let st = self.state.lock();
+        check_grant(&st, &ws.partition, ws.epoch)?;
+        Ok(st
+            .partitions
+            .get(&ws.partition)
+            .map_or_else(BTreeMap::new, |p| p.optional_extensions.clone()))
     }
 }
 
@@ -303,58 +505,56 @@ impl ReadView {
         let st = self.state.lock();
         check_grant(&st, &self.partition, self.epoch)?;
         Ok(st
-            .graphs
+            .partitions
             .get(&self.partition)
-            .and_then(|g| g.get_node(id).cloned()))
+            .and_then(|p| p.graph.get_node(id).cloned()))
     }
 
     pub fn get_edge(&self, id: &str) -> Result<Option<FastEdge>, KernelError> {
         let st = self.state.lock();
         check_grant(&st, &self.partition, self.epoch)?;
         Ok(st
-            .graphs
+            .partitions
             .get(&self.partition)
-            .and_then(|g| g.get_edge(id).cloned()))
+            .and_then(|p| p.graph.get_edge(id).cloned()))
     }
 
     pub fn node_count(&self) -> Result<usize, KernelError> {
         let st = self.state.lock();
         check_grant(&st, &self.partition, self.epoch)?;
         Ok(st
-            .graphs
+            .partitions
             .get(&self.partition)
-            .map_or(0, GraphState::node_count))
+            .map_or(0, |p| p.graph.node_count()))
     }
 
     pub fn edge_count(&self) -> Result<usize, KernelError> {
         let st = self.state.lock();
         check_grant(&st, &self.partition, self.epoch)?;
         Ok(st
-            .graphs
+            .partitions
             .get(&self.partition)
-            .map_or(0, GraphState::edge_count))
+            .map_or(0, |p| p.graph.edge_count()))
     }
 
     pub fn canonical_hash(&self) -> Result<String, KernelError> {
         let st = self.state.lock();
         check_grant(&st, &self.partition, self.epoch)?;
         Ok(st
-            .graphs
+            .partitions
             .get(&self.partition)
-            .cloned()
-            .unwrap_or_default()
-            .canonical_hash())
+            .map(|p| p.graph.canonical_hash())
+            .unwrap_or_else(|| GraphState::default().canonical_hash()))
     }
 
     pub fn snapshot(&self) -> Result<GraphState, KernelError> {
         let st = self.state.lock();
         check_grant(&st, &self.partition, self.epoch)?;
         Ok(st
-            .graphs
+            .partitions
             .get(&self.partition)
-            .cloned()
-            .unwrap_or_default()
-            .snapshot())
+            .map(|p| p.graph.snapshot())
+            .unwrap_or_default())
     }
 }
 
@@ -369,29 +569,92 @@ impl CommitPort {
     pub fn upsert_node(&self, node: FastNode) -> Result<String, KernelError> {
         let mut st = self.state.lock();
         check_grant(&st, &self.partition, self.epoch)?;
-        let next = st
-            .graphs
-            .get(&self.partition)
-            .cloned()
-            .unwrap_or_default()
-            .with_node_added(node);
+        let ps = st.partitions.entry(self.partition.clone()).or_default();
+        let next = ps.graph.with_node_added(node);
         let hash = next.canonical_hash();
-        st.graphs.insert(self.partition.clone(), next);
+        ps.graph = next;
+        ps.tx_revision = ps
+            .tx_revision
+            .checked_add(1)
+            .ok_or(KernelError::Exhausted)?;
         Ok(hash)
     }
 
     pub fn upsert_edge(&self, edge: FastEdge) -> Result<String, KernelError> {
         let mut st = self.state.lock();
         check_grant(&st, &self.partition, self.epoch)?;
-        let next = st
-            .graphs
-            .get(&self.partition)
-            .cloned()
-            .unwrap_or_default()
-            .with_edge_added(edge);
+        let ps = st.partitions.entry(self.partition.clone()).or_default();
+        let next = ps.graph.with_edge_added(edge);
         let hash = next.canonical_hash();
-        st.graphs.insert(self.partition.clone(), next);
+        ps.graph = next;
+        ps.tx_revision = ps
+            .tx_revision
+            .checked_add(1)
+            .ok_or(KernelError::Exhausted)?;
         Ok(hash)
+    }
+
+    /// Atomic knowledge transaction: commits graph node, bumps `tx_revision`, records
+    /// document content, invalidates prior visibility, and schedules all requested
+    /// derived projection tickets inside ONE `HostState` lock acquisition.
+    pub fn commit_knowledge(
+        &self,
+        node: FastNode,
+        doc_id: &str,
+        content: &str,
+        transform_version: &str,
+        projection_kinds: &[ProjectionKind],
+    ) -> Result<(u64, Vec<DerivedWorkTicket>), KernelError> {
+        let mut st = self.state.lock();
+        check_grant(&st, &self.partition, self.epoch)?;
+        let pkey = self.partition.canonical_id();
+        let ps = st.partitions.entry(self.partition.clone()).or_default();
+        let next_rev = ps
+            .tx_revision
+            .checked_add(1)
+            .ok_or(KernelError::Exhausted)?;
+        let tickets = ps.publication.commit_document_with_projections(
+            pkey,
+            doc_id,
+            content,
+            transform_version,
+            projection_kinds,
+        )?;
+        ps.graph = ps.graph.with_node_added(node);
+        ps.tx_revision = next_rev;
+        Ok((next_rev, tickets))
+    }
+
+    /// Record a durable tombstone atomically in the workspace-owned publication ledger.
+    pub fn tombstone_knowledge(&self, doc_id: &str) -> Result<u64, KernelError> {
+        let mut st = self.state.lock();
+        check_grant(&st, &self.partition, self.epoch)?;
+        let pkey = self.partition.canonical_id();
+        let ps = st.partitions.entry(self.partition.clone()).or_default();
+        let gen = ps.publication.commit_tombstone(&pkey, doc_id)?;
+        ps.tx_revision = ps
+            .tx_revision
+            .checked_add(1)
+            .ok_or(KernelError::Exhausted)?;
+        Ok(gen)
+    }
+
+    /// Attach or update an unknown optional schema extension preserved across all
+    /// subsequent workspace persistence cycles.
+    pub fn set_optional_extension(
+        &self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<(), KernelError> {
+        let mut st = self.state.lock();
+        check_grant(&st, &self.partition, self.epoch)?;
+        let ps = st.partitions.entry(self.partition.clone()).or_default();
+        ps.optional_extensions.insert(key.into(), value.into());
+        ps.tx_revision = ps
+            .tx_revision
+            .checked_add(1)
+            .ok_or(KernelError::Exhausted)?;
+        Ok(())
     }
 
     /// Replace partition graph only if current hash matches `expected_hash` (CAS).
@@ -403,16 +666,20 @@ impl CommitPort {
         let mut st = self.state.lock();
         check_grant(&st, &self.partition, self.epoch)?;
         let current_hash = st
-            .graphs
+            .partitions
             .get(&self.partition)
-            .cloned()
-            .unwrap_or_default()
-            .canonical_hash();
+            .map(|p| p.graph.canonical_hash())
+            .unwrap_or_else(|| GraphState::default().canonical_hash());
         if current_hash != expected_hash {
             return Err(KernelError::StaleRevision);
         }
         let next_hash = candidate.canonical_hash();
-        st.graphs.insert(self.partition.clone(), candidate);
+        let ps = st.partitions.entry(self.partition.clone()).or_default();
+        ps.graph = candidate;
+        ps.tx_revision = ps
+            .tx_revision
+            .checked_add(1)
+            .ok_or(KernelError::Exhausted)?;
         Ok(next_hash)
     }
 
@@ -425,7 +692,11 @@ impl CommitPort {
         let (base_hash, mut branch) = {
             let st = self.state.lock();
             check_grant(&st, &self.partition, self.epoch)?;
-            let current = st.graphs.get(&self.partition).cloned().unwrap_or_default();
+            let current = st
+                .partitions
+                .get(&self.partition)
+                .map(|p| p.graph.clone())
+                .unwrap_or_default();
             (current.canonical_hash(), current.snapshot())
         };
         let value = f(&mut branch)?;
