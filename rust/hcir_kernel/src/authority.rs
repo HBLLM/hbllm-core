@@ -873,8 +873,10 @@ impl Host {
 
     /// Explicit, auditable administrative reconciliation for a fenced partition when
     /// another writer legitimately advanced the authoritative snapshot beyond pending
-    /// replay (`R5` extended write). Never accepts older backups, same-revision
-    /// divergences, alternate paths, or mismatched `expected_disk_digest`.
+    /// replay (`R5` extended write), OR in a fresh process using durable recovery metadata
+    /// (`M1-23-03`). Never accepts older backups, same-revision divergences, alternate
+    /// paths, or mismatched `expected_disk_digest`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reconcile_workspace_snapshot(
         &self,
         ws: &WorkspaceHandle,
@@ -883,6 +885,7 @@ impl Host {
         expected_disk_digest: &str,
         source_identity: &StorageIdentity,
         incoming_digest: &str,
+        durable_bounds: Option<(u64, u64)>,
     ) -> Result<String, KernelError> {
         if ws.host_id != self.host_id || snap.owner_partition != ws.partition {
             return Err(KernelError::Denied);
@@ -892,16 +895,20 @@ impl Host {
         }
         let mut st = self.state.lock();
         check_grant(&st, &ws.partition, ws.epoch)?;
-        let Some(ctx) = st.fenced_partitions.get(&ws.partition) else {
+        let (req_base, req_cand) = if let Some(ctx) = st.fenced_partitions.get(&ws.partition) {
+            if source_identity != &ctx.storage_identity {
+                return Err(KernelError::Conflict);
+            }
+            (ctx.base_revision, ctx.candidate_revision)
+        } else if let Some(bounds) = durable_bounds {
+            bounds
+        } else {
             return Err(KernelError::Conflict);
         };
-        if expected_base_revision != ctx.base_revision {
+        if expected_base_revision != req_base {
             return Err(KernelError::StaleRevision);
         }
-        if source_identity != &ctx.storage_identity {
-            return Err(KernelError::Conflict);
-        }
-        if snap.tx_revision <= ctx.candidate_revision {
+        if snap.tx_revision <= req_cand {
             return Err(KernelError::Conflict);
         }
         if !snap
@@ -925,6 +932,22 @@ impl Host {
         );
         st.fenced_partitions.remove(&ws.partition);
         Ok(hash)
+    }
+
+    /// Install an explicitly recovered initial-empty state after aborting an
+    /// abandoned `Prepared` initial-create transaction (`M1-23-03`).
+    pub(crate) fn install_aborted_initial_create(
+        &self,
+        ws: &WorkspaceHandle,
+    ) -> Result<(), KernelError> {
+        if ws.host_id != self.host_id {
+            return Err(KernelError::Denied);
+        }
+        let mut st = self.state.lock();
+        check_grant(&st, &ws.partition, ws.epoch)?;
+        st.partitions.remove(&ws.partition);
+        st.fenced_partitions.remove(&ws.partition);
+        Ok(())
     }
 
     /// Read-only inspection of the workspace's current transaction revision.

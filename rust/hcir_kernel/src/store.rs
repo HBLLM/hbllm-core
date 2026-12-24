@@ -32,6 +32,7 @@ pub enum PersistFailpoint {
     FinalSaveFail,
     RecoveryPrepareSerialize,
     RecoveryPrepareWrite,
+    RecoveryPrepareFileSync,
     RecoveryPrepareRename,
     RecoveryPrepareDirSync,
     RecoveryRemoveFail,
@@ -47,8 +48,71 @@ pub enum PersistPausePoint {
     AfterStagingBeforeRename,
     AfterPrepareBeforeRename,
     AfterRenameBeforeHostInstall,
+    AfterRecoveryCompletedBeforeRemove,
+    AfterPrepareBeforeReconcileCleanup,
     AfterApprovalBeforeRemoval,
     AfterRemovalBeforeConfirmation,
+}
+
+/// Centralized transaction phase classification (`M1-23-01`).
+/// Production I/O errors AND injected failpoint I/O errors pass through this exact
+/// same classifier so behavior is identical.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PersistPhase {
+    PrepareSerialize,
+    PrepareWrite,
+    PrepareFileSync,
+    PrepareRename,
+    PrepareDirSync,
+    SnapshotRename,
+    SnapshotDirSync,
+    FinalizeWrite,
+    FinalizeRemove,
+    FinalizeDirSync,
+}
+
+fn classify_phase_error(phase: PersistPhase, detail: impl std::fmt::Display) -> KernelError {
+    match phase {
+        PersistPhase::PrepareSerialize => {
+            KernelError::Codec(format!("recovery prepare serialize failed: {detail}"))
+        }
+        PersistPhase::PrepareWrite => {
+            KernelError::Io(format!("recovery prepare write failed: {detail}"))
+        }
+        PersistPhase::PrepareFileSync => {
+            KernelError::Io(format!("recovery prepare file sync failed: {detail}"))
+        }
+        PersistPhase::PrepareRename => {
+            KernelError::Io(format!("recovery prepare rename failed: {detail}"))
+        }
+        PersistPhase::PrepareDirSync => KernelError::UncertainCommit(format!(
+            "recovery prepare directory sync failed (outcome uncertain): {detail}"
+        )),
+        PersistPhase::SnapshotRename => {
+            KernelError::Io(format!("snapshot rename failed before replace: {detail}"))
+        }
+        PersistPhase::SnapshotDirSync => KernelError::UncertainCommit(format!(
+            "snapshot directory sync failed after rename (outcome uncertain): {detail}"
+        )),
+        PersistPhase::FinalizeWrite => KernelError::UncertainCommit(format!(
+            "recovery record finalize write failed (outcome uncertain): {detail}"
+        )),
+        PersistPhase::FinalizeRemove => KernelError::UncertainCommit(format!(
+            "recovery record removal failed after durable commit (outcome uncertain): {detail}"
+        )),
+        PersistPhase::FinalizeDirSync => KernelError::UncertainCommit(format!(
+            "recovery metadata dir sync failed after removal (outcome uncertain): {detail}"
+        )),
+    }
+}
+
+#[cfg(feature = "failpoints")]
+fn injected_io_err(fp: PersistFailpoint, msg: &str) -> Option<std::io::Error> {
+    if take_persist_failpoint(fp) {
+        Some(std::io::Error::other(msg.to_string()))
+    } else {
+        None
+    }
 }
 
 #[cfg(feature = "failpoints")]
@@ -210,7 +274,20 @@ fn digest_body(body: &SnapshotBody) -> Result<String, KernelError> {
 }
 
 const META_DIR_NAME: &str = ".hcir_meta";
-const RECOVERY_RECORD_VERSION: u32 = 1;
+const RECOVERY_RECORD_VERSION: u32 = 2;
+
+/// Explicit recovery decision for an abandoned `Prepared` transaction (`M1-23-03`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreparedRecoveryChoice {
+    /// Validate surviving staged candidate (`staged_file_name`) and promote it atomically.
+    CommitStagedCandidate,
+    /// Verify disk matches `previous_digest` (or missing on `is_initial_create`), drop
+    /// only this operation's staged file, and restore previous state.
+    AbortToPreviousState,
+    /// Accept a strictly newer authoritative snapshot (`tx_rev > candidate_revision`)
+    /// matching `expected_disk_digest` — works in a fresh process without original `Host`.
+    AcceptAuthoritativeDigest,
+}
 
 #[derive(Clone, Debug)]
 struct SnapshotMetaPaths {
@@ -278,11 +355,20 @@ pub(crate) fn acquire_os_lock(path: &Path) -> Result<File, KernelError> {
     Ok(file)
 }
 
+fn ensure_meta_dir_durable(meta_dir: &Path) -> Result<(), KernelError> {
+    let created = !meta_dir.exists();
+    fs::create_dir_all(meta_dir).map_err(|e| KernelError::Io(e.to_string()))?;
+    if created {
+        sync_parent_dir(meta_dir)?;
+    }
+    Ok(())
+}
+
 /// Unambiguous OS-managed lock for `DurableWorkspaceStore` and `WorkspaceRuntime`
 /// keyed by the full snapshot filename hash inside `.hcir_meta/` (`Session 23 §2`).
 pub(crate) fn acquire_snapshot_os_lock(snapshot_path: &Path) -> Result<File, KernelError> {
     let paths = derive_snapshot_meta_paths(snapshot_path)?;
-    fs::create_dir_all(&paths.meta_dir).map_err(|e| KernelError::Io(e.to_string()))?;
+    ensure_meta_dir_durable(&paths.meta_dir)?;
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -376,13 +462,22 @@ enum RecoveryPhase {
 
 /// Versioned write-ahead recovery record stored in `.hcir_meta/<id>.recovery.json`.
 /// Never serialized into portable `SnapshotBody` JSON.
+/// `version: 2` adds stable `operation_id`, `is_initial_create`, and `staged_file_name`
+/// so abandoned `Prepared` transactions recover without original in-memory `HostState`
+/// (`M1-23-03`). Legacy `version: 1` records remain readable via serde defaults.
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 struct RecoveryRecord {
     version: u32,
+    #[serde(default)]
+    operation_id: String,
     partition: Partition,
     storage_key: String,
     operation: String,
     phase: RecoveryPhase,
+    #[serde(default)]
+    is_initial_create: bool,
+    #[serde(default)]
+    staged_file_name: Option<String>,
     previous_revision: Option<u64>,
     previous_digest: Option<String>,
     candidate_revision: u64,
@@ -411,73 +506,188 @@ fn write_recovery_record(
     rec: &RecoveryRecord,
     is_prepare: bool,
 ) -> Result<(), KernelError> {
+    let ser_phase = if is_prepare {
+        PersistPhase::PrepareSerialize
+    } else {
+        PersistPhase::FinalizeWrite
+    };
+    let write_phase = if is_prepare {
+        PersistPhase::PrepareWrite
+    } else {
+        PersistPhase::FinalizeWrite
+    };
+    let sync_phase = if is_prepare {
+        PersistPhase::PrepareFileSync
+    } else {
+        PersistPhase::FinalizeWrite
+    };
+    let rename_phase = if is_prepare {
+        PersistPhase::PrepareRename
+    } else {
+        PersistPhase::FinalizeWrite
+    };
+    let dir_phase = if is_prepare {
+        PersistPhase::PrepareDirSync
+    } else {
+        PersistPhase::FinalizeDirSync
+    };
+
     if is_prepare {
         #[cfg(feature = "failpoints")]
-        if take_persist_failpoint(PersistFailpoint::RecoveryPrepareSerialize) {
-            return Err(KernelError::Codec(
-                "injected recovery record serialize failure".into(),
-            ));
+        if let Some(err) = injected_io_err(
+            PersistFailpoint::RecoveryPrepareSerialize,
+            "injected recovery serialize fault",
+        ) {
+            return Err(classify_phase_error(ser_phase, err));
         }
     }
-    let bytes = serde_json::to_vec_pretty(rec).map_err(|e| KernelError::Codec(e.to_string()))?;
-    if is_prepare {
-        #[cfg(feature = "failpoints")]
-        if take_persist_failpoint(PersistFailpoint::RecoveryPrepareWrite) {
-            return Err(KernelError::Io(
-                "injected recovery record write failure".into(),
+    let bytes = serde_json::to_vec_pretty(rec).map_err(|e| classify_phase_error(ser_phase, e))?;
+
+    ensure_meta_dir_durable(&paths.meta_dir)?;
+    let tmp = {
+        let mut attempt = 0u32;
+        loop {
+            let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+            let p = paths.meta_dir.join(format!(
+                "{}.rec.{}.{seq}",
+                paths.tmp_prefix,
+                std::process::id()
             ));
+            match OpenOptions::new().write(true).create_new(true).open(&p) {
+                Ok(mut f) => {
+                    if is_prepare {
+                        #[cfg(feature = "failpoints")]
+                        if let Some(err) = injected_io_err(
+                            PersistFailpoint::RecoveryPrepareWrite,
+                            "injected recovery write fault",
+                        ) {
+                            drop(f);
+                            let _ = fs::remove_file(&p);
+                            return Err(classify_phase_error(write_phase, err));
+                        }
+                    }
+                    if let Err(err) = f.write_all(&bytes) {
+                        drop(f);
+                        let _ = fs::remove_file(&p);
+                        return Err(classify_phase_error(write_phase, err));
+                    }
+                    if is_prepare {
+                        #[cfg(feature = "failpoints")]
+                        if let Some(err) = injected_io_err(
+                            PersistFailpoint::RecoveryPrepareFileSync,
+                            "injected recovery file sync fault",
+                        ) {
+                            drop(f);
+                            let _ = fs::remove_file(&p);
+                            return Err(classify_phase_error(sync_phase, err));
+                        }
+                    }
+                    if let Err(err) = f.sync_all() {
+                        drop(f);
+                        let _ = fs::remove_file(&p);
+                        return Err(classify_phase_error(sync_phase, err));
+                    }
+                    drop(f);
+                    break p;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 64 => {
+                    attempt += 1;
+                }
+                Err(e) => return Err(classify_phase_error(write_phase, e)),
+            }
         }
-    }
-    let tmp = write_staged_exclusive_synced(
-        &paths.meta_dir,
-        &format!("{}.rec", paths.tmp_prefix),
-        &bytes,
-    )?;
+    };
+
     if is_prepare {
         #[cfg(feature = "failpoints")]
-        if take_persist_failpoint(PersistFailpoint::RecoveryPrepareRename) {
+        if let Some(err) = injected_io_err(
+            PersistFailpoint::RecoveryPrepareRename,
+            "injected recovery rename fault",
+        ) {
             let _ = fs::remove_file(&tmp);
-            return Err(KernelError::Io(
-                "injected recovery record rename failure".into(),
-            ));
+            return Err(classify_phase_error(rename_phase, err));
         }
     }
     if let Err(err) = fs::rename(&tmp, &paths.recovery_path) {
         let _ = fs::remove_file(&tmp);
-        return Err(KernelError::Io(err.to_string()));
+        return Err(classify_phase_error(rename_phase, err));
     }
     if is_prepare {
         #[cfg(feature = "failpoints")]
-        if take_persist_failpoint(PersistFailpoint::RecoveryPrepareDirSync) {
-            return Err(KernelError::UncertainCommit(
-                "injected recovery record dir sync failure".into(),
-            ));
+        if let Some(err) = injected_io_err(
+            PersistFailpoint::RecoveryPrepareDirSync,
+            "injected recovery dir sync fault",
+        ) {
+            return Err(classify_phase_error(dir_phase, err));
         }
     }
-    sync_parent_dir(&paths.recovery_path)?;
+    if let Err(err) = sync_parent_dir(&paths.recovery_path) {
+        return Err(classify_phase_error(dir_phase, err));
+    }
     Ok(())
 }
 
 fn remove_recovery_file_checked(path: &Path) -> Result<(), KernelError> {
     #[cfg(feature = "failpoints")]
-    if take_persist_failpoint(PersistFailpoint::RecoveryRemoveFail) {
-        return Err(KernelError::Io(
-            "injected recovery record remove failure".into(),
-        ));
+    if let Some(err) = injected_io_err(
+        PersistFailpoint::RecoveryRemoveFail,
+        "injected recovery remove fault",
+    ) {
+        return Err(classify_phase_error(PersistPhase::FinalizeRemove, err));
     }
     match fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(KernelError::Io(e.to_string())),
+        Err(e) => return Err(classify_phase_error(PersistPhase::FinalizeRemove, e)),
     }
     #[cfg(feature = "failpoints")]
-    if take_persist_failpoint(PersistFailpoint::RecoveryRemoveDirSyncFail) {
-        return Err(KernelError::UncertainCommit(
-            "injected recovery record remove dir sync failure".into(),
-        ));
+    if let Some(err) = injected_io_err(
+        PersistFailpoint::RecoveryRemoveDirSyncFail,
+        "injected recovery remove dir sync fault",
+    ) {
+        return Err(classify_phase_error(PersistPhase::FinalizeDirSync, err));
     }
-    sync_parent_dir(path)?;
+    if let Err(err) = sync_parent_dir(path) {
+        return Err(classify_phase_error(PersistPhase::FinalizeDirSync, err));
+    }
     Ok(())
+}
+
+/// Remove only obsolete `<short_id>.tmp.*` staging files belonging strictly to this
+/// snapshot while protecting `protected_file_name` (if unresolved). Caller holds OS lock.
+fn cleanup_obsolete_staging_locked(
+    paths: &SnapshotMetaPaths,
+    protected_file_name: Option<&str>,
+) -> Result<usize, KernelError> {
+    let entries = match fs::read_dir(&paths.meta_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(KernelError::Io(e.to_string())),
+    };
+    let prefix = format!("{}.", paths.tmp_prefix);
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with(&prefix) {
+            continue;
+        }
+        if name_str.contains(".rec.") {
+            continue;
+        }
+        if protected_file_name == Some(name_str.as_ref()) {
+            continue;
+        }
+        match fs::remove_file(entry.path()) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(KernelError::Io(e.to_string())),
+        }
+    }
+    if removed > 0 {
+        sync_parent_dir(&paths.recovery_path)?;
+    }
+    Ok(removed)
 }
 
 fn read_recovery_record_checked(
@@ -489,7 +699,7 @@ fn read_recovery_record_checked(
         Ok(bytes) => {
             let rec: RecoveryRecord =
                 serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
-            if rec.version != RECOVERY_RECORD_VERSION {
+            if rec.version != 1 && rec.version != RECOVERY_RECORD_VERSION {
                 return Err(KernelError::UnsupportedSchema(format!(
                     "recovery-record/{}",
                     rec.version
@@ -573,6 +783,29 @@ fn ensure_no_unresolved_recovery(
     }
 }
 
+/// Finalize a `Prepared` recovery record after commit + install succeeded,
+/// always fencing `host` with `ctx` if finalization or dir-sync fails (`M1-23-02`).
+pub(crate) fn finalize_with_fence(
+    snapshot_path: &Path,
+    host: &Host,
+    ws: &WorkspaceHandle,
+    ctx: &RecoveryContext,
+    expected_candidate_digest: &str,
+) -> Result<(), KernelError> {
+    if let Err(err) = finalize_recovery_record(
+        snapshot_path,
+        &ws.partition_clone(),
+        expected_candidate_digest,
+    ) {
+        host.fence_partition_with_context(ws, ctx.clone());
+        return Err(match err {
+            u @ KernelError::UncertainCommit(_) => u,
+            other => classify_phase_error(PersistPhase::FinalizeWrite, other),
+        });
+    }
+    Ok(())
+}
+
 /// Finalize a `Prepared` recovery record after `WorkspaceRuntime` successfully
 /// installed the candidate into live `HostState` (`Session 23 §3.4`).
 pub(crate) fn finalize_recovery_record(
@@ -593,7 +826,10 @@ pub(crate) fn finalize_recovery_record(
             }
             rec.phase = RecoveryPhase::Completed;
             write_recovery_record(&paths, &rec, false)?;
+            #[cfg(feature = "failpoints")]
+            fire_pause_hook(PersistPausePoint::AfterRecoveryCompletedBeforeRemove);
             remove_recovery_file_checked(&paths.recovery_path)?;
+            let _ = cleanup_obsolete_staging_locked(&paths, None);
             Ok(())
         }
     }
@@ -605,13 +841,31 @@ pub(crate) fn mark_recovery_uncertain(
     ctx: &RecoveryContext,
 ) -> Result<(), KernelError> {
     let paths = derive_snapshot_meta_paths(snapshot_path)?;
+    let (op_id, prev_rev, is_init, staged) =
+        match read_recovery_record_checked(snapshot_path, &paths) {
+            Ok(LoadedRecovery::Current(existing)) => (
+                existing.operation_id,
+                existing.previous_revision,
+                existing.is_initial_create,
+                existing.staged_file_name,
+            ),
+            _ => (
+                format!("uncertain-{}", std::process::id()),
+                None,
+                ctx.last_verified_digest.is_none(),
+                None,
+            ),
+        };
     let rec = RecoveryRecord {
         version: RECOVERY_RECORD_VERSION,
+        operation_id: op_id,
         partition: ctx.partition.clone(),
         storage_key: paths.storage_key.clone(),
         operation: "save_candidate".to_string(),
         phase: RecoveryPhase::Uncertain,
-        previous_revision: None,
+        is_initial_create: is_init,
+        staged_file_name: staged,
+        previous_revision: prev_rev,
         previous_digest: ctx.last_verified_digest.clone(),
         candidate_revision: ctx.candidate_revision,
         candidate_digest: ctx.candidate_digest.clone(),
@@ -759,6 +1013,15 @@ impl DurableWorkspaceStore {
         host.check_handle_live(ws)?;
         let capture = host.capture_workspace_snapshot(ws)?;
         let base_rev = capture.tx_revision;
+        let candidate_state = PartitionState {
+            graph: capture.graph.clone(),
+            tx_revision: capture.tx_revision,
+            publication: capture.publication.clone(),
+            optional_extensions: capture.optional_extensions.clone(),
+            required_features: capture.required_features.clone(),
+            node_owners: capture.node_owners.clone(),
+            node_contributions: capture.node_contributions.clone(),
+        };
         let (graph_hash, digest) = Self::write_capture_locked(
             path,
             host,
@@ -769,8 +1032,18 @@ impl DurableWorkspaceStore {
             max_snapshot_bytes,
             "save_owned",
         )?;
-        // Direct save has no deferred host install: finalize Prepared -> Completed -> unlink.
-        finalize_recovery_record(path, &ws.partition_clone(), &digest)?;
+        // Direct save has no deferred host install: finalize through the common
+        // fencing boundary so ANY cleanup/dir-sync failure fences the partition (`M1-23-02`).
+        let ctx = RecoveryContext {
+            partition: ws.partition_clone(),
+            storage_identity: StorageIdentity::from_path(path),
+            last_verified_digest: expected_disk_digest.map(str::to_string),
+            candidate_revision: candidate_state.tx_revision,
+            candidate_digest: digest.clone(),
+            base_revision: base_rev,
+            candidate_state,
+        };
+        finalize_with_fence(path, host, ws, &ctx, &digest)?;
         Ok((graph_hash, digest))
     }
 
@@ -936,15 +1209,28 @@ impl DurableWorkspaceStore {
             return Err(KernelError::Io("injected failure before rename".into()));
         }
 
-        // Step 2: WRITE-AHEAD PREPARE (`Session 23 §3.2`).
-        // Atomically write & fsync `RecoveryRecord { phase: Prepared }` BEFORE replacing
-        // the live snapshot! If ANY step fails, remove candidate tmp and NEVER rename.
+        // Step 2: WRITE-AHEAD PREPARE (`Session 23 §3.2`, `M1-23-03`).
+        // Atomically write & fsync `RecoveryRecord v2 { phase: Prepared }` BEFORE replacing
+        // the live snapshot! Preserves `operation_id`, `is_initial_create`, and
+        // `staged_file_name` so abandoned preparations recover without original `HostState`.
+        let staged_file_name = tmp_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string());
+        let operation_id = format!(
+            "op-{}-{}-{}",
+            std::process::id(),
+            NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed),
+            &payload_digest[..12]
+        );
         let mut rec = RecoveryRecord {
             version: RECOVERY_RECORD_VERSION,
+            operation_id,
             partition: ws.partition_clone(),
             storage_key: paths.storage_key.clone(),
             operation: operation.to_string(),
             phase: RecoveryPhase::Prepared,
+            is_initial_create: expected_disk_digest.is_none(),
+            staged_file_name,
             previous_revision,
             previous_digest: expected_disk_digest.map(str::to_string),
             candidate_revision: candidate_state.tx_revision,
@@ -952,7 +1238,7 @@ impl DurableWorkspaceStore {
             base_revision: base_rev,
         };
         if let Err(err) = write_recovery_record(&paths, &rec, true) {
-            let _ = fs::remove_file(&tmp_path);
+            // Preserve staged file if PrepareDirSync is uncertain (it may still be recoverable).
             if matches!(err, KernelError::UncertainCommit(_)) {
                 let ctx = RecoveryContext {
                     partition: ws.partition_clone(),
@@ -964,6 +1250,8 @@ impl DurableWorkspaceStore {
                     candidate_state: candidate_state.clone(),
                 };
                 host.fence_partition_with_context(ws, ctx);
+            } else {
+                let _ = fs::remove_file(&tmp_path);
             }
             return Err(err);
         }
@@ -974,10 +1262,20 @@ impl DurableWorkspaceStore {
         // Step 3: REPLACE live snapshot atomically.
         if let Err(err) = fs::rename(&tmp_path, path) {
             let _ = fs::remove_file(&tmp_path);
+            // Rename provably did NOT occur: clean up Prepared record explicitly.
             rec.phase = RecoveryPhase::Completed;
-            let _ = write_recovery_record(&paths, &rec, false);
-            remove_recovery_file_checked(&paths.recovery_path)?;
-            return Err(KernelError::Io(err.to_string()));
+            let update_note = write_recovery_record(&paths, &rec, false)
+                .err()
+                .map(|e| format!(" (secondary finalize write error: {e})"))
+                .unwrap_or_default();
+            let remove_note = remove_recovery_file_checked(&paths.recovery_path)
+                .err()
+                .map(|e| format!(" (secondary remove error: {e})"))
+                .unwrap_or_default();
+            return Err(classify_phase_error(
+                PersistPhase::SnapshotRename,
+                format!("{err}{update_note}{remove_note}"),
+            ));
         }
         // Rename ALREADY succeeded! Any directory-sync failure below means the new
         // snapshot is on disk with uncertain durability: upgrade record to `Uncertain`
@@ -991,24 +1289,33 @@ impl DurableWorkspaceStore {
             base_revision: base_rev,
             candidate_state: candidate_state.clone(),
         };
-        #[cfg(feature = "failpoints")]
-        if take_persist_failpoint(PersistFailpoint::AfterRenameBeforeDirSync) {
+        let sync_res: Result<(), std::io::Error> = {
+            #[cfg(feature = "failpoints")]
+            if let Some(err) = injected_io_err(
+                PersistFailpoint::AfterRenameBeforeDirSync,
+                "injected snapshot dir sync fault",
+            ) {
+                Err(err)
+            } else {
+                sync_parent_dir(path).map_err(|e| std::io::Error::other(e.to_string()))
+            }
+            #[cfg(not(feature = "failpoints"))]
+            {
+                sync_parent_dir(path).map_err(|e| std::io::Error::other(e.to_string()))
+            }
+        };
+        if let Err(err) = sync_res {
             let ctx = mk_ctx();
             rec.phase = RecoveryPhase::Uncertain;
-            let _ = write_recovery_record(&paths, &rec, false);
+            let note = write_recovery_record(&paths, &rec, false)
+                .err()
+                .map(|e| format!(" (secondary record update error: {e})"))
+                .unwrap_or_default();
             host.fence_partition_with_context(ws, ctx);
-            return Err(KernelError::UncertainCommit(
-                "injected dir sync failure after rename".into(),
+            return Err(classify_phase_error(
+                PersistPhase::SnapshotDirSync,
+                format!("{err}{note}"),
             ));
-        }
-        if let Err(err) = sync_parent_dir(path) {
-            let ctx = mk_ctx();
-            rec.phase = RecoveryPhase::Uncertain;
-            let _ = write_recovery_record(&paths, &rec, false);
-            host.fence_partition_with_context(ws, ctx);
-            return Err(KernelError::UncertainCommit(format!(
-                "parent directory sync failed after rename: {err}"
-            )));
         }
         #[cfg(feature = "failpoints")]
         fire_pause_hook(PersistPausePoint::AfterRenameBeforeHostInstall);
@@ -1105,7 +1412,10 @@ impl DurableWorkspaceStore {
                     done.phase = RecoveryPhase::Completed;
                     write_recovery_record(&paths, &done, false)?;
                 }
+                #[cfg(feature = "failpoints")]
+                fire_pause_hook(PersistPausePoint::AfterRecoveryCompletedBeforeRemove);
                 remove_recovery_file_checked(&paths.recovery_path)?;
+                let _ = cleanup_obsolete_staging_locked(&paths, None);
             }
             LoadedRecovery::Legacy(_) => {
                 sync_parent_dir(path)?;
@@ -1126,8 +1436,9 @@ impl DurableWorkspaceStore {
 
     /// Explicit, auditable administrative reconciliation for a fenced partition when
     /// another writer legitimately advanced the authoritative snapshot beyond pending
-    /// replay (`R5` extended write). Never accepts older backups, same-revision
-    /// divergences, alternate paths, or mismatched `expected_disk_digest`.
+    /// replay (`R5` extended write), OR in a completely fresh process using durable
+    /// `RecoveryRecord v2` metadata (`M1-23-03`). Never accepts older backups,
+    /// same-revision divergences, alternate paths, or mismatched `expected_disk_digest`.
     /// Syncs and clears recovery metadata BEFORE clearing live fence (`Session 23 §5`, `S7`).
     pub fn reconcile_fenced_to_authoritative(
         path: &Path,
@@ -1149,37 +1460,57 @@ impl DurableWorkspaceStore {
         let tx_rev = validated.snap.body.tx_revision;
         let payload_digest = validated.snap.payload_digest;
 
-        // Pre-validate against host recovery context BEFORE clearing durable metadata!
         if payload_digest != expected_disk_digest {
             return Err(KernelError::StaleRevision);
         }
-        let ctx = host.recovery_context(ws)?.ok_or(KernelError::Conflict)?;
-        if expected_base_revision != ctx.base_revision {
+
+        // Derive bounds from in-memory RecoveryContext when present, OR from durable
+        // RecoveryRecord / LegacyFenceSidecar in a fresh process (`M1-23-03`).
+        let durable_bounds = match &loaded_rec {
+            LoadedRecovery::Current(rec) => {
+                if rec.partition != ws.partition_clone() {
+                    return Err(KernelError::Denied);
+                }
+                Some((rec.base_revision, rec.candidate_revision))
+            }
+            LoadedRecovery::Legacy(leg) => {
+                if leg.partition != ws.partition_clone() {
+                    return Err(KernelError::Denied);
+                }
+                Some((leg.base_revision, leg.candidate_revision))
+            }
+            LoadedRecovery::None => None,
+        };
+        let (req_base, req_cand) = if let Some(ctx) = host.recovery_context(ws)? {
+            if source_identity != ctx.storage_identity {
+                return Err(KernelError::Conflict);
+            }
+            (ctx.base_revision, ctx.candidate_revision)
+        } else if let Some(bounds) = durable_bounds {
+            bounds
+        } else {
+            return Err(KernelError::Conflict);
+        };
+        if expected_base_revision != req_base {
             return Err(KernelError::StaleRevision);
         }
-        if source_identity != ctx.storage_identity {
-            return Err(KernelError::Conflict);
-        }
-        if tx_rev <= ctx.candidate_revision {
+        if tx_rev <= req_cand {
             return Err(KernelError::Conflict);
         }
 
         match &loaded_rec {
             LoadedRecovery::None => {}
             LoadedRecovery::Current(rec) => {
-                if rec.partition != ws.partition_clone() {
-                    return Err(KernelError::Denied);
-                }
                 sync_parent_dir(path)?;
                 let mut done = rec.clone();
                 done.phase = RecoveryPhase::Completed;
                 write_recovery_record(&paths, &done, false)?;
+                #[cfg(feature = "failpoints")]
+                fire_pause_hook(PersistPausePoint::AfterPrepareBeforeReconcileCleanup);
                 remove_recovery_file_checked(&paths.recovery_path)?;
+                let _ = cleanup_obsolete_staging_locked(&paths, None);
             }
-            LoadedRecovery::Legacy(leg) => {
-                if leg.partition != ws.partition_clone() {
-                    return Err(KernelError::Denied);
-                }
+            LoadedRecovery::Legacy(_) => {
                 sync_parent_dir(path)?;
                 remove_recovery_file_checked(&paths.legacy_fence_path)?;
             }
@@ -1201,8 +1532,214 @@ impl DurableWorkspaceStore {
             expected_disk_digest,
             &source_identity,
             &payload_digest,
+            durable_bounds,
         )?;
         Ok((graph_hash, payload_digest, tx_rev))
+    }
+
+    /// Recover an abandoned `Prepared` transaction in a completely fresh process
+    /// without requiring the original in-memory `Host` (`M1-23-03`).
+    pub fn recover_abandoned_prepared(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        choice: PreparedRecoveryChoice,
+        expected_disk_digest: Option<&str>,
+        supported_features: &BTreeSet<String>,
+    ) -> Result<(Option<String>, Option<String>, u64), KernelError> {
+        let _lock = acquire_snapshot_os_lock(path)?;
+        let tx_lock = host.partition_tx_lock(ws)?;
+        let _tx_guard = tx_lock.lock();
+        host.check_handle_authorized(ws)?;
+        let paths = derive_snapshot_meta_paths(path)?;
+        let LoadedRecovery::Current(rec) = read_recovery_record_checked(path, &paths)? else {
+            return Err(KernelError::Conflict);
+        };
+        if rec.partition != ws.partition_clone() {
+            return Err(KernelError::Denied);
+        }
+        if rec.phase != RecoveryPhase::Prepared && rec.phase != RecoveryPhase::Completed {
+            return Err(KernelError::Conflict);
+        }
+
+        match choice {
+            PreparedRecoveryChoice::CommitStagedCandidate => {
+                // If snapshot already matches candidate, finish idempotently; else promote staged file.
+                let disk_matches_cand = match fs::read(path) {
+                    Ok(bytes) => {
+                        let v = validate_snapshot_bytes(
+                            &bytes,
+                            &ws.partition_clone(),
+                            supported_features,
+                        )?;
+                        v.snap.payload_digest == rec.candidate_digest
+                            && v.snap.body.tx_revision == rec.candidate_revision
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => return Err(KernelError::Io(e.to_string())),
+                };
+                if !disk_matches_cand {
+                    let staged_name = rec
+                        .staged_file_name
+                        .as_deref()
+                        .ok_or(KernelError::Conflict)?;
+                    let staged_path = paths.meta_dir.join(staged_name);
+                    let staged_bytes =
+                        fs::read(&staged_path).map_err(|e| KernelError::Io(e.to_string()))?;
+                    let v = validate_snapshot_bytes(
+                        &staged_bytes,
+                        &ws.partition_clone(),
+                        supported_features,
+                    )?;
+                    if v.snap.payload_digest != rec.candidate_digest
+                        || v.snap.body.tx_revision != rec.candidate_revision
+                    {
+                        return Err(KernelError::Conflict);
+                    }
+                    if let Err(err) = fs::rename(&staged_path, path) {
+                        return Err(classify_phase_error(PersistPhase::SnapshotRename, err));
+                    }
+                }
+                sync_parent_dir(path)?;
+                let mut done = rec.clone();
+                done.phase = RecoveryPhase::Completed;
+                write_recovery_record(&paths, &done, false)?;
+                #[cfg(feature = "failpoints")]
+                fire_pause_hook(PersistPausePoint::AfterPrepareBeforeReconcileCleanup);
+                remove_recovery_file_checked(&paths.recovery_path)?;
+                let _ = cleanup_obsolete_staging_locked(&paths, None);
+
+                let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
+                let v = validate_snapshot_bytes(&bytes, &ws.partition_clone(), supported_features)?;
+                let source_identity = StorageIdentity::from_path(path);
+                let tx_rev = v.snap.body.tx_revision;
+                let digest = v.snap.payload_digest;
+                let exp_rev = host.recovery_context(ws)?.map(|c| c.base_revision);
+                let hash = host.restore_workspace_snapshot(
+                    ws,
+                    WorkspaceSnapshotCapture {
+                        owner_partition: v.snap.body.owner_partition,
+                        graph: v.graph,
+                        tx_revision: tx_rev,
+                        publication: v.snap.body.publication,
+                        optional_extensions: v.snap.body.optional_extensions,
+                        required_features: v.snap.body.required_features,
+                        node_owners: v.snap.body.node_owners,
+                        node_contributions: v.node_contributions,
+                    },
+                    exp_rev,
+                    &source_identity,
+                    &digest,
+                )?;
+                Ok((Some(hash), Some(digest), tx_rev))
+            }
+            PreparedRecoveryChoice::AbortToPreviousState => {
+                if rec.is_initial_create {
+                    if expected_disk_digest.is_some() {
+                        return Err(KernelError::StaleRevision);
+                    }
+                    match fs::metadata(path) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Ok(_) => return Err(KernelError::Conflict),
+                        Err(e) => return Err(KernelError::Io(e.to_string())),
+                    }
+                    let mut done = rec.clone();
+                    done.phase = RecoveryPhase::Completed;
+                    write_recovery_record(&paths, &done, false)?;
+                    remove_recovery_file_checked(&paths.recovery_path)?;
+                    let _ = cleanup_obsolete_staging_locked(&paths, None);
+                    host.install_aborted_initial_create(ws)?;
+                    Ok((None, None, 0))
+                } else {
+                    let expected = expected_disk_digest.ok_or(KernelError::StaleRevision)?;
+                    if rec.previous_digest.as_deref() != Some(expected) {
+                        return Err(KernelError::Conflict);
+                    }
+                    let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
+                    let v =
+                        validate_snapshot_bytes(&bytes, &ws.partition_clone(), supported_features)?;
+                    if v.snap.payload_digest != expected {
+                        return Err(KernelError::Conflict);
+                    }
+                    if let Some(prev_rev) = rec.previous_revision {
+                        if v.snap.body.tx_revision != prev_rev {
+                            return Err(KernelError::Conflict);
+                        }
+                    }
+                    let mut done = rec.clone();
+                    done.phase = RecoveryPhase::Completed;
+                    write_recovery_record(&paths, &done, false)?;
+                    remove_recovery_file_checked(&paths.recovery_path)?;
+                    let _ = cleanup_obsolete_staging_locked(&paths, None);
+                    let source_identity = StorageIdentity::from_path(path);
+                    let tx_rev = v.snap.body.tx_revision;
+                    let digest = v.snap.payload_digest;
+                    let exp_rev = host.recovery_context(ws)?.map(|c| c.base_revision);
+                    let hash = host.restore_workspace_snapshot(
+                        ws,
+                        WorkspaceSnapshotCapture {
+                            owner_partition: v.snap.body.owner_partition,
+                            graph: v.graph,
+                            tx_revision: tx_rev,
+                            publication: v.snap.body.publication,
+                            optional_extensions: v.snap.body.optional_extensions,
+                            required_features: v.snap.body.required_features,
+                            node_owners: v.snap.body.node_owners,
+                            node_contributions: v.node_contributions,
+                        },
+                        exp_rev,
+                        &source_identity,
+                        &digest,
+                    )?;
+                    Ok((Some(hash), Some(digest), tx_rev))
+                }
+            }
+            PreparedRecoveryChoice::AcceptAuthoritativeDigest => {
+                let expected = expected_disk_digest.ok_or(KernelError::StaleRevision)?;
+                drop(_tx_guard);
+                drop(_lock);
+                let (h, d, r) = Self::reconcile_fenced_to_authoritative(
+                    path,
+                    host,
+                    ws,
+                    rec.base_revision,
+                    expected,
+                    supported_features,
+                )?;
+                Ok((Some(h), Some(d), r))
+            }
+        }
+    }
+
+    /// Safely remove abandoned `<short_id>.tmp.*` staging files owned by `path`'s
+    /// snapshot under the snapshot OS lock, protecting any file referenced by an
+    /// active/unresolved recovery record (`Session 24 §5`).
+    pub fn cleanup_abandoned_staging(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+    ) -> Result<usize, KernelError> {
+        let _lock = acquire_snapshot_os_lock(path)?;
+        let tx_lock = host.partition_tx_lock(ws)?;
+        let _tx_guard = tx_lock.lock();
+        host.check_handle_authorized(ws)?;
+        let paths = derive_snapshot_meta_paths(path)?;
+        let protected = match read_recovery_record_checked(path, &paths)? {
+            LoadedRecovery::Current(rec) => {
+                if rec.partition != ws.partition_clone() {
+                    return Err(KernelError::Denied);
+                }
+                rec.staged_file_name
+            }
+            LoadedRecovery::Legacy(leg) => {
+                if leg.partition != ws.partition_clone() {
+                    return Err(KernelError::Denied);
+                }
+                None
+            }
+            LoadedRecovery::None => None,
+        };
+        cleanup_obsolete_staging_locked(&paths, protected.as_deref())
     }
 
     /// Return the current on-disk `payload_digest` without modifying state (for CAS saves).

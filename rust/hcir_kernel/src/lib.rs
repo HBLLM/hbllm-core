@@ -37,4 +37,4 @@ pub use publication::{
     PublicationLedger, PublishOutcome, TicketOperation,
 };
 pub use runtime::{AbsenceVerifier, ProjectionTransformer, WorkspaceRuntime};
-pub use store::{DurablePublicationStore, DurableWorkspaceStore};
+pub use store::{DurablePublicationStore, DurableWorkspaceStore, PreparedRecoveryChoice};

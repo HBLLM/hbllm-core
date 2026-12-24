@@ -1,6 +1,49 @@
 # V4 M0/M1 Rust Migration Proof Packet
 
-> **Current Summary (Session 23 — Durable Recovery Protocol Closure, layered on `594997890bad48537dea5138aad8305e3d9972ed`):**
+> **Current Summary (Session 24 — Recovery Completion & Final Self-Audit, layered on `7687633bcfc074681ff18dcd3a9ef093f4401011`):**
+> - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
+> - **Decision:** **READY FOR M1 REVIEW** (stopping before **M2**; no self-approval, merge, or deploy)
+> - **Verified Totals (Local):**
+>   - `cargo fmt --all -- --check` & `git diff --check`: `FMT OK` / clean
+>   - `cargo clippy -p hbllm_hcir_kernel --no-default-features --all-targets -- -D warnings` (default & `--features failpoints`): **0 warnings**
+>   - `cargo test --workspace --no-default-features`: **207 tests + 2 doc-tests = 209/209 passed** (`hbllm_hcir_kernel`: **57/57**; all 57 baseline preserved)
+>   - `cargo test -p hbllm_hcir_kernel --no-default-features --features failpoints`: **75/75 passed** (all 71 baseline preserved + **4/4** `session24_recovery_completion.rs` covering `R24-01`–`R24-15`)
+>   - `cargo test -p hbllm_semantic_search --no-default-features --features test-hooks`: **17/17 passed**
+>   - `cargo build -p hbllm_hcir_kernel --no-default-features` & PyO3 tree check: **pass / 0 PyO3 matches**
+>   - Python suites (`test_rust_abi_version.py`, `test_rust_native_equivalence.py`, `test_hybrid_span_index_disk.py`, `test_cu_integrated_runtime_acceptance.py`): **66/66 passed**
+>   - Outside-repo wheel smoke test (`cd /tmp`): **11/11 installed native modules imported OK**
+>   - Self-audit grep (`let _ =` on `write_recovery_record`, `mark_recovery_uncertain`, `sync_parent_dir`, `finalize_recovery_record`): **0 matches**
+>
+> **Baseline Defects Reproduced on `7687633b` & Fixed:**
+> 1. **`M1-23-01` (Production vs Simulated Error Equivalence):** Injected `RecoveryPrepareDirSync` returned `UncertainCommit` while real `sync_parent_dir` returned `Io` (failing to fence). Unified all production and failpoint errors behind `PersistPhase` + `classify_phase_error` (`store.rs`) using raw injected `std::io::Error`s (`injected_io_err`). Pre-replace errors stay unfenced (`Codec`/`Io`); `PrepareDirSync`, `SnapshotDirSync`, `FinalizeWrite`, `FinalizeRemove`, and `FinalizeDirSync` always return `UncertainCommit` and fence `Host` with `RecoveryContext`.
+> 2. **`M1-23-02` (Universal Finalization Fencing):** Direct `save_owned_locked` propagated `finalize_recovery_record` failures without fencing `Host`. Added `finalize_with_fence` used across both direct `save_owned_locked` (covers direct save & `WorkspaceRuntime::persist`) and `WorkspaceRuntime::save_and_install_candidate_locked` (covers commit, correct, tombstone, confirmations, extensions, recovery). Secondary errors from `mark_recovery_uncertain` / `write_recovery_record` are preserved in the returned error message (zero silent `let _ =` drops).
+> 3. **`M1-23-03` (Abandoned `Prepared` Recovery Without Original `Host`):** Upgraded `RecoveryRecord` to `version: 2` (backward-compatible with `v1` via serde defaults) carrying `operation_id`, `is_initial_create`, and `staged_file_name`. Added `PreparedRecoveryChoice` + `DurableWorkspaceStore::recover_abandoned_prepared` (`CommitStagedCandidate`, `AbortToPreviousState`, `AcceptAuthoritativeDigest`) and updated `reconcile_fenced_to_authoritative` to use durable `RecoveryRecord` bounds when no in-memory `RecoveryContext` exists.
+> 4. **`.hcir_meta` Durability & Abandoned Staging Cleanup:** Added `ensure_meta_dir_durable` (syncs parent dir after creating `.hcir_meta`) and `DurableWorkspaceStore::cleanup_abandoned_staging` (lock-protected, ownership-verified, protects any active `staged_file_name`, idempotent, never touches unrelated files or sibling workspaces).
+>
+> **Complete Recovery State Transition Table:**
+>
+> | State | Precondition / Authority | Durable Evidence | Permitted Ops | Auto Recovery | Operator Recovery | Cleanup |
+> | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+> | No record | Active grant + unfenced | Snapshot (or absent on init) | Normal R/W/save/publish/delete | N/A | N/A | `cleanup_abandoned_staging` removes orphan `<id>.tmp.*` |
+> | `Prepared` (`v2`) | Written & dir-synced **before** `fs::rename` | `recovery.json` + optional `staged_file_name` | Recovery/reconcile only; ordinary ops return `UncertainCommit` | If disk == `candidate_digest`, `open_or_init`/`restore_owned` advances & clears | `recover_abandoned_prepared` (`CommitStagedCandidate`, `AbortToPreviousState`, `AcceptAuthoritativeDigest`) works in fresh process | Removes staged file only after resolution |
+> | `Uncertain` | Post-rename dir-sync or install/finalize failed | `recovery.json` (`phase: uncertain`) + `RecoveryContext` (in-proc) | Recovery/reconcile only; `Denied` > `UncertainCommit` | Exact candidate match (or `is_valid_recovery_successor` on original `Host`) | `reconcile_fenced_to_authoritative` (strictly newer `tx_rev`, exact `base_rev` & `expected_disk_digest`) | `sync_parent_dir` → `Completed` → unlink → `sync_parent_dir` **before** clearing live fence |
+> | `Completed` | Verified install/restore before unlink | `recovery.json` (`phase: completed`) | Recovery retry / restart | Unlink + dir-sync idempotently | Retry `restore_owned` / `open_or_init` | Unlink + dir-sync + `cleanup_obsolete_staging_locked` |
+> | Legacy `.fence` | Session 22 artifact | `<stem>.fence` | Single-stem recovery only; multi-stem returns `Conflict` | Enforces candidate match if unambiguous | Inspect directory; never delete ambiguous `.fence` blindly | Removed only after verified recovery + `sync_parent_dir` |
+>
+> **Session 24 Regression Matrix (`session24_recovery_completion.rs` — `4/4` test functions, `R24-01`–`R24-15`):**
+> - `r24_01_02_error_equivalence_and_prepare_dir_sync_fencing` (**`R24-01`, `R24-02`**): Pre-replace failpoints (`Serialize`, `Write`, `FileSync`, `Rename`, `BeforeRename`) stay unfenced with bytes untouched; `RecoveryPrepareDirSync` & `AfterRenameBeforeDirSync` return `UncertainCommit`, fence retained + fresh handles, keep record, and leave unrelated `t2` live.
+> - `r24_03_04_direct_save_and_runtime_persist_finalization_fencing` (**`R24-03`, `R24-04`**): Both direct `save_owned` and `rt.persist()` with `RecoveryRemoveFail` and `RecoveryRemoveDirSyncFail` return `UncertainCommit`, fence retained + fresh handles, record `recovery_context`, recover cleanly on fresh `Host`, and do zero work on two subsequent restarts.
+> - `r24_05_to_09_abandoned_prepared_recovery_and_fresh_reconciliation` (**`R24-05`..`R24-11`**): Genuine `std::process::abort()` child crashes verified via synced `marker.txt` (`MARKER:PREPARED_INIT`, `MARKER:PREPARED_REPL`, `MARKER:COMPLETED_BEFORE_REMOVE`, `MARKER:RECON_BEFORE_CLEANUP`). Tests wrong-partition rejection (`Denied`), corrupt staged candidate rejection (`Codec`), `CommitStagedCandidate` + `AbortToPreviousState` + fresh-process `reconcile_fenced_to_authoritative`, crash during recovery finalization (`rec1=1`, `rec2=0`), and crash during reconciliation with clean retry.
+> - `r24_12_to_15_concurrent_recovery_staging_cleanup_and_lifecycle` (**`R24-12`..`R24-15`**): Two separate OS child processes recover simultaneously with zero errors and zero duplicate effects (`rec=0, apply_calls=0, query_hits=1`); `cleanup_abandoned_staging` removes only A's obsolete tmp while protecting B's tmp & unrelated files (idempotent); integrated lifecycle across commit/correct/tombstone/uncertainty/recovery preserves control, drops tombstoned `v2fact`, serves `survivor`, and leaves zero stranded records.
+>
+> **Platform Guarantees & Remaining External Items:**
+> - **Platform durability:** On Unix (`macOS APFS`, `Linux`), `sync_parent_dir` issues `File::sync_all()` on parent directories; on non-Unix platforms `sync_parent_dir` is a no-op, so equivalent power-loss directory durability is **not** claimed there. Local tests cover simulated I/O failpoints and genuine `std::process::abort()` crashes (not physical power loss).
+> - **Simultaneous total loss:** No protocol can establish freshness if both the snapshot and all `.hcir_meta/` records are simultaneously lost or rolled back.
+> - **CI / External:** `.github/workflows/ci.yml` executes `--no-default-features` and `--features failpoints` (collecting `session24_recovery_completion.rs` automatically). Remote Linux CI run pending push. **M2–M6** not started.
+>
+> ---
+>
+> **Prior Session 23 Summary (layered on `594997890bad48537dea5138aad8305e3d9972ed`):**
 > - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
 > - **Decision:** **READY FOR M1 REVIEW** (stopping before **M2**; no self-approval, merge, or deploy)
 > - **Verified Totals (Local):**

@@ -285,20 +285,22 @@ impl WorkspaceRuntime {
                     ctx.clone(),
                 ) {
                     self.fenced = true;
-                    let _ = crate::store::mark_recovery_uncertain(&self.snapshot_path, &ctx);
+                    let note = crate::store::mark_recovery_uncertain(&self.snapshot_path, &ctx)
+                        .err()
+                        .map(|e| format!(" (secondary recovery-record update failed: {e})"))
+                        .unwrap_or_default();
                     self.host.fence_partition_with_context(&self.ws, ctx);
-                    return Err(err);
+                    return Err(KernelError::UncertainCommit(format!("{err}{note}")));
                 }
-                if let Err(err) = crate::store::finalize_recovery_record(
+                if let Err(err) = crate::store::finalize_with_fence(
                     &self.snapshot_path,
-                    &self.ws.partition_clone(),
+                    &self.host,
+                    &self.ws,
+                    &ctx,
                     &next_digest,
                 ) {
                     self.fenced = true;
-                    self.host.fence_partition_with_context(&self.ws, ctx);
-                    return Err(KernelError::UncertainCommit(format!(
-                        "snapshot installed but recovery record cleanup failed: {err}"
-                    )));
+                    return Err(err);
                 }
                 self.last_disk_digest = Some(next_digest);
                 Ok(())
