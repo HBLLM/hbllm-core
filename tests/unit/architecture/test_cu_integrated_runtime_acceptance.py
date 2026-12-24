@@ -4737,3 +4737,121 @@ def test_88842481_stale_recovery_cannot_overwrite_newer_search_index(tmp_path: P
             assert len(idx_reopen.query(tenant_id="t_other", query_text="sunflower")) == 1
         finally:
             idx_reopen.close()
+
+
+def test_732d454b_two_connection_tokenization_race_retains_newer_generation(
+    tmp_path: Path,
+) -> None:
+    """732d454b P1: two separate SQLite HybridSpanIndex handles racing during tokenization."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import hbllm.hcir.stores.hybrid_span_index as hsi_mod
+    from hbllm.hcir.stores.hybrid_span_index import HybridSpanIndex
+    from hbllm.serving.large_io_service import LargeIOService
+
+    db_path = tmp_path / "two_conn.db"
+    idx_path = tmp_path / "two_conn.idx"
+
+    # 1. Seed r1, then leave r2 ("replacement") pending via injected claim cleanup error
+    idx1 = HybridSpanIndex(use_native=False, disk_index_path=idx_path)
+    svc1 = LargeIOService(rehydrate_on_boot=False, db_path=db_path, hybrid_index=idx1)
+    try:
+        svc1.ingest_collection_document(
+            tenant_id="t_2c",
+            project_id="p1",
+            collection_id="c1",
+            doc_id="d_2c",
+            content="original",
+            revision_id="r1",
+            principal_id="alice",
+            visibility="private",
+            approval_status="draft",
+            rebuild_collection_graph=False,
+        )
+        orig_del = svc1.claim_store.delete_document_claims
+
+        def _fail_claims(*_a: Any, **_kw: Any) -> None:
+            raise OSError("injected claim cleanup failure")
+
+        svc1.claim_store.delete_document_claims = _fail_claims  # type: ignore[method-assign]
+        with pytest.raises(OSError, match="injected claim cleanup failure"):
+            svc1.ingest_collection_document(
+                tenant_id="t_2c",
+                project_id="p1",
+                collection_id="c1",
+                doc_id="d_2c",
+                content="replacement",
+                revision_id="r2",
+                principal_id="alice",
+                visibility="private",
+                approval_status="draft",
+                rebuild_collection_graph=False,
+            )
+        svc1.claim_store.delete_document_claims = orig_del  # type: ignore[method-assign]
+        assert len(svc1.get_pending_derived_work("t_2c")) == 1
+    finally:
+        svc1.close()
+
+    # 2. Recover r2 on handle 1; pause inside _tokenize_lower while thread 2 publishes r3
+    # ("sunflower") on handle 2. Because generation check runs inside BEGIN IMMEDIATE AFTER
+    # tokenization, handle 1 MUST reject the stale r2 write.
+    idx2 = HybridSpanIndex(use_native=False, disk_index_path=idx_path)
+    svc_rec = LargeIOService(rehydrate_on_boot=False, db_path=db_path, hybrid_index=idx1)
+    orig_tokenize = hsi_mod._tokenize_lower
+    seen: list[bool] = []
+
+    def _barrier_tokenize(text: str) -> list[str]:
+        if text == "replacement" and not seen:
+            seen.append(True)
+
+            def _publish_r3() -> None:
+                svc_r3 = LargeIOService(rehydrate_on_boot=False, db_path=db_path, hybrid_index=idx2)
+                try:
+                    res = svc_r3.ingest_collection_document(
+                        tenant_id="t_2c",
+                        project_id="p1",
+                        collection_id="c1",
+                        doc_id="d_2c",
+                        content="sunflower",
+                        revision_id="r3",
+                        principal_id="alice",
+                        visibility="private",
+                        approval_status="draft",
+                        rebuild_collection_graph=False,
+                    )
+                    assert res["revision_id"] == "r3"
+                    assert len(idx2.query(tenant_id="t_2c", query_text="sunflower")) == 1
+                finally:
+                    svc_r3.close()
+
+            with ThreadPoolExecutor(1) as pool:
+                pool.submit(_publish_r3).result(timeout=10)
+            seen.append(True)
+        return orig_tokenize(text)
+
+    hsi_mod._tokenize_lower = _barrier_tokenize  # type: ignore[assignment]
+    try:
+        outcome = svc_rec.recover_pending_derived_work("t_2c")
+    finally:
+        hsi_mod._tokenize_lower = orig_tokenize  # type: ignore[assignment]
+        idx2.close()
+        live_m = svc_rec.span_store.get_document_manifest("t_2c", "d_2c")
+        pend = svc_rec.get_pending_derived_work("t_2c")
+        svc_rec.close()
+    idx1.close()
+
+    assert len(seen) == 2
+    assert outcome == {"recovered": 0, "superseded": 1, "failed": 0}
+    assert live_m is not None and live_m.revision_id == "r3"
+    assert pend == []
+
+    # 3. Verify across two independent reopens + stale remove_document rejection
+    for _ in range(2):
+        idx_r = HybridSpanIndex(use_native=False, disk_index_path=idx_path)
+        try:
+            assert len(idx_r.query(tenant_id="t_2c", query_text="replacement")) == 0
+            assert len(idx_r.query(tenant_id="t_2c", query_text="sunflower")) == 1
+            assert idx_r.remove_document("t_2c", "d_2c", doc_generation=1) == 0
+            assert len(idx_r.query(tenant_id="t_2c", query_text="sunflower")) == 1
+        finally:
+            idx_r.close()
