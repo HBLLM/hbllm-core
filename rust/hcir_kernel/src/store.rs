@@ -10,7 +10,7 @@ use crate::authority::{Host, KernelError, WorkspaceHandle};
 use crate::ontology::{
     Envelope, CAPABILITY_ABI_VERSION, CODEC_VERSION, SCHEMA_VERSION, STORAGE_VERSION,
 };
-use crate::publication::PublicationLedger;
+use crate::publication::{DerivedWorkTicket, ProjectionKind, PublicationLedger, PublishOutcome};
 
 #[derive(Serialize, Deserialize)]
 struct PersistedGraph {
@@ -105,5 +105,103 @@ impl DurableWorkspaceStore {
         let hash = graph.canonical_hash();
         host.import_partition(ws.partition().clone(), graph);
         Ok((hash, snap.publication))
+    }
+}
+
+/// Pure-Rust cross-process file-locked durable store for `PublicationLedger` (G20).
+/// Uses atomic temp-file + rename and an exclusive lockfile so independent OS
+/// processes serialize pointer swaps without losing or overwriting newer generations.
+pub struct DurablePublicationStore;
+
+struct LockGuard(std::path::PathBuf);
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+impl DurablePublicationStore {
+    fn acquire_lock(path: &Path) -> Result<LockGuard, KernelError> {
+        let lock_path = path.with_extension("lock");
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| KernelError::Io(e.to_string()))?;
+        }
+        for _ in 0..500 {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(_) => return Ok(LockGuard(lock_path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => return Err(KernelError::Io(e.to_string())),
+            }
+        }
+        Err(KernelError::Exhausted)
+    }
+
+    pub fn load(path: &Path) -> Result<PublicationLedger, KernelError> {
+        if !path.exists() {
+            return Ok(PublicationLedger::new());
+        }
+        let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
+        serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))
+    }
+
+    fn write_atomic(path: &Path, ledger: &PublicationLedger) -> Result<(), KernelError> {
+        let bytes =
+            serde_json::to_vec_pretty(ledger).map_err(|e| KernelError::Codec(e.to_string()))?;
+        let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| KernelError::Io(e.to_string()))?;
+        }
+        fs::write(&tmp_path, &bytes).map_err(|e| KernelError::Io(e.to_string()))?;
+        fs::rename(&tmp_path, path).map_err(|e| KernelError::Io(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn commit_document(
+        path: &Path,
+        partition_key: &str,
+        doc_id: &str,
+        payload: &str,
+        transform_version: &str,
+        kind: ProjectionKind,
+    ) -> Result<DerivedWorkTicket, KernelError> {
+        let _guard = Self::acquire_lock(path)?;
+        let mut ledger = Self::load(path)?;
+        let ticket =
+            ledger.commit_document(partition_key, doc_id, payload, transform_version, kind)?;
+        Self::write_atomic(path, &ledger)?;
+        Ok(ticket)
+    }
+
+    pub fn commit_tombstone(
+        path: &Path,
+        partition_key: &str,
+        doc_id: &str,
+    ) -> Result<u64, KernelError> {
+        let _guard = Self::acquire_lock(path)?;
+        let mut ledger = Self::load(path)?;
+        let gen = ledger.commit_tombstone(partition_key, doc_id)?;
+        Self::write_atomic(path, &ledger)?;
+        Ok(gen)
+    }
+
+    pub fn publish(
+        path: &Path,
+        ticket: &DerivedWorkTicket,
+        rendered_payload: &str,
+    ) -> Result<PublishOutcome, KernelError> {
+        let _guard = Self::acquire_lock(path)?;
+        let mut ledger = Self::load(path)?;
+        let outcome = ledger.publish_projection(ticket, rendered_payload);
+        if outcome == PublishOutcome::Published {
+            Self::write_atomic(path, &ledger)?;
+        }
+        Ok(outcome)
     }
 }

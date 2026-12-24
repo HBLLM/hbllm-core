@@ -11,8 +11,8 @@ use std::process::ExitCode;
 
 use hbllm_hcir_graph::{FastEdge, FastNode};
 use hbllm_hcir_kernel::{
-    DurableWorkspaceStore, Host, KernelError, ProjectionKind, PublicationLedger, PublishOutcome,
-    ReadView,
+    DerivedWorkTicket, DurablePublicationStore, DurableWorkspaceStore, Host, KernelError,
+    ProjectionKind, PublicationLedger, PublishOutcome, ReadView,
 };
 
 fn make_node(id: &str, node_type: &str, label: &str) -> FastNode {
@@ -138,6 +138,63 @@ fn main() -> ExitCode {
             );
             assert_eq!(read_node_count(&ws.read_view()).unwrap(), 2);
             println!("OK {loaded_hash}");
+            ExitCode::SUCCESS
+        }
+        "pub-commit" => {
+            if args.len() < 6 {
+                eprintln!("pub-commit requires <ledger_path> <partition> <doc_id> <payload>");
+                return ExitCode::from(2);
+            }
+            let ticket = DurablePublicationStore::commit_document(
+                path,
+                &args[3],
+                &args[4],
+                &args[5],
+                "v1",
+                ProjectionKind::SearchIndex,
+            )
+            .unwrap();
+            println!("{}", serde_json::to_string(&ticket).unwrap());
+            ExitCode::SUCCESS
+        }
+        "pub-publish" => {
+            if args.len() < 5 {
+                eprintln!("pub-publish requires <ledger_path> <ticket_json> <rendered_payload>");
+                return ExitCode::from(2);
+            }
+            let ticket: DerivedWorkTicket = serde_json::from_str(&args[3]).unwrap();
+            let outcome = DurablePublicationStore::publish(path, &ticket, &args[4]).unwrap();
+            println!("{outcome:?}");
+            ExitCode::SUCCESS
+        }
+        "pub-tombstone" => {
+            if args.len() < 5 {
+                eprintln!("pub-tombstone requires <ledger_path> <partition> <doc_id>");
+                return ExitCode::from(2);
+            }
+            let gen = DurablePublicationStore::commit_tombstone(path, &args[3], &args[4]).unwrap();
+            println!("{gen}");
+            ExitCode::SUCCESS
+        }
+        "pub-status" => {
+            if args.len() < 5 {
+                eprintln!("pub-status requires <ledger_path> <partition> <doc_id>");
+                return ExitCode::from(2);
+            }
+            let ledger = DurablePublicationStore::load(path).unwrap();
+            let pending = ledger.pending_count(&args[3]);
+            match ledger.get(&args[3], &args[4]) {
+                Some(doc) => {
+                    let live = doc.live_payload.as_deref().unwrap_or("NONE");
+                    let vis = doc
+                        .visible
+                        .as_ref()
+                        .map(|v| v.payload.as_str())
+                        .unwrap_or("NONE");
+                    println!("live={live} visible={vis} pending={pending}");
+                }
+                None => println!("live=NONE visible=NONE pending={pending}"),
+            }
             ExitCode::SUCCESS
         }
         other => {
