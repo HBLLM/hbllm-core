@@ -685,6 +685,21 @@ impl NativeHybridSpanIndex {
         self.tenants.get(tenant_id).map_or(0, |t| t.active_count)
     }
 
+    /// Read-only exact scoped count of active spans belonging to `(tenant_id, doc_id)`.
+    /// Used by independent deletion verifiers (`M1-19-03`) to prove actual absence.
+    pub fn doc_span_count(&self, tenant_id: &str, doc_id: &str) -> usize {
+        let Some(tenant) = self.tenants.get(tenant_id) else {
+            return 0;
+        };
+        let Some(slots) = tenant.doc_slots.get(doc_id) else {
+            return 0;
+        };
+        slots
+            .iter()
+            .filter(|&&slot| tenant.spans.get(slot).is_some_and(|r| r.active))
+            .count()
+    }
+
     pub fn query(
         &self,
         tenant_id: &str,

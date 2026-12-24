@@ -48,3 +48,16 @@
 | `snn_eligibility_step_simd` | `kernels::snn_eligibility_step_core` | `kernels::tests::snn_eligibility_and_wta_work_without_python` |
 | `snn_sparse_wta_topk` | `kernels::snn_sparse_wta_topk_core` | `kernels::tests::snn_eligibility_and_wta_work_without_python` |
 | `UniversalEngine` | `engine::UniversalEngineCore` (`dequantize_4bit`, `gemv_4bit`) | `engine::tests::dequantize_and_gemv_match_scalar_reference`, `engine::tests::validates_group_size_and_shape_mismatches` |
+
+## Migrated Python Search Caller Audit (`M1-19-09`)
+
+| Python Entry Point | File | Backend Policy | Fallback Behavior |
+| :--- | :--- | :--- | :--- |
+| `NativeAccelerationRegistry.require_native` | `hbllm/native/registry.py` | Strict native required | Raises `RuntimeError` (zero fallback) |
+| `HybridSpanIndex(..., require_native=True)` | `hbllm/hcir/stores/hybrid_span_index.py` | Strict native required | Raises `RuntimeError` (zero fallback) |
+| `HybridSpanIndex.from_sqlite_to_native(..., require_native=True)` | `hbllm/hcir/stores/hybrid_span_index.py` | Strict native required | Raises `RuntimeError` (zero fallback) |
+| `HybridSpanIndex(..., use_native=True)` (default) | `hbllm/hcir/stores/hybrid_span_index.py` | Native primary | Transitional `PythonHybridSpanIndex` for unmigrated callers |
+| `LargeIOService.__init__` | `hbllm/serving/large_io_service.py` | Native primary | Transitional (M5 cutover) |
+| `create_services` (`disk_idx_path`) | `hbllm/hcir/kernel/services.py` | SQLite disk index | Transitional (M5 cutover) |
+| `OutOfCoreTrainer.__init__` | `hbllm/training/out_of_core_training.py` | Native primary | Transitional (M5 cutover) |
+| `compute_geodesic_path_result(..., use_native=True)` | `hbllm/hcir/algorithms/geodesic.py` | Native primary | Transitional Python A* (M5 cutover) |

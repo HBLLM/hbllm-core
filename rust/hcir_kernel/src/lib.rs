@@ -19,7 +19,8 @@ pub mod runtime;
 pub mod store;
 
 pub use authority::{
-    CommitPort, GrantEpoch, Host, KernelError, Partition, ReadView, WorkspaceHandle,
+    CommitPort, GrantEpoch, Host, KernelError, NodeContribution, NodeOwner, Partition, ReadView,
+    WorkspaceHandle,
 };
 pub use contracts::{
     select_metacognitive_action, validate_bootstrap_asset, validate_promotion, BootstrapProfile,
@@ -35,5 +36,5 @@ pub use publication::{
     DerivedWorkTicket, DocumentState, DurableDeletionReceipt, DurableIndexReceipt, ProjectionKind,
     PublicationLedger, PublishOutcome, TicketOperation,
 };
-pub use runtime::{ProjectionTransformer, WorkspaceRuntime};
+pub use runtime::{AbsenceVerifier, ProjectionTransformer, WorkspaceRuntime};
 pub use store::{DurablePublicationStore, DurableWorkspaceStore};

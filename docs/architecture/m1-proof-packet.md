@@ -1,6 +1,35 @@
 # V4 M0/M1 Rust Migration Proof Packet
 
-> **Current Summary (Session 19 — layered on `471a714b6b97dded3ef27a9d22d13a29497c7395`):**
+> **Current Summary (Session 20 — layered on `9a5e8c0179a00a98bcaad44824e621cd322838f9`):**
+> - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64`
+> - **Decision:** **READY FOR M1 REVIEW** (stopping before **M2**; no self-approval)
+> - **Verified Totals:** `cargo test --workspace --no-default-features`: **100% passed across all 11 crates + doc-tests** (including **53/53** `hbllm_hcir_kernel` default tests); `hbllm_hcir_kernel --no-default-features --features failpoints --test session20_integrity`: **6/6 passed**; `hbllm_hcir_kernel --no-default-features --features failpoints --test session19_matrix`: **7/7 passed**; `cargo clippy` (default & `failpoints`): **0 warnings**; `hbllm_semantic_search` release wheel rebuilt via `maturin develop --release`; `test_rust_abi_version.py` + `test_rust_native_equivalence.py`: **15/15 passed**; `test_hybrid_span_index_disk.py` + `test_cu_integrated_runtime_acceptance.py`: **51/51 passed**; `migration-check.sh reports/migration-progress m1`: **`0 mismatched, 0 unresolved`**.
+>
+> | ID | Finding | Implementation | Regression Test | Result |
+> | :--- | :--- | :--- | :--- | :--- |
+> | `M1-19-01` | Same-file v1→v2 upgrade issued unconditional delete wiping v2 | `publication.rs::{physical_namespace_key, ns_key, commit_document_with_targets}`, `runtime.rs::open_or_init` (ambiguous ns-version check) | `m1_19_01_same_file_version_upgrade_never_deletes_v2_replacement` (1 `.hbhs` file, abort after v2 persist, v1 absent on restart) | PASS |
+> | `M1-19-02` | Live `HostState` mutated before persist; rollback risked clobbering peer writes | `authority.rs::{capture_candidate, commit_candidate_if_revision, fence_partition, check_grant_and_not_fenced}`, `store.rs::save_candidate_locked`, `runtime.rs` (dead rollback helpers deleted) | `m1_19_02_same_host_private_staging_and_m1_19_07_legacy_rejection`, `m1_19_02_uncertain_commit_fences_all_handles_until_reopen` (`--features failpoints`) | PASS |
+> | `M1-19-03` | Caller-controlled `absence_verified: bool` could spoof deletion | `semantic_search::hybrid_index::doc_span_count`, `runtime.rs::{AbsenceVerifier, expected_artifact_path}`, `publication.rs::DurableDeletionReceipt::artifact_path` | `m1_19_03_faulty_adapter_claiming_true_with_residual_span_and_abort_after_delete` (residual span `s2` caught, wrong file rejected, abort after delete persist) | PASS |
+> | `M1-19-04` | Deletion vs `Host::revoke` ordering guard | `authority.rs::{partition_tx_lock, set_access}` (strict order `os_lock -> partition_tx_lock -> HostState mutex`) | `m1_19_04_concurrent_deletion_and_revocation_serialized_cleanly` (4 barrier rounds, `0` remove calls when revoke wins) | PASS |
+> | `M1-19-05` | String sentinel `"__standalone__"` collision | `authority.rs::NodeOwner` (`#[serde(tag="kind", content="id")]`) | `m1_19_05_and_06_disjoint_standalone_and_per_source_contributions` | PASS |
+> | `M1-19-06` | Multi-doc shared node lost surviving labels/props on delete | `authority.rs::{NodeContribution, record_contribution, remove_document_contributions, rematerialize_node}`, `store.rs::node_contributions` | `m1_19_05_and_06_disjoint_standalone_and_per_source_contributions` | PASS |
+> | `M1-19-07` | Compatibility & integrity checks on pre-Session-20 snapshots | `store.rs::restore_owned_locked`, `publication.rs::migrate_legacy_entries` | `m1_19_02_same_host_private_staging_and_m1_19_07_legacy_rejection`, `f3_corrupt_truncated_incompatible_and_legacy_snapshot_handling` | PASS (raw restore fails closed; ledger migration lossless) |
+> | `M1-19-08` | Cancellation synchronization point | `test_rust_native_equivalence.py` (blocked-worker `threading.Event` before `orig_query`; zero test hooks in release wheels) | `test_app_level_registry_and_hybrid_index_zero_fallback` | PASS (awaiter cancel distinct from thread exit; documented honestly) |
+> | `M1-19-09` | Migrated Python caller audit & strict policy | `docs/architecture/native-parity-inventory.md`, `hbllm/native/registry.py`, `hbllm/hcir/stores/hybrid_span_index.py` | `test_app_level_registry_and_hybrid_index_zero_fallback` | PASS |
+> | `M1-19-10` | CI wheel loop tried building `rust/hcir_kernel`; missing failpoints run | `.github/workflows/ci.yml` (skips `hcir_kernel`, asserts `10` wheels, adds failpoints clippy/test & runner build) | YAML inspection + local equivalent commands executed | PASS |
+>
+> **Chronological Traces:**
+> - **Same-file upgrade (`M1-19-01`):** Seed `ctrl` (`v1`, 2 spans) & `doc1` (`versionone`, `v1`, 2 spans) in `shared.hbhs` → `correct_and_publish("doc1", "upgraded", "v2")` updates in place (`v1.remove_calls` unchanged = `0`, `pending=0`, `pending_deletions=0`) → two fresh `.hbhs` reloads show `doc1=2 spans (upgraded=2, versionone=0)`, `ctrl=2 spans` → delayed `v1` delete returns `Superseded` (`0` calls) → child aborts after `v2` (`versiontwo`) persist before confirmation → fresh `open_or_init` with `v1` absent recovers `rec=1`, `versiontwo=2`, `control=2`, `pending=0`.
+> - **Failed same-host write (`M1-19-02`):** `rt` commits `n1` → `set_max_snapshot_bytes(Some(32))` → `commit_and_publish("n2", "rejected")` returns `Err(Exhausted)` → `peer_ws.read_view().get_node("n2")` is `None`, `tx_revision` unchanged → `peer_ws.commit_port().upsert_node("n_peer")` survives cleanly. On `AfterRenameBeforeDirSync` failpoint, `peer_ws` read and write BOTH return `Err(UncertainCommit(_))` until fresh reopen recovers `n2` (`rec=1`, `uncertain=2`) and explicit `restore_owned(..., Some(rev_before), ...)` clears the fence on `peer_ws`.
+>
+> **Residual Risks / Notes:**
+> - In-native C/Rust blocking hook is intentionally not shipped in release wheels (`M1-19-08`); `test_rust_native_equivalence.py` synchronizes inside the Python worker thread immediately prior to `orig_query` and distinguishes awaiter cancellation from native thread exit.
+> - Linux CI run of updated `.github/workflows/ci.yml` recommended before merge (local evidence is macOS APFS `Darwin 24.6.0 x86_64`).
+> - Python serving/SQLite cutover (`hbllm/serving/`, `SpanStore`, `HybridSpanIndex`) and frozen V4 ledgers remain in **M2–M6**.
+
+---
+
+> **Prior Session 19 Summary (layered on `471a714b6b97dded3ef27a9d22d13a29497c7395`):**
 > - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64`
 > - **Decision:** **READY FOR M1 REVIEW** (pure-Rust kernel, standalone runner, and strict Python wrapper boundary; **M2–M6** not started)
 > - **Verified Totals:** `cargo test --workspace --no-default-features`: **100% passed across all 11 crates** (including **48/48** `hbllm_hcir_kernel`); `--features failpoints --test session19_matrix`: **7/7 passed** (includes `f1_failpoints_before_rename_and_after_rename_before_dir_sync`); `cargo clippy` (default & `failpoints`): **0 warnings**; `test_rust_abi_version.py` + `test_rust_native_equivalence.py`: **15/15 passed**; `test_hybrid_span_index_disk.py` + `test_cu_integrated_runtime_acceptance.py`: **51/51 passed**; `migration-check.sh reports/migration-progress m1`: **`0 mismatched, 0 unresolved`**.

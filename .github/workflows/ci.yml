@@ -133,10 +133,17 @@ jobs:
           mkdir -p "$DIST_DIR"
           for crate in rust/*/; do
             if [ -f "$crate/Cargo.toml" ]; then
+              if [ "$(basename "$crate")" = "hcir_kernel" ]; then
+                echo "Skipping pure-Rust crate $crate (no Python wheel)"
+                continue
+              fi
               echo "Building $crate..."
               (cd "$crate" && maturin build --release --out "$DIST_DIR")
             fi
           done
+          WHEEL_COUNT=$(ls -1 "$DIST_DIR"/*.whl | wc -l)
+          echo "Built $WHEEL_COUNT Python extension wheels"
+          test "$WHEEL_COUNT" -eq 10
           pip install "$DIST_DIR"/*.whl
 
       - name: Upload built Rust wheels for integration job
@@ -263,6 +270,15 @@ jobs:
 
       - name: Run Rust tests
         run: cargo test --workspace --no-default-features
+
+      - name: Clippy hcir_kernel (failpoints)
+        run: cargo clippy -p hbllm_hcir_kernel --no-default-features --features failpoints --all-targets -- -D warnings
+
+      - name: Run hcir_kernel tests (failpoints)
+        run: cargo test -p hbllm_hcir_kernel --no-default-features --features failpoints
+
+      - name: Build standalone hcir-fixture-runner
+        run: cargo build -p hbllm_hcir_kernel --no-default-features
 
   # ── Documentation Build ──────────────────────────────────────────────
   docs-build:

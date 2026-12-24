@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use hbllm_hcir_graph::FastNode;
 use hbllm_hcir_kernel::{
-    DerivedWorkTicket, DurableDeletionReceipt, DurableIndexReceipt, Host, KernelError,
-    ProjectionKind, ProjectionTransformer, WorkspaceRuntime,
+    AbsenceVerifier, DerivedWorkTicket, DurableDeletionReceipt, DurableIndexReceipt, Host,
+    KernelError, ProjectionKind, ProjectionTransformer, WorkspaceRuntime,
 };
 use hbllm_semantic_search::NativeHybridSpanIndex;
 
@@ -61,6 +61,32 @@ impl CountingSearchTransformer {
     }
 }
 
+struct HbhsAbsenceVerifier {
+    tenant_id: String,
+    index_path: PathBuf,
+}
+
+impl AbsenceVerifier for HbhsAbsenceVerifier {
+    fn verify_absent(
+        &self,
+        ticket: &DerivedWorkTicket,
+        expected_target_id: &str,
+    ) -> Result<(), KernelError> {
+        if self.index_path.to_string_lossy() != expected_target_id {
+            return Err(KernelError::Conflict);
+        }
+        if !self.index_path.exists() {
+            return Ok(());
+        }
+        let idx = NativeHybridSpanIndex::load_from_snapshot(self.index_path.to_str().unwrap())
+            .map_err(|e| KernelError::Io(e.to_string()))?;
+        if idx.doc_span_count(&self.tenant_id, &ticket.doc_id) != 0 {
+            return Err(KernelError::Conflict);
+        }
+        Ok(())
+    }
+}
+
 impl ProjectionTransformer for CountingSearchTransformer {
     fn adapter_id(&self) -> &'static str {
         ADAPTER_ID
@@ -76,6 +102,17 @@ impl ProjectionTransformer for CountingSearchTransformer {
 
     fn target_id(&self) -> String {
         self.index_path.to_string_lossy().to_string()
+    }
+
+    fn expected_artifact_path(&self) -> Option<PathBuf> {
+        Some(self.index_path.clone())
+    }
+
+    fn absence_verifier(&self) -> Option<Arc<dyn AbsenceVerifier>> {
+        Some(Arc::new(HbhsAbsenceVerifier {
+            tenant_id: self.tenant_id.clone(),
+            index_path: self.index_path.clone(),
+        }))
     }
 
     fn apply_and_persist(

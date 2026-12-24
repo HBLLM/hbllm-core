@@ -88,6 +88,13 @@ impl DerivedWorkTicket {
         )
     }
 
+    /// Physical storage namespace key independent of `adapter_id` and `transform_version` (`M1-19-01`).
+    /// Two versions writing into the same `(projection_kind, target_id)` share one namespace
+    /// and MUST replace in place via upsert rather than issuing an unconditional delete.
+    pub fn physical_namespace_key(&self) -> String {
+        ns_key(&self.projection_kind, &self.target_id)
+    }
+
     /// Stable key identifying a completed deletion at a specific `(gen, inc, destination)`.
     fn completed_deletion_key(&self) -> String {
         format!(
@@ -511,6 +518,10 @@ impl DurableDeletionReceipt {
         }
         Ok(())
     }
+
+    pub fn artifact_path(&self) -> Option<&Path> {
+        self.artifact_path.as_deref()
+    }
 }
 
 /// Durable, serializable ledger enforcing G20 across restarts.
@@ -532,6 +543,10 @@ fn split_doc_key(key: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((&rest[..pkey_len], &rest[pkey_len + 1..]))
+}
+
+fn ns_key(kind: &ProjectionKind, target_id: &str) -> String {
+    format!("{kind:?}|{}:{}", target_id.len(), target_id)
 }
 
 fn dest_key(kind: &ProjectionKind, adapter_id: &str, target_id: &str, tv: &str) -> String {
@@ -594,18 +609,17 @@ impl PublicationLedger {
             return Err(KernelError::Conflict);
         }
 
-        let new_dest_keys: BTreeSet<String> = targets
-            .iter()
-            .map(|(k, a, t, v)| dest_key(k, a, t, v))
-            .collect();
+        let new_namespaces: BTreeSet<String> =
+            targets.iter().map(|(k, _a, t, _v)| ns_key(k, t)).collect();
 
-        // Capture any prior materialized or pending publish targets NOT superseded by the
-        // exact same destination key in the new target set.
+        // Capture any prior materialized or pending publish targets whose physical
+        // namespace `(kind, target_id)` is NOT replaced in-place by the new target set.
+        // Same-file version upgrades share a namespace and replace via upsert — never delete!
         let mut stale_to_delete: BTreeMap<String, (ProjectionKind, String, String, String)> =
             BTreeMap::new();
         for (k, vis) in &entry.visible_by_kind {
-            let dk = dest_key(k, &vis.adapter_id, &vis.target_id, &vis.transform_version);
-            if !new_dest_keys.contains(&dk) {
+            if !new_namespaces.contains(&ns_key(k, &vis.target_id)) {
+                let dk = dest_key(k, &vis.adapter_id, &vis.target_id, &vis.transform_version);
                 stale_to_delete.insert(
                     dk,
                     (
@@ -618,8 +632,8 @@ impl PublicationLedger {
             }
         }
         for (dk, vis) in &entry.materialized_targets {
-            if !new_dest_keys.contains(dk) {
-                if let Some(k) = parse_kind_from_dest_key(dk) {
+            if let Some(k) = parse_kind_from_dest_key(dk) {
+                if !new_namespaces.contains(&ns_key(&k, &vis.target_id)) {
                     stale_to_delete.insert(
                         dk.clone(),
                         (
@@ -633,19 +647,18 @@ impl PublicationLedger {
             }
         }
         for t in entry.pending_obligations.values() {
-            if t.operation == TicketOperation::Publish {
-                let dk = t.destination_key();
-                if !new_dest_keys.contains(&dk) {
-                    stale_to_delete.insert(
-                        dk,
-                        (
-                            t.projection_kind.clone(),
-                            t.adapter_id.clone(),
-                            t.target_id.clone(),
-                            t.transform_version.clone(),
-                        ),
-                    );
-                }
+            if t.operation == TicketOperation::Publish
+                && !new_namespaces.contains(&t.physical_namespace_key())
+            {
+                stale_to_delete.insert(
+                    t.destination_key(),
+                    (
+                        t.projection_kind.clone(),
+                        t.adapter_id.clone(),
+                        t.target_id.clone(),
+                        t.transform_version.clone(),
+                    ),
+                );
             }
         }
 
@@ -1022,12 +1035,19 @@ impl PublicationLedger {
             adapter_id: ticket.adapter_id.clone(),
             target_id: ticket.target_id.clone(),
         };
+        // Replace any older version/adapter entries sharing the exact same physical
+        // namespace `(kind, target_id)` so stale v1 metadata cannot trigger cleanup later.
+        let new_ns = ticket.physical_namespace_key();
+        let new_dk = ticket.destination_key();
+        entry.materialized_targets.retain(|dk, existing| {
+            dk == &new_dk
+                || parse_kind_from_dest_key(dk)
+                    .is_none_or(|k| ns_key(&k, &existing.target_id) != new_ns)
+        });
         entry
             .visible_by_kind
             .insert(ticket.projection_kind.clone(), proj.clone());
-        entry
-            .materialized_targets
-            .insert(ticket.destination_key(), proj.clone());
+        entry.materialized_targets.insert(new_dk, proj.clone());
         entry.pending_obligations.remove(&ticket.obligation_key());
         entry.visible = Some(proj);
         entry.refresh_legacy_mirrors();

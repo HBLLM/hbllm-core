@@ -7,7 +7,7 @@
 //! - Revoking and regranting increments `GrantEpoch`, so old handles remain
 //!   permanently denied.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -106,12 +106,40 @@ impl std::fmt::Display for KernelError {
 
 impl std::error::Error for KernelError {}
 
+/// Disjoint typed node owner (`M1-19-05`).
+/// A real document named `"__standalone__"` is `NodeOwner::Document("__standalone__")`,
+/// completely disjoint from `NodeOwner::Standalone`.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id")]
+pub enum NodeOwner {
+    Standalone,
+    Document(String),
+}
+
+/// Exact per-source contribution to a graph node (`M1-19-06`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeContribution {
+    pub node_type: String,
+    pub lifecycle: String,
+    pub properties: BTreeMap<String, String>,
+    pub created_at_bits: u64,
+}
+
+impl NodeContribution {
+    fn from_node(node: &FastNode) -> Self {
+        Self {
+            node_type: node.node_type.clone(),
+            lifecycle: node.lifecycle.clone(),
+            properties: node.properties.clone().into_iter().collect(),
+            created_at_bits: node.created_at.to_bits(),
+        }
+    }
+}
+
 /// Single authoritative per-workspace state owned inside `Host`'s mutex.
 /// Graph, transaction position, publication ledger (generations, pending work,
-/// visible projections, tombstones), and schema extensions always move together
-/// under ONE transaction boundary.
-pub(crate) const STANDALONE_NODE_OWNER: &str = "__standalone__";
-
+/// visible projections, tombstones), node ownership/contributions, and schema
+/// extensions always move together under ONE transaction boundary.
 #[derive(Clone, Default)]
 pub(crate) struct PartitionState {
     pub(crate) graph: GraphState,
@@ -119,8 +147,169 @@ pub(crate) struct PartitionState {
     pub(crate) publication: PublicationLedger,
     pub(crate) optional_extensions: BTreeMap<String, String>,
     pub(crate) required_features: BTreeSet<String>,
-    /// Tracks which documents (or `__standalone__`) own each node ID (G1).
-    pub(crate) node_owners: BTreeMap<String, BTreeSet<String>>,
+    /// Disjoint typed owners for each node ID (`M1-19-05`).
+    pub(crate) node_owners: BTreeMap<String, BTreeSet<NodeOwner>>,
+    /// Per-source node contributions for deterministic re-materialization (`M1-19-06`).
+    pub(crate) node_contributions: BTreeMap<String, BTreeMap<NodeOwner, NodeContribution>>,
+}
+
+impl PartitionState {
+    pub(crate) fn record_contribution(&mut self, node: FastNode, owner: NodeOwner) {
+        let node_id = node.id.clone();
+        let contrib = NodeContribution::from_node(&node);
+        self.node_owners
+            .entry(node_id.clone())
+            .or_default()
+            .insert(owner.clone());
+        self.node_contributions
+            .entry(node_id.clone())
+            .or_default()
+            .insert(owner, contrib);
+        self.rematerialize_node(&node_id);
+    }
+
+    pub(crate) fn remove_document_contributions(&mut self, doc_id: &str) {
+        let target_owner = NodeOwner::Document(doc_id.to_string());
+        let mut to_remove = Vec::new();
+        let mut to_remat = Vec::new();
+        let node_ids: Vec<String> = self
+            .node_owners
+            .keys()
+            .cloned()
+            .chain(self.node_contributions.keys().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for node_id in node_ids {
+            let mut touched = false;
+            if let Some(owners) = self.node_owners.get_mut(&node_id) {
+                if owners.remove(&target_owner) {
+                    touched = true;
+                }
+            }
+            if let Some(contribs) = self.node_contributions.get_mut(&node_id) {
+                if contribs.remove(&target_owner).is_some() {
+                    touched = true;
+                }
+            }
+            if !touched {
+                continue;
+            }
+            let remaining = self
+                .node_owners
+                .get(&node_id)
+                .is_some_and(|s| !s.is_empty());
+            if remaining {
+                to_remat.push(node_id);
+            } else {
+                to_remove.push(node_id);
+            }
+        }
+        for nid in to_remove {
+            self.node_owners.remove(&nid);
+            self.node_contributions.remove(&nid);
+            self.graph = self.graph.with_node_removed(&nid);
+        }
+        for nid in to_remat {
+            self.rematerialize_node(&nid);
+        }
+    }
+
+    fn rematerialize_node(&mut self, node_id: &str) {
+        let Some(contribs) = self.node_contributions.get(node_id) else {
+            return;
+        };
+        let mut iter = contribs.values();
+        let Some(first) = iter.next() else {
+            self.graph = self.graph.with_node_removed(node_id);
+            return;
+        };
+        let mut node_type = first.node_type.clone();
+        let mut lifecycle = first.lifecycle.clone();
+        let mut created_at_bits = first.created_at_bits;
+        let mut props: BTreeMap<String, String> = first.properties.clone();
+        for c in iter {
+            node_type = c.node_type.clone();
+            lifecycle = c.lifecycle.clone();
+            if c.created_at_bits < created_at_bits {
+                created_at_bits = c.created_at_bits;
+            }
+            for (k, v) in &c.properties {
+                props.insert(k.clone(), v.clone());
+            }
+        }
+        let properties: HashMap<String, String> = props.into_iter().collect();
+        self.graph = self.graph.with_node_added(FastNode {
+            id: node_id.to_string(),
+            node_type,
+            lifecycle,
+            properties,
+            created_at: f64::from_bits(created_at_bits),
+        });
+    }
+
+    pub(crate) fn commit_knowledge_with_targets_local(
+        &mut self,
+        pkey: String,
+        node: FastNode,
+        doc_id: &str,
+        content: &str,
+        targets: &[(ProjectionKind, String, String, String)],
+    ) -> Result<(u64, Vec<DerivedWorkTicket>), KernelError> {
+        let next_rev = self
+            .tx_revision
+            .checked_add(1)
+            .ok_or(KernelError::Exhausted)?;
+        let tickets = self
+            .publication
+            .commit_document_with_targets(pkey, doc_id, content, targets)?;
+        // If this document previously contributed to a different node ID, remove its
+        // old contribution when corrected to a new node ID (`M1-19-06`).
+        let old_doc_owner = NodeOwner::Document(doc_id.to_string());
+        let stale_node_ids: Vec<String> = self
+            .node_owners
+            .iter()
+            .filter(|(nid, owners)| *nid != &node.id && owners.contains(&old_doc_owner))
+            .map(|(nid, _)| nid.clone())
+            .collect();
+        for old_nid in stale_node_ids {
+            if let Some(owners) = self.node_owners.get_mut(&old_nid) {
+                owners.remove(&old_doc_owner);
+            }
+            if let Some(contribs) = self.node_contributions.get_mut(&old_nid) {
+                contribs.remove(&old_doc_owner);
+            }
+            if self
+                .node_owners
+                .get(&old_nid)
+                .is_none_or(BTreeSet::is_empty)
+            {
+                self.node_owners.remove(&old_nid);
+                self.node_contributions.remove(&old_nid);
+                self.graph = self.graph.with_node_removed(&old_nid);
+            } else {
+                self.rematerialize_node(&old_nid);
+            }
+        }
+        self.record_contribution(node, old_doc_owner);
+        self.tx_revision = next_rev;
+        Ok((next_rev, tickets))
+    }
+
+    pub(crate) fn tombstone_knowledge_derived_local(
+        &mut self,
+        pkey: &str,
+        doc_id: &str,
+    ) -> Result<(u64, Vec<DerivedWorkTicket>), KernelError> {
+        let next_rev = self
+            .tx_revision
+            .checked_add(1)
+            .ok_or(KernelError::Exhausted)?;
+        let (_gen, tickets) = self.publication.commit_tombstone_derived(pkey, doc_id)?;
+        self.remove_document_contributions(doc_id);
+        self.tx_revision = next_rev;
+        Ok((next_rev, tickets))
+    }
 }
 
 /// Consistent snapshot captured from a single `HostState` lock acquisition.
@@ -132,13 +321,16 @@ pub(crate) struct WorkspaceSnapshotCapture {
     pub(crate) publication: PublicationLedger,
     pub(crate) optional_extensions: BTreeMap<String, String>,
     pub(crate) required_features: BTreeSet<String>,
-    pub(crate) node_owners: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) node_owners: BTreeMap<String, BTreeSet<NodeOwner>>,
+    pub(crate) node_contributions: BTreeMap<String, BTreeMap<NodeOwner, NodeContribution>>,
 }
 
 #[derive(Default)]
 struct HostState {
     grants: BTreeMap<Partition, (GrantEpoch, bool)>,
     partitions: BTreeMap<Partition, PartitionState>,
+    tx_locks: BTreeMap<Partition, Arc<Mutex<()>>>,
+    fenced_partitions: BTreeSet<Partition>,
 }
 
 /// Administrative host boundary. Never exposed to plugins or cognitive code.
@@ -162,7 +354,38 @@ impl Host {
         }
     }
 
+    /// Obtain the per-partition serialization guard (`M1-19-02`, `M1-19-04`).
+    /// Lock order strictly: `os_lock -> partition_tx_lock -> HostState mutex`.
+    pub(crate) fn partition_tx_lock(
+        &self,
+        ws: &WorkspaceHandle,
+    ) -> Result<Arc<Mutex<()>>, KernelError> {
+        if ws.host_id != self.host_id {
+            return Err(KernelError::Denied);
+        }
+        let mut st = self.state.lock();
+        Ok(Arc::clone(
+            st.tx_locks.entry(ws.partition.clone()).or_default(),
+        ))
+    }
+
+    fn partition_tx_lock_for(&self, partition: &Partition) -> Arc<Mutex<()>> {
+        let mut st = self.state.lock();
+        Arc::clone(st.tx_locks.entry(partition.clone()).or_default())
+    }
+
+    /// Fence all handles for `ws`'s partition after an uncertain commit until reopen.
+    pub(crate) fn fence_partition(&self, ws: &WorkspaceHandle) {
+        if ws.host_id != self.host_id {
+            return;
+        }
+        let mut st = self.state.lock();
+        st.fenced_partitions.insert(ws.partition.clone());
+    }
+
     /// Grant or revoke access for an authenticated `(tenant, workspace, principal)`.
+    /// Serialized through `partition_tx_lock` so revocation has ONE unambiguous
+    /// authorization ordering point with in-flight deletions/publications (`M1-19-04`).
     /// Always advances `GrantEpoch` so prior handles never revive on regrant.
     pub fn set_access(
         &self,
@@ -176,6 +399,8 @@ impl Host {
             workspace_id: workspace_id.into(),
             principal_id: principal_id.into(),
         };
+        let tx_lock = self.partition_tx_lock_for(&partition);
+        let _tx_guard = tx_lock.lock();
         let mut st = self.state.lock();
         let next = match st.grants.get(&partition).copied() {
             Some((epoch, _)) => GrantEpoch(epoch.0.checked_add(1).ok_or(KernelError::Exhausted)?),
@@ -239,7 +464,7 @@ impl Host {
             return Err(KernelError::Denied);
         }
         let st = self.state.lock();
-        check_grant(&st, &ws.partition, ws.epoch)?;
+        check_grant_and_not_fenced(&st, &ws.partition, ws.epoch)?;
         let ps = st
             .partitions
             .get(&ws.partition)
@@ -252,7 +477,51 @@ impl Host {
             optional_extensions: ps.optional_extensions.clone(),
             required_features: ps.required_features.clone(),
             node_owners: ps.node_owners.clone(),
+            node_contributions: ps.node_contributions.clone(),
         })
+    }
+
+    /// Capture a private candidate `PartitionState` + its `base_revision` without
+    /// modifying live state (`M1-19-02`). Concurrent readers see ONLY committed state.
+    pub(crate) fn capture_candidate(
+        &self,
+        ws: &WorkspaceHandle,
+    ) -> Result<(u64, PartitionState), KernelError> {
+        if ws.host_id != self.host_id {
+            return Err(KernelError::Denied);
+        }
+        let st = self.state.lock();
+        check_grant_and_not_fenced(&st, &ws.partition, ws.epoch)?;
+        let ps = st
+            .partitions
+            .get(&ws.partition)
+            .cloned()
+            .unwrap_or_default();
+        Ok((ps.tx_revision, ps))
+    }
+
+    /// Install a persisted candidate `PartitionState` atomically if live revision still
+    /// matches `expected_base_rev` and the handle remains valid and unfenced (`M1-19-02`).
+    pub(crate) fn commit_candidate_if_revision(
+        &self,
+        ws: &WorkspaceHandle,
+        expected_base_rev: u64,
+        candidate: PartitionState,
+    ) -> Result<(), KernelError> {
+        if ws.host_id != self.host_id {
+            return Err(KernelError::Denied);
+        }
+        let mut st = self.state.lock();
+        check_grant_and_not_fenced(&st, &ws.partition, ws.epoch)?;
+        let current_rev = st
+            .partitions
+            .get(&ws.partition)
+            .map_or(0, |p| p.tx_revision);
+        if current_rev != expected_base_rev {
+            return Err(KernelError::StaleRevision);
+        }
+        st.partitions.insert(ws.partition.clone(), candidate);
+        Ok(())
     }
 
     /// Restore a verified consistent snapshot into `ws`'s partition.
@@ -291,8 +560,11 @@ impl Host {
                 optional_extensions: snap.optional_extensions,
                 required_features: snap.required_features,
                 node_owners: snap.node_owners,
+                node_contributions: snap.node_contributions,
             },
         );
+        // Verified restore from durable storage clears any prior uncertain-commit fence.
+        st.fenced_partitions.remove(&ws.partition);
         Ok(hash)
     }
 
@@ -392,49 +664,6 @@ impl Host {
                 .ok_or(KernelError::Exhausted)?;
         }
         Ok(out)
-    }
-
-    /// Capture a private rollback checkpoint before mutating state that must persist.
-    pub(crate) fn capture_rollback_checkpoint(
-        &self,
-        ws: &WorkspaceHandle,
-    ) -> Result<Option<PartitionState>, KernelError> {
-        if ws.host_id != self.host_id {
-            return Err(KernelError::Denied);
-        }
-        let st = self.state.lock();
-        check_grant(&st, &ws.partition, ws.epoch)?;
-        Ok(st.partitions.get(&ws.partition).cloned())
-    }
-
-    /// Restore a rollback checkpoint ONLY if no other handle advanced `tx_revision`
-    /// beyond `expected_mutation_rev`. Prevents clobbering another handle's write.
-    pub(crate) fn restore_rollback_checkpoint_if_revision(
-        &self,
-        ws: &WorkspaceHandle,
-        checkpoint: Option<PartitionState>,
-        expected_mutation_rev: u64,
-    ) -> Result<(), KernelError> {
-        if ws.host_id != self.host_id {
-            return Err(KernelError::Denied);
-        }
-        let mut st = self.state.lock();
-        let current_rev = st
-            .partitions
-            .get(&ws.partition)
-            .map_or(0, |p| p.tx_revision);
-        if current_rev != expected_mutation_rev {
-            return Err(KernelError::Conflict);
-        }
-        match checkpoint {
-            Some(prev) => {
-                st.partitions.insert(ws.partition.clone(), prev);
-            }
-            None => {
-                st.partitions.remove(&ws.partition);
-            }
-        }
-        Ok(())
     }
 
     /// Read-only inspection of pending deletion tickets owned by `ws`.
@@ -553,6 +782,24 @@ impl WorkspaceHandle {
     pub(crate) fn partition_key(&self) -> String {
         self.partition.canonical_id()
     }
+
+    /// Server-scoped typed partition identity for host-internal persistence adapters only.
+    pub(crate) fn partition_clone(&self) -> Partition {
+        self.partition.clone()
+    }
+}
+
+fn check_grant_and_not_fenced(
+    st: &HostState,
+    partition: &Partition,
+    epoch: GrantEpoch,
+) -> Result<(), KernelError> {
+    if st.fenced_partitions.contains(partition) {
+        return Err(KernelError::UncertainCommit(
+            "partition is fenced after uncertain commit; reopen via open_or_init".into(),
+        ));
+    }
+    check_grant(st, partition, epoch)
 }
 
 fn check_grant(
@@ -576,7 +823,7 @@ pub struct ReadView {
 impl ReadView {
     pub fn get_node(&self, id: &str) -> Result<Option<FastNode>, KernelError> {
         let st = self.state.lock();
-        check_grant(&st, &self.partition, self.epoch)?;
+        check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
         Ok(st
             .partitions
             .get(&self.partition)
@@ -585,7 +832,7 @@ impl ReadView {
 
     pub fn get_edge(&self, id: &str) -> Result<Option<FastEdge>, KernelError> {
         let st = self.state.lock();
-        check_grant(&st, &self.partition, self.epoch)?;
+        check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
         Ok(st
             .partitions
             .get(&self.partition)
@@ -639,18 +886,19 @@ pub struct CommitPort {
 }
 
 impl CommitPort {
-    pub fn upsert_node(&self, node: FastNode) -> Result<String, KernelError> {
+    fn lock_tx(&self) -> Arc<Mutex<()>> {
         let mut st = self.state.lock();
-        check_grant(&st, &self.partition, self.epoch)?;
+        Arc::clone(st.tx_locks.entry(self.partition.clone()).or_default())
+    }
+
+    pub fn upsert_node(&self, node: FastNode) -> Result<String, KernelError> {
+        let tx_lock = self.lock_tx();
+        let _tx_guard = tx_lock.lock();
+        let mut st = self.state.lock();
+        check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
         let ps = st.partitions.entry(self.partition.clone()).or_default();
-        let node_id = node.id.clone();
-        let next = ps.graph.with_node_added(node);
-        let hash = next.canonical_hash();
-        ps.graph = next;
-        ps.node_owners
-            .entry(node_id)
-            .or_default()
-            .insert(STANDALONE_NODE_OWNER.to_string());
+        ps.record_contribution(node, NodeOwner::Standalone);
+        let hash = ps.graph.canonical_hash();
         ps.tx_revision = ps
             .tx_revision
             .checked_add(1)
@@ -659,8 +907,10 @@ impl CommitPort {
     }
 
     pub fn upsert_edge(&self, edge: FastEdge) -> Result<String, KernelError> {
+        let tx_lock = self.lock_tx();
+        let _tx_guard = tx_lock.lock();
         let mut st = self.state.lock();
-        check_grant(&st, &self.partition, self.epoch)?;
+        check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
         let ps = st.partitions.entry(self.partition.clone()).or_default();
         let next = ps.graph.with_edge_added(edge);
         let hash = next.canonical_hash();
@@ -674,8 +924,7 @@ impl CommitPort {
 
     /// Atomic knowledge transaction with explicit physical targets
     /// `(kind, adapter_id, target_id, transform_version)`.
-    /// Tracks document ownership of `node.id` so tombstoning hides document-owned
-    /// nodes while preserving shared or independently supported facts (G1).
+    /// Tracks typed document ownership & per-source contributions (`M1-19-05`, `M1-19-06`).
     pub fn commit_knowledge_with_targets(
         &self,
         node: FastNode,
@@ -683,25 +932,13 @@ impl CommitPort {
         content: &str,
         targets: &[(ProjectionKind, String, String, String)],
     ) -> Result<(u64, Vec<DerivedWorkTicket>), KernelError> {
+        let tx_lock = self.lock_tx();
+        let _tx_guard = tx_lock.lock();
         let mut st = self.state.lock();
-        check_grant(&st, &self.partition, self.epoch)?;
+        check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
         let pkey = self.partition.canonical_id();
         let ps = st.partitions.entry(self.partition.clone()).or_default();
-        let next_rev = ps
-            .tx_revision
-            .checked_add(1)
-            .ok_or(KernelError::Exhausted)?;
-        let tickets = ps
-            .publication
-            .commit_document_with_targets(pkey, doc_id, content, targets)?;
-        let node_id = node.id.clone();
-        ps.graph = ps.graph.with_node_added(node);
-        ps.node_owners
-            .entry(node_id)
-            .or_default()
-            .insert(doc_id.to_string());
-        ps.tx_revision = next_rev;
-        Ok((next_rev, tickets))
+        ps.commit_knowledge_with_targets_local(pkey, node, doc_id, content, targets)
     }
 
     /// Atomic knowledge transaction: commits graph node, bumps `tx_revision`, records
@@ -730,34 +967,19 @@ impl CommitPort {
     }
 
     /// Derive durable tombstone cleanup obligations strictly from stored state and
-    /// remove `doc_id` from node ownership — removing a node from `graph` ONLY when
-    /// no other document or independent `__standalone__` assertion still supports it.
+    /// remove `NodeOwner::Document(doc_id)` contributions — re-materializing surviving
+    /// contributors or removing the node if no owners remain (`M1-19-05`, `M1-19-06`).
     pub fn tombstone_knowledge_derived(
         &self,
         doc_id: &str,
     ) -> Result<(u64, Vec<DerivedWorkTicket>), KernelError> {
+        let tx_lock = self.lock_tx();
+        let _tx_guard = tx_lock.lock();
         let mut st = self.state.lock();
-        check_grant(&st, &self.partition, self.epoch)?;
+        check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
         let pkey = self.partition.canonical_id();
         let ps = st.partitions.entry(self.partition.clone()).or_default();
-        let next_rev = ps
-            .tx_revision
-            .checked_add(1)
-            .ok_or(KernelError::Exhausted)?;
-        let (_gen, tickets) = ps.publication.commit_tombstone_derived(&pkey, doc_id)?;
-
-        let mut nodes_to_remove = Vec::new();
-        for (node_id, owners) in &mut ps.node_owners {
-            if owners.remove(doc_id) && owners.is_empty() {
-                nodes_to_remove.push(node_id.clone());
-            }
-        }
-        for nid in nodes_to_remove {
-            ps.node_owners.remove(&nid);
-            ps.graph = ps.graph.with_node_removed(&nid);
-        }
-        ps.tx_revision = next_rev;
-        Ok((next_rev, tickets))
+        ps.tombstone_knowledge_derived_local(&pkey, doc_id)
     }
 
     /// Record a durable tombstone and pending deletion tickets derived from durable state.

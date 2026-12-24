@@ -8,7 +8,10 @@ use std::path::Path;
 use hbllm_hcir_graph::{FastEdge, FastNode, GraphState};
 use serde::{Deserialize, Serialize};
 
-use crate::authority::{Host, KernelError, Partition, WorkspaceHandle};
+use crate::authority::{
+    Host, KernelError, NodeContribution, NodeOwner, Partition, PartitionState, WorkspaceHandle,
+    WorkspaceSnapshotCapture,
+};
 use crate::ontology::{
     Envelope, CAPABILITY_ABI_VERSION, CODEC_VERSION, SCHEMA_VERSION, STORAGE_VERSION,
 };
@@ -144,9 +147,12 @@ struct SnapshotBody {
     graph_canonical_hash: String,
     optional_extensions: BTreeMap<String, String>,
     required_features: BTreeSet<String>,
-    /// Tracks document ownership of each graph node ID (G1).
+    /// Tracks disjoint typed ownership of each graph node ID (`M1-19-05`).
     #[serde(default)]
-    node_owners: BTreeMap<String, BTreeSet<String>>,
+    node_owners: BTreeMap<String, BTreeSet<NodeOwner>>,
+    /// Per-source node contributions stored as sorted `(NodeOwner, NodeContribution)` pairs (`M1-19-06`).
+    #[serde(default)]
+    node_contributions: BTreeMap<String, Vec<(NodeOwner, NodeContribution)>>,
     graph: PersistedGraph,
     publication: PublicationLedger,
 }
@@ -262,6 +268,56 @@ impl DurableWorkspaceStore {
         max_snapshot_bytes: Option<usize>,
     ) -> Result<(String, String), KernelError> {
         host.check_handle_live(ws)?;
+        let capture = host.capture_workspace_snapshot(ws)?;
+        Self::write_capture_locked(
+            path,
+            host,
+            ws,
+            capture,
+            expected_disk_digest,
+            max_snapshot_bytes,
+        )
+    }
+
+    /// Persist a **private staged candidate** `PartitionState` without touching live
+    /// `HostState` (`M1-19-02`). Concurrent readers see ONLY committed state while saving.
+    pub(crate) fn save_candidate_locked(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        candidate: &PartitionState,
+        expected_disk_digest: Option<&str>,
+        max_snapshot_bytes: Option<usize>,
+    ) -> Result<(String, String), KernelError> {
+        host.check_handle_live(ws)?;
+        let capture = WorkspaceSnapshotCapture {
+            owner_partition: ws.partition_clone(),
+            graph: candidate.graph.clone(),
+            tx_revision: candidate.tx_revision,
+            publication: candidate.publication.clone(),
+            optional_extensions: candidate.optional_extensions.clone(),
+            required_features: candidate.required_features.clone(),
+            node_owners: candidate.node_owners.clone(),
+            node_contributions: candidate.node_contributions.clone(),
+        };
+        Self::write_capture_locked(
+            path,
+            host,
+            ws,
+            capture,
+            expected_disk_digest,
+            max_snapshot_bytes,
+        )
+    }
+
+    fn write_capture_locked(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        capture: WorkspaceSnapshotCapture,
+        expected_disk_digest: Option<&str>,
+        max_snapshot_bytes: Option<usize>,
+    ) -> Result<(String, String), KernelError> {
         if path.exists() {
             let expected = expected_disk_digest.ok_or(KernelError::StaleRevision)?;
             let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
@@ -273,7 +329,6 @@ impl DurableWorkspaceStore {
         } else if expected_disk_digest.is_some() {
             return Err(KernelError::StaleRevision);
         }
-        let capture = host.capture_workspace_snapshot(ws)?;
         if !capture
             .publication
             .verify_all_belong_to(&ws.partition_key())
@@ -298,6 +353,12 @@ impl DurableWorkspaceStore {
             .collect();
         edges.sort_by(|a, b| a.id.cmp(&b.id));
 
+        let node_contributions: BTreeMap<String, Vec<(NodeOwner, NodeContribution)>> = capture
+            .node_contributions
+            .into_iter()
+            .map(|(nid, map)| (nid, map.into_iter().collect()))
+            .collect();
+
         let body = SnapshotBody {
             schema_version: SCHEMA_VERSION.to_string(),
             codec_version: CODEC_VERSION.to_string(),
@@ -309,6 +370,7 @@ impl DurableWorkspaceStore {
             optional_extensions: capture.optional_extensions,
             required_features: capture.required_features,
             node_owners: capture.node_owners,
+            node_contributions,
             graph: PersistedGraph { nodes, edges },
             publication: capture.publication,
         };
@@ -420,10 +482,17 @@ impl DurableWorkspaceStore {
         // losslessly into Session 19's `pending_obligations` and `materialized_targets`.
         snap.body.publication.migrate_legacy_entries();
 
+        let node_contributions: BTreeMap<String, BTreeMap<NodeOwner, NodeContribution>> = snap
+            .body
+            .node_contributions
+            .into_iter()
+            .map(|(nid, vec)| (nid, vec.into_iter().collect()))
+            .collect();
+
         let tx_rev = snap.body.tx_revision;
         let graph_hash = host.restore_workspace_snapshot(
             ws,
-            crate::authority::WorkspaceSnapshotCapture {
+            WorkspaceSnapshotCapture {
                 owner_partition: snap.body.owner_partition,
                 graph,
                 tx_revision: tx_rev,
@@ -431,6 +500,7 @@ impl DurableWorkspaceStore {
                 optional_extensions: snap.body.optional_extensions,
                 required_features: snap.body.required_features,
                 node_owners: snap.body.node_owners,
+                node_contributions,
             },
             expected_tx_revision,
         )?;
