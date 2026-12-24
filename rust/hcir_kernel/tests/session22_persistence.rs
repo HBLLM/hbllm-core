@@ -1403,6 +1403,10 @@ fn durable_fence_sidecar_and_explicit_reconciliation() {
             ),
             Err(KernelError::Conflict)
         );
+        // Grant recovery admin to test wrong-digest (StaleRevision) and alternate-path (Conflict).
+        host_a
+            .set_recovery_admin("t1", "w1", "alice", true)
+            .unwrap();
         // Wrong digest rejected with StaleRevision.
         assert_eq!(
             DurableWorkspaceStore::reconcile_fenced_to_authoritative(

@@ -9,8 +9,9 @@ use hbllm_hcir_graph::{FastEdge, FastNode, GraphState};
 use serde::{Deserialize, Serialize};
 
 use crate::authority::{
-    Host, KernelError, NodeContribution, NodeOwner, Partition, PartitionState, RecoveryContext,
-    StorageIdentity, WorkspaceHandle, WorkspaceSnapshotCapture,
+    Host, KernelError, NodeContribution, NodeOwner, Partition, PartitionState, RecoveryCapability,
+    RecoveryContext, RecoveryOp, RecoveryReceipt, StorageIdentity, WorkspaceHandle,
+    WorkspaceSnapshotCapture,
 };
 use crate::ontology::{
     Envelope, CAPABILITY_ABI_VERSION, CODEC_VERSION, SCHEMA_VERSION, STORAGE_VERSION,
@@ -653,8 +654,55 @@ fn remove_recovery_file_checked(path: &Path) -> Result<(), KernelError> {
     Ok(())
 }
 
-/// Remove only obsolete `<short_id>.tmp.*` staging files belonging strictly to this
-/// snapshot while protecting `protected_file_name` (if unresolved). Caller holds OS lock.
+/// Strictly validate an internally generated staging filename belonging to `paths`
+/// (`M1-24-04`): single normal component, exact `<short_id>.tmp.<pid>.<seq>` format,
+/// no `.rec.`, no traversal, and resolves to a regular file (not symlink/dir) inside
+/// `paths.meta_dir`.
+fn validate_staged_file_name(
+    paths: &SnapshotMetaPaths,
+    name: &str,
+) -> Result<std::path::PathBuf, KernelError> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.contains(".rec.")
+    {
+        return Err(KernelError::Conflict);
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => {}
+        _ => return Err(KernelError::Conflict),
+    }
+    let prefix = format!("{}.", paths.tmp_prefix);
+    let rest = name.strip_prefix(&prefix).ok_or(KernelError::Conflict)?;
+    let mut parts = rest.split('.');
+    let (Some(pid), Some(seq), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(KernelError::Conflict);
+    };
+    if pid.is_empty()
+        || seq.is_empty()
+        || !pid.chars().all(|c| c.is_ascii_digit())
+        || !seq.chars().all(|c| c.is_ascii_digit())
+    {
+        return Err(KernelError::Conflict);
+    }
+    let full = paths.meta_dir.join(name);
+    if full.parent() != Some(paths.meta_dir.as_path()) {
+        return Err(KernelError::Conflict);
+    }
+    match fs::symlink_metadata(&full) {
+        Ok(meta) if meta.file_type().is_file() => Ok(full),
+        Ok(_) => Err(KernelError::Conflict),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(KernelError::Io(e.to_string())),
+        Err(e) => Err(KernelError::Io(e.to_string())),
+    }
+}
+
+/// Remove only obsolete `<short_id>.tmp.<pid>.<seq>` staging files belonging strictly
+/// to this snapshot while protecting `protected_file_name` (if unresolved) and never
+/// touching symlinks, directories, foreign workspaces, or unknown prefixes (`M1-24-04`).
 fn cleanup_obsolete_staging_locked(
     paths: &SnapshotMetaPaths,
     protected_file_name: Option<&str>,
@@ -664,21 +712,17 @@ fn cleanup_obsolete_staging_locked(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(KernelError::Io(e.to_string())),
     };
-    let prefix = format!("{}.", paths.tmp_prefix);
     let mut removed = 0usize;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if !name_str.starts_with(&prefix) {
-            continue;
-        }
-        if name_str.contains(".rec.") {
-            continue;
-        }
         if protected_file_name == Some(name_str.as_ref()) {
             continue;
         }
-        match fs::remove_file(entry.path()) {
+        let Ok(full) = validate_staged_file_name(paths, &name_str) else {
+            continue;
+        };
+        match fs::remove_file(full) {
             Ok(()) => removed += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(KernelError::Io(e.to_string())),
@@ -1437,9 +1481,9 @@ impl DurableWorkspaceStore {
     /// Explicit, auditable administrative reconciliation for a fenced partition when
     /// another writer legitimately advanced the authoritative snapshot beyond pending
     /// replay (`R5` extended write), OR in a completely fresh process using durable
-    /// `RecoveryRecord v2` metadata (`M1-23-03`). Never accepts older backups,
-    /// same-revision divergences, alternate paths, or mismatched `expected_disk_digest`.
-    /// Syncs and clears recovery metadata BEFORE clearing live fence (`Session 23 §5`, `S7`).
+    /// `RecoveryRecord v2` metadata (`M1-23-03`, `M1-24-03`).
+    /// Requires explicit recovery-admin status on `ws` (ordinary workspace handles
+    /// are rejected with `Err(KernelError::Denied)`).
     pub fn reconcile_fenced_to_authoritative(
         path: &Path,
         host: &Host,
@@ -1448,12 +1492,70 @@ impl DurableWorkspaceStore {
         expected_disk_digest: &str,
         supported_features: &BTreeSet<String>,
     ) -> Result<(String, String, u64), KernelError> {
+        let cap =
+            host.issue_recovery_capability(ws, RecoveryOp::ReconcileAuthoritative, path, None)?;
+        let (h, d, r, _receipt) = Self::reconcile_fenced_authorized(
+            &cap,
+            path,
+            host,
+            ws,
+            expected_base_revision,
+            expected_disk_digest,
+            supported_features,
+        )?;
+        Ok((h, d, r))
+    }
+
+    /// Privileged reconciliation enforced by a single-use host-issued `RecoveryCapability`
+    /// returning a structured audit `RecoveryReceipt` (`M1-24-03`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconcile_fenced_authorized(
+        cap: &RecoveryCapability,
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        expected_base_revision: u64,
+        expected_disk_digest: &str,
+        supported_features: &BTreeSet<String>,
+    ) -> Result<(String, String, u64, RecoveryReceipt), KernelError> {
         let _lock = acquire_snapshot_os_lock(path)?;
         let tx_lock = host.partition_tx_lock(ws)?;
         let _tx_guard = tx_lock.lock();
-        host.check_handle_authorized(ws)?;
+        Self::reconcile_fenced_authorized_locked(
+            cap,
+            path,
+            host,
+            ws,
+            expected_base_revision,
+            expected_disk_digest,
+            supported_features,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_fenced_authorized_locked(
+        cap: &RecoveryCapability,
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        expected_base_revision: u64,
+        expected_disk_digest: &str,
+        supported_features: &BTreeSet<String>,
+    ) -> Result<(String, String, u64, RecoveryReceipt), KernelError> {
+        // Validate host/partition/epoch/op/storage/used/admin BEFORE touching recovery
+        // metadata so unauthorized or replayed capabilities ALWAYS receive `Denied`.
+        host.validate_recovery_capability(cap, ws, RecoveryOp::ReconcileAuthoritative, path, None)?;
         let paths = derive_snapshot_meta_paths(path)?;
         let loaded_rec = read_recovery_record_checked(path, &paths)?;
+        let rec_op_id = match &loaded_rec {
+            LoadedRecovery::Current(r) if !r.operation_id.is_empty() => {
+                Some(r.operation_id.as_str())
+            }
+            _ => None,
+        };
+        if cap.operation_id().is_some() && cap.operation_id() != rec_op_id {
+            return Err(KernelError::Denied);
+        }
         let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
         let validated = validate_snapshot_bytes(&bytes, &ws.partition_clone(), supported_features)?;
         let source_identity = StorageIdentity::from_path(path);
@@ -1464,8 +1566,6 @@ impl DurableWorkspaceStore {
             return Err(KernelError::StaleRevision);
         }
 
-        // Derive bounds from in-memory RecoveryContext when present, OR from durable
-        // RecoveryRecord / LegacyFenceSidecar in a fresh process (`M1-23-03`).
         let durable_bounds = match &loaded_rec {
             LoadedRecovery::Current(rec) => {
                 if rec.partition != ws.partition_clone() {
@@ -1516,6 +1616,7 @@ impl DurableWorkspaceStore {
             }
         }
 
+        host.consume_recovery_capability(cap)?;
         let graph_hash = host.reconcile_workspace_snapshot(
             ws,
             WorkspaceSnapshotCapture {
@@ -1534,11 +1635,20 @@ impl DurableWorkspaceStore {
             &payload_digest,
             durable_bounds,
         )?;
-        Ok((graph_hash, payload_digest, tx_rev))
+        let receipt = RecoveryReceipt {
+            operation_id: rec_op_id.unwrap_or("reconcile").to_string(),
+            op: RecoveryOp::ReconcileAuthoritative,
+            previous_revision: Some(req_base),
+            resulting_revision: tx_rev,
+            outcome: "reconciled_authoritative".to_string(),
+            authorized_principal: cap.principal_id().to_string(),
+        };
+        Ok((graph_hash, payload_digest, tx_rev, receipt))
     }
 
     /// Recover an abandoned `Prepared` transaction in a completely fresh process
-    /// without requiring the original in-memory `Host` (`M1-23-03`).
+    /// without requiring the original in-memory `Host` (`M1-23-03`, `M1-24-01`–`03`).
+    /// Requires explicit recovery-admin status on `ws` (ordinary handles rejected).
     pub fn recover_abandoned_prepared(
         path: &Path,
         host: &Host,
@@ -1547,10 +1657,48 @@ impl DurableWorkspaceStore {
         expected_disk_digest: Option<&str>,
         supported_features: &BTreeSet<String>,
     ) -> Result<(Option<String>, Option<String>, u64), KernelError> {
+        let op = match choice {
+            PreparedRecoveryChoice::CommitStagedCandidate => RecoveryOp::CommitStaged,
+            PreparedRecoveryChoice::AbortToPreviousState => RecoveryOp::AbortPrevious,
+            PreparedRecoveryChoice::AcceptAuthoritativeDigest => RecoveryOp::ReconcileAuthoritative,
+        };
+        let cap = host.issue_recovery_capability(ws, op, path, None)?;
+        let (h, d, r, _receipt) = Self::recover_abandoned_prepared_authorized(
+            &cap,
+            path,
+            host,
+            ws,
+            choice,
+            expected_disk_digest,
+            supported_features,
+        )?;
+        Ok((h, d, r))
+    }
+
+    /// Privileged abandoned-preparation recovery enforced by a single-use host-issued
+    /// `RecoveryCapability`, validating all `M1-24-01` preconditions BEFORE any
+    /// irreversible rename or metadata removal (`M1-24-02`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn recover_abandoned_prepared_authorized(
+        cap: &RecoveryCapability,
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        choice: PreparedRecoveryChoice,
+        expected_disk_digest: Option<&str>,
+        supported_features: &BTreeSet<String>,
+    ) -> Result<(Option<String>, Option<String>, u64, RecoveryReceipt), KernelError> {
+        let expected_op = match choice {
+            PreparedRecoveryChoice::CommitStagedCandidate => RecoveryOp::CommitStaged,
+            PreparedRecoveryChoice::AbortToPreviousState => RecoveryOp::AbortPrevious,
+            PreparedRecoveryChoice::AcceptAuthoritativeDigest => RecoveryOp::ReconcileAuthoritative,
+        };
         let _lock = acquire_snapshot_os_lock(path)?;
         let tx_lock = host.partition_tx_lock(ws)?;
         let _tx_guard = tx_lock.lock();
-        host.check_handle_authorized(ws)?;
+        // Validate host/partition/epoch/op/storage/used/admin BEFORE reading recovery
+        // metadata so unauthorized or replayed capabilities ALWAYS receive `Denied`.
+        host.validate_recovery_capability(cap, ws, expected_op, path, None)?;
         let paths = derive_snapshot_meta_paths(path)?;
         let LoadedRecovery::Current(rec) = read_recovery_record_checked(path, &paths)? else {
             return Err(KernelError::Conflict);
@@ -1558,44 +1706,112 @@ impl DurableWorkspaceStore {
         if rec.partition != ws.partition_clone() {
             return Err(KernelError::Denied);
         }
-        if rec.phase != RecoveryPhase::Prepared && rec.phase != RecoveryPhase::Completed {
-            return Err(KernelError::Conflict);
+        let op_id_opt = if rec.operation_id.is_empty() {
+            None
+        } else {
+            Some(rec.operation_id.as_str())
+        };
+        if cap.operation_id().is_some() && cap.operation_id() != op_id_opt {
+            return Err(KernelError::Denied);
         }
 
         match choice {
             PreparedRecoveryChoice::CommitStagedCandidate => {
-                // If snapshot already matches candidate, finish idempotently; else promote staged file.
-                let disk_matches_cand = match fs::read(path) {
+                // Read current disk snapshot strictly, validating M1-24-01 preconditions!
+                enum DiskState {
+                    Missing,
+                    MatchesCandidate(Box<ValidatedSnapshot>),
+                    MatchesPrevious,
+                }
+                let disk_state = match fs::read(path) {
                     Ok(bytes) => {
                         let v = validate_snapshot_bytes(
                             &bytes,
                             &ws.partition_clone(),
                             supported_features,
                         )?;
-                        v.snap.payload_digest == rec.candidate_digest
-                            && v.snap.body.tx_revision == rec.candidate_revision
+                        let cur_digest = v.snap.payload_digest.clone();
+                        let cur_rev = v.snap.body.tx_revision;
+                        if let Some(exp) = expected_disk_digest {
+                            if cur_digest != exp {
+                                return Err(KernelError::StaleRevision);
+                            }
+                        }
+                        if cur_digest == rec.candidate_digest && cur_rev == rec.candidate_revision {
+                            DiskState::MatchesCandidate(Box::new(v))
+                        } else if rec.phase == RecoveryPhase::Completed {
+                            // Completed records must NEVER authorize replacement or rollback!
+                            return Err(KernelError::Conflict);
+                        } else if rec.previous_digest.as_deref() == Some(cur_digest.as_str())
+                            && rec.previous_revision.is_none_or(|pr| pr == cur_rev)
+                        {
+                            DiskState::MatchesPrevious
+                        } else {
+                            // Newer, divergent same-revision, or unexpected previous snapshot -> REJECT!
+                            return Err(KernelError::Conflict);
+                        }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if expected_disk_digest.is_some() {
+                            return Err(KernelError::StaleRevision);
+                        }
+                        if !rec.is_initial_create || rec.phase == RecoveryPhase::Completed {
+                            return Err(KernelError::Conflict);
+                        }
+                        DiskState::Missing
+                    }
                     Err(e) => return Err(KernelError::Io(e.to_string())),
                 };
-                if !disk_matches_cand {
-                    let staged_name = rec
-                        .staged_file_name
-                        .as_deref()
-                        .ok_or(KernelError::Conflict)?;
-                    let staged_path = paths.meta_dir.join(staged_name);
-                    let staged_bytes =
-                        fs::read(&staged_path).map_err(|e| KernelError::Io(e.to_string()))?;
-                    let v = validate_snapshot_bytes(
-                        &staged_bytes,
-                        &ws.partition_clone(),
-                        supported_features,
-                    )?;
-                    if v.snap.payload_digest != rec.candidate_digest
-                        || v.snap.body.tx_revision != rec.candidate_revision
-                    {
-                        return Err(KernelError::Conflict);
+
+                // Prevalidate candidate BEFORE touching disk or removing metadata!
+                let (staged_to_promote, cand_validated) = match disk_state {
+                    DiskState::MatchesCandidate(v) => (None, *v),
+                    DiskState::MatchesPrevious | DiskState::Missing => {
+                        let staged_name = rec
+                            .staged_file_name
+                            .as_deref()
+                            .ok_or(KernelError::Conflict)?;
+                        let staged_path = validate_staged_file_name(&paths, staged_name)?;
+                        let staged_bytes =
+                            fs::read(&staged_path).map_err(|e| KernelError::Io(e.to_string()))?;
+                        let v = validate_snapshot_bytes(
+                            &staged_bytes,
+                            &ws.partition_clone(),
+                            supported_features,
+                        )?;
+                        if v.snap.payload_digest != rec.candidate_digest
+                            || v.snap.body.tx_revision != rec.candidate_revision
+                        {
+                            return Err(KernelError::Conflict);
+                        }
+                        (Some(staged_path), v)
                     }
+                };
+
+                // Prevalidate host install preconditions BEFORE irreversible rename/cleanup!
+                let source_identity = StorageIdentity::from_path(path);
+                let tx_rev = cand_validated.snap.body.tx_revision;
+                let digest = cand_validated.snap.payload_digest.clone();
+                let exp_rev = host.recovery_context(ws)?.map(|c| c.base_revision);
+                let capture = WorkspaceSnapshotCapture {
+                    owner_partition: cand_validated.snap.body.owner_partition,
+                    graph: cand_validated.graph,
+                    tx_revision: tx_rev,
+                    publication: cand_validated.snap.body.publication,
+                    optional_extensions: cand_validated.snap.body.optional_extensions,
+                    required_features: cand_validated.snap.body.required_features,
+                    node_owners: cand_validated.snap.body.node_owners,
+                    node_contributions: cand_validated.node_contributions,
+                };
+                host.validate_restore_preconditions(
+                    ws,
+                    &capture,
+                    exp_rev,
+                    &source_identity,
+                    &digest,
+                )?;
+
+                if let Some(staged_path) = staged_to_promote {
                     if let Err(err) = fs::rename(&staged_path, path) {
                         return Err(classify_phase_error(PersistPhase::SnapshotRename, err));
                     }
@@ -1609,31 +1825,28 @@ impl DurableWorkspaceStore {
                 remove_recovery_file_checked(&paths.recovery_path)?;
                 let _ = cleanup_obsolete_staging_locked(&paths, None);
 
-                let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
-                let v = validate_snapshot_bytes(&bytes, &ws.partition_clone(), supported_features)?;
-                let source_identity = StorageIdentity::from_path(path);
-                let tx_rev = v.snap.body.tx_revision;
-                let digest = v.snap.payload_digest;
-                let exp_rev = host.recovery_context(ws)?.map(|c| c.base_revision);
+                host.consume_recovery_capability(cap)?;
                 let hash = host.restore_workspace_snapshot(
                     ws,
-                    WorkspaceSnapshotCapture {
-                        owner_partition: v.snap.body.owner_partition,
-                        graph: v.graph,
-                        tx_revision: tx_rev,
-                        publication: v.snap.body.publication,
-                        optional_extensions: v.snap.body.optional_extensions,
-                        required_features: v.snap.body.required_features,
-                        node_owners: v.snap.body.node_owners,
-                        node_contributions: v.node_contributions,
-                    },
+                    capture,
                     exp_rev,
                     &source_identity,
                     &digest,
                 )?;
-                Ok((Some(hash), Some(digest), tx_rev))
+                let receipt = RecoveryReceipt {
+                    operation_id: rec.operation_id,
+                    op: RecoveryOp::CommitStaged,
+                    previous_revision: rec.previous_revision,
+                    resulting_revision: tx_rev,
+                    outcome: "committed_staged_candidate".to_string(),
+                    authorized_principal: cap.principal_id().to_string(),
+                };
+                Ok((Some(hash), Some(digest), tx_rev, receipt))
             }
             PreparedRecoveryChoice::AbortToPreviousState => {
+                if rec.phase != RecoveryPhase::Prepared {
+                    return Err(KernelError::Conflict);
+                }
                 if rec.is_initial_create {
                     if expected_disk_digest.is_some() {
                         return Err(KernelError::StaleRevision);
@@ -1643,13 +1856,23 @@ impl DurableWorkspaceStore {
                         Ok(_) => return Err(KernelError::Conflict),
                         Err(e) => return Err(KernelError::Io(e.to_string())),
                     }
+                    // Prevalidate host eligibility BEFORE removing recovery evidence!
+                    host.install_aborted_initial_create(ws)?;
                     let mut done = rec.clone();
                     done.phase = RecoveryPhase::Completed;
                     write_recovery_record(&paths, &done, false)?;
                     remove_recovery_file_checked(&paths.recovery_path)?;
                     let _ = cleanup_obsolete_staging_locked(&paths, None);
-                    host.install_aborted_initial_create(ws)?;
-                    Ok((None, None, 0))
+                    host.consume_recovery_capability(cap)?;
+                    let receipt = RecoveryReceipt {
+                        operation_id: rec.operation_id,
+                        op: RecoveryOp::AbortPrevious,
+                        previous_revision: None,
+                        resulting_revision: 0,
+                        outcome: "aborted_initial_create".to_string(),
+                        authorized_principal: cap.principal_id().to_string(),
+                    };
+                    Ok((None, None, 0, receipt))
                 } else {
                     let expected = expected_disk_digest.ok_or(KernelError::StaleRevision)?;
                     if rec.previous_digest.as_deref() != Some(expected) {
@@ -1666,39 +1889,42 @@ impl DurableWorkspaceStore {
                             return Err(KernelError::Conflict);
                         }
                     }
+                    let tx_rev = v.snap.body.tx_revision;
+                    let digest = v.snap.payload_digest;
+                    let exp_rev = host.recovery_context(ws)?.map(|c| c.base_revision);
+                    let capture = WorkspaceSnapshotCapture {
+                        owner_partition: v.snap.body.owner_partition,
+                        graph: v.graph,
+                        tx_revision: tx_rev,
+                        publication: v.snap.body.publication,
+                        optional_extensions: v.snap.body.optional_extensions,
+                        required_features: v.snap.body.required_features,
+                        node_owners: v.snap.body.node_owners,
+                        node_contributions: v.node_contributions,
+                    };
                     let mut done = rec.clone();
                     done.phase = RecoveryPhase::Completed;
                     write_recovery_record(&paths, &done, false)?;
                     remove_recovery_file_checked(&paths.recovery_path)?;
                     let _ = cleanup_obsolete_staging_locked(&paths, None);
-                    let source_identity = StorageIdentity::from_path(path);
-                    let tx_rev = v.snap.body.tx_revision;
-                    let digest = v.snap.payload_digest;
-                    let exp_rev = host.recovery_context(ws)?.map(|c| c.base_revision);
-                    let hash = host.restore_workspace_snapshot(
-                        ws,
-                        WorkspaceSnapshotCapture {
-                            owner_partition: v.snap.body.owner_partition,
-                            graph: v.graph,
-                            tx_revision: tx_rev,
-                            publication: v.snap.body.publication,
-                            optional_extensions: v.snap.body.optional_extensions,
-                            required_features: v.snap.body.required_features,
-                            node_owners: v.snap.body.node_owners,
-                            node_contributions: v.node_contributions,
-                        },
-                        exp_rev,
-                        &source_identity,
-                        &digest,
-                    )?;
-                    Ok((Some(hash), Some(digest), tx_rev))
+                    host.consume_recovery_capability(cap)?;
+                    let hash = host.install_aborted_previous_state(ws, capture, exp_rev)?;
+                    let receipt = RecoveryReceipt {
+                        operation_id: rec.operation_id,
+                        op: RecoveryOp::AbortPrevious,
+                        previous_revision: rec.previous_revision,
+                        resulting_revision: tx_rev,
+                        outcome: "aborted_to_previous_state".to_string(),
+                        authorized_principal: cap.principal_id().to_string(),
+                    };
+                    Ok((Some(hash), Some(digest), tx_rev, receipt))
                 }
             }
             PreparedRecoveryChoice::AcceptAuthoritativeDigest => {
+                // Keep OS lock and partition_tx_lock continuously held (zero lock gap!).
                 let expected = expected_disk_digest.ok_or(KernelError::StaleRevision)?;
-                drop(_tx_guard);
-                drop(_lock);
-                let (h, d, r) = Self::reconcile_fenced_to_authoritative(
+                let (h, d, r, receipt) = Self::reconcile_fenced_authorized_locked(
+                    cap,
                     path,
                     host,
                     ws,
@@ -1706,30 +1932,56 @@ impl DurableWorkspaceStore {
                     expected,
                     supported_features,
                 )?;
-                Ok((Some(h), Some(d), r))
+                Ok((Some(h), Some(d), r, receipt))
             }
         }
     }
 
-    /// Safely remove abandoned `<short_id>.tmp.*` staging files owned by `path`'s
-    /// snapshot under the snapshot OS lock, protecting any file referenced by an
-    /// active/unresolved recovery record (`Session 24 §5`).
+    /// Safely remove abandoned `<short_id>.tmp.<pid>.<seq>` staging files owned by
+    /// `path`'s snapshot under the snapshot OS lock, protecting any file referenced
+    /// by an active/unresolved recovery record (`Session 24 §5`, `M1-24-04`).
+    /// Requires explicit recovery-admin status on `ws`.
     pub fn cleanup_abandoned_staging(
         path: &Path,
         host: &Host,
         ws: &WorkspaceHandle,
     ) -> Result<usize, KernelError> {
+        let cap = host.issue_recovery_capability(ws, RecoveryOp::CleanupStaging, path, None)?;
+        let (removed, _receipt) = Self::cleanup_abandoned_staging_authorized(&cap, path, host, ws)?;
+        Ok(removed)
+    }
+
+    /// Privileged abandoned-staging cleanup enforced by a single-use `RecoveryCapability`.
+    pub fn cleanup_abandoned_staging_authorized(
+        cap: &RecoveryCapability,
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+    ) -> Result<(usize, RecoveryReceipt), KernelError> {
         let _lock = acquire_snapshot_os_lock(path)?;
         let tx_lock = host.partition_tx_lock(ws)?;
         let _tx_guard = tx_lock.lock();
-        host.check_handle_authorized(ws)?;
+        // Validate capability BEFORE reading recovery metadata (`Denied` > `Conflict`).
+        host.validate_recovery_capability(cap, ws, RecoveryOp::CleanupStaging, path, None)?;
         let paths = derive_snapshot_meta_paths(path)?;
-        let protected = match read_recovery_record_checked(path, &paths)? {
+        let loaded = read_recovery_record_checked(path, &paths)?;
+        let rec_op_id = match &loaded {
+            LoadedRecovery::Current(r) if !r.operation_id.is_empty() => {
+                Some(r.operation_id.as_str())
+            }
+            _ => None,
+        };
+        if cap.operation_id().is_some() && cap.operation_id() != rec_op_id {
+            return Err(KernelError::Denied);
+        }
+
+        // When no active recovery record exists, still verify snapshot ownership!
+        let protected = match &loaded {
             LoadedRecovery::Current(rec) => {
                 if rec.partition != ws.partition_clone() {
                     return Err(KernelError::Denied);
                 }
-                rec.staged_file_name
+                rec.staged_file_name.as_deref()
             }
             LoadedRecovery::Legacy(leg) => {
                 if leg.partition != ws.partition_clone() {
@@ -1737,9 +1989,32 @@ impl DurableWorkspaceStore {
                 }
                 None
             }
-            LoadedRecovery::None => None,
+            LoadedRecovery::None => {
+                match fs::read(path) {
+                    Ok(bytes) => {
+                        let _ = validate_snapshot_bytes(
+                            &bytes,
+                            &ws.partition_clone(),
+                            &BTreeSet::new(),
+                        )?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(KernelError::Io(e.to_string())),
+                }
+                None
+            }
         };
-        cleanup_obsolete_staging_locked(&paths, protected.as_deref())
+        let removed = cleanup_obsolete_staging_locked(&paths, protected)?;
+        host.consume_recovery_capability(cap)?;
+        let receipt = RecoveryReceipt {
+            operation_id: rec_op_id.unwrap_or("cleanup").to_string(),
+            op: RecoveryOp::CleanupStaging,
+            previous_revision: None,
+            resulting_revision: removed as u64,
+            outcome: format!("cleaned_{removed}_staging_files"),
+            authorized_principal: cap.principal_id().to_string(),
+        };
+        Ok((removed, receipt))
     }
 
     /// Return the current on-disk `payload_digest` without modifying state (for CAS saves).

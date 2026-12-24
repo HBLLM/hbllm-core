@@ -1,6 +1,49 @@
 # V4 M0/M1 Rust Migration Proof Packet
 
-> **Current Summary (Session 24 — Recovery Completion & Final Self-Audit, layered on `7687633bcfc074681ff18dcd3a9ef093f4401011`):**
+> **Current Summary (Session 25 — Recovery Authority, Preconditions & Deterministic Verification, layered on `dd27469d598f4da0208d4c12e3acf954348dd972`):**
+> - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
+> - **Decision:** **READY FOR M1 REVIEW** (stopping before **M2**; no self-approval, merge, or deploy)
+> - **Verified Totals (Local):**
+>   - `cargo fmt --all -- --check` & `git diff --check`: clean
+>   - `cargo clippy -p hbllm_hcir_kernel --no-default-features --all-targets -- -D warnings` (default & `--features failpoints`): **0 warnings**
+>   - `cargo test --workspace --no-default-features`: **207 tests + 2 doc-tests = 209/209 passed** (`hbllm_hcir_kernel`: **57/57**; re-run after final capability-precedence edit)
+>   - `cargo test -p hbllm_hcir_kernel --no-default-features --features failpoints`: **79/79 passed** (all 75 baseline preserved + **4/4** `session25_recovery_authority.rs` covering `R25-01`–`R25-15`)
+>   - `cargo test -p hbllm_semantic_search --no-default-features --features test-hooks`: **17/17 passed**
+>   - `cargo build -p hbllm_hcir_kernel --no-default-features` & PyO3 tree check: **pass / 0 PyO3 matches**
+>   - Python suites (`test_rust_abi_version.py`, `test_rust_native_equivalence.py`, `test_hybrid_span_index_disk.py`, `test_cu_integrated_runtime_acceptance.py`): **66/66 passed**
+>   - Outside-repo wheel smoke test (`cd /tmp`): **11/11 installed native modules imported OK**
+>
+> **Session 25 Fixes (`M1-24-01`–`M1-24-05`):**
+> 1. **`M1-24-01` (`CommitStagedCandidate` preconditions, `store.rs`):** Enforced strict disk-state validation before promoting any staged candidate: matches `candidate` → idempotent finish; matches `previous_digest && previous_revision` → allow authorized promotion; missing → allowed **only** when `is_initial_create == true`; newer/divergent/unexpected → `Err(Conflict)` preserving snapshot, recovery record, and staged candidate. Enforced `expected_disk_digest` (`StaleRevision` on mismatch). `Completed` records never authorize replacement or rollback.
+> 2. **`M1-24-02` (Prevalidation before cleanup + safe same-host abort, `store.rs`, `authority.rs`):** Both `CommitStagedCandidate` and `AbortToPreviousState` prevalidate host/authority/preconditions **before** irreversible rename or metadata removal. Added `Host::install_aborted_previous_state` so same-host `AbortToPreviousState` succeeds cleanly without hitting the ordinary candidate-only predicate. Removed lock gap in `AcceptAuthoritativeDigest` by calling `reconcile_fenced_authorized_locked` under the already-held OS & partition locks.
+> 3. **`M1-24-03` (Explicit administrative recovery authority, `authority.rs`, `store.rs`, `lib.rs`):** Added separate `recovery_admins` grant set (`Host::set_recovery_admin`, cleared automatically on `set_access(..., false)` / `revoke`), unforgeable single-use `RecoveryCapability` (private fields; bound to `host_id`, `partition`, `GrantEpoch`, `RecoveryOp`, `StorageIdentity`, optional `operation_id`), structured audit `RecoveryReceipt` (zero payload/secret leaks), and `*_authorized` entrypoints (`recover_abandoned_prepared_authorized`, `reconcile_fenced_authorized`, `cleanup_abandoned_staging_authorized`). Validated capability **before** reading recovery metadata (`Denied` > `Conflict` — prevents replay/unauthorized probing). Hardened `Host::install_aborted_initial_create` to refuse wiping independently populated partitions.
+> 4. **`M1-24-04` (Strict staging ownership, `store.rs`):** Added `validate_staged_file_name` (single normal component, exact `<short_id>.tmp.<pid>.<seq>` format, no `.rec.`, no traversal, regular file via `symlink_metadata`, stays inside `.hcir_meta`). Enforced in both candidate promotion and `cleanup_obsolete_staging_locked`. `cleanup_abandoned_staging_authorized` verifies snapshot ownership even when no active recovery record exists.
+> 5. **`M1-24-05` (Deterministic multi-process & `SIGABRT` verification, `session25_recovery_authority.rs`):** Two-process recovery proves genuine OS lock contention via synced `p1_locked.marker` / `p2_started.marker` / `p2.try_wait().is_none()` / `p1_release.marker` (zero arbitrary sleeps). Child aborts verify **both** Unix `SIGABRT` (`signal() == Some(6)`) **and** synced `marker.txt`.
+>
+> **Recovery Operation Authorization Matrix:**
+>
+> | Operation | Ordinary `WorkspaceHandle` | Requires `recovery_admin` / `RecoveryCapability` | Single-Use | Audit Receipt |
+> | :--- | :--- | :--- | :--- | :--- |
+> | Automatic `open_or_init` / `restore_owned` (exact candidate match) | Allowed (live grant) | No | N/A | Verified via `RecoveryRecord` |
+> | `recover_abandoned_prepared_authorized(CommitStagedCandidate)` | **Denied** | Yes (`RecoveryOp::CommitStaged`) | Yes | `RecoveryReceipt` |
+> | `recover_abandoned_prepared_authorized(AbortToPreviousState)` | **Denied** | Yes (`RecoveryOp::AbortPrevious`) | Yes | `RecoveryReceipt` |
+> | `reconcile_fenced_authorized` / `AcceptAuthoritativeDigest` | **Denied** | Yes (`RecoveryOp::ReconcileAuthoritative`) | Yes | `RecoveryReceipt` |
+> | `cleanup_abandoned_staging_authorized` | **Denied** | Yes (`RecoveryOp::CleanupStaging`) | Yes | `RecoveryReceipt` |
+>
+> **Session 25 Regression Suite (`session25_recovery_authority.rs` — `4/4`, covering `R25-01`–`R25-15`):**
+> - `r25_01_02_03_05_07_08_preconditions_and_recovery_capability` (**`R25-01`, `R25-02`, `R25-03`, `R25-05`, `R25-07`, `R25-08`**): Verified `SIGABRT` (`6`) + `MARKER:S25_PREP`; ordinary handle rejected (`Denied`); wrong-host, wrong-op, and revoked/stale-epoch capabilities rejected (`Denied`); bad `expected_disk_digest` rejected (`StaleRevision`); newer snapshot protected (`Conflict`); valid promotion returns `RecoveryReceipt`; replaying consumed capability returns `Denied`.
+> - `r25_04_06_09_same_host_abort_and_populated_protection` (**`R25-04`, `R25-06`, `R25-09`**): Same-host `AbortToPreviousState` after `RecoveryPrepareDirSync` restores `n1` and clears fence cleanly; initial-create abort refuses to wipe an independently populated partition (`Conflict`).
+> - `r25_10_11_strict_staging_validation_and_cleanup_ownership` (**`R25-10`, `R25-11`**): Foreign workspace cleanup rejected (`Denied`); deletes only valid `<base>.tmp.<pid>.<seq>`, preserving non-numeric prefix lookalikes and symlinks.
+> - `r25_12_to_15_deterministic_concurrent_recovery_and_lifecycle` (**`R25-12`–`R25-15`**): Deterministic two-process lock contention proof with zero sleeps; both processes succeed with `rec=0, apply_calls=0` on follow-up restart; `control` + `det-conc` served; subsequent `post-r25` write succeeds.
+>
+> **Remaining External / Platform Notes:**
+> - On Unix (`macOS APFS`, `Linux`), `sync_parent_dir` calls `File::sync_all()`; non-Unix is a no-op (no equivalent power-loss guarantee claimed there). Local verification covers simulated I/O failpoints and genuine `SIGABRT` crashes (not physical power loss).
+> - Simultaneous total loss of both snapshot and `.hcir_meta/` evidence cannot be distinguished from a clean workspace.
+> - Remote Linux CI run pending push (`.github/workflows/ci.yml` collects `session25_recovery_authority.rs` automatically). **M2–M6** not started.
+>
+> ---
+>
+> **Prior Session 24 Summary (layered on `7687633bcfc074681ff18dcd3a9ef093f4401011`):**
 > - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
 > - **Decision:** **READY FOR M1 REVIEW** (stopping before **M2**; no self-approval, merge, or deploy)
 > - **Verified Totals (Local):**

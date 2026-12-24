@@ -482,6 +482,7 @@ fn r24_05_to_09_abandoned_prepared_recovery_and_fresh_reconciliation() {
             .unwrap();
         let h = Host::new();
         h.set_access("t1", "w1", "alice", true).unwrap();
+        h.set_recovery_admin("t1", "w1", "alice", true).unwrap();
         let ws = h.open("t1", "w1", "alice").unwrap();
         let dir_m = dir.clone();
         set_persist_pause_hook(Some(Arc::new(move |pt| {
@@ -541,9 +542,10 @@ fn r24_05_to_09_abandoned_prepared_recovery_and_fresh_reconciliation() {
             Err(KernelError::Denied)
         );
 
-        // Fresh Host commits the surviving staged candidate cleanly!
+        // Fresh Host commits the surviving staged candidate cleanly (requires recovery admin)!
         let h_ok = Host::new();
         h_ok.set_access("t1", "w1", "alice", true).unwrap();
+        h_ok.set_recovery_admin("t1", "w1", "alice", true).unwrap();
         let ws_ok = h_ok.open("t1", "w1", "alice").unwrap();
         DurableWorkspaceStore::recover_abandoned_prepared(
             &snap,
@@ -638,6 +640,9 @@ fn r24_05_to_09_abandoned_prepared_recovery_and_fresh_reconciliation() {
 
         let h_fresh = Host::new();
         h_fresh.set_access("t1", "w1", "alice", true).unwrap();
+        h_fresh
+            .set_recovery_admin("t1", "w1", "alice", true)
+            .unwrap();
         let ws_fresh = h_fresh.open("t1", "w1", "alice").unwrap();
         assert!(matches!(
             DurableWorkspaceStore::recover_abandoned_prepared(
@@ -825,6 +830,9 @@ fn r24_05_to_09_abandoned_prepared_recovery_and_fresh_reconciliation() {
         // Retry fresh-process reconciliation -> succeeds cleanly with zero original Host!
         let h_final = Host::new();
         h_final.set_access("t1", "w1", "alice", true).unwrap();
+        h_final
+            .set_recovery_admin("t1", "w1", "alice", true)
+            .unwrap();
         let ws_final = h_final.open("t1", "w1", "alice").unwrap();
         DurableWorkspaceStore::reconcile_fenced_to_authoritative(
             &snap,
@@ -948,6 +956,7 @@ fn r24_12_to_15_concurrent_recovery_staging_cleanup_and_lifecycle() {
         let host = Host::new();
         host.set_access("tA", "w1", "alice", true).unwrap();
         host.set_access("tB", "w1", "bob", true).unwrap();
+        host.set_recovery_admin("tA", "w1", "alice", true).unwrap();
         let ws_a = host.open("tA", "w1", "alice").unwrap();
         let ws_b = host.open("tB", "w1", "bob").unwrap();
         ws_a.commit_port()

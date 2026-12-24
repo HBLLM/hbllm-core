@@ -20,7 +20,7 @@ pub mod store;
 
 pub use authority::{
     CommitPort, GrantEpoch, Host, KernelError, NodeContribution, NodeOwner, Partition, ReadView,
-    RecoveryContext, WorkspaceHandle,
+    RecoveryCapability, RecoveryContext, RecoveryOp, RecoveryReceipt, WorkspaceHandle,
 };
 pub use contracts::{
     select_metacognitive_action, validate_bootstrap_asset, validate_promotion, BootstrapProfile,

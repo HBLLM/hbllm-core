@@ -8,7 +8,7 @@
 //!   permanently denied.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use hbllm_hcir_graph::{FastEdge, FastNode, GraphState};
@@ -484,9 +484,57 @@ fn lock_with_tx_contention_hook(tx_lock: &Mutex<()>) -> parking_lot::MutexGuard<
     tx_lock.lock()
 }
 
+/// Explicit privileged recovery operation categories (`M1-24-03`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryOp {
+    CommitStaged,
+    AbortPrevious,
+    ReconcileAuthoritative,
+    CleanupStaging,
+}
+
+/// Unforgeable, single-use, host-issued administrative recovery capability (`M1-24-03`).
+/// Ordinary `WorkspaceHandle`s cannot construct this or perform privileged recovery.
+pub struct RecoveryCapability {
+    host_id: u64,
+    partition: Partition,
+    epoch: GrantEpoch,
+    allowed_op: RecoveryOp,
+    storage_identity: StorageIdentity,
+    operation_id: Option<String>,
+    used: AtomicBool,
+}
+
+impl RecoveryCapability {
+    pub fn allowed_op(&self) -> RecoveryOp {
+        self.allowed_op
+    }
+
+    pub fn operation_id(&self) -> Option<&str> {
+        self.operation_id.as_deref()
+    }
+
+    pub(crate) fn principal_id(&self) -> &str {
+        &self.partition.principal_id
+    }
+}
+
+/// Minimal structured audit receipt for privileged administrative recovery decisions.
+/// Contains zero private knowledge payloads or secrets (`M1-24-03`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryReceipt {
+    pub operation_id: String,
+    pub op: RecoveryOp,
+    pub previous_revision: Option<u64>,
+    pub resulting_revision: u64,
+    pub outcome: String,
+    pub authorized_principal: String,
+}
+
 #[derive(Default)]
 struct HostState {
     grants: BTreeMap<Partition, (GrantEpoch, bool)>,
+    recovery_admins: BTreeSet<Partition>,
     partitions: BTreeMap<Partition, PartitionState>,
     tx_locks: BTreeMap<Partition, Arc<Mutex<()>>>,
     fenced_partitions: BTreeMap<Partition, RecoveryContext>,
@@ -599,18 +647,133 @@ impl Host {
             Some((epoch, _)) => GrantEpoch(epoch.0.checked_add(1).ok_or(KernelError::Exhausted)?),
             None => GrantEpoch(1),
         };
+        if !allow {
+            st.recovery_admins.remove(&partition);
+        }
         st.grants.insert(partition, (next, allow));
         Ok(next)
     }
 
     /// Convenience alias for `set_access(..., false)`.
+    /// Also revokes administrative recovery privileges for that partition (`M1-24-03`).
     pub fn revoke(
         &self,
         tenant_id: impl Into<String>,
         workspace_id: impl Into<String>,
         principal_id: impl Into<String>,
     ) -> Result<GrantEpoch, KernelError> {
-        self.set_access(tenant_id, workspace_id, principal_id, false)
+        let t = tenant_id.into();
+        let w = workspace_id.into();
+        let p = principal_id.into();
+        let epoch = self.set_access(t.clone(), w.clone(), p.clone(), false)?;
+        let partition = Partition {
+            tenant_id: t,
+            workspace_id: w,
+            principal_id: p,
+        };
+        let mut st = self.state.lock();
+        st.recovery_admins.remove(&partition);
+        Ok(epoch)
+    }
+
+    /// Explicitly grant or revoke privileged administrative recovery authority
+    /// separate from ordinary workspace access (`M1-24-03`).
+    pub fn set_recovery_admin(
+        &self,
+        tenant_id: impl Into<String>,
+        workspace_id: impl Into<String>,
+        principal_id: impl Into<String>,
+        allow: bool,
+    ) -> Result<(), KernelError> {
+        let partition = Partition {
+            tenant_id: tenant_id.into(),
+            workspace_id: workspace_id.into(),
+            principal_id: principal_id.into(),
+        };
+        let tx_lock = self.partition_tx_lock_for(&partition);
+        let _tx_guard = tx_lock.lock();
+        let mut st = self.state.lock();
+        if allow {
+            st.recovery_admins.insert(partition);
+        } else {
+            st.recovery_admins.remove(&partition);
+        }
+        Ok(())
+    }
+
+    /// Issue a single-use, scoped `RecoveryCapability` bound to host, partition,
+    /// grant epoch, operation, authoritative storage identity, and optional `operation_id`.
+    pub fn issue_recovery_capability(
+        &self,
+        ws: &WorkspaceHandle,
+        allowed_op: RecoveryOp,
+        snapshot_path: &std::path::Path,
+        operation_id: Option<&str>,
+    ) -> Result<RecoveryCapability, KernelError> {
+        if ws.host_id != self.host_id {
+            return Err(KernelError::Denied);
+        }
+        let st = self.state.lock();
+        check_grant(&st, &ws.partition, ws.epoch)?;
+        if !st.recovery_admins.contains(&ws.partition) {
+            return Err(KernelError::Denied);
+        }
+        Ok(RecoveryCapability {
+            host_id: self.host_id,
+            partition: ws.partition.clone(),
+            epoch: ws.epoch,
+            allowed_op,
+            storage_identity: StorageIdentity::from_path(snapshot_path),
+            operation_id: operation_id.map(str::to_string),
+            used: AtomicBool::new(false),
+        })
+    }
+
+    /// Validate a `RecoveryCapability` WITHOUT consuming it (prevalidation phase).
+    pub(crate) fn validate_recovery_capability(
+        &self,
+        cap: &RecoveryCapability,
+        ws: &WorkspaceHandle,
+        expected_op: RecoveryOp,
+        snapshot_path: &std::path::Path,
+        expected_op_id: Option<&str>,
+    ) -> Result<(), KernelError> {
+        if cap.host_id != self.host_id
+            || ws.host_id != self.host_id
+            || cap.partition != ws.partition
+            || cap.epoch != ws.epoch
+            || cap.allowed_op != expected_op
+            || cap.storage_identity != StorageIdentity::from_path(snapshot_path)
+            || cap.used.load(Ordering::SeqCst)
+        {
+            return Err(KernelError::Denied);
+        }
+        if let Some(exp_id) = expected_op_id {
+            if cap.operation_id.as_deref() != Some(exp_id) {
+                return Err(KernelError::Denied);
+            }
+        }
+        let st = self.state.lock();
+        check_grant(&st, &ws.partition, ws.epoch)?;
+        if !st.recovery_admins.contains(&ws.partition) {
+            return Err(KernelError::Denied);
+        }
+        Ok(())
+    }
+
+    /// Atomically mark a validated `RecoveryCapability` as consumed so it cannot be reused.
+    pub(crate) fn consume_recovery_capability(
+        &self,
+        cap: &RecoveryCapability,
+    ) -> Result<(), KernelError> {
+        if cap
+            .used
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(KernelError::Denied);
+        }
+        Ok(())
     }
 
     /// Open a scoped workspace handle for a pre-authenticated principal.
@@ -934,8 +1097,61 @@ impl Host {
         Ok(hash)
     }
 
+    /// Install an explicitly authorized aborted previous state (bypasses the
+    /// candidate-only predicate used by ordinary `restore_workspace_snapshot`)
+    /// while still enforcing host, grant, recovery-admin, owner, and `expected_base_rev`
+    /// (`M1-24-02`).
+    pub(crate) fn install_aborted_previous_state(
+        &self,
+        ws: &WorkspaceHandle,
+        snap: WorkspaceSnapshotCapture,
+        expected_base_rev: Option<u64>,
+    ) -> Result<String, KernelError> {
+        if ws.host_id != self.host_id || snap.owner_partition != ws.partition {
+            return Err(KernelError::Denied);
+        }
+        let mut st = self.state.lock();
+        check_grant(&st, &ws.partition, ws.epoch)?;
+        if !st.recovery_admins.contains(&ws.partition) {
+            return Err(KernelError::Denied);
+        }
+        if let Some(ctx) = st.fenced_partitions.get(&ws.partition) {
+            match expected_base_rev {
+                Some(exp) if exp == ctx.base_revision => {}
+                _ => return Err(KernelError::StaleRevision),
+            }
+        } else if let Some(existing) = st.partitions.get(&ws.partition) {
+            match expected_base_rev {
+                Some(exp) if existing.tx_revision == exp => {}
+                _ => return Err(KernelError::StaleRevision),
+            }
+        }
+        if !snap
+            .publication
+            .verify_all_belong_to(&ws.partition.canonical_id())
+        {
+            return Err(KernelError::Denied);
+        }
+        let hash = snap.graph.canonical_hash();
+        st.partitions.insert(
+            ws.partition.clone(),
+            PartitionState {
+                graph: snap.graph,
+                tx_revision: snap.tx_revision,
+                publication: snap.publication,
+                optional_extensions: snap.optional_extensions,
+                required_features: snap.required_features,
+                node_owners: snap.node_owners,
+                node_contributions: snap.node_contributions,
+            },
+        );
+        st.fenced_partitions.remove(&ws.partition);
+        Ok(hash)
+    }
+
     /// Install an explicitly recovered initial-empty state after aborting an
-    /// abandoned `Prepared` initial-create transaction (`M1-23-03`).
+    /// abandoned `Prepared` initial-create transaction (`M1-23-03`, `M1-24-03`).
+    /// Refuses to remove an independently populated partition!
     pub(crate) fn install_aborted_initial_create(
         &self,
         ws: &WorkspaceHandle,
@@ -945,6 +1161,20 @@ impl Host {
         }
         let mut st = self.state.lock();
         check_grant(&st, &ws.partition, ws.epoch)?;
+        if !st.recovery_admins.contains(&ws.partition) {
+            return Err(KernelError::Denied);
+        }
+        // Reject wiping an independently populated partition!
+        if let Some(existing) = st.partitions.get(&ws.partition) {
+            if existing.tx_revision != 0 || existing.graph.node_count() != 0 {
+                return Err(KernelError::Conflict);
+            }
+        }
+        if let Some(ctx) = st.fenced_partitions.get(&ws.partition) {
+            if ctx.base_revision != 0 || ctx.last_verified_digest.is_some() {
+                return Err(KernelError::Conflict);
+            }
+        }
         st.partitions.remove(&ws.partition);
         st.fenced_partitions.remove(&ws.partition);
         Ok(())
