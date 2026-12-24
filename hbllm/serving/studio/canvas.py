@@ -362,10 +362,13 @@ class CanvasSessionHub:
             tenant_id=tenant_id,
             scene_id=scene_id,
             seq=self._seq.get(key, 0),
-            ops=tuple(sorted(mat.values(), key=lambda o: (o.z, o.id))),
+            ops=(
+                ScenePatchOp(op=ScenePatchOpType.CLEAR),
+                *sorted(mat.values(), key=lambda o: (o.z, o.id)),
+            ),
             viewport=self._viewports.get(key, SceneViewport()),
             sim_branch=self._branches.get(key, "main"),
-            base_revision=rev,
+            base_revision=0,
             target_revision=rev,
             event_origin=CanvasEventOrigin.HCIR_PROJECTION,
         )
@@ -466,10 +469,10 @@ def _resolve_ws_secret(ws: WebSocket) -> str:
     return ""
 
 
-def _resolve_active_workspace() -> HCIRWorkspaceState:
-    """Return the active HCIR workspace (or a shared Studio ``HCIRWorkspaceState``)."""
+def _resolve_active_workspace(tenant_id: str) -> HCIRWorkspaceState:
+    """Return the tenant-scoped HCIR workspace."""
     _canvas_hub  # keep hub referenced alongside helpers
-    return resolve_studio_workspace()
+    return resolve_studio_workspace(tenant_id)
 
 
 @router.websocket("/studio/canvas/ws")
@@ -757,7 +760,6 @@ async def de_render_to_canvas(request: Request, body: CanvasDeRenderRequest) -> 
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid base64 image: {exc}") from exc
 
-    ws = _resolve_active_workspace()
     de_renderer = ImageToSymbolicDeRenderer()
     try:
         de_res = de_renderer.de_render(
@@ -772,10 +774,12 @@ async def de_render_to_canvas(request: Request, body: CanvasDeRenderRequest) -> 
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"De-render failed: {exc}") from exc
 
-    from hbllm.serving.studio.helpers import commit_studio_request_operations
+    from hbllm.serving.studio.helpers import (
+        commit_studio_request_operations_async,
+        read_studio_snapshot_on_tenant,
+    )
 
-    commit_res = commit_studio_request_operations(
-        ws,
+    commit_res = await commit_studio_request_operations_async(
         de_res.operations,
         tenant_id=tenant_id,
         request=request,
@@ -785,35 +789,43 @@ async def de_render_to_canvas(request: Request, body: CanvasDeRenderRequest) -> 
     if not commit_res.is_committed:
         raise HTTPException(status_code=422, detail="Symbolic graph commit rejected by verifier")
 
-    patch = _canvas_projector.project_diff(
-        ws.graph,
-        tenant_id=tenant_id,
-        scene_id=body.scene_id,
-        viewport=SceneViewport(
-            w=float(de_res.image_size[0]),
-            h=float(de_res.image_size[1]),
-            bg=de_res.background_hex,
-        ),
-        full=True,
+    def _project_and_verify(_sys: Any, frozen: Any, _p: Any) -> tuple[Any, dict[str, Any] | None]:
+        p_out = _canvas_projector.project_diff(
+            frozen,
+            tenant_id=tenant_id,
+            scene_id=body.scene_id,
+            viewport=SceneViewport(
+                w=float(de_res.image_size[0]),
+                h=float(de_res.image_size[1]),
+                bg=de_res.background_hex,
+            ),
+            full=True,
+        )
+        v_info: dict[str, Any] | None = None
+        if body.verify:
+            ver = _canvas_projector.verify_analysis_by_synthesis(
+                image_bytes,
+                frozen,
+                tenant_id=tenant_id,
+                scene_id=body.scene_id,
+                threshold=body.threshold,
+            )
+            v_info = {
+                "residual": ver.residual,
+                "passed": ver.passed,
+                "threshold": ver.threshold,
+                "metrics": ver.metrics.to_dict() if ver.metrics is not None else None,
+            }
+        return p_out, v_info
+
+    from hbllm.serving.auth import extract_principal_context
+
+    caller_principal = extract_principal_context(request)
+    patch, verification_info = await read_studio_snapshot_on_tenant(
+        tenant_id, caller_principal, _project_and_verify
     )
     _canvas_hub.enqueue_patch(patch)
     await _canvas_hub.flush_now(tenant_id, body.scene_id)
-
-    verification_info: dict[str, Any] | None = None
-    if body.verify:
-        ver = _canvas_projector.verify_analysis_by_synthesis(
-            image_bytes,
-            ws.graph,
-            tenant_id=tenant_id,
-            scene_id=body.scene_id,
-            threshold=body.threshold,
-        )
-        verification_info = {
-            "residual": ver.residual,
-            "passed": ver.passed,
-            "threshold": ver.threshold,
-            "metrics": ver.metrics.to_dict() if ver.metrics is not None else None,
-        }
 
     return {
         "ok": True,

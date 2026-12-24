@@ -18,20 +18,29 @@ def test_world_capability_manifests_and_execution():
     assert "world.predict" in manifest_names
     assert "world.select_action" in manifest_names
 
+    # Fail closed when WorldKernel is absent (CU-008)
     call_pred = CapabilityCall(
         capability_name="world.predict", arguments={"action_intent": "reduce_speed"}
     )
-    res = execute_world_capability(call_pred)
-    assert res.status == "SUCCESS"
-    assert "predicted_outcome" in res.output
+    assert execute_world_capability(call_pred).status == "UNAVAILABLE"
 
     call_select = CapabilityCall(
         capability_name="world.select_action",
         arguments={"candidate_intents": ["reduce_speed", "ignore"]},
     )
-    res_select = execute_world_capability(call_select)
+    assert execute_world_capability(call_select).status == "UNAVAILABLE"
+
+    # Real WorldKernel executes and distinguishes predicted vs recommendation
+    kernel = WorldKernel(HCIRWorkspaceState())
+    res = execute_world_capability(call_pred, kernel=kernel)
+    assert res.status == "SUCCESS"
+    assert "predicted_outcome" in res.output
+    assert res.output["epistemic_kind"] == "predicted"
+
+    res_select = execute_world_capability(call_select, kernel=kernel)
     assert res_select.status == "SUCCESS"
-    assert res_select.output["selected_action_intent"] == "reduce_speed"
+    assert res_select.output["evaluated"] is True
+    assert res_select.output["selected_action_intent"] in {"reduce_speed", "ignore"}
 
 
 def test_world_kernel_integration():

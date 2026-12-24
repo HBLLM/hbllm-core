@@ -766,6 +766,14 @@ def _sanitize_signal_samples(samples: Sequence[float]) -> list[float]:
 class SensoryToSymbolicDeRenderer:
     """De-renders multi-channel 1D/2D/3D/discrete sensor packets into HCIR operations."""
 
+    SUPPORTED_SENSORY_MODES: tuple[str, ...] = (
+        "signals_1d",
+        "fields_2d",
+        "point_clouds_3d",
+        "discrete_events",
+    )
+    ADVERTISED_BOUNDARY: str = "bounded_signal_primitives"
+
     def de_render(
         self,
         packet: SensoryPacket | dict[str, Any],
@@ -775,13 +783,46 @@ class SensoryToSymbolicDeRenderer:
         commit_mode: str = "governed",
         evidence_store: SensoryEvidenceBlobStore | None = None,
         use_native: bool = True,
+        max_channels: int = 64,
+        max_samples_per_channel: int = 65_536,
     ) -> SensoryDeRenderResult:
         if not tenant_id:
             raise ValueError("tenant_id must be non-empty")
         if commit_mode not in ("governed", "hypothesis_only"):
             raise ValueError(f"Unsupported commit_mode {commit_mode!r}")
+        if max_channels < 1 or max_samples_per_channel < 1:
+            raise ValueError("max_channels and max_samples_per_channel must be >= 1")
 
         pkt = packet if isinstance(packet, SensoryPacket) else SensoryPacket.from_dict(packet)
+        total_channels = len(pkt.signals_1d) + len(pkt.fields_2d) + len(pkt.point_clouds)
+        if total_channels > max_channels:
+            raise ValueError(
+                f"SensoryPacket exceeds max_channels ({total_channels} > {max_channels})"
+            )
+        for ch_id, raw_samples in pkt.signals_1d.items():
+            if len(raw_samples) > max_samples_per_channel:
+                raise ValueError(
+                    f"1D channel {ch_id!r} exceeds max_samples_per_channel "
+                    f"({len(raw_samples)} > {max_samples_per_channel})"
+                )
+        for ch_id, mat in pkt.fields_2d.items():
+            cell_count = sum(len(row) for row in mat)
+            if cell_count > max_samples_per_channel:
+                raise ValueError(
+                    f"2D channel {ch_id!r} exceeds max_samples_per_channel "
+                    f"({cell_count} > {max_samples_per_channel})"
+                )
+        for ch_id, pts in pkt.point_clouds.items():
+            if len(pts) > max_samples_per_channel:
+                raise ValueError(
+                    f"3D channel {ch_id!r} exceeds max_samples_per_channel "
+                    f"({len(pts)} > {max_samples_per_channel})"
+                )
+        if len(pkt.discrete_events) > max_samples_per_channel:
+            raise ValueError(
+                f"discrete_events exceeds max_samples_per_channel "
+                f"({len(pkt.discrete_events)} > {max_samples_per_channel})"
+            )
         scope = Scope(tenant_id=tenant_id)
         prov = Provenance(
             created_by="symbolic_sensory_de_renderer",
@@ -1257,6 +1298,8 @@ class SensoryToSymbolicDeRenderer:
         commit_mode: str = "governed",
         evidence_store: SensoryEvidenceBlobStore | None = None,
         use_native: bool = True,
+        max_channels: int = 64,
+        max_samples_per_channel: int = 65_536,
     ) -> SensoryDeRenderResult:
         """De-render a sensory packet and commit resulting nodes/edges transactionally."""
         result = self.de_render(
@@ -1266,6 +1309,8 @@ class SensoryToSymbolicDeRenderer:
             commit_mode=commit_mode,
             evidence_store=evidence_store,
             use_native=use_native,
+            max_channels=max_channels,
+            max_samples_per_channel=max_samples_per_channel,
         )
         workspace.commit_operations(
             result.operations,

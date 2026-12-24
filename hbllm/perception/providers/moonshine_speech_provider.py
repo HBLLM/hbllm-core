@@ -119,14 +119,40 @@ class MoonshineSpeechProvider:
 
         if len(samples) < 1600:  # < 0.1s at 16kHz
             self._last_backend = "none"
-            return SpeechResult(transcript="", confidence=0.0)
+            return SpeechResult(
+                transcript="",
+                language="",
+                confidence=0.0,
+                provider_id="moonshine_speech_provider",
+                backend="none",
+                confidence_kind="unmeasured",
+                status="insufficient_audio",
+                error="Audio shorter than 0.1s minimum",
+            )
 
         # Transcribe with fallback chain
         transcript = await self._transcribe_samples(samples)
 
         elapsed = time.monotonic() - t0
         now_epoch = time.time()
-        # Estimate confidence from transcript quality
+        # MM-016 / MM-024: Distinguish unavailable backend from silence!
+        if self._last_backend == "none":
+            return SpeechResult(
+                transcript="",
+                language="",
+                confidence=0.0,
+                temporal=TemporalSpan(
+                    start_time=now_epoch - elapsed,
+                    end_time=now_epoch,
+                    duration=len(samples) / self._target_sr,
+                ),
+                provider_id="moonshine_speech_provider",
+                backend="none",
+                confidence_kind="unmeasured",
+                status="unavailable",
+                error="No local or authorized cloud ASR backend produced output",
+            )
+        # Estimate confidence from transcript quality (heuristic, not calibrated posterior)
         confidence = self._estimate_confidence(transcript, samples, elapsed)
 
         return SpeechResult(
@@ -138,6 +164,10 @@ class MoonshineSpeechProvider:
                 end_time=now_epoch,
                 duration=len(samples) / self._target_sr,
             ),
+            provider_id="moonshine_speech_provider",
+            backend=self._last_backend,
+            confidence_kind="heuristic_asr",
+            status="ok" if transcript else "silence",
         )
 
     async def transcribe_streaming(

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import shutil
 import subprocess
 import tempfile
@@ -11,6 +10,7 @@ from pathlib import Path
 from PIL import Image
 
 from hbllm.hcir.grounding.contracts.scene import OcrTextRegion
+from hbllm.perception.safe_image import safe_open_image_bytes
 
 
 def extract_ocr_regions_tesseract(
@@ -27,7 +27,7 @@ def extract_ocr_regions_tesseract(
             "tesseract binary not found on PATH; install tesseract or pass ocr_regions explicitly."
         )
 
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    img = safe_open_image_bytes(image_bytes, convert_mode="RGB")
     w, h = img.size
     scale = 2.0 if min(w, h) < 400 else 1.0
     if scale > 1.0:

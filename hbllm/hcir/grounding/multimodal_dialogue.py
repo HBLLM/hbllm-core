@@ -164,6 +164,10 @@ class MultimodalDialogueTurn:
     modalities_used: tuple[str, ...] = ()
     verification_verdicts: tuple[dict[str, Any], ...] = ()
     grounded_frame_type: str = "query"
+    source_language: str = "en"
+    epistemic_status: str = "observed"
+    confidence_kind: str = "evidence_derived"
+    proposal_only: bool = False
 
 
 def _strip_clause_words(text: str) -> list[str]:
@@ -240,7 +244,13 @@ class MultimodalDialogueRuntime:
                 metadata=LanguageMetadata(language=language),
             )
 
-    def _gather_scene_evidence(self, *, tenant_id: str, scene_id: str) -> dict[str, Any]:
+    def _gather_scene_evidence(
+        self,
+        *,
+        tenant_id: str,
+        scene_id: str,
+        principal_id: str | None = None,
+    ) -> dict[str, Any]:
         graph = self._workspace.graph
         visual_labels: list[str] = []
         ocr_texts: list[str] = []
@@ -252,7 +262,7 @@ class MultimodalDialogueRuntime:
         cited: list[str] = []
 
         for node in graph.all_nodes():
-            if node.scope.tenant_id != tenant_id or node.lifecycle == NodeLifecycle.FORGOTTEN:
+            if not self._node_visible_to_principal(node, tenant_id, principal_id):
                 continue
             mod = _classify_node_modality(node)
             if mod == "vision" and isinstance(node, PhysicalEntityNode):
@@ -310,8 +320,37 @@ class MultimodalDialogueRuntime:
             "cited": sorted(set(cited)),
         }
 
+    @staticmethod
+    def _node_visible_to_principal(node: Any, tenant_id: str, principal_id: str | None) -> bool:
+        """Enforce canonical Scope ACL (user_id, security_level, legacy owner_principal_id) (CU-R03)."""
+        scope = getattr(node, "scope", None)
+        if scope is None:
+            return False
+        if getattr(node, "lifecycle", None) == NodeLifecycle.FORGOTTEN:
+            return False
+        props = getattr(node, "properties", None) or {}
+        allows_fn = getattr(scope, "allows_principal", None)
+        if callable(allows_fn):
+            return bool(
+                allows_fn(
+                    tenant_id=tenant_id,
+                    principal_id=principal_id,
+                    properties=props,
+                )
+            )
+        if getattr(scope, "tenant_id", None) != tenant_id:
+            return False
+        owner_pid = str(props.get("owner_principal_id") or "").strip()
+        if owner_pid and (not principal_id or owner_pid != principal_id):
+            return False
+        return True
+
     def _find_matching_concepts(
-        self, terms: list[str], *, tenant_id: str
+        self,
+        terms: list[str],
+        *,
+        tenant_id: str,
+        principal_id: str | None = None,
     ) -> list[MultimodalConceptProfile]:
         profiles: list[MultimodalConceptProfile] = []
         seen_ids: set[str] = set()
@@ -319,6 +358,8 @@ class MultimodalDialogueRuntime:
         term_set = set(terms)
 
         for node in graph.all_nodes():
+            if not self._node_visible_to_principal(node, tenant_id, principal_id):
+                continue
             if not _is_readable_concept(node, tenant_id) or not isinstance(node, ConceptNode):
                 continue
             lbl_tokens = set(_extract_tokens(node.label))
@@ -337,15 +378,19 @@ class MultimodalDialogueRuntime:
         return profiles
 
     def _find_direct_evidence_for_terms(
-        self, terms: list[str], *, tenant_id: str
+        self,
+        terms: list[str],
+        *,
+        tenant_id: str,
+        principal_id: str | None = None,
     ) -> tuple[list[str], list[str], list[str]]:
-        """Search tenant percepts/beliefs/grounded visual & speech concepts directly when no book ConceptNode matches."""
+        """Search tenant/principal-scoped percepts/beliefs/grounded concepts directly."""
         term_set = set(terms)
         lines: list[str] = []
         mods: set[str] = set()
         cited: list[str] = []
         for node in self._workspace.graph.all_nodes():
-            if node.scope.tenant_id != tenant_id or node.lifecycle == NodeLifecycle.FORGOTTEN:
+            if not self._node_visible_to_principal(node, tenant_id, principal_id):
                 continue
             if isinstance(node, PhysicalEntityNode):
                 tokens = (
@@ -404,10 +449,15 @@ class MultimodalDialogueRuntime:
         tenant_id: str,
         scene_id: str = "default",
         language: str = "en",
+        read_only: bool = False,
+        principal_id: str | None = None,
     ) -> MultimodalDialogueTurn:
-        """Process a conversational text turn across all grounded modalities & book knowledge."""
+        """Process a conversational text turn across principal-scoped modalities & book knowledge."""
         if not tenant_id:
             raise ValueError("tenant_id must be non-empty")
+        eff_principal = (
+            principal_id.strip() if isinstance(principal_id, str) and principal_id.strip() else None
+        )
         raw = text.strip()
         if not raw:
             return MultimodalDialogueTurn(
@@ -418,6 +468,9 @@ class MultimodalDialogueRuntime:
                 confidence=0.1,
                 uncertainty=0.9,
                 is_known=False,
+                source_language=language,
+                epistemic_status="unknown",
+                confidence_kind="unmeasured",
             )
 
         en_text = raw
@@ -431,11 +484,30 @@ class MultimodalDialogueRuntime:
         verdicts_out: list[dict[str, Any]] = []
 
         if intent == "assertion":
+            if read_only:
+                return MultimodalDialogueTurn(
+                    query=raw,
+                    language=language,
+                    intent="assertion",
+                    answer="Attributed statement received in read-only mode (not ingested or verified).",
+                    confidence=0.5,
+                    uncertainty=0.5,
+                    is_known=False,
+                    modalities_used=("language",),
+                    grounded_frame_type=str(frame.frame_type.value),
+                    source_language=language,
+                    epistemic_status="attributed",
+                    confidence_kind="attributed_claim",
+                    proposal_only=True,
+                )
             self._lang.process_utterance(en_text, language="en")
             from hbllm.hcir.language.reading_curriculum import ReadingCurriculumIngestor
 
             ReadingCurriculumIngestor().ingest_book(
-                en_text, self._workspace, source_name="dialogue_assertion"
+                en_text,
+                self._workspace,
+                source_name="dialogue_assertion",
+                tenant_id=tenant_id,
             )
             kb = self._bridge.commit_scene_to_book_knowledge(
                 self._workspace, tenant_id=tenant_id, scene_id=scene_id
@@ -452,22 +524,51 @@ class MultimodalDialogueRuntime:
                 }
                 for c in assert_checks
             ]
-            answer = f"Recorded fact and linked {len(kb.linked_concept_ids)} concept(s) across live observations."
+            sup_cnt = sum(1 for c in assert_checks if c.verdict == "supports")
+            con_cnt = sum(1 for c in assert_checks if c.verdict == "contradicts")
+            if assert_checks:
+                conf = round(sup_cnt / len(assert_checks), 3)
+            else:
+                conf = 0.5
+            is_verified = sup_cnt > 0 and con_cnt == 0
+            answer = (
+                f"Recorded attributed claim and linked {len(kb.linked_concept_ids)} concept(s) "
+                f"({sup_cnt} supported, {con_cnt} contradicted)."
+            )
             return MultimodalDialogueTurn(
                 query=raw,
                 language=language,
                 intent="assertion",
                 answer=answer,
-                confidence=0.92,
-                uncertainty=0.08,
-                is_known=True,
+                confidence=conf,
+                uncertainty=round(1.0 - conf, 3),
+                is_known=is_verified,
                 cited_node_ids=kb.linked_concept_ids,
                 modalities_used=("language", "book"),
                 verification_verdicts=tuple(verdicts_out),
                 grounded_frame_type=str(frame.frame_type.value),
+                source_language=language,
+                epistemic_status="attributed",
+                confidence_kind="attributed_claim",
             )
 
         if intent == "command":
+            if read_only:
+                return MultimodalDialogueTurn(
+                    query=raw,
+                    language=language,
+                    intent="command",
+                    answer="Command proposal received in read-only mode (not executed or committed).",
+                    confidence=0.5,
+                    uncertainty=0.5,
+                    is_known=False,
+                    modalities_used=("language",),
+                    grounded_frame_type=str(frame.frame_type.value),
+                    source_language=language,
+                    epistemic_status="proposed",
+                    confidence_kind="proposal_only",
+                    proposal_only=True,
+                )
             kb = self._bridge.commit_scene_to_book_knowledge(
                 self._workspace, tenant_id=tenant_id, scene_id=scene_id
             )
@@ -485,6 +586,7 @@ class MultimodalDialogueRuntime:
             ]
             sup_cnt = sum(1 for c in cmd_checks if c.verdict == "supports")
             con_cnt = sum(1 for c in cmd_checks if c.verdict == "contradicts")
+            cmd_conf = round(sup_cnt / len(cmd_checks), 3) if cmd_checks else 0.5
             answer = (
                 f"Linked {len(kb.linked_concept_ids)} concept(s) and verified {len(cmd_checks)} book claim(s): "
                 f"{sup_cnt} supported, {con_cnt} contradicted."
@@ -494,19 +596,25 @@ class MultimodalDialogueRuntime:
                 language=language,
                 intent="command",
                 answer=answer,
-                confidence=0.94,
-                uncertainty=0.06,
-                is_known=True,
+                confidence=cmd_conf,
+                uncertainty=round(1.0 - cmd_conf, 3),
+                is_known=sup_cnt > 0 and con_cnt == 0,
                 cited_node_ids=kb.linked_concept_ids,
                 modalities_used=("vision", "motion", "audio", "sensory", "book"),
                 verification_verdicts=tuple(verdicts_out),
                 grounded_frame_type=str(frame.frame_type.value),
+                source_language=language,
+                epistemic_status="proposed",
+                confidence_kind="proposal_only",
+                proposal_only=True,
             )
 
         # QUERY resolution
         lower_tokens = set(_extract_tokens(en_text))
         terms = _strip_clause_words(en_text)
-        scene_ev = self._gather_scene_evidence(tenant_id=tenant_id, scene_id=scene_id)
+        scene_ev = self._gather_scene_evidence(
+            tenant_id=tenant_id, scene_id=scene_id, principal_id=eff_principal
+        )
         checks: list[BookEvidenceCheck] = scene_ev["checks"]
         verdicts_out = [
             {
@@ -559,7 +667,9 @@ class MultimodalDialogueRuntime:
                 )
 
         # Concept-specific multimodal query
-        profiles = self._find_matching_concepts(terms, tenant_id=tenant_id)
+        profiles = self._find_matching_concepts(
+            terms, tenant_id=tenant_id, principal_id=eff_principal
+        )
         if profiles:
             parts: list[str] = []
             mods_used: set[str] = {"book"}
@@ -637,7 +747,7 @@ class MultimodalDialogueRuntime:
 
         # Direct entity/sensor/speech lookup if no ConceptNode label matched
         direct_lines, direct_mods, direct_cited = self._find_direct_evidence_for_terms(
-            terms, tenant_id=tenant_id
+            terms, tenant_id=tenant_id, principal_id=eff_principal
         )
         if direct_lines:
             return MultimodalDialogueTurn(
@@ -770,28 +880,58 @@ class MultimodalDialogueRuntime:
         scene_id: str = "default",
         language: str = "en",
         use_native: bool = True,
+        read_only: bool = False,
+        principal_id: str | None = None,
     ) -> MultimodalDialogueTurn:
         """Decode spoken WAV via Pure-Native HBLLM ``NativeSpeechGroundingEngine`` and answer."""
         if not tenant_id:
             raise ValueError("tenant_id must be non-empty")
 
-        aud_res = self._audio_de.commit_to_workspace(
-            self._workspace,
-            wav_bytes,
-            tenant_id=tenant_id,
-            scene_id=scene_id,
-            use_native=use_native,
-            adaptive_noise_floor=True,
-            auto_native_speech=True,
-        )
-        speech_texts: list[str] = []
-        for eid in aud_res.speech_event_ids:
-            node = self._workspace.graph.get_node(eid)
-            if isinstance(node, EventNode):
-                sp = node.event_data.get("speech")
-                txt = str(sp.get("text") if isinstance(sp, dict) else "").strip()
-                if txt:
-                    speech_texts.append(txt)
+        if read_only:
+            aud_res = self._audio_de.de_render(
+                wav_bytes,
+                tenant_id=tenant_id,
+                scene_id=scene_id,
+                use_native=use_native,
+                adaptive_noise_floor=True,
+                auto_native_speech=True,
+                speech_workspace=self._workspace,
+                read_only=True,
+            )
+            speech_texts: list[str] = []
+            speech_id_set = set(aud_res.speech_event_ids)
+            for op in aud_res.operations:
+                if op.node_id in speech_id_set and isinstance(op.node_data, dict):
+                    ev_data = op.node_data.get("event_data") or {}
+                    sp = ev_data.get("speech") if isinstance(ev_data, dict) else None
+                    txt = str(sp.get("text") if isinstance(sp, dict) else "").strip()
+                    if txt:
+                        speech_texts.append(txt)
+                else:
+                    nd = getattr(op, "node", None)
+                    if isinstance(nd, EventNode) and nd.id in speech_id_set:
+                        sp = nd.event_data.get("speech")
+                        txt = str(sp.get("text") if isinstance(sp, dict) else "").strip()
+                        if txt:
+                            speech_texts.append(txt)
+        else:
+            aud_res = self._audio_de.commit_to_workspace(
+                self._workspace,
+                wav_bytes,
+                tenant_id=tenant_id,
+                scene_id=scene_id,
+                use_native=use_native,
+                adaptive_noise_floor=True,
+                auto_native_speech=True,
+            )
+            speech_texts = []
+            for eid in aud_res.speech_event_ids:
+                node = self._workspace.graph.get_node(eid)
+                if isinstance(node, EventNode):
+                    sp = node.event_data.get("speech")
+                    txt = str(sp.get("text") if isinstance(sp, dict) else "").strip()
+                    if txt:
+                        speech_texts.append(txt)
 
         if not speech_texts:
             return MultimodalDialogueTurn(
@@ -805,6 +945,9 @@ class MultimodalDialogueRuntime:
                 cited_node_ids=tuple(aud_res.hypothesis_ids),
                 modalities_used=("audio",),
                 grounded_frame_type="query",
+                epistemic_status="unknown",
+                confidence_kind="unmeasured",
+                proposal_only=read_only,
             )
 
         spoken_query = " ".join(speech_texts)
@@ -813,6 +956,8 @@ class MultimodalDialogueRuntime:
             tenant_id=tenant_id,
             scene_id=scene_id,
             language=language,
+            read_only=read_only,
+            principal_id=principal_id,
         )
         cited = tuple(sorted(set(turn.cited_node_ids) | set(aud_res.speech_event_ids)))
         mods = tuple(sorted(set(turn.modalities_used) | {"audio"}))
@@ -828,6 +973,10 @@ class MultimodalDialogueRuntime:
             modalities_used=mods,
             verification_verdicts=turn.verification_verdicts,
             grounded_frame_type=turn.grounded_frame_type,
+            source_language=turn.source_language,
+            epistemic_status=turn.epistemic_status,
+            confidence_kind=turn.confidence_kind,
+            proposal_only=turn.proposal_only,
         )
 
 

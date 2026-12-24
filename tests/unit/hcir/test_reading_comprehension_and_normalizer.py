@@ -110,11 +110,13 @@ def test_no_command_misrouting_and_zero_dict_or_enum_leaks() -> None:
     assert "planning." not in turn.response_text
     assert "{'status'" not in turn.response_text
 
-    # Direct planning command must also format cleanly without raw dict/enum output
-    plan_turn = sys.process_dialogue("Plan the route.")
-    assert plan_turn.is_success is True
-    assert "HCIRNodeType" not in plan_turn.response_text
-    assert "'candidates'" not in plan_turn.response_text
+    # Direct planning command in read-only mode must execute with zero mutations, unavailable confidence, and zero raw dict/enum leaks (CU-007)
+    before_nodes = len(list(sys.workspace.graph.all_nodes()))
+    plan_turn = sys.process_dialogue("Plan the route.", read_only=True)
+    assert plan_turn.confidence_kind == "unavailable"
+    assert len(list(sys.workspace.graph.all_nodes())) == before_nodes
+    assert "HCIRNodeType" not in (plan_turn.response_text or "")
+    assert "'candidates'" not in (plan_turn.response_text or "")
 
 
 def test_parser_driven_svo_polarity_and_modifiers_extraction() -> None:

@@ -194,7 +194,10 @@ async def dispatch_device_action(
 ) -> dict[str, Any]:
     """Dispatch an action to a connected device via DriverManager."""
     from hbllm.drivers.base import DriverAction
+    from hbllm.serving.auth import extract_principal_context, require_authenticated_tenant
 
+    tenant_id = require_authenticated_tenant(request)
+    principal = extract_principal_context(request)
     brain = _state.get("brain")
     dm = getattr(brain, "driver_manager", None) if brain else None
     if dm is None:
@@ -204,6 +207,23 @@ async def dispatch_device_action(
     if action_id is None:
         raise HTTPException(status_code=400, detail="Missing required 'action_id'")
 
+    # Enforce device ownership ACL before dispatching any action (MM-022 / CU-R07)
+    scope = dm.get_device_scope(device_id) if hasattr(dm, "get_device_scope") else None
+    if scope is None:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Device '{device_id}' has no registered tenant/principal scope",
+        )
+    owner_tenant, owner_principal = scope
+    if owner_tenant != tenant_id or (owner_principal and owner_principal != principal.principal_id):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Principal not authorized for device '{device_id}'",
+        )
+
+    client_op_id = str(
+        payload.get("client_operation_id") or request.headers.get("Idempotency-Key") or ""
+    ).strip()
     action = DriverAction(
         action_id=action_id,
         semantic_intent=payload.get("semantic_intent", ""),
@@ -211,7 +231,13 @@ async def dispatch_device_action(
         confidence=float(payload.get("confidence", 1.0)),
     )
     try:
-        feedback = await dm.dispatch_action_async(device_id, action)
+        feedback = await dm.dispatch_action_async(
+            device_id,
+            action,
+            tenant_id=tenant_id,
+            principal_id=principal.principal_id,
+            client_operation_id=client_op_id,
+        )
         return {
             "device_id": device_id,
             "action_id": action_id,

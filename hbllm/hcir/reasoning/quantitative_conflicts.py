@@ -1074,6 +1074,7 @@ class CollectionConflictAnalyzer:
         claim_store: IClaimStore | None = None,
         tolerance_policy: AcceptanceTolerancePolicy | None = None,
         include_lexical_scan: bool | None = None,
+        authorized_doc_ids: frozenset[str] | set[str] | None = None,
     ) -> tuple[list[QuantitativeClaim], list[ClassifiedConflict]]:
         """Analyze all authorized documents in a collection and return claims + classified conflicts."""
         manifests = span_store.list_documents(
@@ -1084,6 +1085,8 @@ class CollectionConflictAnalyzer:
             as_of_date=as_of_date,
             include_superseded=include_superseded,
         )
+        if authorized_doc_ids is not None:
+            manifests = [m for m in manifests if m.doc_id in authorized_doc_ids]
         if not manifests:
             return [], []
 

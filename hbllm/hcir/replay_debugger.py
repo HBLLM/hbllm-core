@@ -23,7 +23,7 @@ from typing import Any
 
 from hbllm.hcir.bytecode import Instruction, InstructionStream, _strict_json_dumps
 from hbllm.hcir.capabilities.math_capabilities import (
-    MATH_CAPABILITIES,
+    PURE_MATH_CAPABILITIES,
     MathCapabilityExecutor,
 )
 from hbllm.hcir.interpreter import HCIRInterpreter
@@ -70,7 +70,7 @@ _SIDE_EFFECT_PERMISSIONS: frozenset[str] = frozenset(
 _UNSAFE_CAPABILITY_TAGS: frozenset[str] = frozenset(
     {"side_effect", "mutating", "filesystem", "network", "subprocess", "write", "external"}
 )
-_TRUSTED_PURE_MATH_CAPABILITIES: frozenset[str] = frozenset(MATH_CAPABILITIES)
+_TRUSTED_PURE_MATH_CAPABILITIES: frozenset[str] = frozenset(PURE_MATH_CAPABILITIES)
 
 
 class _ReplayCapabilityResolver:

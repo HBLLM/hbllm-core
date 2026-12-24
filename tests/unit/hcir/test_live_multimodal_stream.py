@@ -100,6 +100,7 @@ def test_live_multimodal_stream_session_end_to_end() -> None:
         "The turbine temperature must stay below 80 degrees. Cobalt gear regulates valve flow.",
         ws,
         source_name="live_manual.md",
+        tenant_id=tenant,
     )
 
     vis = VisualConceptGroundingEngine()
@@ -208,11 +209,20 @@ def test_studio_multimodal_ws_auth_isolation_and_live_loop() -> None:
     tenant_a = f"tenant_ws_a_{suf}"
     tenant_b = f"tenant_ws_b_{suf}"
     tok_a = jwt.encode(
-        {"tenant_id": tenant_a, "authorized_scene_ids": ["sc_live"], "exp": now + 3600},
+        {
+            "tenant_id": tenant_a,
+            "sub": "user_a",
+            "authorized_scene_ids": ["sc_live"],
+            "exp": now + 3600,
+        },
         secret,
         algorithm="HS256",
     )
-    tok_b = jwt.encode({"tenant_id": tenant_b, "exp": now + 3600}, secret, algorithm="HS256")
+    tok_b = jwt.encode(
+        {"tenant_id": tenant_b, "sub": "user_b", "exp": now + 3600},
+        secret,
+        algorithm="HS256",
+    )
 
     # 1. Fail closed without token & unauthorized scene
     try:

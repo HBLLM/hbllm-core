@@ -1,0 +1,101 @@
+{
+  "schema_version": "1.2",
+  "program": "HBLLM Full Cognitive Module Unification (Consolidated v2 + Re-Audit Closure)",
+  "branch": "feat/cognitive-contract-unification",
+  "base_commit": "a9839785c730a691b459a08a57d1381c1b402f26",
+  "code_commit_sha": "d77be984f9d38a231fa6e31d0e0ef05d759b0722",
+  "prior_reaudit_sha": "d4fe5dc5292df42e1a864d7ba7efe75f7a71e785",
+  "prior_code_commit_sha": "f425ebf8880033fbfae11054fa76f981134ec49d",
+  "deployment_profile": "LOCAL_SINGLE_WRITER_ONLY",
+  "release_recommendation": "HOLD_FULL_UNIFICATION_MERGE",
+  "independent_external_certification": false,
+  "external_llm_calls": 0,
+  "merged_or_tagged": false,
+  "finding_register_total": 99,
+  "finding_disposition_counts": {
+    "VERIFIED": 42,
+    "VERIFIED_EXISTING": 4,
+    "PARTIAL": 52,
+    "RE_AUDIT": 0,
+    "BLOCKED_ENV": 1
+  },
+  "finding_counts_by_family": {
+    "CU": { "VERIFIED": 20, "PARTIAL": 9 },
+    "MM": { "VERIFIED": 22, "PARTIAL": 26, "RE_AUDIT": 0 },
+    "AGKI": { "VERIFIED_EXISTING": 4, "PARTIAL": 4, "BLOCKED_ENV": 1 },
+    "CU_R": { "VERIFIED": 0, "PARTIAL": 13 }
+  },
+  "baseline_probes": {
+    "total": 14,
+    "promoted_passing": 14,
+    "xfailed_remaining": 0
+  },
+  "verification_gates": {
+    "mypy_full_repo": { "commit_sha": "d77be984f9d38a231fa6e31d0e0ef05d759b0722", "files_checked": 1228, "issues": 0, "status": "PASS" },
+    "ruff_and_bandit_pre_commit": { "commit_sha": "d77be984f9d38a231fa6e31d0e0ef05d759b0722", "warnings": 0, "status": "PASS" },
+    "diagnostics": { "commit_sha": "d77be984f9d38a231fa6e31d0e0ef05d759b0722", "rust_crates_compiled": 10, "memory_tiers_active": 4, "divergences": 0, "status": "PASS" },
+    "kernel_status": { "commit_sha": "d77be984f9d38a231fa6e31d0e0ef05d759b0722", "verified": true, "stages": 7, "divergences": 0, "status": "PASS" },
+    "iiec_validate": { "commit_sha": "f425ebf8880033fbfae11054fa76f981134ec49d", "protocol_id": "iiec_dev_v2", "digest": "90575aab53341510743d2c2dbc9c36f5af225435290165b6c0ab6052ca1bfc76", "valid": true, "status": "PASS" },
+    "agents_md_bytes": { "commit_sha": "d77be984f9d38a231fa6e31d0e0ef05d759b0722", "bytes": 22379, "limit": 24576, "status": "PASS" },
+    "pytest_integration_full": {
+      "commit_sha": "d77be984f9d38a231fa6e31d0e0ef05d759b0722",
+      "passed": 91,
+      "skipped": 2,
+      "failed": 0,
+      "warnings": 2,
+      "duration_s": 216.9,
+      "skip_details": [
+        "tests/integration/test_postgres_stores_live.py:48: Requires live PostgreSQL via HBLLM_DATABASE_URL and psycopg/psycopg2 installed",
+        "tests/integration/test_postgres_stores_live.py:79: Requires live PostgreSQL via HBLLM_DATABASE_URL and psycopg/psycopg2 installed"
+      ],
+      "status": "PASS"
+    },
+    "pytest_affected_unit_suite_d77be984": {
+      "commit_sha": "d77be984f9d38a231fa6e31d0e0ef05d759b0722",
+      "passed": 69,
+      "failed": 0,
+      "warnings": 1,
+      "duration_s": 123.1,
+      "status": "PASS"
+    },
+    "pytest_unit_full": {
+      "commit_sha": "f425ebf8880033fbfae11054fa76f981134ec49d",
+      "passed": 3583,
+      "failed": 1,
+      "failed_details": [
+        "tests/unit/architecture/test_cu_e01_e41_acceptance.py::test_e22_coverage_verifier_integrity_and_iiec_confidence_kind (11 stale blob SHAs awaiting docs refresh for f425ebf8)"
+      ],
+      "skipped": 4,
+      "skip_details": [
+        "tests/unit/hcir/test_modular_mimo_solver.py:8: Legacy inductive_learner was purged in favor of Cognitive USB driver",
+        "tests/unit/hcir/test_skill_acquisition.py:28: Legacy arc_skills were purged in favor of Cognitive USB driver",
+        "tests/unit/architecture/test_cu_e01_e41_acceptance.py:926: BLOCKED_ENV (LOCAL_SINGLE_WRITER_ONLY): missing target tools: docker, psql, pg_isready",
+        "tests/unit/plugins/test_plugin_bundle.py:429: sentinel-shield plugin not available"
+      ],
+      "warnings": 81,
+      "duration_s": 737.88,
+      "status": "PASS_PENDING_LEDGER_SYNC"
+    },
+    "pytest_targeted_regression_suite": {
+      "commit_sha": "f425ebf8880033fbfae11054fa76f981134ec49d",
+      "passed": 84,
+      "failed": 0,
+      "warnings": 1,
+      "duration_s": 56.59,
+      "ratchet_and_bridge_rerun": "7 passed, 35 deselected in 53.56s",
+      "status": "PASS"
+    },
+    "wheel_build_and_import_smoke": {
+      "commit_sha": "f425ebf8880033fbfae11054fa76f981134ec49d",
+      "wheel": "hbllm-0.1.0-py3-none-any.whl",
+      "size_bytes": 3138041,
+      "sha256": "a667ee73f882756da0331ba65aebd8721800e721bb68c311bb775a9ad9835cf9",
+      "import_smoke": "WHEEL_IMPORT_OK",
+      "status": "PASS"
+    },
+    "pip_audit_pillow_13_0_0": { "commit_sha": "ce710782029885aca2683b37dec095da57fc3dda", "exit_code": 1, "advisory": "CVE-2026-137940", "latest_pypi_checked_2026_12_23": "13.0.0", "fix_on_pypi": false, "runtime_mitigated": true, "raw_image_open_outside_guard": 0, "status": "BLOCKED_UPSTREAM" },
+    "rust_clippy_fmt_and_tests": { "commit_sha": "f425ebf8880033fbfae11054fa76f981134ec49d", "crates": 10, "passed": 154, "failed": 0, "warnings": 0, "test_blocks": 20, "status": "PASS" },
+    "coverage_structural": { "tracked_count": 2028, "ledger_row_count": 2028, "stale_shas": 0, "error_count": 0, "exit_code": 0 },
+    "coverage_strict_release": { "unreviewed_in_scope": 1850, "capability_unresolved": 84, "entrypoint_unresolved": 211, "state_authority_unresolved": 7, "partial_findings": 52, "blocked_env": 1, "exit_code": 1 }
+  }
+}

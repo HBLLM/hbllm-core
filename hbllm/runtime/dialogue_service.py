@@ -58,17 +58,31 @@ def _load_language_question_cues(language: str) -> tuple[frozenset[str], frozens
 
 def _format_capability_result(receipt: Any) -> str:
     """Format a CapabilityDispatcher receipt safely without leaking raw Python dicts or enums."""
+    from hbllm.hcir.kernel.cognitive_abi import (
+        CapabilityStatus,
+        is_failure_capability_status,
+        normalize_capability_status,
+    )
+
+    verb = str(getattr(receipt, "verb", "command") or "command")
     if getattr(receipt, "success", True) is False:
-        verb = str(getattr(receipt, "verb", "command") or "command")
         err = str(getattr(receipt, "error", None) or "execution_failed")
         return f"Command '{verb}' failed: {err}"
     res = getattr(receipt, "result", None)
     if not isinstance(res, dict):
-        return f"Completed {getattr(receipt, 'verb', 'action')}."
+        if getattr(receipt, "success", None) is True:
+            return f"Completed {verb}."
+        return f"Command '{verb}' returned an unrecognized or incomplete result."
+    if "status" in res:
+        norm_status = normalize_capability_status(res.get("status"))
+        if is_failure_capability_status(norm_status):
+            err = str(
+                res.get("error") or res.get("stderr") or res.get("reason") or norm_status.value
+            )
+            return f"Command '{verb}' {norm_status.value.lower()}: {err}"
     if res.get("ok") is False or (
         isinstance(res.get("exit_code"), int) and int(res["exit_code"]) != 0
     ):
-        verb = str(getattr(receipt, "verb", "command") or "command")
         err = str(res.get("error") or res.get("stderr") or f"exit_code={res.get('exit_code')}")
         return f"Command '{verb}' failed: {err}"
 
@@ -148,7 +162,12 @@ def _format_capability_result(receipt: Any) -> str:
     if res.get("error"):
         return str(res["error"])
 
-    return f"Executed {getattr(receipt, 'verb', 'command')}."
+    if res.get("ok") is True or (
+        "status" in res
+        and normalize_capability_status(res.get("status")) == CapabilityStatus.SUCCESS
+    ):
+        return f"Executed {verb}."
+    return f"Command '{verb}' returned an unrecognized or incomplete result."
 
 
 class DialogueService:
@@ -828,16 +847,12 @@ class DialogueService:
             ExpositoryProseProcessor,
         )
         from hbllm.hcir.language.core.semantic_frame import (
+            FrameType,
             LanguageErrorType,
             LanguageMetadata,
             SemanticFrame,
         )
         from hbllm.hcir.language.runtime import LanguageTurnResult, MultilingualLanguageRuntime
-
-        if isinstance(dialogue, ObservationEnvelope) and self.bridge is not None:
-            if read_only:
-                raise PermissionError("read_only_observation_envelope_unsupported")
-            return self.bridge.process_dialogue(dialogue, speaker_id=speaker_id)
 
         if read_only:
             persist_long_term = False
@@ -845,11 +860,214 @@ class DialogueService:
 
         social_recorded = False
 
-        text = (
-            str(dialogue.metadata.get("text", ""))
-            if isinstance(dialogue, ObservationEnvelope)
-            else str(dialogue)
-        )
+        if isinstance(dialogue, ObservationEnvelope):
+            import math as _math
+
+            meta = dialogue.metadata or {}
+            eff_lang = language or "en"
+            raw_text = meta.get("text") or meta.get("transcript") or meta.get("ocr_text")
+            if raw_text is None and isinstance(getattr(dialogue, "payload", None), dict):
+                raw_text = dialogue.payload.get("text")
+            text = str(raw_text) if raw_text is not None else ""
+
+            # CU-R05: Unified observation admission runs BEFORE live bridge, text, and non-text branches.
+            caller_pid = getattr(principal, "principal_id", None) if principal is not None else None
+            ws_tenant = str(getattr(self.workspace, "tenant_id", "") or "")
+            meta_tenant = str(meta.get("tenant_id") or "").strip()
+            owner_pid = str(meta.get("owner_principal_id") or "").strip()
+            if (meta_tenant and ws_tenant and meta_tenant != ws_tenant) or (
+                owner_pid and (not caller_pid or owner_pid != caller_pid)
+            ):
+                return LanguageTurnResult(
+                    raw_input=str(meta.get("query") or text),
+                    language=eff_lang,
+                    semantic_frame=SemanticFrame(
+                        frame_type=FrameType.ERROR,
+                        metadata=LanguageMetadata(language=eff_lang, raw_text=""),
+                        error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
+                        error_detail="observation_scope_denied",
+                    ),
+                    is_success=False,
+                    error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
+                    error_detail="observation_scope_denied",
+                    response_text="Observation read access denied by scope ACL.",
+                    turn_status="denied",
+                    memory_commit_status="read_only_skipped",
+                )
+
+            if dialogue.payload_hash == dialogue.provenance_hash:
+                return LanguageTurnResult(
+                    raw_input=str(meta.get("query") or text),
+                    language=eff_lang,
+                    semantic_frame=SemanticFrame(
+                        frame_type=FrameType.ERROR,
+                        metadata=LanguageMetadata(language=eff_lang, raw_text=""),
+                        error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
+                        error_detail="observation_hash_conflation",
+                    ),
+                    is_success=False,
+                    error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
+                    error_detail="observation_hash_conflation",
+                    response_text="Invalid observation: payload_hash and provenance_hash must differ.",
+                    turn_status="invalid",
+                    memory_commit_status="read_only_skipped",
+                )
+
+            if "value" in meta:
+                raw_val = meta["value"]
+                if (
+                    isinstance(raw_val, bool)
+                    or not isinstance(raw_val, (int, float))
+                    or not _math.isfinite(float(raw_val))
+                ):
+                    return LanguageTurnResult(
+                        raw_input=str(meta.get("query") or text),
+                        language=eff_lang,
+                        semantic_frame=SemanticFrame(
+                            frame_type=FrameType.ERROR,
+                            metadata=LanguageMetadata(language=eff_lang, raw_text=""),
+                            error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
+                            error_detail="invalid_observation_value",
+                        ),
+                        is_success=False,
+                        error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
+                        error_detail="invalid_observation_value",
+                        response_text="Invalid observation: value must be a finite number.",
+                        turn_status="invalid",
+                        memory_commit_status="read_only_skipped",
+                    )
+
+            if "readings" in meta:
+                raw_readings = meta["readings"]
+                if (
+                    not isinstance(raw_readings, (list, tuple))
+                    or len(raw_readings) == 0
+                    or any(
+                        isinstance(v, bool)
+                        or not isinstance(v, (int, float))
+                        or not _math.isfinite(float(v))
+                        for v in raw_readings
+                    )
+                ):
+                    return LanguageTurnResult(
+                        raw_input=str(meta.get("query") or text),
+                        language=eff_lang,
+                        semantic_frame=SemanticFrame(
+                            frame_type=FrameType.ERROR,
+                            metadata=LanguageMetadata(language=eff_lang, raw_text=""),
+                            error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
+                            error_detail="invalid_observation_readings",
+                        ),
+                        is_success=False,
+                        error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
+                        error_detail="invalid_observation_readings",
+                        response_text="Invalid observation: readings must be a non-empty list of finite numbers.",
+                        turn_status="invalid",
+                        memory_commit_status="read_only_skipped",
+                    )
+
+            if not read_only and self.bridge is not None:
+                return self.bridge.process_dialogue(dialogue, speaker_id=speaker_id)
+
+            if read_only and not text.strip():
+                # Require genuine sensory payload keys (a bare "query" key is NOT sensory data, CU-R05).
+                has_sensory_data = any(
+                    k in meta for k in ("value", "readings", "channel_id", "label")
+                )
+                if has_sensory_data:
+                    summary_parts = [f"modality={dialogue.source_modality.value}"]
+                    if "channel_id" in meta:
+                        summary_parts.append(f"channel={meta['channel_id']}")
+                    if "label" in meta:
+                        summary_parts.append(f"label={meta['label']}")
+                    if "value" in meta:
+                        unit_s = f" {meta['unit']}" if meta.get("unit") else ""
+                        summary_parts.append(f"value={meta['value']}{unit_s}")
+                    if "readings" in meta:
+                        summary_parts.append(f"readings={meta['readings']}")
+
+                    obs_query = str(meta.get("query") or "").strip()
+                    if obs_query:
+                        # Bounded read-only snapshot lookup against principal-scoped FrozenGraphView
+                        from hbllm.hcir.reasoning.operators.base import FrozenGraphView
+
+                        frozen_view = FrozenGraphView.from_graph(self.workspace.graph)
+                        matched_ids: list[str] = []
+                        ch_tok = str(meta.get("channel_id") or meta.get("label") or "").lower()
+                        if ch_tok:
+                            for nid in frozen_view.all_node_ids():
+                                nd = frozen_view.get_node(nid)
+                                if nd is None:
+                                    continue
+                                n_scope = getattr(nd, "scope", None)
+                                n_props = getattr(nd, "properties", None) or {}
+                                allows_fn = getattr(n_scope, "allows_principal", None)
+                                if callable(allows_fn):
+                                    if not allows_fn(
+                                        tenant_id=ws_tenant,
+                                        principal_id=caller_pid,
+                                        properties=n_props,
+                                    ):
+                                        continue
+                                else:
+                                    n_tenant = (
+                                        getattr(n_scope, "tenant_id", None) if n_scope else None
+                                    )
+                                    if ws_tenant and n_tenant and n_tenant != ws_tenant:
+                                        continue
+                                    n_owner = str(n_props.get("owner_principal_id") or "").strip()
+                                    if n_owner and (not caller_pid or n_owner != caller_pid):
+                                        continue
+                                if (
+                                    ch_tok in str(getattr(nd, "id", "")).lower()
+                                    or ch_tok in str(getattr(nd, "label", "")).lower()
+                                ):
+                                    matched_ids.append(str(nid))
+                        obs_summary = (
+                            f"Read-only observation evaluated ({', '.join(summary_parts)}; "
+                            f"obs_id={dialogue.observation_id}; matching_graph_nodes={len(matched_ids)}; "
+                            f"evidence_ids={matched_ids[:16]}; mutations_applied=0)."
+                        )
+                        out_status = "read_only_evaluated"
+                    else:
+                        obs_summary = (
+                            f"Read-only observation admitted ({', '.join(summary_parts)}; "
+                            f"obs_id={dialogue.observation_id}; no query requested; mutations_applied=0)."
+                        )
+                        out_status = "read_only_admitted"
+                    return LanguageTurnResult(
+                        raw_input=obs_query,
+                        language=eff_lang,
+                        semantic_frame=SemanticFrame(
+                            frame_type=FrameType.ASSERTION,
+                            metadata=LanguageMetadata(language=eff_lang, raw_text=obs_summary),
+                        ),
+                        is_success=True,
+                        response_text=obs_summary,
+                        turn_status=out_status,
+                        memory_commit_status="read_only_skipped",
+                    )
+                return LanguageTurnResult(
+                    raw_input="",
+                    language=eff_lang,
+                    semantic_frame=SemanticFrame(
+                        frame_type=FrameType.ERROR,
+                        metadata=LanguageMetadata(
+                            language=eff_lang,
+                            raw_text="",
+                        ),
+                        error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
+                        error_detail="read_only_observation_payload_unavailable",
+                    ),
+                    is_success=False,
+                    error_type=LanguageErrorType.UNSUPPORTED_CONSTRUCTION,
+                    error_detail="read_only_observation_payload_unavailable",
+                    response_text="",
+                    turn_status="unavailable",
+                    memory_commit_status="read_only_skipped",
+                )
+        else:
+            text = str(dialogue)
         speaker = (
             str(dialogue.metadata.get("speaker_id", speaker_id))
             if isinstance(dialogue, ObservationEnvelope)

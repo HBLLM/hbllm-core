@@ -446,7 +446,7 @@ class MathematicalCorpusEngine:
                 source_span_id=sid,
             )
 
-        # Deduplicate node ops before commit
+        # Deduplicate node ops and commit nodes + valid edges in ONE atomic transaction
         committed_nodes = 0
         if workspace is not None and tx_ops:
             node_ops: list[TransactionOperation] = []
@@ -460,26 +460,21 @@ class MathematicalCorpusEngine:
                     node_ops.append(op)
                 else:
                     edge_ops.append(op)
-            if node_ops:
-                tx_n = workspace.commit_operations(
-                    node_ops, author="mathematical_corpus_bridge", tenant_id=tenant_id
+            valid_ids = seen_nids | set(workspace.graph.nodes.keys())
+            safe_edges = [
+                e
+                for e in edge_ops
+                if e.edge_data
+                and all(nid in valid_ids for nid in (e.edge_data.get("sources") or ()))
+                and all(nid in valid_ids for nid in (e.edge_data.get("targets") or ()))
+            ]
+            combined_ops = [*node_ops, *safe_edges]
+            if combined_ops:
+                tx_all = workspace.commit_operations(
+                    combined_ops, author="mathematical_corpus_bridge", tenant_id=tenant_id
                 )
-                if tx_n.is_committed:
+                if tx_all.is_committed:
                     committed_nodes += len(node_ops)
-            if edge_ops:
-                # Filter any edge whose endpoints aren't in node_ops or workspace yet
-                valid_ids = seen_nids | set(workspace.graph.nodes.keys())
-                safe_edges = [
-                    e
-                    for e in edge_ops
-                    if e.edge_data
-                    and all(nid in valid_ids for nid in (e.edge_data.get("sources") or ()))
-                    and all(nid in valid_ids for nid in (e.edge_data.get("targets") or ()))
-                ]
-                if safe_edges:
-                    workspace.commit_operations(
-                        safe_edges, author="mathematical_corpus_bridge", tenant_id=tenant_id
-                    )
 
         report_res: CompiledArtifactResult | None = None
         if compile_report:

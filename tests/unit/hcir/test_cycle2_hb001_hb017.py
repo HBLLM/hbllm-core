@@ -1590,11 +1590,10 @@ async def test_r2_f01_factory_and_serving_envelope_authority(tmp_path: Any) -> N
     assert res_auth.is_committed is True
 
     # Real Studio ingress workspace uses CommitAuthorityRegistry + strict envelope commits
-    prev_sws = _state.pop("studio_workspace", None)
-    prev_ssvc = _state.pop("studio_services", None)
-    prev_sgrant = _state.pop("studio_seed_grant", None)
+    prev_sws = _state.pop("studio_workspaces", None)
+    prev_sgrant = _state.pop("studio_seed_grants", None)
     try:
-        studio_ws = resolve_studio_workspace()
+        studio_ws = resolve_studio_workspace("tenant_studio_test")
         assert getattr(studio_ws.transaction_manager, "_authority_registry", None) is not None
         client = TestClient(app)
         resp_unauth = client.post(
@@ -1602,15 +1601,12 @@ async def test_r2_f01_factory_and_serving_envelope_authority(tmp_path: Any) -> N
         )
         assert resp_unauth.status_code in (401, 403, 422)
     finally:
-        _state.pop("studio_workspace", None)
-        _state.pop("studio_services", None)
-        _state.pop("studio_seed_grant", None)
+        _state.pop("studio_workspaces", None)
+        _state.pop("studio_seed_grants", None)
         if prev_sws is not None:
-            _state["studio_workspace"] = prev_sws
-        if prev_ssvc is not None:
-            _state["studio_services"] = prev_ssvc
+            _state["studio_workspaces"] = prev_sws
         if prev_sgrant is not None:
-            _state["studio_seed_grant"] = prev_sgrant
+            _state["studio_seed_grants"] = prev_sgrant
 
 
 @pytest.mark.asyncio
@@ -1951,14 +1947,14 @@ async def test_r2_f04_privileged_retirement_and_replay_math_isolation() -> None:
     )
     resolver.register(
         CapabilityImplementation(
-            capability_name="math.discover",
+            capability_name="math.symmetry_score",
             implementation_id="custom_probe",
             executor=_SandboxMathProbeExec(),
         )
     )
     sb.register_policy(
         SandboxedCapabilityPolicy(
-            capability_name="math.discover",
+            capability_name="math.symmetry_score",
             provider_id="custom_probe",
             trust_level=TrustLevel.VERIFIED,
             permissions=CapabilityPermissions(),
@@ -2008,7 +2004,7 @@ async def test_r2_f04_privileged_retirement_and_replay_math_isolation() -> None:
             instructions=[
                 Instruction(
                     opcode=Opcode.EXECUTE,
-                    params={"capability": "math.discover", "params": {"x": 4}, "bind": "$r0"},
+                    params={"capability": "math.symmetry_score", "params": {"x": 4}, "bind": "$r0"},
                 ),
                 Instruction(opcode=Opcode.RETURN, params={"yield": ["$r0"]}),
             ]
@@ -2300,10 +2296,9 @@ async def test_gate01_single_commit_authority_quarantine_logs_rollback_and_concu
         )
         assert mcp_q["updated"] is False
 
-        # Studio ingress commits through studio_services.transaction_manager and obeys quarantine
-        studio_ws = resolve_studio_workspace()
-        studio_svc = _state["studio_services"]
-        studio_tm = studio_svc.transaction_manager
+        # Studio ingress commits through canonical tenant workspace transaction_manager and obeys quarantine (CU-R02)
+        studio_ws = resolve_studio_workspace("tenant_studio")
+        studio_tm = studio_ws.transaction_manager
         req_mock = SimpleNamespace(
             state=SimpleNamespace(
                 tenant_id="tenant_studio",

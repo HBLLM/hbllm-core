@@ -85,7 +85,7 @@ def test_quad_modal_percepts_map_to_words_and_book_knowledge_with_empirical_veri
     tenant = "tenant_k2"
     scene = "lab_demo"
 
-    # 1. Read book knowledge into HCIR (default shared curriculum scope)
+    # 1. Read book knowledge into HCIR (explicitly granted public shared curriculum, MM-012)
     book_text = (
         "A beacon is a device. "
         "A beacon is above 80 degrees. "
@@ -95,6 +95,23 @@ def test_quad_modal_percepts_map_to_words_and_book_knowledge_with_empirical_veri
     ingestor = ReadingCurriculumIngestor()
     stats = ingestor.ingest_book(book_text, ws, source_name="engineering_manual.txt")
     assert stats.nodes_committed >= 2
+    grant_ops = []
+    for n in list(ws.graph.all_nodes()):
+        if n.scope.tenant_id == "default" and (
+            getattr(n, "domain", None) == "t4_reading_curriculum"
+            or "t4_reading_curriculum" in (getattr(n, "tags", None) or [])
+        ):
+            nd = n.model_dump()
+            props = dict(nd.get("properties") or {})
+            props["visibility"] = "public"
+            nd["properties"] = props
+            grant_ops.append(
+                TransactionOperation(op=TransactionOp.UPSERT_NODE, node_id=n.id, node_data=nd)
+            )
+    if grant_ops:
+        assert ws.commit_operations(
+            grant_ops, author="test_k2_grant", tenant_id="default"
+        ).is_committed
 
     # 2. Ground Image + OCR ("BEACON" label inside shape)
     vis_res = ImageToSymbolicDeRenderer().de_render(
@@ -504,6 +521,7 @@ def test_multimodal_capabilities_and_studio_endpoints(monkeypatch: pytest.Monkey
     class _DummyBrain:
         def __init__(self, svc: KernelServices) -> None:
             self.hcir_services = svc
+            self.tenant_id = tenant
 
     prev_brain = _state.get("brain")
     prev_studio_ws = _state.get("studio_workspace")

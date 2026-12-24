@@ -83,11 +83,13 @@ class TestVisualConceptNode:
 
 class TestVisionNodeProviderDelegation:
     def test_default_no_provider(self) -> None:
-        """VisionNode without provider should still work (hash fallback)."""
+        """VisionNode fails closed without provider; explicit opt-in enables hash fallback (MM-027)."""
         from hbllm.perception.vision_node import VisionNode
 
         node = VisionNode("test_vision")
         assert node._vision_provider is None
-        # Hash-based fallback should produce something
-        result = node._embed_image("test_image_path")
+        assert node._embed_image("test_image_path") == []
+
+        opt_in = VisionNode("test_vision_opt_in", allow_hash_embedding_fallback=True)
+        result = opt_in._embed_image("test_image_path")
         assert len(result) == 768

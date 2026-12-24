@@ -34,14 +34,22 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class PerceptionEvent:
-    """A single perception event from any modality."""
+    """A single perception event from any modality with explicit isolation scope (MM-035)."""
 
     modality: str  # "audio", "visual", "system", "text", etc.
     content: str
     timestamp: float = field(default_factory=time.time)
     confidence: float = 1.0
     source: str = ""
+    tenant_id: str = ""
+    principal_id: str = ""
+    session_id: str = ""
+    clock_domain: str = "wall_utc"
     metadata: dict[str, Any] = field(default_factory=dict)
+    received_mono: float = field(default_factory=time.monotonic)
+
+    def scope_key(self) -> tuple[str, str, str]:
+        return (self.tenant_id, self.principal_id, self.session_id)
 
     def age_seconds(self) -> float:
         return time.time() - self.timestamp
@@ -150,8 +158,9 @@ class PerceptionFuser:
 
                 self._audio_ensemble = AudioPerceptionEnsemble()
 
-        # Sliding window of recent perception events
+        # Sliding windows partitioned by (tenant_id, principal_id, session_id) (MM-035)
         self._window: deque[PerceptionEvent] = deque(maxlen=max_events)
+        self._scoped_windows: dict[tuple[str, str, str], deque[PerceptionEvent]] = {}
 
         # Debounce timer for fusion
         self._fusion_task: asyncio.Task[None] | None = None
@@ -179,40 +188,71 @@ class PerceptionFuser:
             self._audio_ensemble = AudioPerceptionEnsemble()
         return self._audio_ensemble.step(signals)
 
-    def correlate_window(self) -> list[CorrelationCandidate]:
-        """Compute cross-modal correlations among events in the window."""
+    def correlate_window(
+        self,
+        *,
+        tenant_id: str | None = None,
+        principal_id: str | None = None,
+        session_id: str | None = None,
+        clock_domain: str | None = None,
+    ) -> list[CorrelationCandidate]:
+        """Compute cross-modal correlations strictly within matching scope AND clock_domain (MM-035)."""
         self._prune_window()
-        envelopes: list[ObservationEnvelope] = []
+        if (
+            tenant_id is not None
+            or principal_id is not None
+            or session_id is not None
+            or clock_domain is not None
+        ):
+            t_f = tenant_id or ""
+            p_f = principal_id or ""
+            s_f = session_id or ""
+            base_wins = [
+                win
+                for (wt, wp, ws), win in self._scoped_windows.items()
+                if wt == t_f and wp == p_f and ws == s_f
+            ]
+        elif self._scoped_windows:
+            base_wins = list(self._scoped_windows.values())
+        else:
+            base_wins = [self._window]
 
-        for event in self._window:
-            obs_id = str(
-                event.metadata.get("observation_id", "") or f"{event.modality}_{id(event)}"
-            )
-            duration = float(event.metadata.get("duration", 0.5))
-            direction = event.metadata.get("direction_degrees")
-            direction_val = float(direction) if direction is not None else None
+        # Sub-partition every window by clock_domain so incomparable clocks never correlate (MM-035).
+        windows: list[list[PerceptionEvent]] = []
+        for raw_win in base_wins:
+            by_clock: dict[str, list[PerceptionEvent]] = {}
+            for ev in raw_win:
+                if clock_domain is not None and ev.clock_domain != clock_domain:
+                    continue
+                by_clock.setdefault(ev.clock_domain, []).append(ev)
+            windows.extend(by_clock.values())
 
-            envelopes.append(
-                ObservationEnvelope(
-                    observation_id=obs_id,
-                    modality=event.modality,
-                    start_time=event.timestamp,
-                    end_time=event.timestamp + duration,
-                    direction_degrees=direction_val,
-                )
-            )
-
-        # Group envelopes by modality
         candidates: list[CorrelationCandidate] = []
-        modalities = {e.modality for e in envelopes}
-        mod_list = sorted(modalities)
-
-        for i in range(len(mod_list)):
-            for j in range(i + 1, len(mod_list)):
-                m1_envs = [e for e in envelopes if e.modality == mod_list[i]]
-                m2_envs = [e for e in envelopes if e.modality == mod_list[j]]
-                matches = self._correlation_engine.correlate_batch(m1_envs, m2_envs)
-                candidates.extend(matches)
+        for win in windows:
+            envelopes: list[ObservationEnvelope] = []
+            for event in win:
+                obs_id = str(
+                    event.metadata.get("observation_id", "") or f"{event.modality}_{id(event)}"
+                )
+                duration = float(event.metadata.get("duration", 0.5))
+                direction = event.metadata.get("direction_degrees")
+                direction_val = float(direction) if direction is not None else None
+                envelopes.append(
+                    ObservationEnvelope(
+                        observation_id=obs_id,
+                        modality=event.modality,
+                        start_time=event.timestamp,
+                        end_time=event.timestamp + duration,
+                        direction_degrees=direction_val,
+                    )
+                )
+            modalities = {e.modality for e in envelopes}
+            mod_list = sorted(modalities)
+            for i in range(len(mod_list)):
+                for j in range(i + 1, len(mod_list)):
+                    m1_envs = [e for e in envelopes if e.modality == mod_list[i]]
+                    m2_envs = [e for e in envelopes if e.modality == mod_list[j]]
+                    candidates.extend(self._correlation_engine.correlate_batch(m1_envs, m2_envs))
 
         if self._correlation_transaction is not None and candidates:
             self._correlation_transaction.commit_batch(candidates)
@@ -220,11 +260,49 @@ class PerceptionFuser:
         self._total_correlations += len(candidates)
         return candidates
 
+    def _filter_domain_window(self, win: deque[PerceptionEvent]) -> deque[PerceptionEvent]:
+        """Prune events per clock_domain so monotonic/custom clocks never compare against wall time (MM-035)."""
+        if not win:
+            return win
+        wall_cutoff = time.time() - self.window_seconds
+        now_mono = time.monotonic()
+        mono_cutoff = now_mono - self.window_seconds
+        domain_max: dict[str, float] = {}
+        wall_domains = ("", "wall", "utc", "wall_utc", "system")
+        for ev in win:
+            dom = ev.clock_domain
+            if dom not in (*wall_domains, "monotonic"):
+                prev = domain_max.get(dom)
+                if prev is None or ev.timestamp > prev:
+                    domain_max[dom] = ev.timestamp
+        kept: deque[PerceptionEvent] = deque()
+        for ev in win:
+            dom = ev.clock_domain
+            if (now_mono - ev.received_mono) > self.window_seconds:
+                continue
+            if dom == "monotonic":
+                if ev.timestamp >= mono_cutoff:
+                    kept.append(ev)
+            elif dom in wall_domains:
+                if ev.timestamp >= wall_cutoff:
+                    kept.append(ev)
+            else:
+                if ev.timestamp >= domain_max[dom] - self.window_seconds:
+                    kept.append(ev)
+        return kept
+
     def _prune_window(self) -> None:
-        """Remove events older than the window."""
-        cutoff = time.time() - self.window_seconds
-        while self._window and self._window[0].timestamp < cutoff:
-            self._window.popleft()
+        """Remove events older than the window per clock domain across global and scoped deques."""
+        self._window = self._filter_domain_window(self._window)
+        empty_keys: list[tuple[str, str, str]] = []
+        for skey, win in list(self._scoped_windows.items()):
+            kept = self._filter_domain_window(win)
+            if not kept:
+                empty_keys.append(skey)
+            else:
+                self._scoped_windows[skey] = kept
+        for skey in empty_keys:
+            self._scoped_windows.pop(skey, None)
 
     async def on_perception_event(self, message: Message) -> None:
         """Process incoming perception events from the bus.
@@ -289,15 +367,33 @@ class PerceptionFuser:
         if gate_level is not None:
             metadata["snn_gate_level"] = gate_level
 
+        raw_ts = payload.get("timestamp")
+        if raw_ts is None:
+            raw_ts = getattr(message, "timestamp", None)
+        if hasattr(raw_ts, "timestamp") and callable(raw_ts.timestamp):
+            ev_ts = float(raw_ts.timestamp())
+        elif isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+            ev_ts = float(raw_ts)
+        else:
+            ev_ts = time.time()
         event = PerceptionEvent(
             modality=modality,
             content=content,
+            timestamp=ev_ts,
             confidence=payload.get("confidence", 1.0),
             source=message.source_node_id,
+            tenant_id=str(getattr(message, "tenant_id", "") or payload.get("tenant_id") or ""),
+            principal_id=str(payload.get("principal_id") or ""),
+            session_id=str(getattr(message, "session_id", "") or payload.get("session_id") or ""),
+            clock_domain=str(payload.get("clock_domain") or "wall_utc"),
             metadata=metadata,
         )
 
         self._window.append(event)
+        skey = event.scope_key()
+        if skey not in self._scoped_windows:
+            self._scoped_windows[skey] = deque(maxlen=self.max_events)
+        self._scoped_windows[skey].append(event)
         self._total_events += 1
 
         # Debounced fusion check

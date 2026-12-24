@@ -538,6 +538,7 @@ class AudioToSymbolicDeRenderer:
         adaptive_noise_floor: bool = False,
         auto_native_speech: bool = False,
         speech_workspace: Any | None = None,
+        read_only: bool = False,
     ) -> AudioDeRenderResult:
         if not tenant_id:
             raise ValueError("tenant_id must be non-empty")
@@ -562,15 +563,18 @@ class AudioToSymbolicDeRenderer:
         if auto_native_speech and not speech_spans and speech_workspace is not None:
             from hbllm.hcir.grounding.audio.native_speech import NativeSpeechGroundingEngine
 
+            # Never perform nested side-effect commits before the outer transaction (MM-014).
             native_res = NativeSpeechGroundingEngine().recognize_speech_wav(
                 speech_workspace,
                 wav_bytes,
                 tenant_id=tenant_id,
                 scene_id=scene_id,
-                commit_unknowns=(commit_mode == "governed"),
+                commit_unknowns=False,
                 use_native=use_native,
             )
             raw_speech = native_res.spans
+        if read_only:
+            evidence_store = None
         normalized_speech = [
             s if isinstance(s, SpeechSpan) else SpeechSpan.from_dict(s)
             for s in raw_speech

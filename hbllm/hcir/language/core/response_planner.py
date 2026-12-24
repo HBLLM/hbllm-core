@@ -998,6 +998,7 @@ def typed_conclusions_to_response_plan(
     """Compile verified ``TypedConclusion`` outputs into a grounded ``ResponsePlan``."""
     claims: list[AtomicClaim] = []
     ev_ids: list[str] = []
+    proof_ids_all: list[str] = []
     uncertainty_notes: list[str] = []
     for idx, tc in enumerate(conclusions):
         ident = tc.identity
@@ -1010,7 +1011,24 @@ def typed_conclusions_to_response_plan(
         ).lower()
         kind = str(getattr(getattr(tc, "kind", ""), "value", getattr(tc, "kind", ""))).lower()
         tc_ev = tuple(str(e) for e in (getattr(tc, "evidence_ids", ()) or ()) if str(e).strip())
+        tc_proofs = tuple(
+            dict.fromkeys(
+                str(d)
+                for d in (
+                    *(getattr(tc, "derivation_ids", ()) or ()),
+                    *(getattr(tc, "proof_ids", ()) or ()),
+                )
+                if str(d).strip()
+            )
+        )
         ev_ids.extend(tc_ev)
+        proof_ids_all.extend(tc_proofs)
+        is_unverified_or_conflict = tv in ("unknown", "conflicted") or kind in (
+            "hypothesis",
+            "analogical_proposal",
+            "intervention_outcome",
+            "conflict_record",
+        )
         if tv == "conflicted" or kind == "conflict_record":
             text = f"Conflicting evidence on {subj} {pred} {obj}".strip() + "."
             uncertainty_notes.append(f"Conflicted proposition on {subj} {pred}")
@@ -1035,13 +1053,16 @@ def typed_conclusions_to_response_plan(
                 text=text,
                 polarity=pol,
                 evidence_ids=tc_ev,
-                proof_ids=tuple(str(d) for d in (getattr(tc, "derivation_ids", ()) or ())),
+                proof_ids=tc_proofs,
                 confidence=float(getattr(tc, "confidence", 0.5)),
-                grounded=(tv in ("true", "false") and bool(tc_ev)),
+                grounded=(
+                    not is_unverified_or_conflict and tv in ("true", "false") and bool(tc_ev)
+                ),
                 invented=False,
             )
         )
     ev_unique = tuple(dict.fromkeys(ev_ids))
+    proof_unique = tuple(dict.fromkeys(proof_ids_all))
     sec = ResponseSection(
         section_id="sec_reasoning",
         title="Reasoning Summary",
@@ -1058,7 +1079,7 @@ def typed_conclusions_to_response_plan(
         topic=topic,
         required_claims=tuple(claims),
         evidence_ids=ev_unique,
-        proof_ids=(),
+        proof_ids=proof_unique,
         sections=(sec,) if claims else (),
         uncertainty_notes=tuple(dict.fromkeys(uncertainty_notes)),
     )

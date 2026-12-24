@@ -742,20 +742,343 @@ def _normalize_confidence(raw: Any) -> float | None:
     return val
 
 
+_TERMINAL_TURN_STATUSES: frozenset[str] = frozenset(
+    {
+        "pending_intervention",
+        "budget_exceeded",
+        "cancelled",
+        "denied",
+        "refused",
+        "conflicted",
+        "unsupported",
+        "persistence_failed",
+        "read_only_evaluated",
+        "read_only_admitted",
+        "unavailable",
+        "partial",
+        "unknown",
+        "failed",
+        "error",
+        "stale",
+        "invalid",
+    }
+)
+
+
+_IDEMPOTENCY_CACHE: dict[tuple[str, str, str, str], tuple[str, dict[str, Any]]] = {}
+_IDEMPOTENCY_INFLIGHT: dict[tuple[str, str, str, str], tuple[str, asyncio.Event]] = {}
+_IDEMPOTENCY_LOCK = asyncio.Lock()
+_IDEMPOTENCY_MAX_ENTRIES = 2048
+_MAX_SSE_CHUNKS = 4096
+
+
+def _build_hcir_sse_response(
+    *,
+    correlation_id: str,
+    model: str,
+    text: str,
+    turn_status: str,
+    finish_reason: str,
+    pending_intervention: bool = False,
+    engine_header: str = "pure-hcir",
+    extra_headers: dict[str, str] | None = None,
+) -> StreamingResponse:
+    """Build a bounded canonical SSE StreamingResponse for /v1/chat/completions (CU-R04)."""
+
+    async def _stream() -> Any:
+        import json as _json
+
+        msg_id = f"chatcmpl-{correlation_id}"
+        created_ts = int(time.time())
+        yield (
+            "data: "
+            + _json.dumps(
+                {
+                    "id": msg_id,
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": model,
+                    "choices": [
+                        {"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}
+                    ],
+                }
+            )
+            + "\n\n"
+        )
+        if text:
+            words = text.split(" ")
+            # Keep total emitted content chunks bounded at _MAX_SSE_CHUNKS.
+            chunk_words = max(1, (len(words) + _MAX_SSE_CHUNKS - 1) // _MAX_SSE_CHUNKS)
+            for idx in range(0, len(words), chunk_words):
+                group = " ".join(words[idx : idx + chunk_words])
+                piece = group if idx == 0 else " " + group
+                yield (
+                    "data: "
+                    + _json.dumps(
+                        {
+                            "id": msg_id,
+                            "object": "chat.completion.chunk",
+                            "created": created_ts,
+                            "model": model,
+                            "choices": [
+                                {"index": 0, "delta": {"content": piece}, "finish_reason": None}
+                            ],
+                        }
+                    )
+                    + "\n\n"
+                )
+        yield (
+            "data: "
+            + _json.dumps(
+                {
+                    "id": msg_id,
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": model,
+                    "hbllm_turn_status": turn_status,
+                    "pending_intervention": pending_intervention,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                }
+            )
+            + "\n\n"
+        )
+        yield "data: [DONE]\n\n"
+
+    headers = {
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+        "X-HBLLM-Engine": engine_header,
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+    return StreamingResponse(_stream(), media_type="text/event-stream", headers=headers)
+
+
+async def _reserve_idempotency(
+    *,
+    tenant_id: str,
+    principal_id: str,
+    session_id: str,
+    idempotency_key: str,
+    request_digest: str,
+    route_scope: str = "oai_chat",
+    wait_timeout: float = 30.0,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Atomically reserve an idempotency key via durable TaskIdempotencyStore (CU-R04)."""
+    from hbllm.serving.routes.tasks import _get_idempotency_store
+
+    clean_key = (idempotency_key or "").strip()
+    if not clean_key:
+        return True, None
+    store = _get_idempotency_store()
+    site_scope = f"{route_scope}:{session_id}" if session_id else route_scope
+    ckey = (tenant_id, principal_id, site_scope, clean_key)
+    deadline = time.monotonic() + min(max(0.1, float(wait_timeout)), 30.0)
+    while True:
+        async with _IDEMPOTENCY_LOCK:
+            state, payload = store.reserve_or_get(
+                tenant_id=tenant_id,
+                site_scope=site_scope,
+                run_id=clean_key,
+                payload_digest=request_digest,
+                principal_id=principal_id,
+                actor_ref=principal_id,
+                legacy_scope_prefix=(
+                    "oai_chat" if not session_id and route_scope == "oai_chat" else ""
+                ),
+            )
+            if state == "forbidden":
+                raise HTTPException(
+                    status_code=403,
+                    detail="Idempotency-Key belongs to a different principal",
+                )
+            if state == "conflict":
+                raise HTTPException(
+                    status_code=409,
+                    detail="Idempotency-Key reused with conflicting request payload",
+                )
+            if state == "unknown":
+                raise HTTPException(
+                    status_code=409,
+                    detail="Prior idempotent request outcome unknown after dispatch; reconciliation required",
+                )
+            if state == "completed" and payload is not None:
+                return False, payload
+            if state == "reserved":
+                _IDEMPOTENCY_INFLIGHT[ckey] = (request_digest, asyncio.Event())
+                return True, None
+            inflight = _IDEMPOTENCY_INFLIGHT.get(ckey)
+            if inflight is None:
+                # In-progress in another worker/prior process; do not spin indefinitely.
+                raise HTTPException(
+                    status_code=409,
+                    detail="Idempotent request already in progress",
+                )
+            in_digest, in_event = inflight
+            if in_digest != request_digest:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Idempotency-Key reused with conflicting in-flight request payload",
+                )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise HTTPException(
+                status_code=409,
+                detail="Timed out waiting for in-flight idempotent request",
+            )
+        try:
+            await asyncio.wait_for(in_event.wait(), timeout=remaining)
+        except asyncio.TimeoutError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="Timed out waiting for in-flight idempotent request",
+            ) from exc
+
+
+async def _finish_idempotency(
+    *,
+    tenant_id: str,
+    principal_id: str,
+    session_id: str,
+    idempotency_key: str,
+    request_digest: str,
+    response_payload: dict[str, Any] | None,
+    route_scope: str = "oai_chat",
+    outcome: str | None = None,
+) -> None:
+    """Persist completed receipt via CAS, mark unknown, or release pre-dispatch reservation."""
+    from hbllm.serving.routes.tasks import _get_idempotency_store
+
+    clean_key = (idempotency_key or "").strip()
+    if not clean_key:
+        return
+    store = _get_idempotency_store()
+    site_scope = f"{route_scope}:{session_id}" if session_id else route_scope
+    ckey = (tenant_id, principal_id, site_scope, clean_key)
+    cas_rejected = False
+    async with _IDEMPOTENCY_LOCK:
+        if response_payload is not None:
+            completed_ok = store.complete(
+                tenant_id=tenant_id,
+                site_scope=site_scope,
+                run_id=clean_key,
+                payload_digest=request_digest,
+                response=response_payload,
+                principal_id=principal_id,
+                actor_ref=principal_id,
+            )
+            if not completed_ok:
+                cas_rejected = True
+            else:
+                if len(_IDEMPOTENCY_CACHE) >= _IDEMPOTENCY_MAX_ENTRIES:
+                    oldest = next(iter(_IDEMPOTENCY_CACHE))
+                    _IDEMPOTENCY_CACHE.pop(oldest, None)
+                _IDEMPOTENCY_CACHE[ckey] = (request_digest, response_payload)
+        elif outcome == "unknown":
+            store.mark_unknown(
+                tenant_id=tenant_id,
+                site_scope=site_scope,
+                run_id=clean_key,
+                payload_digest=request_digest,
+                detail={"status": "unknown", "reason": "exception_after_dispatch"},
+                principal_id=principal_id,
+                actor_ref=principal_id,
+            )
+        else:
+            store.release_incomplete(
+                tenant_id=tenant_id,
+                site_scope=site_scope,
+                run_id=clean_key,
+                payload_digest=request_digest,
+                principal_id=principal_id,
+                actor_ref=principal_id,
+            )
+        inflight = _IDEMPOTENCY_INFLIGHT.pop(ckey, None)
+        if inflight is not None:
+            inflight[1].set()
+    if cas_rejected:
+        raise HTTPException(
+            status_code=409,
+            detail="Idempotent completion rejected by CAS; prior state already finalized or unknown",
+        )
+
+
+def _check_or_record_idempotency(
+    *,
+    tenant_id: str,
+    principal_id: str,
+    session_id: str,
+    idempotency_key: str,
+    request_digest: str,
+    response_payload: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Enforce scoped idempotency with payload-conflict 409 (CU-R04)."""
+    clean_key = (idempotency_key or "").strip()
+    if not clean_key:
+        return None
+    ckey = (tenant_id, principal_id, session_id, clean_key)
+    existing = _IDEMPOTENCY_CACHE.get(ckey)
+    if existing is not None:
+        prev_digest, prev_payload = existing
+        if prev_digest != request_digest:
+            raise HTTPException(
+                status_code=409,
+                detail="Idempotency-Key reused with conflicting request payload",
+            )
+        return prev_payload
+    if response_payload is not None:
+        if len(_IDEMPOTENCY_CACHE) >= _IDEMPOTENCY_MAX_ENTRIES:
+            oldest = next(iter(_IDEMPOTENCY_CACHE))
+            _IDEMPOTENCY_CACHE.pop(oldest, None)
+        _IDEMPOTENCY_CACHE[ckey] = (request_digest, response_payload)
+    return None
+
+
+def _map_openai_finish_reason(turn_status: str, pending_intv: bool) -> str:
+    if pending_intv:
+        return "stop"
+    st = (turn_status or "").lower()
+    if st in ("denied", "refused"):
+        return "content_filter"
+    if st == "budget_exceeded":
+        return "length"
+    return "stop"
+
+
 async def _try_pure_hcir_chat_result(
     tenant_id: str,
     text: str,
     *,
     session_id: str = "default_session",
     principal: Any | None = None,
-) -> tuple[str, float | None, str | None, bool] | None:
-    """Attempt a deterministic Pure-HCIR turn via the per-tenant `CognitiveSystemRegistry`."""
+    attributed_history: list[dict[str, str]] | None = None,
+) -> tuple[str, float | None, str | None, bool, str] | None:
+    """Attempt a deterministic Pure-HCIR turn via the per-tenant `CognitiveSystemRegistry`.
+
+    Returns ``(response_text, confidence, intervention_id, pending_intervention, turn_status)``
+    or ``None`` only when Pure-HCIR is genuinely unavailable / non-terminal unresolved.
+    Terminal statuses are ALWAYS returned even when ``response_text`` is empty (CU-R04).
+    """
     from starlette.concurrency import run_in_threadpool
 
     from hbllm.serving.cognitive_registry import get_cognitive_registry
 
     registry = _state.get("cognitive_registry") or get_cognitive_registry()
     _state.setdefault("cognitive_registry", registry)
+    ephemeral_hist = (
+        [
+            {
+                "source_id": f"history_{idx}",
+                "kind": "attributed_history",
+                "content": f"{m.get('role', 'user')}: {m.get('content', '')}",
+            }
+            for idx, m in enumerate(attributed_history)
+            if m.get("content")
+        ]
+        if attributed_history
+        else None
+    )
+    execution_started = False
     try:
         override_system = _state.get("cognitive_system")
         if override_system is not None:
@@ -767,37 +1090,63 @@ async def _try_pure_hcir_chat_result(
                 call_kw["principal"] = principal
             if accepts_var_kw or "session_id" in params:
                 call_kw["session_id"] = session_id
+            if ephemeral_hist and (accepts_var_kw or "ephemeral_evidence" in params):
+                call_kw["ephemeral_evidence"] = ephemeral_hist
+            execution_started = True
             hcir_result = await run_in_threadpool(
                 lambda: override_system.process_dialogue(text, **call_kw)
             )
             hcir_ok = bool(getattr(hcir_result, "is_success", False))
             hcir_text = str(getattr(hcir_result, "response_text", "") or "")
             if hcir_ok and hcir_text:
-                registry.record_session_turn(tenant_id, session_id, "user", text)
-                registry.record_session_turn(tenant_id, session_id, "assistant", hcir_text)
+                registry.record_session_turn(
+                    tenant_id, session_id, "user", text, principal=principal
+                )
+                registry.record_session_turn(
+                    tenant_id, session_id, "assistant", hcir_text, principal=principal
+                )
         else:
+            execution_started = True
             hcir_result = await registry.process_dialogue(
-                tenant_id, text, session_id=session_id, principal=principal
+                tenant_id,
+                text,
+                session_id=session_id,
+                principal=principal,
+                ephemeral_evidence=ephemeral_hist,
             )
             hcir_ok = bool(getattr(hcir_result, "is_success", False))
             hcir_text = str(getattr(hcir_result, "response_text", "") or "")
+        turn_status = str(
+            getattr(hcir_result, "turn_status", None)
+            or getattr(hcir_result, "error_type", "")
+            or ("success" if hcir_ok else "")
+        ).lower()
         if str(getattr(hcir_result, "error_type", "") or "") == "persistence_failed":
             raise HTTPException(status_code=503, detail="persistence_unavailable")
         pending_intv = bool(getattr(hcir_result, "pending_intervention", False))
         intv_id = getattr(hcir_result, "intervention_id", None)
-        if (hcir_ok or pending_intv) and hcir_text:
+        is_terminal = pending_intv or turn_status in _TERMINAL_TURN_STATUSES
+        if is_terminal or (hcir_ok and hcir_text):
             conf = _normalize_confidence(getattr(hcir_result, "confidence", None))
-            return hcir_text, conf, (str(intv_id) if intv_id else None), pending_intv
-        logger.debug(
-            "HCIR fallback to brain pipeline: %s",
-            getattr(hcir_result, "error_type", type(hcir_result).__name__),
-        )
+            eff_status = "pending_intervention" if pending_intv else (turn_status or "success")
+            return hcir_text, conf, (str(intv_id) if intv_id else None), pending_intv, eff_status
+        # CU-R04: Once execution has started, NEVER silently fall back to a second brain pipeline.
+        conf = _normalize_confidence(getattr(hcir_result, "confidence", None))
+        eff_status = turn_status or "unknown"
+        logger.debug("Pure-HCIR returned non-terminal status=%s; refusing fallback", eff_status)
+        return hcir_text, conf, (str(intv_id) if intv_id else None), pending_intv, eff_status
     except HTTPException:
         raise
     except Exception:
+        if execution_started:
+            logger.error(
+                "Pure-HCIR turn failed after execution started; refusing silent fallback",
+                exc_info=True,
+            )
+            return "", None, None, False, "error"
         fallbacks = registry.record_fallback()
         logger.warning(
-            "Pure-HCIR fast path failed (fallbacks=%d); falling back to brain pipeline",
+            "Pure-HCIR fast path failed before execution (fallbacks=%d); falling back to brain pipeline",
             fallbacks,
             exc_info=True,
         )
@@ -843,10 +1192,12 @@ async def chat(api_req: Request, request: ChatRequest) -> ChatResponse | Any:
 
     lio = await _get_tenant_large_io_service(request.tenant_id)
     if lio.should_route_large_io(request.text):
+        chat_principal = extract_principal_context(api_req)
         lio_res = await lio.process_large_turn(
             tenant_id=request.tenant_id,
             text=request.text,
             session_id=request.session_id,
+            principal_id=chat_principal.principal_id,
         )
         resp_text = str(lio_res["answer"])
         return ChatResponse(
@@ -873,7 +1224,7 @@ async def chat(api_req: Request, request: ChatRequest) -> ChatResponse | Any:
         principal=extract_principal_context(api_req),
     )
     if hcir_hit is not None:
-        resp_text, conf, intv_id, pending_intv = hcir_hit
+        resp_text, conf, intv_id, pending_intv, turn_status = hcir_hit
         return ChatResponse(
             tenant_id=request.tenant_id,
             user_id=request.user_id,
@@ -886,6 +1237,7 @@ async def chat(api_req: Request, request: ChatRequest) -> ChatResponse | Any:
             provider_used="pure-hcir",
             intervention_id=intv_id,
             pending_intervention=pending_intv,
+            turn_status=turn_status,
             usage={
                 "prompt_tokens": len(request.text.split()),
                 "completion_tokens": len(resp_text.split()),
@@ -915,15 +1267,114 @@ async def chat_stream(api_req: Request, request: ChatRequest) -> StreamingRespon
     request.user_id = getattr(api_req.state, "user_id", None) or request.tenant_id
     request.device_id = getattr(api_req.state, "device_id", None) or "unknown"
     correlation_id = str(uuid.uuid4())
-
-    hcir_hit = await _try_pure_hcir_chat(
-        request.tenant_id,
-        request.text,
-        session_id=request.session_id,
-        principal=extract_principal_context(api_req),
+    stream_principal = extract_principal_context(api_req)
+    stream_session_scope = (request.session_id or "").strip() or "default"
+    stream_headers = getattr(api_req, "headers", None)
+    stream_idem_key = (
+        (stream_headers.get("X-Idempotency-Key") or "").strip()
+        if stream_headers is not None
+        else ""
     )
+    stream_req_digest = ""
+    stream_idem_owner = True
+    if stream_idem_key:
+        import hashlib as _shash
+        import json as _sjson
+
+        stream_req_digest = _shash.sha256(
+            _sjson.dumps(
+                {
+                    "tenant_id": request.tenant_id,
+                    "principal_id": stream_principal.principal_id,
+                    "session_scope": stream_session_scope,
+                    "text": request.text,
+                    "model_size": request.model_size,
+                    "provider": request.provider,
+                    "system_prompt": request.system_prompt,
+                    "stream": True,
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+            ).encode("utf-8", errors="replace")
+        ).hexdigest()
+        stream_idem_owner, stream_cached = await _reserve_idempotency(
+            tenant_id=request.tenant_id,
+            principal_id=stream_principal.principal_id,
+            session_id=stream_session_scope,
+            idempotency_key=stream_idem_key,
+            request_digest=stream_req_digest,
+            route_scope="chat_stream",
+        )
+        if not stream_idem_owner and stream_cached is not None:
+
+            async def _replay_stream() -> Any:
+                import json as _rj
+
+                txt = str(stream_cached.get("text") or "")
+                for idx, tok in enumerate(txt.split(" ")):
+                    piece = tok if idx == 0 else " " + tok
+                    yield f"data: {_rj.dumps({'token': piece, 'done': False})}\n\n"
+                yield f"data: {_rj.dumps(stream_cached.get('terminal') or {'token': '', 'done': True})}\n\n"
+
+            return StreamingResponse(
+                _replay_stream(),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                    "X-HBLLM-Engine": str(stream_cached.get("engine") or "pure-hcir"),
+                    "X-HBLLM-Idempotent-Replay": "true",
+                    "X-Session-Id": stream_session_scope,
+                },
+            )
+
+    try:
+        hcir_hit = await _try_pure_hcir_chat_result(
+            request.tenant_id,
+            request.text,
+            session_id=request.session_id,
+            principal=stream_principal,
+        )
+    except BaseException:
+        if stream_idem_key and stream_idem_owner:
+            await _finish_idempotency(
+                tenant_id=request.tenant_id,
+                principal_id=stream_principal.principal_id,
+                session_id=stream_session_scope,
+                idempotency_key=stream_idem_key,
+                request_digest=stream_req_digest,
+                response_payload=None,
+                route_scope="chat_stream",
+                outcome="unknown",
+            )
+        raise
+
     if hcir_hit is not None:
-        hcir_text, _ = hcir_hit
+        hcir_text, conf, intv_id, pending_intv, turn_status = hcir_hit
+        terminal_payload: dict[str, Any] = {
+            "token": "",
+            "done": True,
+            "correlation_id": correlation_id,
+            "source_node": "pure-hcir",
+            "status": turn_status,
+            "confidence": conf,
+            "pending_intervention": pending_intv,
+            "intervention_id": intv_id,
+        }
+        if stream_idem_key and stream_idem_owner:
+            await _finish_idempotency(
+                tenant_id=request.tenant_id,
+                principal_id=stream_principal.principal_id,
+                session_id=stream_session_scope,
+                idempotency_key=stream_idem_key,
+                request_digest=stream_req_digest,
+                response_payload={
+                    "engine": "pure-hcir",
+                    "text": hcir_text,
+                    "terminal": terminal_payload,
+                },
+                route_scope="chat_stream",
+            )
 
         async def hcir_event_generator() -> Any:
             import json as _json
@@ -932,7 +1383,7 @@ async def chat_stream(api_req: Request, request: ChatRequest) -> StreamingRespon
             for idx, tok in enumerate(tokens):
                 piece = tok if idx == 0 else " " + tok
                 yield f"data: {_json.dumps({'token': piece, 'done': False})}\n\n"
-            yield f"data: {_json.dumps({'token': '', 'done': True, 'correlation_id': correlation_id, 'source_node': 'pure-hcir'})}\n\n"
+            yield f"data: {_json.dumps(terminal_payload)}\n\n"
 
         return StreamingResponse(
             hcir_event_generator(),
@@ -941,15 +1392,38 @@ async def chat_stream(api_req: Request, request: ChatRequest) -> StreamingRespon
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
                 "X-HBLLM-Engine": "pure-hcir",
+                "X-Session-Id": stream_session_scope,
             },
         )
-
     brain = _state.get("brain")
     bus = getattr(brain, "bus", None)
     if not bus:
+        if stream_idem_key and stream_idem_owner:
+            await _finish_idempotency(
+                tenant_id=request.tenant_id,
+                principal_id=stream_principal.principal_id,
+                session_id=stream_session_scope,
+                idempotency_key=stream_idem_key,
+                request_digest=stream_req_digest,
+                response_payload=None,
+                route_scope="chat_stream",
+                outcome="release",
+            )
         raise HTTPException(
             status_code=503,
             detail="Turn unresolved by Pure-HCIR and no brain bus configured",
+        )
+    # Keep reservation marked unknown if falling through to unreceipted brain bus stream.
+    if stream_idem_key and stream_idem_owner:
+        await _finish_idempotency(
+            tenant_id=request.tenant_id,
+            principal_id=stream_principal.principal_id,
+            session_id=stream_session_scope,
+            idempotency_key=stream_idem_key,
+            request_digest=stream_req_digest,
+            response_payload=None,
+            route_scope="chat_stream",
+            outcome="unknown",
         )
 
     stream_done = object()
@@ -1103,36 +1577,147 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
     api_timeout = config.api_timeout
     stream_timeout = config.stream_timeout
     tenant_id = require_authenticated_tenant(api_req)
-    session_id = str(uuid.uuid4())
+    explicit_session = (request.session_id or "").strip() or (
+        api_req.headers.get("X-Session-Id") or ""
+    ).strip()
+    session_id = explicit_session or str(uuid.uuid4())
+    idem_session_scope = explicit_session or "default"
     correlation_id = str(uuid.uuid4())
 
     # ── Large-I/O & Pure-HCIR fast path (non-streaming & streaming) ──
-    last_user_msg = next(
-        (m.content for m in reversed(request.messages) if m.role == "user"),
+    last_user_idx = next(
+        (i for i in range(len(request.messages) - 1, -1, -1) if request.messages[i].role == "user"),
         None,
     )
+    last_user_msg = request.messages[last_user_idx].content if last_user_idx is not None else None
+    prior_history = (
+        [{"role": m.role, "content": m.content} for m in request.messages[:last_user_idx]]
+        if last_user_idx is not None and last_user_idx > 0
+        else None
+    )
     if last_user_msg:
-        lio = await _get_tenant_large_io_service(tenant_id)
-        if lio.should_route_large_io(last_user_msg) and not request.stream:
-            from fastapi.responses import JSONResponse
+        import hashlib as _hashlib
+        import json as _idem_json
 
-            lio_res = await lio.process_large_turn(
+        oai_principal = extract_principal_context(api_req)
+        idem_key = (api_req.headers.get("X-Idempotency-Key") or "").strip()
+        # CU-R04: Stable idempotency identity independent of server-generated session_id;
+        # server-issued session_id is stored inside receipt and echoed on replay!
+        full_req_repr = _idem_json.dumps(
+            {
+                "tenant_id": tenant_id,
+                "principal_id": oai_principal.principal_id,
+                "model": request.model,
+                "stream": bool(request.stream),
+                "temperature": request.temperature,
+                "max_tokens": request.max_tokens,
+                "user": request.user,
+                "messages": [{"role": m.role, "content": m.content} for m in request.messages],
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        req_digest = _hashlib.sha256(full_req_repr.encode("utf-8", errors="replace")).hexdigest()
+        idem_owner = True
+        if idem_key:
+            idem_owner, cached = await _reserve_idempotency(
                 tenant_id=tenant_id,
-                text=last_user_msg,
-                session_id=session_id,
+                principal_id=oai_principal.principal_id,
+                session_id="",
+                idempotency_key=idem_key,
+                request_digest=req_digest,
+                wait_timeout=min(float(api_timeout), 30.0),
             )
-            lio_ans = str(lio_res["answer"])
-            return JSONResponse(
-                content={
+            if not idem_owner and cached is not None:
+                issued_sid = str(cached.get("hbllm_session_id") or "")
+                if explicit_session and issued_sid and explicit_session != issued_sid:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Idempotency-Key reused with a different session_id",
+                    )
+                replay_sid = issued_sid or idem_session_scope
+                if request.stream and cached.get("object") == "chat.completion.stream_receipt":
+                    return _build_hcir_sse_response(
+                        correlation_id=str(cached.get("correlation_id") or correlation_id),
+                        model=str(cached.get("model") or "hbllm-pure-hcir"),
+                        text=str(cached.get("text") or ""),
+                        turn_status=str(cached.get("hbllm_turn_status") or "unknown"),
+                        finish_reason=str(cached.get("finish_reason") or "stop"),
+                        pending_intervention=bool(cached.get("pending_intervention", False)),
+                        engine_header=str(cached.get("engine") or "pure-hcir"),
+                        extra_headers={
+                            "X-HBLLM-Idempotent-Replay": "true",
+                            "X-Session-Id": replay_sid,
+                        },
+                    )
+                from fastapi.responses import JSONResponse
+
+                return JSONResponse(
+                    content=cached,
+                    headers={
+                        "X-HBLLM-Idempotent-Replay": "true",
+                        "X-Session-Id": replay_sid,
+                    },
+                )
+
+        dispatched_canonical = False
+        try:
+            lio = await _get_tenant_large_io_service(tenant_id)
+            if lio.should_route_large_io(last_user_msg):
+                dispatched_canonical = True
+                lio_res = await lio.process_large_turn(
+                    tenant_id=tenant_id,
+                    text=last_user_msg,
+                    session_id=session_id,
+                    principal_id=oai_principal.principal_id,
+                    attributed_history=prior_history,
+                )
+                lio_ans = str(lio_res["answer"])
+                lio_status = str(lio_res.get("status") or ("success" if lio_ans else "unknown"))
+                lio_finish = _map_openai_finish_reason(lio_status, False)
+                if request.stream:
+                    if idem_key:
+                        await _finish_idempotency(
+                            tenant_id=tenant_id,
+                            principal_id=oai_principal.principal_id,
+                            session_id="",
+                            idempotency_key=idem_key,
+                            request_digest=req_digest,
+                            response_payload={
+                                "object": "chat.completion.stream_receipt",
+                                "correlation_id": correlation_id,
+                                "hbllm_session_id": session_id,
+                                "model": "hbllm-large-io",
+                                "engine": "hcir-large-io",
+                                "text": lio_ans,
+                                "hbllm_turn_status": lio_status,
+                                "finish_reason": lio_finish,
+                                "pending_intervention": False,
+                            },
+                        )
+                    return _build_hcir_sse_response(
+                        correlation_id=correlation_id,
+                        model="hbllm-large-io",
+                        text=lio_ans,
+                        turn_status=lio_status,
+                        finish_reason=lio_finish,
+                        engine_header="hcir-large-io",
+                        extra_headers={"X-Session-Id": session_id},
+                    )
+                from fastapi.responses import JSONResponse
+
+                lio_payload = {
                     "id": f"chatcmpl-{correlation_id}",
                     "object": "chat.completion",
                     "created": int(time.time()),
                     "model": "hbllm-large-io",
+                    "hbllm_session_id": session_id,
+                    "hbllm_turn_status": lio_status,
                     "choices": [
                         {
                             "index": 0,
                             "message": {"role": "assistant", "content": lio_ans},
-                            "finish_reason": "stop",
+                            "finish_reason": lio_finish,
                         }
                     ],
                     "usage": {
@@ -1140,31 +1725,48 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
                         "completion_tokens": len(lio_ans.split()),
                         "total_tokens": int(lio_res["llm_tokens_used"]),
                     },
-                },
-                headers={"X-HBLLM-Engine": "hcir-large-io"},
-            )
-        hcir_hit = await _try_pure_hcir_chat(
-            tenant_id,
-            last_user_msg,
-            session_id=session_id,
-            principal=extract_principal_context(api_req),
-        )
-        if hcir_hit is not None:
-            hcir_text, _ = hcir_hit
-            logger.info(
-                "HCIR autonomy: success for tenant=%s input_chars=%d",
-                tenant_id,
-                len(last_user_msg),
-            )
-            if not request.stream:
-                from fastapi.responses import JSONResponse
-
+                }
+                if idem_key:
+                    await _finish_idempotency(
+                        tenant_id=tenant_id,
+                        principal_id=oai_principal.principal_id,
+                        session_id="",
+                        idempotency_key=idem_key,
+                        request_digest=req_digest,
+                        response_payload=lio_payload,
+                    )
                 return JSONResponse(
-                    content={
+                    content=lio_payload,
+                    headers={"X-HBLLM-Engine": "hcir-large-io", "X-Session-Id": session_id},
+                )
+            dispatched_canonical = True
+            hcir_hit = await _try_pure_hcir_chat_result(
+                tenant_id,
+                last_user_msg,
+                session_id=session_id,
+                principal=oai_principal,
+                attributed_history=prior_history,
+            )
+            if hcir_hit is not None:
+                hcir_text, _conf, _intv_id, pending_intv, turn_status = hcir_hit
+                finish_reason = _map_openai_finish_reason(turn_status, pending_intv)
+                logger.info(
+                    "HCIR autonomy: status=%s for tenant=%s input_chars=%d",
+                    turn_status,
+                    tenant_id,
+                    len(last_user_msg),
+                )
+                if not request.stream:
+                    from fastapi.responses import JSONResponse
+
+                    hcir_payload = {
                         "id": f"chatcmpl-{correlation_id}",
                         "object": "chat.completion",
                         "created": int(time.time()),
                         "model": "hbllm-pure-hcir",
+                        "hbllm_session_id": session_id,
+                        "hbllm_turn_status": turn_status,
+                        "pending_intervention": pending_intv,
                         "choices": [
                             {
                                 "index": 0,
@@ -1172,7 +1774,7 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
                                     "role": "assistant",
                                     "content": hcir_text,
                                 },
-                                "finish_reason": "stop",
+                                "finish_reason": finish_reason,
                             }
                         ],
                         "usage": {
@@ -1180,29 +1782,73 @@ async def chat_completions(api_req: Request, request: OpenAICompletionRequest) -
                             "completion_tokens": len(hcir_text.split()),
                             "total_tokens": 0,
                         },
-                    },
-                    headers={"X-HBLLM-Engine": "pure-hcir"},
+                    }
+                    if idem_key:
+                        await _finish_idempotency(
+                            tenant_id=tenant_id,
+                            principal_id=oai_principal.principal_id,
+                            session_id="",
+                            idempotency_key=idem_key,
+                            request_digest=req_digest,
+                            response_payload=hcir_payload,
+                        )
+                    return JSONResponse(
+                        content=hcir_payload,
+                        headers={"X-HBLLM-Engine": "pure-hcir", "X-Session-Id": session_id},
+                    )
+                if idem_key:
+                    await _finish_idempotency(
+                        tenant_id=tenant_id,
+                        principal_id=oai_principal.principal_id,
+                        session_id="",
+                        idempotency_key=idem_key,
+                        request_digest=req_digest,
+                        response_payload={
+                            "object": "chat.completion.stream_receipt",
+                            "correlation_id": correlation_id,
+                            "hbllm_session_id": session_id,
+                            "model": "hbllm-pure-hcir",
+                            "engine": "pure-hcir",
+                            "text": hcir_text,
+                            "hbllm_turn_status": turn_status,
+                            "finish_reason": finish_reason,
+                            "pending_intervention": pending_intv,
+                        },
+                    )
+                return _build_hcir_sse_response(
+                    correlation_id=correlation_id,
+                    model="hbllm-pure-hcir",
+                    text=hcir_text,
+                    turn_status=turn_status,
+                    finish_reason=finish_reason,
+                    pending_intervention=pending_intv,
+                    engine_header="pure-hcir",
+                    extra_headers={"X-Session-Id": session_id},
                 )
-
-            async def hcir_completion_stream() -> Any:
-                import json as _json
-
-                yield f"data: {_json.dumps({'id': f'chatcmpl-{correlation_id}', 'object': 'chat.completion.chunk', 'created': int(time.time()), 'model': 'hbllm-pure-hcir', 'choices': [{'index': 0, 'delta': {'role': 'assistant'}, 'finish_reason': None}]})}\n\n"
-                for idx, tok in enumerate(hcir_text.split(" ")):
-                    piece = tok if idx == 0 else " " + tok
-                    yield f"data: {_json.dumps({'id': f'chatcmpl-{correlation_id}', 'object': 'chat.completion.chunk', 'created': int(time.time()), 'model': 'hbllm-pure-hcir', 'choices': [{'index': 0, 'delta': {'content': piece}, 'finish_reason': None}]})}\n\n"
-                yield f"data: {_json.dumps({'id': f'chatcmpl-{correlation_id}', 'object': 'chat.completion.chunk', 'created': int(time.time()), 'model': 'hbllm-pure-hcir', 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]})}\n\n"
-                yield "data: [DONE]\n\n"
-
-            return StreamingResponse(
-                hcir_completion_stream(),
-                media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "X-Accel-Buffering": "no",
-                    "X-HBLLM-Engine": "pure-hcir",
-                },
-            )
+            if idem_key and idem_owner:
+                brain_chk = _state.get("brain")
+                bus_chk = getattr(brain_chk, "bus", None)
+                await _finish_idempotency(
+                    tenant_id=tenant_id,
+                    principal_id=oai_principal.principal_id,
+                    session_id="",
+                    idempotency_key=idem_key,
+                    request_digest=req_digest,
+                    response_payload=None,
+                    outcome="unknown" if bus_chk else "release",
+                )
+        except BaseException:
+            if idem_key and idem_owner:
+                await _finish_idempotency(
+                    tenant_id=tenant_id,
+                    principal_id=oai_principal.principal_id,
+                    session_id="",
+                    idempotency_key=idem_key,
+                    request_digest=req_digest,
+                    response_payload=None,
+                    outcome="unknown" if dispatched_canonical else "release",
+                )
+            raise
 
     # ── Brain pipeline path (existing) ───────────────────────────────
     # Flatten the messages list into a single prompt for HBLLM
@@ -1355,9 +2001,12 @@ async def chat_websocket(ws: WebSocket) -> None:
 
     import jwt as pyjwt
 
-    from hbllm.security.tenant_guard import TenantContext
-
     # ── 1. Extract and verify JWT ──
+    from hbllm.hcir.kernel.normative import PrincipalContext
+    from hbllm.hcir.types import TrustTier
+    from hbllm.security.tenant_guard import TenantContext
+    from hbllm.serving.auth import _role_to_trust_tier
+
     token = ws.query_params.get("token", "")
     unsafe_dev_auth = os.environ.get("HBLLM_UNSAFE_DEV_AUTH", "").strip().lower() in (
         "1",
@@ -1369,6 +2018,13 @@ async def chat_websocket(ws: WebSocket) -> None:
 
         tenant_id, device_id = resolve_sovereign_identity()
         user_id = tenant_id
+        ws_principal = PrincipalContext(
+            principal_id=str(user_id),
+            role_tag="owner",
+            trust_tier=TrustTier.ADMIN,
+            auth_method="unsafe_dev_auth_ws",
+            auth_confidence=0.5,
+        )
     else:
         if not token:
             await ws.close(code=1008, reason="Missing authentication token")
@@ -1400,6 +2056,14 @@ async def chat_websocket(ws: WebSocket) -> None:
                 return
             user_id = payload.get("user_id", "default")
             device_id = payload.get("device_id", "default")
+            role_tag = str(payload.get("role", "member") or "member")
+            ws_principal = PrincipalContext(
+                principal_id=str(user_id),
+                role_tag=role_tag,
+                trust_tier=_role_to_trust_tier(role_tag, payload.get("trust_tier")),
+                auth_method="jwt_ws",
+                auth_confidence=1.0,
+            )
         except pyjwt.ExpiredSignatureError:
             await ws.close(code=1008, reason="Token expired")
             return
@@ -1438,9 +2102,11 @@ async def chat_websocket(ws: WebSocket) -> None:
                     continue
 
                 correlation_id = str(uuid.uuid4())
-                hcir_hit = await _try_pure_hcir_chat(tenant_id, text, session_id=session_id)
+                hcir_hit = await _try_pure_hcir_chat_result(
+                    tenant_id, text, session_id=session_id, principal=ws_principal
+                )
                 if hcir_hit is not None:
-                    response_text, _ = hcir_hit
+                    response_text, conf, intv_id, pending_intv, turn_status = hcir_hit
                     tokens = response_text.split(" ")
                     for i, token in enumerate(tokens):
                         piece = token if i == 0 else " " + token
@@ -1451,6 +2117,10 @@ async def chat_websocket(ws: WebSocket) -> None:
                             "done": True,
                             "correlation_id": correlation_id,
                             "engine": "pure-hcir",
+                            "status": turn_status,
+                            "confidence": conf,
+                            "pending_intervention": pending_intv,
+                            "intervention_id": intv_id,
                         }
                     )
                     continue

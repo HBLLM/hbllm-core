@@ -39,6 +39,9 @@ class AttentionGraph:
 
     focus_nodes: dict[str, AttentionNode] = field(default_factory=dict)
     total_salience: float = 0.0
+    truncated_count: int = 0
+    is_partial: bool = False
+    reserved_conflict_count: int = 0
 
     def add_focus(self, node_id: str, salience: float, reason: str = "goal_driven") -> None:
         self.focus_nodes[node_id] = AttentionNode(
@@ -61,35 +64,98 @@ class AttentionManager:
     def __init__(self, workspace: HCIRWorkspaceState) -> None:
         self._workspace = workspace
 
-    def recompute_attention(self) -> AttentionGraph:
-        """Recompute attention distribution based on active goals and prediction error surprise signals."""
+    @staticmethod
+    def _node_in_scope(
+        node: object,
+        *,
+        tenant_id: str | None,
+        principal_id: str | None,
+    ) -> bool:
+        if tenant_id is None and principal_id is None:
+            return True
+        scope = getattr(node, "scope", None)
+        if scope is None:
+            return True
+        node_tenant = str(getattr(scope, "tenant_id", "") or "")
+        if tenant_id is not None and node_tenant and node_tenant != tenant_id:
+            return False
+        if principal_id is not None:
+            sec_level = str(getattr(scope, "security_level", "") or "").lower()
+            node_user = str(getattr(scope, "user_id", "") or "")
+            if sec_level.endswith("user") and node_user and node_user != principal_id:
+                return False
+        return True
+
+    def recompute_attention(
+        self,
+        *,
+        tenant_id: str | None = None,
+        principal_id: str | None = None,
+        max_focus_nodes: int = 32,
+        conflict_reserve: int = 8,
+        read_only: bool = False,
+    ) -> AttentionGraph:
+        """Recompute bounded, scoped attention with reserved slots for surprise/conflict."""
+        cap = max(1, int(max_focus_nodes))
+        reserve = max(0, min(int(conflict_reserve), cap))
         attn_graph = AttentionGraph()
 
-        # 1. Allocate attention to active goals
-        active_goals = self._workspace.active_goals()
-        for goal in active_goals:
-            salience = min(1.0, goal.priority * 0.8)
-            attn_graph.add_focus(goal.id, salience, reason="active_goal")
+        goal_candidates: list[tuple[float, str, str]] = []
+        for goal in self._workspace.active_goals():
+            if not self._node_in_scope(goal, tenant_id=tenant_id, principal_id=principal_id):
+                continue
+            salience = min(1.0, max(0.0, float(goal.priority) * 0.8))
+            goal_candidates.append((salience, goal.id, "active_goal"))
 
-        # 2. Allocate attention to surprise signals (PredictionErrorNode)
-        error_nodes = self._workspace.graph.nodes_by_type(HCIRNodeType.PREDICTION_ERROR)
-        for err in error_nodes:
-            if isinstance(err, PredictionErrorNode):
-                # Larger prediction error magnitude = higher surprise salience
-                surprise_salience = min(1.0, err.error_magnitude * 1.5)
-                attn_graph.add_focus(err.id, surprise_salience, reason="prediction_error_surprise")
+        conflict_candidates: list[tuple[float, str, str]] = []
+        for err in self._workspace.graph.nodes_by_type(HCIRNodeType.PREDICTION_ERROR):
+            if not isinstance(err, PredictionErrorNode):
+                continue
+            if not self._node_in_scope(err, tenant_id=tenant_id, principal_id=principal_id):
+                continue
+            surprise_salience = min(1.0, max(0.0, float(err.error_magnitude) * 1.5))
+            conflict_candidates.append((surprise_salience, err.id, "prediction_error_surprise"))
 
-        # Update global workspace attention
+        conflict_candidates.sort(key=lambda item: (-item[0], item[1]))
+        goal_candidates.sort(key=lambda item: (-item[0], item[1]))
+
+        reserved = conflict_candidates[:reserve]
+        attn_graph.reserved_conflict_count = len(reserved)
+        selected: list[tuple[float, str, str]] = list(reserved)
+        selected_ids = {item[1] for item in selected}
+
+        remaining_pool = sorted(
+            [*conflict_candidates[reserve:], *goal_candidates],
+            key=lambda item: (-item[0], item[1]),
+        )
+        for item in remaining_pool:
+            if len(selected) >= cap:
+                break
+            if item[1] in selected_ids:
+                continue
+            selected.append(item)
+            selected_ids.add(item[1])
+
+        total_unique = len({*(c[1] for c in conflict_candidates), *(g[1] for g in goal_candidates)})
+        attn_graph.truncated_count = max(0, total_unique - len(selected))
+        attn_graph.is_partial = attn_graph.truncated_count > 0
+
+        for salience, node_id, reason in selected:
+            attn_graph.add_focus(node_id, salience, reason=reason)
+
+        # Update global workspace attention only outside read-only mode
         avg_salience = (
             attn_graph.total_salience / len(attn_graph.focus_nodes)
             if attn_graph.focus_nodes
             else 0.5
         )
-        self._workspace.attention = Attention(salience=min(1.0, avg_salience))
+        if not read_only:
+            self._workspace.attention = Attention(salience=min(1.0, avg_salience))
 
         logger.debug(
-            "Recomputed attention: %d focus nodes, avg salience %.2f",
+            "Recomputed attention: %d focus nodes (truncated=%d), avg salience %.2f",
             len(attn_graph.focus_nodes),
+            attn_graph.truncated_count,
             avg_salience,
         )
 

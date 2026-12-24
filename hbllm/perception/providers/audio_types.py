@@ -208,6 +208,11 @@ class SpeechResult:
     paralinguistic: ParalinguisticProfile | None = None
     temporal: TemporalSpan = field(default_factory=TemporalSpan)
     word_timestamps: list[tuple[str, float, float]] = field(default_factory=list)
+    provider_id: str = ""
+    backend: str = ""
+    confidence_kind: str = "unmeasured"
+    status: str = "ok"
+    error: str = ""
 
 
 @dataclass

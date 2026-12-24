@@ -16,10 +16,22 @@ use crate::visual_features::{
 };
 
 /// Standalone pure-Rust perception & speech ALU facade (zero PyO3 / GIL dependencies).
+///
+/// Note (MM-047): This is a Rust `rlib` facade — NOT yet a versioned stable C/UniFFI ABI.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NativePerceptionCore;
 
 impl NativePerceptionCore {
+    /// Honest ABI stability status (`"experimental"` until C/UniFFI surface is frozen, MM-047).
+    pub const fn abi_stability(&self) -> &'static str {
+        "experimental"
+    }
+
+    /// Returns `false` because this facade is not yet a versioned stable C/UniFFI ABI.
+    pub const fn is_stable_c_abi(&self) -> bool {
+        false
+    }
+
     /// Extract an L2-normalized 64-D visual appearance descriptor from an RGBA image buffer.
     pub fn visual_descriptor_from_rgba(
         &self,

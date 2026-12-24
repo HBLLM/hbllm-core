@@ -8,6 +8,7 @@ this container through the ABI ``execute()`` contract.
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Iterator, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -233,6 +234,24 @@ class KernelServices:
     durable_learning_available: bool = False
     receipt_ledger: ExecutionReceiptLedger = field(default_factory=ExecutionReceiptLedger)
 
+    def issue_event_bus_admin_grant(
+        self,
+        *,
+        principal_id: str = "system_kernel",
+        reason: str = "internal",
+        ttl_s: float | None = None,
+        authority_token: str | None = None,
+    ) -> Any:
+        """Issue an admin EventBus grant; caller MUST supply the valid authority token (CU-R11)."""
+        if not authority_token:
+            raise PermissionError("Caller authority_token required to issue EventBus admin grant")
+        return self.event_bus.issue_admin_grant(
+            principal_id=principal_id,
+            reason=reason,
+            ttl_s=ttl_s,
+            authority_token=authority_token,
+        )
+
     @property
     def receipt_lookup(self) -> ExecutionReceiptLookup:
         """Read-only capability view over interpreter-issued execution receipts."""
@@ -250,6 +269,10 @@ class KernelServices:
                 raise AssertionError(
                     "KernelServices cannot be initialized with an unverified TransactionManager"
                 )
+
+        # Ensure event_bus always has an authority token bound (fail-closed, CU-R11).
+        if getattr(self.event_bus, "_authority_token", None) is None:
+            self.event_bus._authority_token = secrets.token_urlsafe(24)
 
         # Guarantee the TM publishes lifecycle events on the shared bus so that
         # ``WAIT event_type="transaction.*"`` can resolve.
@@ -305,6 +328,7 @@ class KernelServices:
         durable_learning_available: bool | None = None,
         require_context: bool = False,
         require_envelope: bool = False,
+        event_bus_authority_token: str | None = None,
     ) -> KernelServices:
         """Create a fully provisioned KernelServices instance with verified pipeline, executor, and telemetry.
 
@@ -364,7 +388,8 @@ class KernelServices:
         for stage in pipeline:
             if isinstance(stage, (ScopeVerifier, ConstitutionalVerifier)):
                 stage.authority_registry = registry
-        event_bus = KernelEventBus()
+        eb_authority_token = event_bus_authority_token or secrets.token_urlsafe(24)
+        event_bus = KernelEventBus(authority_token=eb_authority_token)
         receipt_ledger = ExecutionReceiptLedger()
         tx_mgr = TransactionManager(
             workspace,
@@ -481,8 +506,11 @@ class KernelServices:
                 else f"Alias of {canonical}",
                 tags=["safe", "internal"] + (["alias"] if canonical != w_cap else []),
             )
+        planning_executors: list[PlanningCapabilityExecutor] = []
         for p_cap in ("planning.generate_candidates", "planning.validate", "planning.expand"):
-            _reg(p_cap, PlanningCapabilityExecutor(workspace=workspace, default_capability=p_cap))
+            p_exec = PlanningCapabilityExecutor(workspace=workspace, default_capability=p_cap)
+            planning_executors.append(p_exec)
+            _reg(p_cap, p_exec)
         for r_cap in ("routing.resolve_route", "execution.sandbox_run"):
             is_sbx = r_cap == "execution.sandbox_run"
             _reg(
@@ -750,7 +778,7 @@ class KernelServices:
         )
         feedback_svc.attach_event_bus(event_bus)
 
-        return cls(
+        services = cls(
             workspace=workspace,
             transaction_manager=tx_mgr,
             capability_resolver=resolver,
@@ -777,6 +805,17 @@ class KernelServices:
             durable_learning_available=eff_durable_avail,
             receipt_ledger=receipt_ledger,
         )
+        if planning_executors:
+            from hbllm.hcir.counterfactual_planner import CounterfactualPlanner
+            from hbllm.hcir.subgoal_decomposer import HierarchicalGoalDecomposer
+
+            bound_planner = CounterfactualPlanner(workspace, services)
+            bound_decomposer = HierarchicalGoalDecomposer()
+            for p_exec in planning_executors:
+                p_exec._services = services
+                p_exec._planner = bound_planner
+                p_exec._decomposer = bound_decomposer
+        return services
 
     @classmethod
     def create_strict(

@@ -7,6 +7,7 @@ import math
 import operator
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from fractions import Fraction
 from typing import Any
 
 import numpy as np
@@ -60,6 +61,11 @@ MATH_CAPABILITIES: tuple[str, ...] = (
     "math.fuzzy.compose",
     "math.fuzzy.hedge",
     "math.fuzzy.bipolar",
+)
+
+# Canonical pure-ALU allowlist excluding effectful/proposal discovery capabilities.
+PURE_MATH_CAPABILITIES: tuple[str, ...] = tuple(
+    cap for cap in MATH_CAPABILITIES if cap != "math.discover"
 )
 
 
@@ -527,22 +533,129 @@ def _format_numeric_result(val: Any) -> str:
     return str(val)
 
 
+_MAX_MATH_EXPR_LEN = 4096
+
+
+def _eval_exact_fraction_ast(
+    node: ast.AST,
+    variables: Mapping[str, Fraction],
+    *,
+    _depth: int = 0,
+    _budget: list[int] | None = None,
+) -> Fraction:
+    if _depth > _MAX_MATH_AST_DEPTH:
+        raise ValueError("Math expression exceeds maximum nesting depth")
+    if _budget is None:
+        _budget = [_MAX_MATH_AST_NODES]
+    _budget[0] -= 1
+    if _budget[0] < 0:
+        raise ValueError("Math expression exceeds maximum AST node budget")
+
+    if isinstance(node, ast.Expression):
+        return _eval_exact_fraction_ast(node.body, variables, _depth=_depth + 1, _budget=_budget)
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool):
+            raise ValueError(f"Unsupported literal in exact math expression: {node.value!r}")
+        if isinstance(node.value, int):
+            return Fraction(node.value)
+        if isinstance(node.value, float):
+            if not math.isfinite(node.value):
+                raise ValueError("Non-finite literal in exact math expression")
+            return Fraction(str(node.value))
+        raise ValueError(f"Unsupported literal in exact math expression: {node.value!r}")
+    if isinstance(node, ast.Name):
+        if node.id in variables:
+            return variables[node.id]
+        raise ValueError(f"Unknown mathematical identifier: {node.id}")
+    if isinstance(node, ast.UnaryOp):
+        val = _eval_exact_fraction_ast(node.operand, variables, _depth=_depth + 1, _budget=_budget)
+        if isinstance(node.op, ast.UAdd):
+            return val
+        if isinstance(node.op, ast.USub):
+            return -val
+        raise ValueError(f"Unsupported unary operator: {type(node.op).__name__}")
+    if isinstance(node, ast.BinOp):
+        left = _eval_exact_fraction_ast(node.left, variables, _depth=_depth + 1, _budget=_budget)
+        right = _eval_exact_fraction_ast(node.right, variables, _depth=_depth + 1, _budget=_budget)
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.Div):
+            if right == 0:
+                raise ZeroDivisionError("division by zero")
+            return left / right
+        if isinstance(node.op, ast.FloorDiv):
+            if right == 0:
+                raise ZeroDivisionError("division by zero")
+            return Fraction(left // right)
+        if isinstance(node.op, ast.Mod):
+            if right == 0:
+                raise ZeroDivisionError("modulo by zero")
+            return left % right
+        if isinstance(node.op, ast.Pow):
+            if right.denominator != 1 or abs(right.numerator) > 64:
+                raise ValueError("Exact rational exponent must be an integer with |exp| <= 64")
+            return left**right.numerator
+        raise ValueError(f"Unsupported binary operator in exact mode: {type(node.op).__name__}")
+    raise ValueError(f"Unsupported syntax in exact math expression: {type(node).__name__}")
+
+
+def _check_additive_unit_compatibility(
+    node: ast.AST,
+    quantities: Mapping[str, Mapping[str, Any]],
+) -> str | None:
+    """Return canonical unit for *node* or raise ValueError on additive dimensional mismatch."""
+    if isinstance(node, ast.Expression):
+        return _check_additive_unit_compatibility(node.body, quantities)
+    if isinstance(node, ast.Name):
+        info = quantities.get(node.id)
+        if info is not None and info.get("unit"):
+            return str(info["unit"]).strip()
+        return None
+    if isinstance(node, ast.UnaryOp):
+        return _check_additive_unit_compatibility(node.operand, quantities)
+    if isinstance(node, ast.BinOp):
+        lu = _check_additive_unit_compatibility(node.left, quantities)
+        ru = _check_additive_unit_compatibility(node.right, quantities)
+        if isinstance(node.op, (ast.Add, ast.Sub)):
+            if lu and ru and lu != ru:
+                raise ValueError(f"Dimensional mismatch: cannot combine '{lu}' with '{ru}'")
+            return lu or ru
+        if isinstance(node.op, ast.Mult):
+            if lu and ru:
+                return f"{lu}*{ru}"
+            return lu or ru
+        if isinstance(node.op, ast.Div):
+            if lu and ru:
+                return None if lu == ru else f"{lu}/{ru}"
+            return lu
+        return lu
+    return None
+
+
 def compute_math_eval(
     expression: str | None = None,
     *,
     term: Mapping[str, Any] | None = None,
     rules: Sequence[Mapping[str, Any]] = (),
     variables: Mapping[str, float] | None = None,
+    quantities: Mapping[str, Mapping[str, Any]] | None = None,
+    exact: bool = False,
     fuel: int = 256,
 ) -> dict[str, Any]:
-    """Safely evaluate arithmetic expressions (AST-only) or normalize `SymTerm` forms."""
+    """Safely evaluate arithmetic expressions (AST-only, optional exact Fraction) or `SymTerm` forms."""
     if term is not None:
         try:
             out = compute_term_eval(term, rules=rules, fuel=fuel)
         except (TypeError, ValueError, RecursionError) as exc:
-            return {"ok": False, "error": str(exc)}
+            return {"ok": False, "status": "INVALID", "error": str(exc)}
         return {
             "ok": True,
+            "status": "SUCCESS",
+            "value_kind": "symbolic_term",
             "expression": str(expression or out.get("formatted", "")),
             "value": out.get("decoded_int")
             if out.get("decoded_int") is not None
@@ -555,18 +668,95 @@ def compute_math_eval(
 
     expr_str = str(expression or "").strip()
     if not expr_str:
-        return {"ok": False, "error": "No mathematical expression provided."}
+        return {"ok": False, "status": "INVALID", "error": "No mathematical expression provided."}
+    if len(expr_str) > _MAX_MATH_EXPR_LEN:
+        return {
+            "ok": False,
+            "status": "INVALID",
+            "expression": expr_str[:128],
+            "error": f"Expression exceeds maximum length ({_MAX_MATH_EXPR_LEN})",
+        }
+
+    clean_vars: dict[str, float | int] = {}
+    if variables:
+        for k, v in variables.items():
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                return {
+                    "ok": False,
+                    "status": "INVALID",
+                    "expression": expr_str,
+                    "error": f"Invalid variable '{k}': expected finite number, got {type(v).__name__}",
+                }
+            if isinstance(v, float) and not math.isfinite(v):
+                return {
+                    "ok": False,
+                    "status": "INVALID",
+                    "expression": expr_str,
+                    "error": f"Invalid variable '{k}': value must be finite",
+                }
+            clean_vars[k] = v
 
     try:
         parsed = ast.parse(expr_str, mode="eval")
-        val = _eval_math_ast(parsed, variables or {})
+        result_unit: str | None = None
+        if quantities:
+            result_unit = _check_additive_unit_compatibility(parsed, quantities)
+            for qk, qinfo in quantities.items():
+                if qk not in clean_vars and "value" in qinfo:
+                    qv = qinfo["value"]
+                    if isinstance(qv, bool) or not isinstance(qv, (int, float)):
+                        raise ValueError(f"Invalid quantity value for '{qk}'")
+                    if isinstance(qv, float) and not math.isfinite(qv):
+                        raise ValueError(f"Non-finite quantity value for '{qk}'")
+                    clean_vars[qk] = qv
+
+        if exact:
+            frac_vars = {
+                k: Fraction(v) if isinstance(v, int) else Fraction(str(v))
+                for k, v in clean_vars.items()
+            }
+            frac = _eval_exact_fraction_ast(parsed, frac_vars)
+            if frac.denominator == 1:
+                value_kind = "exact_integer"
+                normalized_val: Any = frac.numerator
+                rendered = str(frac.numerator)
+            else:
+                value_kind = "exact_rational"
+                normalized_val = float(frac)
+                rendered = f"{frac.numerator}/{frac.denominator}"
+            out_exact: dict[str, Any] = {
+                "ok": True,
+                "status": "SUCCESS",
+                "value_kind": value_kind,
+                "numerator": frac.numerator,
+                "denominator": frac.denominator,
+                "expression": expr_str,
+                "value": normalized_val,
+                "result_text": rendered,
+                "content": f"{expr_str} = {rendered}" + (f" {result_unit}" if result_unit else ""),
+            }
+            if result_unit:
+                out_exact["unit"] = result_unit
+            return out_exact
+
+        val = _eval_math_ast(parsed, clean_vars)
         if isinstance(val, complex):
-            raise ValueError("Complex numeric results are not supported")
+            return {
+                "ok": False,
+                "status": "UNSUPPORTED",
+                "expression": expr_str,
+                "error": "Complex numeric results are not supported",
+            }
         if isinstance(val, float) and not math.isfinite(val):
             raise ValueError("Numeric result is non-finite")
-        if isinstance(val, float) and val.is_integer() and abs(val) < 1e15:
-            normalized_val: Any = int(val)
+        if isinstance(val, int) and not isinstance(val, bool):
+            value_kind = "exact_integer"
+            normalized_val = val
+        elif isinstance(val, float) and val.is_integer() and abs(val) < 1e15:
+            value_kind = "exact_integer"
+            normalized_val = int(val)
         else:
+            value_kind = "approximate_float"
             normalized_val = val
         rendered = _format_numeric_result(normalized_val)
     except (
@@ -577,15 +767,20 @@ def compute_math_eval(
         OverflowError,
         RecursionError,
     ) as exc:
-        return {"ok": False, "expression": expr_str, "error": str(exc)}
+        return {"ok": False, "status": "INVALID", "expression": expr_str, "error": str(exc)}
 
-    return {
+    out_num: dict[str, Any] = {
         "ok": True,
+        "status": "SUCCESS",
+        "value_kind": value_kind,
         "expression": expr_str,
         "value": normalized_val,
         "result_text": rendered,
-        "content": f"{expr_str} = {rendered}",
+        "content": f"{expr_str} = {rendered}" + (f" {result_unit}" if result_unit else ""),
     }
+    if result_unit:
+        out_num["unit"] = result_unit
+    return out_num
 
 
 def _normalize_inline_math_corpus(raw_content: str) -> str:
@@ -690,6 +885,8 @@ def compute_math_discover(
             )
             return {
                 "ok": True,
+                "status": "SUCCESS",
+                "proof_verified": bool(proved),
                 "operators": sorted(theory_eng.operators.keys()),
                 "proved_theorems": proved,
                 "falsified_conjectures": [],
@@ -713,6 +910,8 @@ def compute_math_discover(
         parts.append("falsified_claims=" + "; ".join(falsified_claims[:3]))
     return {
         "ok": True,
+        "status": "SUCCESS",
+        "proof_verified": bool(res.proved_theorems),
         "doc_id": res.doc_id,
         "examples_scanned": res.examples_scanned,
         "axioms_scanned": res.axioms_scanned,
@@ -861,17 +1060,47 @@ class MathCapabilityExecutor:
                 term=params.get("term"),
                 rules=params.get("rules", ()),
                 variables=params.get("variables"),
+                quantities=params.get("quantities"),
+                exact=bool(params.get("exact", False)),
                 fuel=int(params.get("fuel", 256)),
             )
         if cap == "math.discover":
+            if params.get("read_only") is True or params.get("speculative") is True:
+                return {
+                    "ok": False,
+                    "status": "DENIED",
+                    "error": "math.discover is denied in read_only/speculative mode",
+                }
+            supplied_ws = params.get("workspace")
+            if (
+                self._workspace is not None
+                and supplied_ws is not None
+                and supplied_ws is not self._workspace
+            ):
+                return {
+                    "ok": False,
+                    "status": "DENIED",
+                    "error": "Caller cannot substitute live workspace handle",
+                }
+            supplied_store = params.get("span_store")
+            if (
+                self._span_store is not None
+                and supplied_store is not None
+                and supplied_store is not self._span_store
+            ):
+                return {
+                    "ok": False,
+                    "status": "DENIED",
+                    "error": "Caller cannot substitute live span_store handle",
+                }
             return compute_math_discover(
                 str(
                     params.get("content") or params.get("expression") or params.get("target") or ""
                 ),
                 doc_id=params.get("doc_id"),
                 tenant_id=params.get("tenant_id"),
-                span_store=params.get("span_store") or self._span_store,
-                workspace=params.get("workspace") or self._workspace,
+                span_store=self._span_store if self._span_store is not None else supplied_store,
+                workspace=self._workspace if self._workspace is not None else supplied_ws,
                 discover_theories=bool(params.get("discover_theories", True)),
                 max_proofs=int(params.get("max_proofs", 12)),
                 max_vars=int(params.get("max_vars", 3)),
@@ -890,6 +1119,7 @@ class MathCapabilityExecutor:
 
 __all__ = [
     "MATH_CAPABILITIES",
+    "PURE_MATH_CAPABILITIES",
     "MathCapabilityExecutor",
     "compute_bayesian_posterior_update",
     "compute_bellman_risk_backup",

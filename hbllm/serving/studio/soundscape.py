@@ -90,6 +90,7 @@ class AudioSynthesizeRequest(BaseModel):
     scene_id: str = "default"
     sample_rate: int = 16000
     duration_s: float = 0.0
+    base_revision: int = 0
     ops: list[dict[str, Any]] | None = None
 
 
@@ -348,11 +349,14 @@ class SoundscapeSessionHub:
             tenant_id=tenant_id,
             scene_id=scene_id,
             seq=self._seq.get(key, 0),
-            ops=tuple(sorted(mat.values(), key=lambda o: (o.track, o.id))),
+            ops=(
+                AudioPatchOp(op=AudioPatchOpType.CLEAR),
+                *sorted(mat.values(), key=lambda o: (o.track, o.id)),
+            ),
             sample_rate=self._sample_rates.get(key, 16000),
             duration_s=self._durations.get(key, 0.0),
             sim_branch=self._branches.get(key, "main"),
-            base_revision=rev,
+            base_revision=0,
             target_revision=rev,
             event_origin=AudioEventOrigin.HCIR_PROJECTION,
         )
@@ -446,8 +450,8 @@ def _resolve_ws_secret(ws: WebSocket) -> str:
     return ""
 
 
-def _resolve_active_workspace() -> HCIRWorkspaceState:
-    return resolve_studio_workspace()
+def _resolve_active_workspace(tenant_id: str) -> HCIRWorkspaceState:
+    return resolve_studio_workspace(tenant_id)
 
 
 @router.websocket("/studio/audio/ws")
@@ -738,7 +742,6 @@ async def de_render_audio(request: Request, body: AudioDeRenderRequest) -> dict[
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid base64 WAV: {exc}") from exc
 
-    ws = _resolve_active_workspace()
     de_renderer = AudioToSymbolicDeRenderer()
     try:
         de_res = de_renderer.de_render(
@@ -753,10 +756,13 @@ async def de_render_audio(request: Request, body: AudioDeRenderRequest) -> dict[
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Audio de-render failed: {exc}") from exc
 
-    from hbllm.serving.studio.helpers import commit_studio_request_operations
+    from hbllm.serving.auth import extract_principal_context
+    from hbllm.serving.studio.helpers import (
+        commit_studio_request_operations_async,
+        read_studio_snapshot_on_tenant,
+    )
 
-    commit_res = commit_studio_request_operations(
-        ws,
+    commit_res = await commit_studio_request_operations_async(
         de_res.operations,
         tenant_id=tenant_id,
         request=request,
@@ -766,30 +772,36 @@ async def de_render_audio(request: Request, body: AudioDeRenderRequest) -> dict[
     if not commit_res.is_committed:
         raise HTTPException(status_code=422, detail="Symbolic audio commit rejected by verifier")
 
-    patch = _audio_projector.project_diff(
-        ws.graph,
-        tenant_id=tenant_id,
-        scene_id=body.scene_id,
-        sample_rate=de_res.sample_rate,
-        full=True,
+    def _project_and_verify(_sys: Any, frozen: Any, _p: Any) -> tuple[Any, dict[str, Any] | None]:
+        p_out = _audio_projector.project_diff(
+            frozen,
+            tenant_id=tenant_id,
+            scene_id=body.scene_id,
+            sample_rate=de_res.sample_rate,
+            full=True,
+        )
+        v_info: dict[str, Any] | None = None
+        if body.verify:
+            ver = _audio_projector.verify_analysis_by_synthesis(
+                wav_bytes,
+                frozen,
+                tenant_id=tenant_id,
+                scene_id=body.scene_id,
+                threshold=body.threshold,
+            )
+            v_info = {
+                "residual": ver.residual,
+                "passed": ver.passed,
+                "threshold": ver.threshold,
+            }
+        return p_out, v_info
+
+    caller_principal = extract_principal_context(request)
+    patch, verification_info = await read_studio_snapshot_on_tenant(
+        tenant_id, caller_principal, _project_and_verify
     )
     _audio_hub.enqueue_patch(patch)
     await _audio_hub.flush_now(tenant_id, body.scene_id)
-
-    verification_info: dict[str, Any] | None = None
-    if body.verify:
-        ver = _audio_projector.verify_analysis_by_synthesis(
-            wav_bytes,
-            ws.graph,
-            tenant_id=tenant_id,
-            scene_id=body.scene_id,
-            threshold=body.threshold,
-        )
-        verification_info = {
-            "residual": ver.residual,
-            "passed": ver.passed,
-            "threshold": ver.threshold,
-        }
 
     return {
         "ok": True,
@@ -814,6 +826,7 @@ async def synthesize_audio_endpoint(
     """Synthesize declarative ``AudioPatch`` ops (or materialized snapshot) to base64 WAV."""
     tenant_id = get_tenant_id(request)
     if body.ops is not None:
+        base_rev = max(0, int(body.base_revision or 0))
         patch = AudioPatch(
             tenant_id=tenant_id,
             scene_id=body.scene_id,
@@ -821,6 +834,8 @@ async def synthesize_audio_endpoint(
             ops=tuple(AudioPatchOp.from_dict(op) for op in body.ops),
             sample_rate=body.sample_rate,
             duration_s=body.duration_s,
+            base_revision=base_rev,
+            target_revision=base_rev,
         )
     else:
         snap = _audio_hub.snapshot_patch(tenant_id, body.scene_id)
@@ -828,7 +843,10 @@ async def synthesize_audio_endpoint(
             raise HTTPException(status_code=404, detail="No active soundscape for scene")
         patch = snap
 
-    wav_bytes = _audio_projector.synthesize_patch(patch)
+    try:
+        wav_bytes = _audio_projector.synthesize_patch(patch)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {
         "ok": True,
         "tenant_id": tenant_id,

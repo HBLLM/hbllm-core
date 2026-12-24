@@ -26,7 +26,18 @@ class VisionNode(Node):
     and extracts text via OCR, bridging visual perception to the LLM.
     """
 
-    def __init__(self, node_id: str, provider: VisionProvider | None = None) -> None:
+    def __init__(
+        self,
+        node_id: str,
+        provider: VisionProvider | None = None,
+        *,
+        allow_mock_provider: bool = False,
+        allow_hash_embedding_fallback: bool = False,
+        allowed_media_roots: tuple[str, ...] | None = None,
+        ocr_timeout_s: float = 15.0,
+        max_media_bytes: int = 20 * 1024 * 1024,
+        max_cache_entries: int = 256,
+    ) -> None:
         super().__init__(
             node_id=node_id,
             node_type=NodeType.PERCEPTION,
@@ -40,7 +51,14 @@ class VisionNode(Node):
         self.projector = MultimodalProjector(llm_dim=4096)
         self._last_caption_cache: dict[str, str] = {}
         self._last_embedding_cache: dict[str, list[float]] = {}
+        self._last_embedding_kind_cache: dict[str, str] = {}
         self._vision_provider = provider  # Optional typed VisionProvider
+        self._allow_mock_provider = bool(allow_mock_provider)
+        self._allow_hash_embedding_fallback = bool(allow_hash_embedding_fallback)
+        self._allowed_media_roots = allowed_media_roots
+        self._ocr_timeout_s = max(0.1, float(ocr_timeout_s))
+        self._max_media_bytes = max(1024, int(max_media_bytes))
+        self._max_cache_entries = max(1, int(max_cache_entries))
 
     async def on_start(self) -> None:
         logger.info("Starting VisionNode. Loading ViT model...")
@@ -57,15 +75,20 @@ class VisionNode(Node):
         )
 
     def _load_model(self) -> None:
-        # Try loading Rust engine first
+        # Try loading Rust engine first (fail-closed instead of silent mock in production, MM-026)
         try:
             import hbllm_perception_rs  # type: ignore
 
-            self.rust_engine = hbllm_perception_rs.VisionEngine()
-            self.rust_engine.load_model("mock")
-            self.change_detector = hbllm_perception_rs.ChangeDetector(threshold=5)
-            logger.info("Successfully initialized Rust-native ONNX perception engine (mock mode).")
-            return
+            if self._allow_mock_provider:
+                self.rust_engine = hbllm_perception_rs.VisionEngine()
+                self.rust_engine.load_model("mock")
+                self.change_detector = hbllm_perception_rs.ChangeDetector(threshold=5)
+                logger.info("Initialized Rust-native perception engine (explicit mock mode).")
+                return
+            logger.warning(
+                "hbllm_perception_rs mock vision disabled in production (allow_mock_provider=False); "
+                "continuing without mock engine."
+            )
         except ImportError:
             logger.info("hbllm_perception_rs not found. Falling back to PyTorch/transformers.")
         except Exception as e:
@@ -107,10 +130,12 @@ class VisionNode(Node):
         try:
             import asyncio
 
-            # Check change detector
+            # Scope cache strictly by tenant + principal + entity + session (MM-028)
+            tenant_id = message.tenant_id or "default"
+            principal_id = str(message.payload.get("principal_id") or "")
             entity_id = message.payload.get("entity_id") or "default"
             session_id = message.session_id or "default"
-            cache_key = f"{entity_id}:{session_id}"
+            cache_key = f"{tenant_id}:{principal_id}:{entity_id}:{session_id}"
 
             changed = True
             image_bytes = None
@@ -118,6 +143,8 @@ class VisionNode(Node):
                 try:
                     image_bytes = self._get_image_bytes(str(image_data))
                     changed = self.change_detector.is_changed(image_bytes)
+                except (PermissionError, ValueError):
+                    raise
                 except Exception as e:
                     logger.error("Change detection failed: %s", e)
 
@@ -125,27 +152,38 @@ class VisionNode(Node):
                 logger.info("Frame unchanged for %s. Returning cached result.", cache_key)
                 caption = self._last_caption_cache[cache_key]
                 embedding = self._last_embedding_cache.get(cache_key, [])
+                embedding_kind = self._last_embedding_kind_cache.get(cache_key, "unavailable")
                 return message.create_response(
                     {
                         "text": caption,
                         "domain": "vision",
                         "embedding": embedding,
+                        "embedding_kind": embedding_kind,
                         "cached": True,
                     }
                 )
 
             # If changed (or first run), process image and get embedding
             caption = await asyncio.to_thread(self._process_image, str(image_data))
-            embedding = await asyncio.to_thread(self._embed_image, str(image_data))
+            embedding, embedding_kind = await asyncio.to_thread(
+                self._embed_image_with_kind, str(image_data)
+            )
 
+            if len(self._last_caption_cache) >= self._max_cache_entries:
+                oldest = next(iter(self._last_caption_cache))
+                self._last_caption_cache.pop(oldest, None)
+                self._last_embedding_cache.pop(oldest, None)
+                self._last_embedding_kind_cache.pop(oldest, None)
             self._last_caption_cache[cache_key] = caption
             self._last_embedding_cache[cache_key] = embedding
+            self._last_embedding_kind_cache[cache_key] = embedding_kind
 
             return message.create_response(
                 {
                     "text": caption,
                     "domain": "vision",
                     "embedding": embedding,
+                    "embedding_kind": embedding_kind,
                     "cached": False,
                 }
             )
@@ -153,17 +191,66 @@ class VisionNode(Node):
             logger.error("Vision processing error: %s", e)
             return message.create_error(f"Vision failure: {e}")
 
+    def _validate_media_path(self, raw_path: str) -> str:
+        from pathlib import Path
+
+        p = Path(raw_path)
+        if ".." in p.parts:
+            raise PermissionError(f"Path traversal rejected in media path: {raw_path!r}")
+        resolved = p.resolve()
+        if self._allowed_media_roots is not None:
+            allowed = False
+            for root in self._allowed_media_roots:
+                try:
+                    resolved.relative_to(Path(root).resolve())
+                    allowed = True
+                    break
+                except ValueError:
+                    continue
+            if not allowed:
+                raise PermissionError(f"Media path '{raw_path}' is outside allowed_media_roots")
+        return str(resolved)
+
     def _get_image_bytes(self, path_or_hex: str) -> bytes:
         import os
 
+        if ".." in path_or_hex and not self._is_hex_string(path_or_hex):
+            raise PermissionError(f"Path traversal rejected in media path: {path_or_hex!r}")
         if os.path.exists(path_or_hex):
-            with open(path_or_hex, "rb") as f:
+            safe_path = self._validate_media_path(path_or_hex)
+            size = os.path.getsize(safe_path)
+            if size > self._max_media_bytes:
+                raise ValueError(
+                    f"Media file exceeds max_media_bytes ({size} > {self._max_media_bytes})"
+                )
+            with open(safe_path, "rb") as f:
                 return f.read()
         try:
-            return bytes.fromhex(path_or_hex)
+            raw = bytes.fromhex(path_or_hex)
         except ValueError:
-            with open(path_or_hex, "rb") as f:
+            safe_path = self._validate_media_path(path_or_hex)
+            size = os.path.getsize(safe_path)
+            if size > self._max_media_bytes:
+                raise ValueError(
+                    f"Media file exceeds max_media_bytes ({size} > {self._max_media_bytes})"
+                )
+            with open(safe_path, "rb") as f:
                 return f.read()
+        if len(raw) > self._max_media_bytes:
+            raise ValueError(
+                f"Inline image exceeds max_media_bytes ({len(raw)} > {self._max_media_bytes})"
+            )
+        return raw
+
+    @staticmethod
+    def _is_hex_string(s: str) -> bool:
+        if not s or len(s) % 2 != 0:
+            return False
+        try:
+            bytes.fromhex(s)
+            return True
+        except ValueError:
+            return False
 
     def _process_image(self, path_or_hex: str) -> str:
         if self.rust_engine:
@@ -173,26 +260,25 @@ class VisionNode(Node):
             except Exception as e:
                 logger.error("Rust captioning failed: %s. Falling back...", e)
 
-        import io
         import os
 
-        from PIL import Image  # type: ignore
+        from hbllm.perception.safe_image import safe_open_image_bytes, safe_open_image_path
 
         # Handle hex encoded data or path
         try:
             if os.path.exists(path_or_hex):
-                image = Image.open(path_or_hex).convert("RGB")
+                image = safe_open_image_path(path_or_hex, convert_mode="RGB")
             else:
-                image = Image.open(io.BytesIO(bytes.fromhex(path_or_hex))).convert("RGB")
+                image = safe_open_image_bytes(bytes.fromhex(path_or_hex), convert_mode="RGB")
         except Exception:
-            image = Image.open(path_or_hex).convert("RGB")
+            image = safe_open_image_path(path_or_hex, convert_mode="RGB")
 
         if self.pipeline:
             res = self.pipeline(image)
             return str(res[0]["generated_text"])
         raise RuntimeError("No vision model pipeline is available.")
 
-    def _embed_image(self, path_or_hex: str) -> list[float]:
+    def _embed_image_with_kind(self, path_or_hex: str) -> tuple[list[float], str]:
         # Delegate to typed VisionProvider if available
         if self._vision_provider is not None:
             try:
@@ -206,8 +292,12 @@ class VisionNode(Node):
 
                     image_input = pathlib.Path(path_or_hex)
 
-                loop = asyncio.get_event_loop()
-                if loop.is_running():
+                try:
+                    asyncio.get_running_loop()
+                    in_running_loop = True
+                except RuntimeError:
+                    in_running_loop = False
+                if in_running_loop:
                     import concurrent.futures
 
                     with concurrent.futures.ThreadPoolExecutor() as pool:
@@ -216,18 +306,25 @@ class VisionNode(Node):
                         ).result()
                 else:
                     embedding = asyncio.run(self._vision_provider.encode(image_input))
-                return embedding.vector
+                return list(embedding.vector), "semantic"
             except Exception as e:
                 logger.error("VisionProvider embedding failed: %s, falling back", e)
 
         if self.rust_engine:
             try:
                 image_bytes = self._get_image_bytes(path_or_hex)
-                return [float(v) for v in self.rust_engine.embed(image_bytes)]
+                return [float(v) for v in self.rust_engine.embed(image_bytes)], "semantic"
             except Exception as e:
                 logger.error("Rust embedding extraction failed: %s", e)
 
-        # Fallback pseudo-random deterministic embedding
+        if not self._allow_hash_embedding_fallback:
+            logger.debug(
+                "No real vision embedding provider available; returning empty vector "
+                "(allow_hash_embedding_fallback=False)."
+            )
+            return [], "unavailable"
+
+        # Explicit opt-in pseudo-random deterministic hash fallback (never silent in production)
         import hashlib
 
         h = hashlib.sha256(path_or_hex.encode()).digest()
@@ -235,7 +332,11 @@ class VisionNode(Node):
         for i in range(768):
             val = ((h[i % 32] + i) % 256) / 255.0 * 2.0 - 1.0
             emb.append(val)
-        return emb
+        return emb, "hash_fallback"
+
+    def _embed_image(self, path_or_hex: str) -> list[float]:
+        vec, _ = self._embed_image_with_kind(path_or_hex)
+        return vec
 
     def _extract_text_ocr_regions(self, path_or_hex: str) -> list[dict[str, Any]]:
         """Extract spatially grounded OCR regions ``{text, bbox, confidence, polygon, lang}``."""
@@ -279,15 +380,14 @@ class VisionNode(Node):
 
         # Fallback: try pytesseract image_to_data for word-level bounding boxes
         try:
-            import io
-
             import pytesseract  # type: ignore
-            from PIL import Image
+
+            from hbllm.perception.safe_image import safe_open_image_bytes, safe_open_image_path
 
             if len(path_or_hex) > 512:
-                image = Image.open(io.BytesIO(bytes.fromhex(path_or_hex)))
+                image = safe_open_image_bytes(bytes.fromhex(path_or_hex))
             else:
-                image = Image.open(path_or_hex)
+                image = safe_open_image_path(path_or_hex)
 
             data_dict = pytesseract.image_to_data(image, output_type=pytesseract.Output.DICT)
             texts = data_dict.get("text", [])
@@ -353,15 +453,20 @@ class VisionNode(Node):
             import asyncio
 
             data_str = str(image_data)
+            # Validate path/size bounds before dispatching OCR/caption threads (MM-013 / MM-029)
+            self._get_image_bytes(data_str)
 
-            # Run caption + OCR in parallel threads
+            # Run caption + OCR in parallel threads with hard timeout
             caption_task = (
                 asyncio.to_thread(self._process_image, data_str) if self.pipeline else None
             )
             ocr_task = asyncio.to_thread(self._extract_text_ocr_regions, data_str)
 
             tasks = [t for t in [caption_task, ocr_task] if t is not None]
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+            results = await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True),
+                timeout=self._ocr_timeout_s,
+            )
 
             caption = ""
             ocr_regions: list[dict[str, Any]] = []
@@ -418,7 +523,9 @@ class VisionNode(Node):
             except (RuntimeError, ValueError, TypeError, OSError, KeyError, ConnectionError):
                 pass
 
-            raw_embedding = await asyncio.to_thread(self._embed_image, data_str)
+            raw_embedding, embedding_kind = await asyncio.to_thread(
+                self._embed_image_with_kind, data_str
+            )
             projected_embedding = self.projector.project_vision(raw_embedding)
 
             content = f"[Visual Analysis] {caption}"
@@ -438,6 +545,7 @@ class VisionNode(Node):
                     "content": content,
                     "modality": "image",
                     "embedding": projected_embedding,
+                    "embedding_kind": embedding_kind,
                 },
                 correlation_id=message.correlation_id,
             )

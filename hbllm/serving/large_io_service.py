@@ -8,16 +8,20 @@ and ``bounded_llm`` mode (when an optional ``CognitionProvider`` such as
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
 import threading
 import time
 import uuid
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 from hbllm.hcir.memory.hierarchical_index import CandidateClaimExtractor, HierarchicalCorpusIndex
+
+logger = logging.getLogger(__name__)
 from hbllm.hcir.planning.contract_registry import ContractRegistry
 from hbllm.hcir.planning.output_compiler import (
     ArtifactBlueprint,
@@ -138,6 +142,11 @@ class LargeIOService:
         )
         self._workspace = workspace
         self._lock = threading.RLock()
+        self._doc_owners: dict[tuple[str, str], str] = {}
+        self._doc_visibility: dict[tuple[str, str], str] = {}
+        self._doc_tombstones: set[tuple[str, str]] = set()
+        self._owner_db_path: str | None = self._resolve_owner_db_path()
+        self._init_owner_store()
         self.navigator = ContextNavigatorOperator(
             span_store=self.span_store,
             hybrid_index=self.hybrid_index,
@@ -157,6 +166,171 @@ class LargeIOService:
             has_persisted_store or (db_path is not None and str(db_path) != ":memory:")
         ):
             self.rehydrated_documents = self.rehydrate_from_store()
+
+    def _resolve_owner_db_path(self) -> str | None:
+        raw = self._db_path or getattr(self.span_store, "_db_path", None)
+        if isinstance(raw, str) and raw and raw != ":memory:" and not _is_postgres_dsn(raw):
+            return raw
+        return None
+
+    def _init_owner_store(self) -> None:
+        if not self._owner_db_path:
+            return
+        from hbllm.persistence.sqlite_profiles import open_connection
+
+        Path(self._owner_db_path).parent.mkdir(parents=True, exist_ok=True)
+        with closing(
+            open_connection(self._owner_db_path, profile="event_log", isolation_level=None)
+        ) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS large_io_doc_owners (
+                    tenant_id TEXT NOT NULL,
+                    doc_id TEXT NOT NULL,
+                    owner_principal_id TEXT NOT NULL,
+                    visibility TEXT NOT NULL DEFAULT 'private',
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (tenant_id, doc_id)
+                )
+                """
+            )
+            cols = {
+                str(r[1]) for r in conn.execute("PRAGMA table_info(large_io_doc_owners)").fetchall()
+            }
+            if "visibility" not in cols:
+                conn.execute(
+                    "ALTER TABLE large_io_doc_owners ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'"
+                )
+            for row in conn.execute(
+                "SELECT tenant_id, doc_id, owner_principal_id, visibility FROM large_io_doc_owners"
+            ).fetchall():
+                key = (str(row[0]), str(row[1]))
+                self._doc_owners[key] = str(row[2])
+                self._doc_visibility[key] = str(row[3] or "private")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS large_io_doc_tombstones (
+                    tenant_id TEXT NOT NULL,
+                    doc_id TEXT NOT NULL,
+                    forgotten_by TEXT NOT NULL,
+                    forgotten_at REAL NOT NULL,
+                    PRIMARY KEY (tenant_id, doc_id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS large_io_derived_work (
+                    tenant_id TEXT NOT NULL,
+                    doc_id TEXT NOT NULL,
+                    revision_id TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    generation INTEGER NOT NULL DEFAULT 0,
+                    project_id TEXT NOT NULL DEFAULT 'default',
+                    collection_id TEXT NOT NULL DEFAULT 'default',
+                    rebuild_collection_graph INTEGER NOT NULL DEFAULT 0,
+                    kind TEXT NOT NULL DEFAULT 'collection',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    last_error TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (tenant_id, doc_id)
+                )
+                """
+            )
+            dw_cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(large_io_derived_work)").fetchall()
+            }
+            if "generation" not in dw_cols:
+                conn.execute(
+                    "ALTER TABLE large_io_derived_work "
+                    "ADD COLUMN generation INTEGER NOT NULL DEFAULT 0"
+                )
+            for trow in conn.execute(
+                "SELECT tenant_id, doc_id FROM large_io_doc_tombstones"
+            ).fetchall():
+                self._doc_tombstones.add((str(trow[0]), str(trow[1])))
+
+    def _claim_or_verify_owner(
+        self,
+        tenant_id: str,
+        doc_id: str,
+        principal_id: str,
+        *,
+        allow_claim: bool,
+    ) -> None:
+        """Enforce durable principal ownership across restarts and concurrent handles (CU-R04)."""
+        clean_pid = str(principal_id or "").strip()
+        dkey = (tenant_id, doc_id)
+        if isinstance(self.span_store, PostgresSpanStore) and clean_pid:
+            raise PermissionError(
+                "Durable principal ownership requires SQLite owner store; "
+                "Postgres owner table unsupported in local_single_writer profile"
+            )
+        if self._owner_db_path:
+            from hbllm.persistence.sqlite_profiles import open_connection
+
+            with closing(
+                open_connection(self._owner_db_path, profile="event_log", isolation_level=None)
+            ) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute(
+                        "SELECT owner_principal_id FROM large_io_doc_owners "
+                        "WHERE tenant_id = ? AND doc_id = ?",
+                        (tenant_id, doc_id),
+                    ).fetchone()
+                    existing_owner = str(row[0]) if row is not None else ""
+                    if existing_owner and clean_pid != existing_owner:
+                        conn.execute("COMMIT")
+                        raise PermissionError(
+                            "Cross-principal document overwrite denied"
+                            if allow_claim
+                            else "Cross-principal document read denied"
+                        )
+                    if not existing_owner and clean_pid:
+                        legacy_manifest = self.span_store.get_document_manifest(tenant_id, doc_id)
+                        if legacy_manifest is not None:
+                            conn.execute("COMMIT")
+                            raise PermissionError(
+                                "Legacy unowned document cannot be claimed or read "
+                                "by principal without explicit migration"
+                            )
+                        if allow_claim:
+                            conn.execute(
+                                "INSERT INTO large_io_doc_owners "
+                                "(tenant_id, doc_id, owner_principal_id, updated_at) "
+                                "VALUES (?, ?, ?, ?)",
+                                (tenant_id, doc_id, clean_pid, time.time()),
+                            )
+                            existing_owner = clean_pid
+                    conn.execute("COMMIT")
+                except PermissionError:
+                    raise
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            if existing_owner:
+                with self._lock:
+                    self._doc_owners[dkey] = existing_owner
+            return
+        with self._lock:
+            existing_owner = self._doc_owners.get(dkey, "")
+            if existing_owner and clean_pid != existing_owner:
+                raise PermissionError(
+                    "Cross-principal document overwrite denied"
+                    if allow_claim
+                    else "Cross-principal document read denied"
+                )
+            if not existing_owner and clean_pid:
+                legacy_manifest = self.span_store.get_document_manifest(tenant_id, doc_id)
+                if legacy_manifest is not None:
+                    raise PermissionError(
+                        "Legacy unowned document cannot be claimed or read "
+                        "by principal without explicit migration"
+                    )
+                if allow_claim:
+                    self._doc_owners[dkey] = clean_pid
 
     @classmethod
     def from_cognitive_system(
@@ -270,7 +444,294 @@ class LargeIOService:
                 project_id=project_id,
                 collection_id=collection_id,
             )
+        self.recover_pending_derived_work()
         return reloaded
+
+    def _clear_derived_work(
+        self,
+        tenant_id: str,
+        doc_id: str,
+        revision_id: str,
+        content_hash: str,
+    ) -> None:
+        """Delete a pending derived-work marker only if it still matches this generation."""
+        if not self._owner_db_path:
+            return
+        from hbllm.persistence.sqlite_profiles import open_connection
+
+        with closing(
+            open_connection(self._owner_db_path, profile="event_log", isolation_level=None)
+        ) as conn:
+            conn.execute(
+                "DELETE FROM large_io_derived_work "
+                "WHERE tenant_id = ? AND doc_id = ? AND revision_id = ? AND content_hash = ?",
+                (tenant_id, doc_id, revision_id, content_hash),
+            )
+
+    def _record_derived_work_error(
+        self,
+        tenant_id: str,
+        doc_id: str,
+        revision_id: str,
+        content_hash: str,
+        error: Exception,
+    ) -> None:
+        """Record the latest post-commit derived-work failure without clearing the pending row."""
+        if not self._owner_db_path:
+            return
+        from hbllm.persistence.sqlite_profiles import open_connection
+
+        with closing(
+            open_connection(self._owner_db_path, profile="event_log", isolation_level=None)
+        ) as conn:
+            conn.execute(
+                "UPDATE large_io_derived_work SET last_error = ?, updated_at = ? "
+                "WHERE tenant_id = ? AND doc_id = ? AND revision_id = ? AND content_hash = ?",
+                (str(error)[:500], time.time(), tenant_id, doc_id, revision_id, content_hash),
+            )
+
+    def get_pending_derived_work(self, tenant_id: str | None = None) -> list[dict[str, Any]]:
+        """List durable pending post-commit derived-work items."""
+        if not self._owner_db_path:
+            return []
+        from hbllm.persistence.sqlite_profiles import open_connection
+
+        with closing(
+            open_connection(self._owner_db_path, profile="event_log", isolation_level=None)
+        ) as conn:
+            dw_cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(large_io_derived_work)").fetchall()
+            }
+            gen_expr = "generation" if "generation" in dw_cols else "0"
+            if tenant_id is not None:
+                rows = conn.execute(
+                    f"SELECT tenant_id, doc_id, revision_id, content_hash, project_id, "  # nosec B608
+                    f"collection_id, rebuild_collection_graph, kind, status, last_error, "
+                    f"updated_at, {gen_expr} "
+                    f"FROM large_io_derived_work WHERE status = 'pending' AND tenant_id = ? "
+                    f"ORDER BY updated_at ASC",
+                    (tenant_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT tenant_id, doc_id, revision_id, content_hash, project_id, "  # nosec B608
+                    f"collection_id, rebuild_collection_graph, kind, status, last_error, "
+                    f"updated_at, {gen_expr} "
+                    f"FROM large_io_derived_work WHERE status = 'pending' "
+                    f"ORDER BY updated_at ASC"
+                ).fetchall()
+        return [
+            {
+                "tenant_id": str(r[0]),
+                "doc_id": str(r[1]),
+                "revision_id": str(r[2]),
+                "content_hash": str(r[3]),
+                "project_id": str(r[4]),
+                "collection_id": str(r[5]),
+                "rebuild_collection_graph": bool(r[6]),
+                "kind": str(r[7]),
+                "status": str(r[8]),
+                "last_error": str(r[9]),
+                "updated_at": float(r[10]),
+                "generation": int(r[11] or 0),
+            }
+            for r in rows
+        ]
+
+    def _is_generation_current(
+        self,
+        tenant_id: str,
+        doc_id: str,
+        revision_id: str,
+        content_hash: str,
+    ) -> bool:
+        """Return True only if *(revision_id, content_hash)* is still the live unforgotten doc."""
+        if (tenant_id, doc_id) in self._doc_tombstones:
+            return False
+        live = self.span_store.get_document_manifest(tenant_id, doc_id)
+        return (
+            live is not None
+            and live.revision_id == revision_id
+            and live.content_hash == content_hash
+        )
+
+    def _get_doc_generation(self, tenant_id: str, doc_id: str) -> int | None:
+        getter = getattr(self.span_store, "get_doc_generation", None)
+        if not callable(getter):
+            return None
+        val = getter(tenant_id, doc_id)
+        return int(val) if val is not None and int(val) > 0 else None
+
+    def _index_remove_document(
+        self,
+        tenant_id: str,
+        doc_id: str,
+        doc_generation: int | None = None,
+    ) -> None:
+        if doc_generation is not None and isinstance(self.hybrid_index, HybridSpanIndex):
+            self.hybrid_index.remove_document(tenant_id, doc_id, doc_generation=doc_generation)
+        else:
+            self.hybrid_index.remove_document(tenant_id, doc_id)
+
+    def _index_upsert_span(
+        self,
+        *,
+        tenant_id: str,
+        span_id: str,
+        doc_id: str,
+        ordinal: int,
+        text: str,
+        symbols: Sequence[str] = (),
+        section_path: Sequence[str] | None = (),
+        doc_generation: int | None = None,
+    ) -> None:
+        if doc_generation is not None and isinstance(self.hybrid_index, HybridSpanIndex):
+            self.hybrid_index.upsert_span(
+                tenant_id=tenant_id,
+                span_id=span_id,
+                doc_id=doc_id,
+                ordinal=ordinal,
+                text=text,
+                symbols=symbols,
+                section_path=section_path,
+                doc_generation=doc_generation,
+            )
+        else:
+            self.hybrid_index.upsert_span(
+                tenant_id=tenant_id,
+                span_id=span_id,
+                doc_id=doc_id,
+                ordinal=ordinal,
+                text=text,
+                symbols=symbols,
+                section_path=section_path,
+            )
+
+    def recover_pending_derived_work(self, tenant_id: str | None = None) -> dict[str, int]:
+        """Idempotently replay durable pending derived work for the live document generation."""
+        pending = self.get_pending_derived_work(tenant_id=tenant_id)
+        recovered = 0
+        superseded = 0
+        failed = 0
+        for item in pending:
+            t_id = item["tenant_id"]
+            d_id = item["doc_id"]
+            rev_id = item["revision_id"]
+            c_hash = item["content_hash"]
+            proj_id = item["project_id"]
+            col_id = item["collection_id"]
+            doc_gen: int | None = int(item.get("generation", 0)) or self._get_doc_generation(
+                t_id, d_id
+            )
+            live = self.span_store.get_document_manifest(t_id, d_id)
+            if (
+                live is None
+                or (t_id, d_id) in self._doc_tombstones
+                or live.revision_id != rev_id
+                or live.content_hash != c_hash
+            ):
+                # Stale generation or forgotten document — drop without mutating live indexes.
+                self._clear_derived_work(t_id, d_id, rev_id, c_hash)
+                superseded += 1
+                continue
+            try:
+                is_stale = False
+                if item["kind"] == "standalone":
+                    self._index_remove_document(t_id, d_id, doc_generation=doc_gen)
+                    self.hierarchical_index.remove_document(t_id, d_id)
+                    for sp in self.span_store.list_document_spans(t_id, d_id):
+                        if not self._is_generation_current(t_id, d_id, rev_id, c_hash):
+                            is_stale = True
+                            break
+                        txt = self.span_store.read_span_bytes(
+                            t_id, sp.span_id, include_overlap=True
+                        )
+                        if txt is not None:
+                            if not self._is_generation_current(t_id, d_id, rev_id, c_hash):
+                                is_stale = True
+                                break
+                            self._index_upsert_span(
+                                tenant_id=t_id,
+                                span_id=sp.span_id,
+                                doc_id=d_id,
+                                ordinal=sp.ordinal,
+                                text=txt.decode("utf-8", errors="replace"),
+                                symbols=sp.symbols,
+                                section_path=sp.section_path,
+                                doc_generation=doc_gen,
+                            )
+                    if not is_stale and self._is_generation_current(t_id, d_id, rev_id, c_hash):
+                        self.hierarchical_index.build_from_span_store(
+                            self.span_store,
+                            tenant_id=t_id,
+                            doc_id=d_id,
+                            workspace=self._workspace,
+                            candidate_extractor=self._candidate_extractor,
+                            use_discourse_propositions=live.span_count <= 200,
+                        )
+                    else:
+                        is_stale = True
+                else:
+                    self.claim_store.delete_document_claims(t_id, d_id)
+                    self._index_remove_document(t_id, d_id, doc_generation=doc_gen)
+                    self.hierarchical_index.remove_document(t_id, d_id)
+                    for sp in self.span_store.list_document_spans(t_id, d_id):
+                        if not self._is_generation_current(t_id, d_id, rev_id, c_hash):
+                            is_stale = True
+                            break
+                        txt = self.span_store.read_span_bytes(
+                            t_id, sp.span_id, include_overlap=True
+                        )
+                        if txt is not None:
+                            if not self._is_generation_current(t_id, d_id, rev_id, c_hash):
+                                is_stale = True
+                                break
+                            self._index_upsert_span(
+                                tenant_id=t_id,
+                                span_id=sp.span_id,
+                                doc_id=d_id,
+                                ordinal=sp.ordinal,
+                                text=txt.decode("utf-8", errors="replace"),
+                                symbols=sp.symbols,
+                                section_path=sp.section_path,
+                                doc_generation=doc_gen,
+                            )
+                    if not is_stale and self._is_generation_current(t_id, d_id, rev_id, c_hash):
+                        col_manifests = self.span_store.list_documents(
+                            t_id,
+                            project_id=proj_id,
+                            collection_id=col_id,
+                            include_superseded=True,
+                        )
+                        index_document_claims(
+                            self.span_store,
+                            self.claim_store,
+                            tenant_id=t_id,
+                            doc_id=d_id,
+                            doc_ids_in_collection=frozenset(m.doc_id for m in col_manifests),
+                        )
+                        if item["rebuild_collection_graph"] and self._is_generation_current(
+                            t_id, d_id, rev_id, c_hash
+                        ):
+                            self.hierarchical_index.build_collection_from_span_store(
+                                self.span_store,
+                                tenant_id=t_id,
+                                project_id=proj_id,
+                                collection_id=col_id,
+                                candidate_extractor=self._candidate_extractor,
+                            )
+                    else:
+                        is_stale = True
+                self._clear_derived_work(t_id, d_id, rev_id, c_hash)
+                if is_stale or not self._is_generation_current(t_id, d_id, rev_id, c_hash):
+                    superseded += 1
+                else:
+                    recovered += 1
+            except Exception as exc:
+                self._record_derived_work_error(t_id, d_id, rev_id, c_hash, exc)
+                failed += 1
+        return {"recovered": recovered, "superseded": superseded, "failed": failed}
 
     def attach_verifiers(self, verifiers: Sequence[UnitVerifier]) -> None:
         self._verifiers = tuple(verifiers)
@@ -354,50 +815,118 @@ class LargeIOService:
         max_spans_per_section: int = 12,
         workspace: Any | None = None,
         candidate_extractor: CandidateClaimExtractor | None = None,
+        principal_id: str = "",
     ) -> dict[str, Any]:
         """Stream input into P0 VerbatimSpanStore + HybridSpanIndex + P1 HierarchicalCorpusIndex."""
-        resolved_ws = workspace if workspace is not None else self._workspace
-        # Reset existing doc index entries deterministically on re-ingest
-        self.hybrid_index.remove_document(tenant_id, doc_id)
-        self.hierarchical_index.remove_document(tenant_id, doc_id)
-        self.span_store.delete_document(tenant_id, doc_id)
-
-        if isinstance(content, (str, bytes)):
-            manifest = ingest_text(
-                self.span_store,
-                content,
-                tenant_id=tenant_id,
-                doc_id=doc_id,
-                target_span_bytes=target_span_bytes,
-                min_span_bytes=min_span_bytes,
-                overlap_bytes=overlap_bytes,
-                workspace=resolved_ws,
-                hybrid_index=self.hybrid_index,
+        if (tenant_id, doc_id) in self._doc_tombstones:
+            raise ValueError(
+                f"Document '{doc_id}' was previously forgotten; ingest under a new doc_id"
             )
+        existing = self.span_store.get_document_manifest(tenant_id, doc_id)
+        if existing is not None:
+            self._claim_or_verify_owner(tenant_id, doc_id, principal_id, allow_claim=False)
+            if existing.is_immutable:
+                raise ValueError(
+                    f"Document '{doc_id}' (revision '{existing.revision_id}') is immutable "
+                    f"with status '{existing.approval_status.value}'; ingest a new doc_id/revision instead"
+                )
         else:
-            manifest = ingest_stream(
+            self._claim_or_verify_owner(tenant_id, doc_id, principal_id, allow_claim=True)
+        resolved_ws = workspace if workspace is not None else self._workspace
+
+        # Stage the full input stream under an isolated ID so interruption/failure never deletes live data.
+        stage_doc_id = f"__stage_{uuid.uuid4().hex[:10]}_{doc_id}"
+        try:
+            if isinstance(content, (str, bytes)):
+                ingest_text(
+                    self.span_store,
+                    content,
+                    tenant_id=tenant_id,
+                    doc_id=stage_doc_id,
+                    target_span_bytes=target_span_bytes,
+                    min_span_bytes=min_span_bytes,
+                    overlap_bytes=overlap_bytes,
+                )
+            else:
+                ingest_stream(
+                    self.span_store,
+                    content,
+                    tenant_id=tenant_id,
+                    doc_id=stage_doc_id,
+                    target_span_bytes=target_span_bytes,
+                    min_span_bytes=min_span_bytes,
+                    overlap_bytes=overlap_bytes,
+                )
+            same_db_doc = (
+                bool(self._owner_db_path)
+                and getattr(self.span_store, "_db_path", None) == self._owner_db_path
+            )
+            swap_kwargs_doc: dict[str, Any] = {
+                "expect_absent": existing is None,
+                "expected_revision_id": existing.revision_id if existing is not None else None,
+                "expected_content_hash": existing.content_hash if existing is not None else None,
+                "expected_approval_status": existing.approval_status
+                if existing is not None
+                else None,
+            }
+            if same_db_doc:
+                swap_kwargs_doc["pending_derived_work"] = {
+                    "kind": "standalone",
+                    "project_id": "default",
+                    "collection_id": "default",
+                    "rebuild_collection_graph": False,
+                }
+            manifest = self.span_store.swap_document_from_stage(
+                tenant_id,
+                stage_doc_id,
+                doc_id,
+                **swap_kwargs_doc,
+            )
+        finally:
+            self.span_store.delete_document(tenant_id, stage_doc_id)
+
+        # Refresh secondary indexes only AFTER the atomic span-store swap commits.
+        # On failure, preserve the committed manifest and durable pending marker for recovery.
+        doc_gen = self._get_doc_generation(tenant_id, doc_id)
+        try:
+            self._index_remove_document(tenant_id, doc_id, doc_generation=doc_gen)
+            self.hierarchical_index.remove_document(tenant_id, doc_id)
+            for sp in self.span_store.list_document_spans(tenant_id, doc_id):
+                txt = self.span_store.read_span_bytes(tenant_id, sp.span_id, include_overlap=True)
+                if txt is not None:
+                    self._index_upsert_span(
+                        tenant_id=tenant_id,
+                        span_id=sp.span_id,
+                        doc_id=doc_id,
+                        ordinal=sp.ordinal,
+                        text=txt.decode("utf-8", errors="replace"),
+                        symbols=sp.symbols,
+                        section_path=sp.section_path,
+                        doc_generation=doc_gen,
+                    )
+
+            ext = (
+                candidate_extractor
+                if candidate_extractor is not None
+                else self._candidate_extractor
+            )
+            cmap = self.hierarchical_index.build_from_span_store(
                 self.span_store,
-                content,
                 tenant_id=tenant_id,
                 doc_id=doc_id,
-                target_span_bytes=target_span_bytes,
-                min_span_bytes=min_span_bytes,
-                overlap_bytes=overlap_bytes,
                 workspace=resolved_ws,
-                hybrid_index=self.hybrid_index,
+                max_spans_per_section=max_spans_per_section,
+                min_spans_per_section=max(1, min(4, max_spans_per_section // 2)),
+                candidate_extractor=ext,
+                use_discourse_propositions=manifest.span_count <= 200,
             )
-
-        ext = candidate_extractor if candidate_extractor is not None else self._candidate_extractor
-        cmap = self.hierarchical_index.build_from_span_store(
-            self.span_store,
-            tenant_id=tenant_id,
-            doc_id=doc_id,
-            workspace=resolved_ws,
-            max_spans_per_section=max_spans_per_section,
-            min_spans_per_section=max(1, min(4, max_spans_per_section // 2)),
-            candidate_extractor=ext,
-            use_discourse_propositions=manifest.span_count <= 200,
-        )
+        except Exception as exc:
+            self._record_derived_work_error(
+                tenant_id, doc_id, manifest.revision_id, manifest.content_hash, exc
+            )
+            raise
+        if same_db_doc:
+            self._clear_derived_work(tenant_id, doc_id, manifest.revision_id, manifest.content_hash)
         return {
             "tenant_id": tenant_id,
             "doc_id": doc_id,
@@ -425,8 +954,10 @@ class LargeIOService:
         audit_rules: Sequence[tuple[str, str]] = (),
         seed_symbols: Sequence[str] = (),
         use_transducer: bool = False,
+        principal_id: str = "",
     ) -> dict[str, Any]:
         """Navigate *doc_id* via P2 ContextNavigatorOperator and optionally realize via provider."""
+        self._claim_or_verify_owner(tenant_id, doc_id, principal_id, allow_claim=False)
         nav_mode = (
             mode if isinstance(mode, NavigatorTaskMode) else NavigatorTaskMode(str(mode).lower())
         )
@@ -502,8 +1033,11 @@ class LargeIOService:
         text: str,
         session_id: str = "default",
         doc_id: str | None = None,
+        principal_id: str | None = None,
+        read_only: bool = False,
         mode: NavigatorTaskMode | str = NavigatorTaskMode.LOCAL,
         use_transducer: bool = False,
+        attributed_history: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         """Auto-route an oversized chat/API prompt natively through P0–P2 (+ optional P4)."""
         body = text
@@ -517,22 +1051,76 @@ class LargeIOService:
             if candidate_body:
                 body = candidate_body
 
-        resolved_doc_id = doc_id or (
-            f"turn_{session_id}_{hashlib.sha256(text[:2048].encode('utf-8', errors='replace')).hexdigest()[:10]}"
-        )
-        ingest_info = self.ingest_document(
+        full_sha256 = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+        # CU-R04: Genuinely consume attributed_history with explicit untrusted provenance tags.
+        history_block_lines: list[str] = []
+        used_history_count = 0
+        if attributed_history:
+            for idx, item in enumerate(attributed_history):
+                if not isinstance(item, dict):
+                    continue
+                content = str(item.get("content") or "").strip()
+                if not content:
+                    continue
+                role = str(item.get("role") or "user").strip().lower()
+                if role not in ("user", "assistant", "system", "tool"):
+                    role = "user"
+                history_block_lines.append(
+                    f"[ATTRIBUTED_HISTORY idx={idx} role={role} trust=user_supplied_untrusted] {content}"
+                )
+                used_history_count += 1
+        eff_body = body
+        if history_block_lines:
+            eff_body = "\n".join(history_block_lines) + "\n\n" + body
+        eff_body_sha256 = hashlib.sha256(eff_body.encode("utf-8", errors="replace")).hexdigest()
+        # Scope doc_id by principal + effective context digest so different principals/histories never collide!
+        pid_tag = (principal_id or "anon").strip() or "anon"
+        resolved_doc_id = doc_id or f"turn_{session_id}_{pid_tag}_{eff_body_sha256[:16]}"
+        eff_query = query
+        if history_block_lines and len(query.split()) <= 10:
+            last_hist = history_block_lines[-1][:200]
+            eff_query = f"{query} ({last_hist})"
+
+        target_svc: LargeIOService = self
+        if read_only:
+            from hbllm.hcir.stores import InMemorySpanStore
+
+            target_svc = LargeIOService(
+                span_store=InMemorySpanStore(),
+                cognition_provider=self._cognition_provider,
+                unit_synthesizer=self._unit_synthesizer,
+                verifiers=self._verifiers,
+            )
+
+        ingest_info = target_svc.ingest_document(
             tenant_id=tenant_id,
             doc_id=resolved_doc_id,
-            content=body,
+            content=eff_body,
+            principal_id=principal_id or "",
         )
-        query_res = await self.query_document(
+        ingest_info["principal_id"] = principal_id
+        ingest_info["original_content_sha256"] = full_sha256
+        ingest_info["effective_body_sha256"] = eff_body_sha256
+        query_res = await target_svc.query_document(
             tenant_id=tenant_id,
             doc_id=resolved_doc_id,
-            query=query,
+            query=eff_query,
             mode=mode,
             use_transducer=use_transducer,
+            principal_id=principal_id or "",
         )
         query_res["ingest"] = ingest_info
+        query_res["content_sha256"] = full_sha256
+        query_res["original_content_sha256"] = full_sha256
+        query_res["effective_body_sha256"] = eff_body_sha256
+        query_res["doc_id"] = resolved_doc_id
+        query_res["principal_id"] = principal_id
+        query_res["persisted"] = not read_only
+        query_res["attributed_history_count"] = used_history_count
+        query_res["attributed_history_trust"] = (
+            "user_supplied_untrusted" if used_history_count else "none"
+        )
+        query_res["status"] = "success" if str(query_res.get("answer") or "").strip() else "unknown"
         return query_res
 
     def compile_blueprint(
@@ -755,6 +1343,118 @@ class LargeIOService:
             "doc_metadata": dict(m.doc_metadata),
         }
 
+    def _set_doc_visibility(self, tenant_id: str, doc_id: str, visibility: str) -> None:
+        vis = "public" if str(visibility or "").strip().lower() == "public" else "private"
+        if self._owner_db_path:
+            from hbllm.persistence.sqlite_profiles import open_connection
+
+            with closing(
+                open_connection(self._owner_db_path, profile="event_log", isolation_level=None)
+            ) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        "UPDATE large_io_doc_owners SET visibility = ?, updated_at = ? "
+                        "WHERE tenant_id = ? AND doc_id = ?",
+                        (vis, time.time(), tenant_id, doc_id),
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+        with self._lock:
+            self._doc_visibility[(tenant_id, doc_id)] = vis
+
+    def _get_owned_doc_ids(self, tenant_id: str, principal_id: str) -> set[str]:
+        """Return doc_ids owned by *principal_id* or explicitly marked visibility='public'."""
+        clean_pid = str(principal_id or "").strip()
+        if not clean_pid:
+            return set()
+        if isinstance(self.span_store, PostgresSpanStore):
+            raise PermissionError(
+                "Durable principal ownership requires SQLite owner store; "
+                "Postgres owner table unsupported in local_single_writer profile"
+            )
+        if self._owner_db_path:
+            from hbllm.persistence.sqlite_profiles import open_connection
+
+            with closing(
+                open_connection(self._owner_db_path, profile="event_log", isolation_level=None)
+            ) as conn:
+                rows = conn.execute(
+                    "SELECT doc_id FROM large_io_doc_owners "
+                    "WHERE tenant_id = ? AND (owner_principal_id = ? OR visibility = 'public')",
+                    (tenant_id, clean_pid),
+                ).fetchall()
+            return {str(r[0]) for r in rows}
+        with self._lock:
+            return {
+                doc_id
+                for (tid, doc_id), owner in self._doc_owners.items()
+                if tid == tenant_id
+                and (owner == clean_pid or self._doc_visibility.get((tid, doc_id)) == "public")
+            }
+
+    def forget_collection_document(
+        self,
+        *,
+        tenant_id: str,
+        doc_id: str,
+        principal_id: str = "",
+        require_principal: bool = False,
+    ) -> bool:
+        """Delete a document owned by *principal_id* and purge ownership/index/claims state."""
+        clean_pid = str(principal_id or "").strip()
+        if require_principal and not clean_pid:
+            raise PermissionError("Authenticated principal_id required")
+        self._claim_or_verify_owner(tenant_id, doc_id, clean_pid, allow_claim=False)
+        self.hybrid_index.remove_document(tenant_id, doc_id)
+        self.hierarchical_index.remove_document(tenant_id, doc_id)
+        self.claim_store.delete_document_claims(tenant_id, doc_id)
+        deleted = bool(self.span_store.delete_document(tenant_id, doc_id))
+        if self._owner_db_path:
+            from hbllm.persistence.sqlite_profiles import open_connection
+
+            with closing(
+                open_connection(self._owner_db_path, profile="event_log", isolation_level=None)
+            ) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        "DELETE FROM large_io_doc_owners WHERE tenant_id = ? AND doc_id = ?",
+                        (tenant_id, doc_id),
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO large_io_doc_tombstones "
+                        "(tenant_id, doc_id, forgotten_by, forgotten_at) VALUES (?, ?, ?, ?)",
+                        (tenant_id, doc_id, clean_pid, time.time()),
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+        with self._lock:
+            self._doc_owners.pop((tenant_id, doc_id), None)
+            self._doc_visibility.pop((tenant_id, doc_id), None)
+            self._doc_tombstones.add((tenant_id, doc_id))
+        return deleted
+
+    def revoke_public_visibility(
+        self,
+        *,
+        tenant_id: str,
+        doc_id: str,
+        principal_id: str,
+        require_principal: bool = True,
+    ) -> bool:
+        """Revoke public sharing for *doc_id* (strictly owner-authorized)."""
+        clean_pid = str(principal_id or "").strip()
+        if require_principal and not clean_pid:
+            raise PermissionError("Authenticated principal_id required")
+        self._claim_or_verify_owner(tenant_id, doc_id, clean_pid, allow_claim=False)
+        self._set_doc_visibility(tenant_id, doc_id, "private")
+        return True
+
     def list_collection_documents(
         self,
         *,
@@ -764,9 +1464,34 @@ class LargeIOService:
         as_of_date: str | None = None,
         include_superseded: bool = True,
         authorized_project_ids: Sequence[str] | None = None,
+        principal_id: str = "",
+        require_principal: bool = False,
     ) -> list[dict[str, Any]]:
         """Return authoritative ``DocumentManifest`` summaries for a collection."""
         self._check_project_auth(project_id, authorized_project_ids)
+        clean_pid = str(principal_id or "").strip()
+        if require_principal and not clean_pid:
+            raise PermissionError("Authenticated principal_id required")
+        same_db = (
+            bool(self._owner_db_path)
+            and getattr(self.span_store, "_db_path", None) == self._owner_db_path
+        )
+        if clean_pid and same_db and hasattr(self.span_store, "list_documents_for_principal"):
+            manifests = self.span_store.list_documents_for_principal(
+                tenant_id,
+                clean_pid,
+                project_id=project_id,
+                collection_id=collection_id,
+                authorized_project_ids=authorized_project_ids,
+                as_of_date=as_of_date,
+                include_superseded=include_superseded,
+            )
+            return [
+                self._manifest_to_dict(m)
+                for m in manifests
+                if (tenant_id, m.doc_id) not in self._doc_tombstones
+            ]
+        owned_doc_ids = self._get_owned_doc_ids(tenant_id, clean_pid) if clean_pid else None
         manifests = self.span_store.list_documents(
             tenant_id,
             project_id=project_id,
@@ -775,6 +1500,8 @@ class LargeIOService:
             as_of_date=as_of_date,
             include_superseded=include_superseded,
         )
+        if owned_doc_ids is not None:
+            manifests = [m for m in manifests if m.doc_id in owned_doc_ids]
         return [self._manifest_to_dict(m) for m in manifests]
 
     def ingest_collection_document(
@@ -800,74 +1527,165 @@ class LargeIOService:
         overlap_bytes: int = 256,
         authorized_project_ids: Sequence[str] | None = None,
         rebuild_collection_graph: bool = True,
+        principal_id: str = "",
+        visibility: str = "private",
     ) -> dict[str, Any]:
-        """Ingest an enterprise document into an authorized collection with immutability enforcement."""
+        """Ingest an enterprise document into an authorized collection with immutability & owner ACL."""
         self._check_project_auth(project_id, authorized_project_ids)
-        existing = self.span_store.get_document_manifest(tenant_id, doc_id)
-        if existing is not None and existing.is_immutable:
+        # Validate tombstone, approval_status, visibility, and content BEFORE any state mutation.
+        if (tenant_id, doc_id) in self._doc_tombstones:
             raise ValueError(
-                f"Document '{doc_id}' (revision '{existing.revision_id}') is immutable "
-                f"with status '{existing.approval_status.value}'; ingest a new doc_id/revision instead"
+                f"Document '{doc_id}' was previously forgotten; ingest under a new doc_id"
             )
-        if existing is not None:
-            self.hybrid_index.remove_document(tenant_id, doc_id)
-            self.hierarchical_index.remove_document(tenant_id, doc_id)
-            self.span_store.delete_document(tenant_id, doc_id)
-            self.claim_store.delete_document_claims(tenant_id, doc_id)
-
         resolved_status = (
             approval_status
             if isinstance(approval_status, ApprovalStatus)
             else ApprovalStatus(str(approval_status).strip().lower())
         )
-        manifest: DocumentManifest = ingest_text(
-            self.span_store,
-            content,
-            tenant_id=tenant_id,
-            doc_id=doc_id,
-            target_span_bytes=target_span_bytes,
-            min_span_bytes=min_span_bytes,
-            overlap_bytes=overlap_bytes,
-            workspace=self._workspace,
-            hybrid_index=self.hybrid_index,
-            claim_store=self.claim_store,
-            project_id=project_id,
-            collection_id=collection_id,
-            revision_id=revision_id,
-            doc_lineage_id=doc_lineage_id or doc_id,
-            effective_from=effective_from,
-            effective_until=effective_until,
-            approval_status=resolved_status,
-            approved_at=approved_at,
-            supersedes_doc_id=supersedes_doc_id,
-            amends_doc_id=amends_doc_id,
-            amended_clauses=tuple(amended_clauses),
-            doc_metadata=dict(doc_metadata) if doc_metadata is not None else None,
-        )
+        clean_vis = ""
+        if visibility:
+            raw_vis = str(visibility).strip().lower()
+            if raw_vis not in ("private", "public"):
+                raise ValueError(
+                    f"Unsupported visibility '{visibility}'; use 'private' or 'public'"
+                )
+            clean_vis = raw_vis
+        if isinstance(content, bytes):
+            content.decode("utf-8")
+        elif not isinstance(content, str):
+            raise TypeError(f"Document content must be str or bytes, got {type(content).__name__}")
+        if not (content.strip() if isinstance(content, str) else content.strip()):
+            raise ValueError(f"Document '{doc_id}' content must be non-empty")
 
-        col_manifests = self.span_store.list_documents(
-            tenant_id,
-            project_id=project_id,
-            collection_id=collection_id,
-            authorized_project_ids=authorized_project_ids,
-            include_superseded=True,
-        )
-        indexed_claims = index_document_claims(
-            self.span_store,
-            self.claim_store,
-            tenant_id=tenant_id,
-            doc_id=doc_id,
-            doc_ids_in_collection=frozenset(m.doc_id for m in col_manifests),
-        )
-        if rebuild_collection_graph:
-            self.hierarchical_index.build_collection_from_span_store(
+        existing = self.span_store.get_document_manifest(tenant_id, doc_id)
+        if existing is not None:
+            # Verify ownership and immutability BEFORE staging, visibility mutation, or deletion.
+            self._claim_or_verify_owner(tenant_id, doc_id, principal_id, allow_claim=False)
+            if existing.is_immutable:
+                raise ValueError(
+                    f"Document '{doc_id}' (revision '{existing.revision_id}') is immutable "
+                    f"with status '{existing.approval_status.value}'; ingest a new doc_id/revision instead"
+                )
+        else:
+            self._claim_or_verify_owner(tenant_id, doc_id, principal_id, allow_claim=True)
+
+        # Stage replacement completely under an isolated doc_id, keeping live_doc_id untouched
+        # (exact span IDs, chunk layout, content_hash & bytes) on any failure or process crash.
+        stage_doc_id = f"__stage_{uuid.uuid4().hex[:10]}_{doc_id}"
+        try:
+            ingest_text(
                 self.span_store,
+                content,
                 tenant_id=tenant_id,
+                doc_id=stage_doc_id,
+                target_span_bytes=target_span_bytes,
+                min_span_bytes=min_span_bytes,
+                overlap_bytes=overlap_bytes,
+                project_id=project_id,
+                collection_id=collection_id,
+                revision_id=revision_id,
+                doc_lineage_id=doc_lineage_id or doc_id,
+                effective_from=effective_from,
+                effective_until=effective_until,
+                approval_status=resolved_status,
+                approved_at=approved_at,
+                supersedes_doc_id=supersedes_doc_id,
+                amends_doc_id=amends_doc_id,
+                amended_clauses=tuple(amended_clauses),
+                doc_metadata=dict(doc_metadata) if doc_metadata is not None else None,
+            )
+            same_db = (
+                bool(self._owner_db_path)
+                and getattr(self.span_store, "_db_path", None) == self._owner_db_path
+            )
+            swap_kwargs: dict[str, Any] = {
+                "expect_absent": existing is None,
+                "expected_revision_id": existing.revision_id if existing is not None else None,
+                "expected_content_hash": existing.content_hash if existing is not None else None,
+                "expected_approval_status": existing.approval_status
+                if existing is not None
+                else None,
+            }
+            if same_db:
+                swap_kwargs["pending_derived_work"] = {
+                    "kind": "collection",
+                    "project_id": project_id,
+                    "collection_id": collection_id,
+                    "rebuild_collection_graph": bool(rebuild_collection_graph),
+                }
+            if same_db and clean_vis:
+                swap_kwargs["visibility"] = clean_vis
+                swap_kwargs["owner_principal_id"] = principal_id
+                swap_kwargs["sync_owner_table"] = True
+            manifest: DocumentManifest = self.span_store.swap_document_from_stage(
+                tenant_id,
+                stage_doc_id,
+                doc_id,
+                **swap_kwargs,
+            )
+        finally:
+            self.span_store.delete_document(tenant_id, stage_doc_id)
+
+        if clean_vis:
+            if same_db:
+                with self._lock:
+                    self._doc_visibility[(tenant_id, doc_id)] = clean_vis
+            else:
+                self._set_doc_visibility(tenant_id, doc_id, clean_vis)
+
+        doc_gen = self._get_doc_generation(tenant_id, doc_id)
+        try:
+            if existing is not None:
+                # Refresh derived claims/indexes strictly AFTER atomic swap succeeds so a
+                # conflicted/rejected writer NEVER deletes the active document's claims or indexes.
+                self.claim_store.delete_document_claims(tenant_id, doc_id)
+                self._index_remove_document(tenant_id, doc_id, doc_generation=doc_gen)
+                self.hierarchical_index.remove_document(tenant_id, doc_id)
+
+            for sp in self.span_store.list_document_spans(tenant_id, doc_id):
+                txt = self.span_store.read_span_bytes(tenant_id, sp.span_id, include_overlap=True)
+                if txt is not None:
+                    self._index_upsert_span(
+                        tenant_id=tenant_id,
+                        span_id=sp.span_id,
+                        doc_id=doc_id,
+                        ordinal=sp.ordinal,
+                        text=txt.decode("utf-8", errors="replace"),
+                        symbols=sp.symbols,
+                        section_path=sp.section_path,
+                        doc_generation=doc_gen,
+                    )
+
+            col_manifests = self.span_store.list_documents(
+                tenant_id,
                 project_id=project_id,
                 collection_id=collection_id,
                 authorized_project_ids=authorized_project_ids,
-                candidate_extractor=self._candidate_extractor,
+                include_superseded=True,
             )
+            indexed_claims = index_document_claims(
+                self.span_store,
+                self.claim_store,
+                tenant_id=tenant_id,
+                doc_id=doc_id,
+                doc_ids_in_collection=frozenset(m.doc_id for m in col_manifests),
+            )
+            if rebuild_collection_graph:
+                self.hierarchical_index.build_collection_from_span_store(
+                    self.span_store,
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                    collection_id=collection_id,
+                    authorized_project_ids=authorized_project_ids,
+                    candidate_extractor=self._candidate_extractor,
+                )
+        except Exception as exc:
+            self._record_derived_work_error(
+                tenant_id, doc_id, manifest.revision_id, manifest.content_hash, exc
+            )
+            raise
+        if same_db:
+            self._clear_derived_work(tenant_id, doc_id, manifest.revision_id, manifest.content_hash)
 
         existing_cols = {
             (c["project_id"], c["collection_id"])
@@ -890,15 +1708,16 @@ class LargeIOService:
             "indexed_claim_count": len(indexed_claims),
         }
 
-    def _serialize_classified_conflict(
+    def _build_conflict_record(
         self,
         *,
-        tenant_id: str,
         project_id: str,
         collection_id: str,
         cf_dict: Mapping[str, Any],
         execution_id: str | None = None,
+        source_revisions: Mapping[str, Mapping[str, str]] | None = None,
     ) -> dict[str, Any]:
+        """Construct a candidate conflict record in memory without persisting it."""
         conflict_id = str(cf_dict["conflict_id"])
         record: dict[str, Any] = {
             "conflict_id": conflict_id,
@@ -919,6 +1738,26 @@ class LargeIOService:
             "collection_id": collection_id,
             "execution_id": execution_id,
         }
+        if source_revisions is not None:
+            record["source_revisions"] = {k: dict(v) for k, v in source_revisions.items()}
+        return record
+
+    def _serialize_classified_conflict(
+        self,
+        *,
+        tenant_id: str,
+        project_id: str,
+        collection_id: str,
+        cf_dict: Mapping[str, Any],
+        execution_id: str | None = None,
+    ) -> dict[str, Any]:
+        record = self._build_conflict_record(
+            project_id=project_id,
+            collection_id=collection_id,
+            cf_dict=cf_dict,
+            execution_id=execution_id,
+        )
+        conflict_id = str(record["conflict_id"])
         self.audit_store.upsert_conflict(tenant_id, record)
         stored = self.audit_store.get_conflict(tenant_id, conflict_id)
         return stored if stored is not None else record
@@ -941,9 +1780,50 @@ class LargeIOService:
         authorized_project_ids: Sequence[str] | None = None,
         tolerance_policy: AcceptanceTolerancePolicy | None = None,
         use_transducer: bool = False,
+        principal_id: str = "",
+        require_principal: bool = False,
     ) -> dict[str, Any]:
-        """Run a multi-document hydrated evidence query with deterministic replay tracking."""
+        """Run a multi-document hydrated evidence query with pre-reasoning ACL enforcement."""
         self._check_project_auth(project_id, authorized_project_ids)
+        clean_pid = str(principal_id or "").strip()
+        if require_principal and not clean_pid:
+            raise PermissionError("Authenticated principal_id required")
+        same_db = (
+            bool(self._owner_db_path)
+            and getattr(self.span_store, "_db_path", None) == self._owner_db_path
+        )
+        pre_snap_by_id: dict[str, tuple[str, str]] | None = None
+        if clean_pid:
+            if same_db and hasattr(self.span_store, "list_documents_for_principal"):
+                pre_manifests = self.span_store.list_documents_for_principal(
+                    tenant_id,
+                    clean_pid,
+                    project_id=project_id,
+                    collection_id=collection_id,
+                    authorized_project_ids=authorized_project_ids,
+                    include_superseded=True,
+                )
+                pre_manifests = [
+                    m for m in pre_manifests if (tenant_id, m.doc_id) not in self._doc_tombstones
+                ]
+                owned_doc_ids: set[str] | None = {m.doc_id for m in pre_manifests}
+                pre_snap_by_id = {m.doc_id: (m.revision_id, m.content_hash) for m in pre_manifests}
+            else:
+                owned_doc_ids = self._get_owned_doc_ids(tenant_id, clean_pid)
+                pre_docs = self.span_store.list_documents(
+                    tenant_id,
+                    project_id=project_id,
+                    collection_id=collection_id,
+                    authorized_project_ids=authorized_project_ids,
+                    include_superseded=True,
+                )
+                pre_snap_by_id = {
+                    m.doc_id: (m.revision_id, m.content_hash)
+                    for m in pre_docs
+                    if m.doc_id in owned_doc_ids
+                }
+        else:
+            owned_doc_ids = None
         nav_mode = (
             mode if isinstance(mode, NavigatorTaskMode) else NavigatorTaskMode(str(mode).lower())
         )
@@ -966,19 +1846,48 @@ class LargeIOService:
             enum_pattern=enum_pattern,
             claim_store=self.claim_store,
             tolerance_policy=tolerance_policy,
+            authorized_doc_ids=frozenset(owned_doc_ids) if owned_doc_ids is not None else None,
         )
 
-        manifests = self.span_store.list_documents(
-            tenant_id,
-            project_id=project_id,
-            collection_id=collection_id,
-            authorized_project_ids=authorized_project_ids,
-            include_superseded=True,
-        )
+        if clean_pid:
+            if same_db and hasattr(self.span_store, "list_documents_for_principal"):
+                manifests = self.span_store.list_documents_for_principal(
+                    tenant_id,
+                    clean_pid,
+                    project_id=project_id,
+                    collection_id=collection_id,
+                    authorized_project_ids=authorized_project_ids,
+                    include_superseded=True,
+                )
+                manifests = [
+                    m for m in manifests if (tenant_id, m.doc_id) not in self._doc_tombstones
+                ]
+                post_owned_ids: set[str] | None = {m.doc_id for m in manifests}
+            else:
+                post_owned_ids = self._get_owned_doc_ids(tenant_id, clean_pid)
+                manifests = self.span_store.list_documents(
+                    tenant_id,
+                    project_id=project_id,
+                    collection_id=collection_id,
+                    authorized_project_ids=authorized_project_ids,
+                    include_superseded=True,
+                )
+                manifests = [m for m in manifests if m.doc_id in post_owned_ids]
+            owned_doc_ids = post_owned_ids
+        else:
+            manifests = self.span_store.list_documents(
+                tenant_id,
+                project_id=project_id,
+                collection_id=collection_id,
+                authorized_project_ids=authorized_project_ids,
+                include_superseded=True,
+            )
         manifest_by_id = {m.doc_id: m for m in manifests}
 
         hydrated_items: list[dict[str, Any]] = []
         for it in bundle.items:
+            if owned_doc_ids is not None and it.doc_id not in owned_doc_ids:
+                continue
             m = manifest_by_id.get(it.doc_id)
             meta = m.doc_metadata if m is not None else {}
             probe_byte = (
@@ -1012,9 +1921,16 @@ class LargeIOService:
             )
 
         raw_classified = bundle.provenance_summary.get("classified_conflicts", ())
+        if owned_doc_ids is not None:
+            raw_classified = tuple(
+                cf
+                for cf in raw_classified
+                if str(cf.get("doc_a", "")) in owned_doc_ids
+                and str(cf.get("doc_b", "")) in owned_doc_ids
+            )
+        # Build candidate conflicts in memory; do NOT persist until snapshot validation passes.
         conflicts = [
-            self._serialize_classified_conflict(
-                tenant_id=tenant_id,
+            self._build_conflict_record(
                 project_id=project_id,
                 collection_id=collection_id,
                 cf_dict=cf,
@@ -1022,17 +1938,82 @@ class LargeIOService:
             )
             for cf in raw_classified
         ]
-        reasoning_paths = [
-            [[str(src), str(rel), str(dst)] for src, rel, dst in path]
-            for path in bundle.graph_paths
-        ]
+        enum_records = list(bundle.enumerated_records)
+        if owned_doc_ids is not None:
+            enum_records = [r for r in enum_records if str(r.get("doc_id", "")) in owned_doc_ids]
+        reasoning_paths = (
+            []
+            if (owned_doc_ids is not None and not hydrated_items)
+            else [
+                [[str(src), str(rel), str(dst)] for src, rel, dst in path]
+                for path in bundle.graph_paths
+            ]
+        )
+        # Revalidate that every referenced document remained authorized AND unchanged
+        # (revision_id, content_hash) across navigation/hydration before persisting conflicts,
+        # building output, invoking any reasoning provider, or persisting the audit record.
+        snapshot_stale = False
+        expected_ref_revisions: dict[str, tuple[str, str]] = {}
+        ref_ids: set[str] = set()
+        for it_d in hydrated_items:
+            if it_d.get("doc_id"):
+                ref_ids.add(str(it_d["doc_id"]))
+        for cf_d in conflicts:
+            if cf_d.get("doc_a"):
+                ref_ids.add(str(cf_d["doc_a"]))
+            if cf_d.get("doc_b"):
+                ref_ids.add(str(cf_d["doc_b"]))
+        for er_d in enum_records:
+            if er_d.get("doc_id"):
+                ref_ids.add(str(er_d["doc_id"]))
+        for rid in ref_ids:
+            cur_m = manifest_by_id.get(rid)
+            if cur_m is not None:
+                expected_ref_revisions[rid] = (cur_m.revision_id, cur_m.content_hash)
+        if pre_snap_by_id is not None and owned_doc_ids is not None:
+            for rid in ref_ids:
+                cur_m = manifest_by_id.get(rid)
+                if (
+                    rid not in owned_doc_ids
+                    or (tenant_id, rid) in self._doc_tombstones
+                    or cur_m is None
+                    or pre_snap_by_id.get(rid) != (cur_m.revision_id, cur_m.content_hash)
+                ):
+                    snapshot_stale = True
+                    break
+            if snapshot_stale:
+                hydrated_items = []
+                conflicts = []
+                enum_records = []
+                reasoning_paths = []
+                expected_ref_revisions = {}
+        acl_filtered_all = (
+            owned_doc_ids is not None and not hydrated_items and not conflicts and not enum_records
+        )
 
         tokens_used = 0
         provider_id = "pure-hcir"
-        confidence = float(bundle.confidence)
-        if bundle.abstained:
-            answer_text = f"[ABSTAINED] {bundle.abstention_reason}"
+        abstained = bundle.abstained or acl_filtered_all
+        abstention_reason = (
+            "no_authorized_evidence_for_principal" if acl_filtered_all else bundle.abstention_reason
+        )
+        confidence = 0.0 if acl_filtered_all else float(bundle.confidence)
+        if abstained:
+            answer_text = f"[ABSTAINED] {abstention_reason}"
         else:
+            # Attach source_revisions in memory; defer ALL persistence until atomic commit below.
+            for rec in conflicts:
+                src_revs: dict[str, dict[str, str]] = {}
+                for dk in ("doc_a", "doc_b"):
+                    did = str(rec.get(dk, ""))
+                    if did and did in manifest_by_id:
+                        cm = manifest_by_id[did]
+                        src_revs[did] = {
+                            "revision_id": cm.revision_id,
+                            "content_hash": cm.content_hash,
+                        }
+                if src_revs:
+                    rec["source_revisions"] = src_revs
             brief_lines = [
                 f"[{item['doc_id']}@{item['revision_id']}] {item['excerpt'].strip()}"
                 for item in hydrated_items
@@ -1041,11 +2022,11 @@ class LargeIOService:
                 brief_lines.append(
                     f"[{cf['conflict_class']}] {cf['doc_a']} vs {cf['doc_b']}: {cf['lineage_explanation']}"
                 )
-            if not brief_lines and bundle.enumerated_records:
-                brief_lines = [
-                    f"[ENUM {rec['doc_id']}] {rec['line']}" for rec in bundle.enumerated_records
-                ]
-            answer_text = "\n".join(brief_lines) or bundle.render_compact_brief(max_chars=4000)
+            if not brief_lines and enum_records:
+                brief_lines = [f"[ENUM {rec['doc_id']}] {rec['line']}" for rec in enum_records]
+            answer_text = "\n".join(brief_lines) or (
+                bundle.render_compact_brief(max_chars=4000) if owned_doc_ids is None else ""
+            )
 
             if use_transducer and self._cognition_provider is not None:
                 req = CognitionRequest(
@@ -1082,14 +2063,14 @@ class LargeIOService:
             "as_of_date": as_of_date,
             "mode": nav_mode.value,
             "answer": answer_text,
-            "abstained": bundle.abstained,
-            "abstention_reason": bundle.abstention_reason,
+            "abstained": abstained,
+            "abstention_reason": abstention_reason,
             "confidence": round(confidence, 4),
             "provider_used": provider_id,
             "evidence": hydrated_items,
             "reasoning_paths": reasoning_paths,
             "conflicts": conflicts,
-            "enumerated_records": list(bundle.enumerated_records),
+            "enumerated_records": enum_records,
             "metrics": {
                 "latency_ms": latency_ms,
                 "partitions_scanned": bundle.partitions_scanned,
@@ -1100,6 +2081,53 @@ class LargeIOService:
                 "llm_tokens_used": tokens_used,
             },
         }
+        doc_revisions = {
+            m.doc_id: {"revision_id": m.revision_id, "content_hash": m.content_hash}
+            for m in manifests
+        }
+        exec_payload = {
+            **response,
+            "include_superseded": include_superseded,
+            "principal_id": clean_pid,
+            "doc_revisions": doc_revisions,
+        }
+        if (
+            not abstained
+            and conflicts
+            and hasattr(self.audit_store, "commit_execution_and_conflicts")
+        ):
+            committed, persisted_conflicts = self.audit_store.commit_execution_and_conflicts(
+                tenant_id,
+                execution_id,
+                project_id,
+                collection_id,
+                query,
+                nav_mode.value,
+                time.time(),
+                exec_payload,
+                conflicts,
+                expected_revisions=expected_ref_revisions or None,
+                principal_id=clean_pid,
+            )
+            if committed:
+                response["conflicts"] = persisted_conflicts
+                return response
+            # Concurrent writer changed revision/hash/ACL before commit: fail closed without
+            # mutating any conflict row (5409a4b6 P1).
+            response["abstained"] = True
+            response["abstention_reason"] = "no_authorized_evidence_for_principal"
+            response["answer"] = "[ABSTAINED] no_authorized_evidence_for_principal"
+            response["confidence"] = 0.0
+            response["evidence"] = []
+            response["conflicts"] = []
+            response["enumerated_records"] = []
+            response["reasoning_paths"] = []
+            exec_payload = {
+                **response,
+                "include_superseded": include_superseded,
+                "principal_id": clean_pid,
+                "doc_revisions": doc_revisions,
+            }
         self.audit_store.save_execution(
             tenant_id,
             execution_id,
@@ -1108,7 +2136,7 @@ class LargeIOService:
             query,
             nav_mode.value,
             time.time(),
-            {**response, "include_superseded": include_superseded},
+            exec_payload,
         )
         return response
 
@@ -1125,9 +2153,15 @@ class LargeIOService:
         requires_human_review: bool | None = None,
         authorized_project_ids: Sequence[str] | None = None,
         tolerance_policy: AcceptanceTolerancePolicy | None = None,
+        principal_id: str = "",
+        require_principal: bool = False,
     ) -> list[dict[str, Any]]:
         """Analyze and return classified conflicts across an authorized project collection."""
         self._check_project_auth(project_id, authorized_project_ids)
+        clean_pid = str(principal_id or "").strip()
+        if require_principal and not clean_pid:
+            raise PermissionError("Authenticated principal_id required")
+        auth_docs = frozenset(self._get_owned_doc_ids(tenant_id, clean_pid)) if clean_pid else None
         target_cls = (
             conflict_class.value
             if isinstance(conflict_class, ConflictClassification)
@@ -1145,6 +2179,7 @@ class LargeIOService:
             hierarchical_index=self.hierarchical_index,
             claim_store=self.claim_store,
             tolerance_policy=tolerance_policy,
+            authorized_doc_ids=auth_docs,
         )
         out: list[dict[str, Any]] = []
         for cf in classified:
@@ -1186,12 +2221,28 @@ class LargeIOService:
         tenant_id: str,
         conflict_id: str,
         authorized_project_ids: Sequence[str] | None = None,
+        principal_id: str = "",
+        require_principal: bool = False,
     ) -> dict[str, Any] | None:
-        """Fetch a persisted classified conflict owned by *tenant_id*."""
+        """Fetch a persisted classified conflict owned by *tenant_id* and authorized for principal."""
+        clean_pid = str(principal_id or "").strip()
+        if require_principal and not clean_pid:
+            raise PermissionError("Authenticated principal_id required")
         rec = self.audit_store.get_conflict(tenant_id, conflict_id)
         if rec is None:
             return None
         self._check_project_auth(str(rec.get("project_id", "default")), authorized_project_ids)
+        if clean_pid:
+            auth_docs = self._get_owned_doc_ids(tenant_id, clean_pid)
+            doc_a = str(rec.get("doc_a", ""))
+            doc_b = str(rec.get("doc_b", ""))
+            if (
+                doc_a not in auth_docs
+                or doc_b not in auth_docs
+                or (tenant_id, doc_a) in self._doc_tombstones
+                or (tenant_id, doc_b) in self._doc_tombstones
+            ):
+                raise PermissionError("Cross-principal conflict access denied")
         return rec
 
     def attach_conflict_intervention(
@@ -1201,12 +2252,28 @@ class LargeIOService:
         conflict_id: str,
         intervention_id: str,
         authorized_project_ids: Sequence[str] | None = None,
+        principal_id: str = "",
+        require_principal: bool = False,
     ) -> bool:
         """Persist the ADR 010 ``intervention_id`` linked to an escalated conflict."""
+        clean_pid = str(principal_id or "").strip()
+        if require_principal and not clean_pid:
+            raise PermissionError("Authenticated principal_id required")
         rec = self.audit_store.get_conflict(tenant_id, conflict_id)
         if rec is None:
             return False
         self._check_project_auth(str(rec.get("project_id", "default")), authorized_project_ids)
+        if clean_pid:
+            auth_docs = self._get_owned_doc_ids(tenant_id, clean_pid)
+            doc_a = str(rec.get("doc_a", ""))
+            doc_b = str(rec.get("doc_b", ""))
+            if (
+                doc_a not in auth_docs
+                or doc_b not in auth_docs
+                or (tenant_id, doc_a) in self._doc_tombstones
+                or (tenant_id, doc_b) in self._doc_tombstones
+            ):
+                raise PermissionError("Cross-principal conflict escalation denied")
         return self.audit_store.attach_conflict_intervention(
             tenant_id, conflict_id, intervention_id
         )
@@ -1217,12 +2284,75 @@ class LargeIOService:
         tenant_id: str,
         execution_id: str,
         authorized_project_ids: Sequence[str] | None = None,
+        principal_id: str = "",
+        require_principal: bool = False,
     ) -> dict[str, Any] | None:
-        """Fetch a persisted evidence execution audit & replay record owned by *tenant_id*."""
+        """Fetch a persisted evidence execution audit & replay record authorized for principal."""
+        clean_pid = str(principal_id or "").strip()
+        if require_principal and not clean_pid:
+            raise PermissionError("Authenticated principal_id required")
         rec = self.audit_store.get_execution(tenant_id, execution_id)
         if rec is None:
             return None
         self._check_project_auth(str(rec.get("project_id", "default")), authorized_project_ids)
+        if clean_pid:
+            rec_pid = str(rec.get("principal_id") or "")
+            if not rec_pid:
+                raise PermissionError(
+                    "Legacy unowned execution record cannot be replayed by principal"
+                )
+            if rec_pid != clean_pid:
+                raise PermissionError("Cross-principal execution replay denied")
+            auth_docs = self._get_owned_doc_ids(tenant_id, clean_pid)
+            referenced_docs: set[str] = set()
+            for item in rec.get("evidence") or ():
+                if isinstance(item, dict) and item.get("doc_id"):
+                    referenced_docs.add(str(item["doc_id"]))
+            for cf in rec.get("conflicts") or ():
+                if isinstance(cf, dict):
+                    if cf.get("doc_a"):
+                        referenced_docs.add(str(cf["doc_a"]))
+                    if cf.get("doc_b"):
+                        referenced_docs.add(str(cf["doc_b"]))
+            for er in rec.get("enumerated_records") or ():
+                if isinstance(er, dict) and er.get("doc_id"):
+                    referenced_docs.add(str(er["doc_id"]))
+            doc_revs = (
+                rec.get("doc_revisions") if isinstance(rec.get("doc_revisions"), dict) else {}
+            )
+            referenced_docs.update(str(k) for k in doc_revs.keys() if k)
+
+            def _collect_path_docs(obj: Any) -> None:
+                if isinstance(obj, str):
+                    prefix = f"doc::{tenant_id}::"
+                    if obj.startswith(prefix):
+                        did = obj[len(prefix) :].split("::", 1)[0].strip()
+                        if did:
+                            referenced_docs.add(did)
+                elif isinstance(obj, (list, tuple)):
+                    for elem in obj:
+                        _collect_path_docs(elem)
+
+            _collect_path_docs(rec.get("reasoning_paths") or ())
+            for ref_doc in referenced_docs:
+                if ref_doc not in auth_docs or (tenant_id, ref_doc) in self._doc_tombstones:
+                    raise PermissionError(
+                        "Execution replay denied: referenced evidence revoked or unauthorized"
+                    )
+                if ref_doc not in doc_revs:
+                    raise PermissionError(
+                        "Execution replay denied: missing document revision snapshot"
+                    )
+                live_m = self.span_store.get_document_manifest(tenant_id, ref_doc)
+                snap = doc_revs[ref_doc]
+                if (
+                    live_m is None
+                    or live_m.revision_id != snap.get("revision_id")
+                    or live_m.content_hash != snap.get("content_hash")
+                ):
+                    raise PermissionError(
+                        "Execution replay denied: referenced document revision/content changed"
+                    )
         return rec
 
 

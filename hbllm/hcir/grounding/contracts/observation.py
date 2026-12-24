@@ -246,15 +246,29 @@ class ObservationEnvelope:
     reference_frame: ReferenceFrame | None = None
 
     def __post_init__(self) -> None:
+        import math
+
         if not self.observation_id:
             raise ValueError("ObservationEnvelope observation_id must be non-empty")
         if self.sequence_number < 0:
             raise ValueError(f"sequence_number must be non-negative, got {self.sequence_number}")
-        if self.wall_timestamp <= 0:
-            raise ValueError(f"wall_timestamp must be positive, got {self.wall_timestamp}")
-        if self.monotonic_timestamp < 0:
+        if (
+            isinstance(self.wall_timestamp, bool)
+            or not isinstance(self.wall_timestamp, (int, float))
+            or not math.isfinite(float(self.wall_timestamp))
+            or float(self.wall_timestamp) <= 0
+        ):
             raise ValueError(
-                f"monotonic_timestamp must be non-negative, got {self.monotonic_timestamp}"
+                f"wall_timestamp must be finite and positive, got {self.wall_timestamp!r}"
+            )
+        if (
+            isinstance(self.monotonic_timestamp, bool)
+            or not isinstance(self.monotonic_timestamp, (int, float))
+            or not math.isfinite(float(self.monotonic_timestamp))
+            or float(self.monotonic_timestamp) < 0
+        ):
+            raise ValueError(
+                f"monotonic_timestamp must be finite and non-negative, got {self.monotonic_timestamp!r}"
             )
 
         # Synchronize payload_ref and raw_payload_ref
@@ -264,18 +278,20 @@ class ObservationEnvelope:
         object.__setattr__(self, "payload_ref", effective_payload_ref)
         object.__setattr__(self, "raw_payload_ref", effective_payload_ref)
 
-        # Synchronize payload_hash and provenance_hash
-        effective_hash = self.payload_hash or self.provenance_hash
-        if not effective_hash:
-            seed = (
+        # Preserve distinct content identity (payload_hash) vs event identity (provenance_hash) (MM-023/MM-040)
+        eff_payload_hash = (
+            self.payload_hash or hashlib.sha256(effective_payload_ref.encode("utf-8")).hexdigest()
+        )
+        eff_prov_hash = (
+            self.provenance_hash
+            or hashlib.sha256(
                 f"{self.observation_id}:{self.source_channel_id}:"
-                f"{self.sequence_number}:{self.wall_timestamp}:{effective_payload_ref}"
-            )
-            digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()
-            effective_hash = digest
+                f"{self.sequence_number}:{self.wall_timestamp}:{effective_payload_ref}".encode()
+            ).hexdigest()
+        )
 
-        object.__setattr__(self, "payload_hash", effective_hash)
-        object.__setattr__(self, "provenance_hash", effective_hash)
+        object.__setattr__(self, "payload_hash", eff_payload_hash)
+        object.__setattr__(self, "provenance_hash", eff_prov_hash)
 
         # Reference frame auto-inference if omitted
         if self.reference_frame is None:
@@ -320,26 +336,48 @@ class ObservationEnvelope:
         monotonic_timestamp: float | None = None,
         provenance_hash: str = "",
         payload_hash: str = "",
+        payload_bytes: bytes | None = None,
         clock_domain: str = "host_monotonic",
         reference_frame: ReferenceFrame | None = None,
     ) -> ObservationEnvelope:
         ref = payload_ref or raw_payload_ref
-        hash_val = payload_hash or provenance_hash
+        wt = wall_timestamp if wall_timestamp is not None else time.time()
+        meta = dict(metadata or {})
+        eff_payload_hash = payload_hash
+        eff_prov_hash = provenance_hash
+        if payload_bytes is not None:
+            content_digest = hashlib.sha256(payload_bytes).hexdigest()
+            if eff_payload_hash and eff_payload_hash != content_digest:
+                raise ValueError("ObservationEnvelope payload_hash does not match payload_bytes")
+            eff_payload_hash = content_digest
+            # CU-R05: Authoritatively overwrite payload_hash_kind (never trust caller setdefault).
+            meta["payload_hash_kind"] = "content_bytes"
+            if not eff_prov_hash:
+                owner_scope = (
+                    str(meta.get("tenant_id") or "")
+                    + ":"
+                    + str(meta.get("owner_principal_id") or "")
+                )
+                eff_prov_hash = hashlib.sha256(
+                    f"{observation_id}:{source_channel_id}:{sequence_number}:{wt}:{content_digest}:{owner_scope}".encode()
+                ).hexdigest()
+        else:
+            meta["payload_hash_kind"] = "ref_only" if not eff_payload_hash else "caller_supplied"
         return cls(
             observation_id=observation_id,
             source_modality=source_modality,
             source_channel_id=source_channel_id,
             traffic_class=traffic_class,
             sequence_number=sequence_number,
-            wall_timestamp=wall_timestamp if wall_timestamp is not None else time.time(),
+            wall_timestamp=wt,
             monotonic_timestamp=(
                 monotonic_timestamp if monotonic_timestamp is not None else time.monotonic()
             ),
             raw_payload_ref=ref,
             payload_ref=ref,
-            metadata=metadata or {},
-            provenance_hash=hash_val,
-            payload_hash=hash_val,
+            metadata=meta,
+            provenance_hash=eff_prov_hash,
+            payload_hash=eff_payload_hash,
             clock_domain=clock_domain,
             reference_frame=reference_frame,
         )

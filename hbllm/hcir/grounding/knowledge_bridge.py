@@ -38,15 +38,47 @@ from hbllm.hcir.types import Provenance, Scope
 
 _WORD_TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+")
 _UPPER_BOUND_RE = re.compile(
-    r"\b(?:above|over|exceeds?|greater than|more than|at least)\s+(-?\d+(?:\.\d+)?)\b"
-    r"|(?:>=?)\s*(-?\d+(?:\.\d+)?)",
+    r"\b(?:above|over|exceeds?|greater than|more than|at least)\s+(-?\d+(?:\.\d+)?)(?:\s*(kpa|pa|bar|c|f|k|degrees?|kg|g|mg|m|cm|mm|km|s|ms|v|mv|a|ma|w|kw|hz|%))?\b"
+    r"|(?:>=?)\s*(-?\d+(?:\.\d+)?)(?:\s*(kpa|pa|bar|c|f|k|degrees?|kg|g|mg|m|cm|mm|km|s|ms|v|mv|a|ma|w|kw|hz|%))?",
     re.IGNORECASE,
 )
 _LOWER_BOUND_RE = re.compile(
-    r"\b(?:below|under|less than|fewer than|at most)\s+(-?\d+(?:\.\d+)?)\b"
-    r"|(?:<=?)\s*(-?\d+(?:\.\d+)?)",
+    r"\b(?:below|under|less than|fewer than|at most)\s+(-?\d+(?:\.\d+)?)(?:\s*(kpa|pa|bar|c|f|k|degrees?|kg|g|mg|m|cm|mm|km|s|ms|v|mv|a|ma|w|kw|hz|%))?\b"
+    r"|(?:<=?)\s*(-?\d+(?:\.\d+)?)(?:\s*(kpa|pa|bar|c|f|k|degrees?|kg|g|mg|m|cm|mm|km|s|ms|v|mv|a|ma|w|kw|hz|%))?",
     re.IGNORECASE,
 )
+_UNIT_ALIASES = {
+    "degree": "c",
+    "degrees": "c",
+    "kpa": "kpa",
+    "pa": "pa",
+    "bar": "bar",
+    "c": "c",
+    "f": "f",
+    "k": "k",
+}
+
+
+def _check_unit_compatibility(
+    measured_val: float, measured_unit: str, thresh_val: float, thresh_unit: str
+) -> tuple[bool, float, float, str]:
+    """Compare physical units via SI normalization; reject incompatible dimensions (MM-011)."""
+    mu = _UNIT_ALIASES.get(measured_unit.strip().lower(), measured_unit.strip().lower())
+    tu = _UNIT_ALIASES.get(thresh_unit.strip().lower(), thresh_unit.strip().lower())
+    if not mu or not tu or mu == tu:
+        return True, measured_val, thresh_val, ""
+    from hbllm.hcir.language.core.meaning_reasoning import normalize_measurement
+
+    nm = normalize_measurement(measured_val, mu)
+    nt = normalize_measurement(thresh_val, tu)
+    if nm is not None and nt is not None:
+        if nm.dimension != nt.dimension:
+            return False, measured_val, thresh_val, f"unit_mismatch:{mu}_vs_{tu}"
+        return True, nm.si_value, nt.si_value, ""
+    # Different non-empty unknown/incompatible units -> fail closed rather than blind raw compare
+    return False, measured_val, thresh_val, f"unit_mismatch:{mu}_vs_{tu}"
+
+
 _DISCRETE_OP_RE = re.compile(
     r"(?:==)\s*['\"]?([a-zA-Z0-9_\-]+)['\"]?"
     r"|\b(?:state|status)?\s*is\s+not\s+['\"]?([a-zA-Z0-9_\-]+)['\"]?"
@@ -207,7 +239,20 @@ def _node_matches_scene(node: HCIRNode, tenant_id: str, scene_id: str) -> bool:
     return str(n_scene) == scene_id
 
 
-def _is_readable_concept(node: HCIRNode, tenant_id: str) -> bool:
+def _has_public_grant(node: HCIRNode) -> bool:
+    return (
+        node.properties.get("visibility") == "public"
+        or node.properties.get("public_grant") is True
+        or getattr(node.scope, "visibility", None) == "public"
+    )
+
+
+def _is_readable_concept(
+    node: HCIRNode,
+    tenant_id: str,
+    *,
+    allow_public_default_curriculum: bool = False,
+) -> bool:
     if not isinstance(node, ConceptNode) or isinstance(
         node, (GroundedConceptNode, AcousticConceptNode)
     ):
@@ -216,17 +261,30 @@ def _is_readable_concept(node: HCIRNode, tenant_id: str) -> bool:
         return False
     if node.scope.tenant_id == tenant_id:
         return True
-    return node.scope.tenant_id == "default" and node.domain == "t4_reading_curriculum"
+    return (
+        node.scope.tenant_id == "default"
+        and node.domain == "t4_reading_curriculum"
+        and (allow_public_default_curriculum or _has_public_grant(node))
+    )
 
 
-def _is_readable_belief(node: HCIRNode, tenant_id: str) -> bool:
+def _is_readable_belief(
+    node: HCIRNode,
+    tenant_id: str,
+    *,
+    allow_public_default_curriculum: bool = False,
+) -> bool:
     if not isinstance(node, BeliefNode):
         return False
     if node.lifecycle == NodeLifecycle.FORGOTTEN:
         return False
     if node.scope.tenant_id == tenant_id:
         return True
-    return node.scope.tenant_id == "default" and "t4_reading_curriculum" in (node.tags or [])
+    return (
+        node.scope.tenant_id == "default"
+        and "t4_reading_curriculum" in (node.tags or [])
+        and (allow_public_default_curriculum or _has_public_grant(node))
+    )
 
 
 def _node_words(node: HCIRNode, lexicon_by_target: Mapping[str, list[str]]) -> list[str]:
@@ -630,24 +688,27 @@ class MultimodalKnowledgeBridge:
             if not linked_nodes:
                 continue
 
-            # Extract numeric, discrete, and kinematic measurements from linked percepts
-            numeric_vals: list[tuple[str, float]] = []
+            # Extract numeric (with unit & recency!), discrete, and kinematic measurements
+            numeric_vals: list[tuple[str, float, str, float]] = []
             discrete_vals: list[tuple[str, str]] = []
             motion_kinds: list[tuple[str, str]] = []
             for ln in linked_nodes:
+                ts_val = float(getattr(getattr(ln, "provenance", None), "timestamp", 0.0) or 0.0)
                 if isinstance(ln, WorldVariableNode):
                     if isinstance(ln.value, bool):
                         discrete_vals.append((ln.id, "true" if ln.value else "false"))
                     elif isinstance(ln.value, (int, float)):
-                        numeric_vals.append((ln.id, float(ln.value)))
+                        numeric_vals.append((ln.id, float(ln.value), str(ln.unit or ""), ts_val))
                     elif isinstance(ln.value, str) and ln.value.strip():
                         discrete_vals.append((ln.id, _norm_term(ln.value)))
                 elif isinstance(ln, EventNode) and ln.event_kind.startswith("sensory_"):
                     v = ln.event_data.get("value")
+                    u = str(ln.event_data.get("unit") or "")
+                    ev_ts = float(getattr(ln, "event_timestamp", ts_val) or ts_val)
                     if isinstance(v, bool):
                         discrete_vals.append((ln.id, "true" if v else "false"))
                     elif isinstance(v, (int, float)):
-                        numeric_vals.append((ln.id, float(v)))
+                        numeric_vals.append((ln.id, float(v), u, ev_ts))
                     elif isinstance(v, str) and v.strip():
                         discrete_vals.append((ln.id, _norm_term(v)))
                 elif isinstance(ln, EventNode) and ln.event_kind.startswith("motion_"):
@@ -662,7 +723,7 @@ class MultimodalKnowledgeBridge:
                     if isinstance(mform, Mapping):
                         spd = float(mform.get("vx", 0.0)) ** 2 + float(mform.get("vy", 0.0)) ** 2
                         if spd > 0.0:
-                            numeric_vals.append((ln.id, spd**0.5))
+                            numeric_vals.append((ln.id, spd**0.5, "", ts_val))
 
             if not numeric_vals and not discrete_vals and not motion_kinds:
                 continue
@@ -684,24 +745,56 @@ class MultimodalKnowledgeBridge:
                 lo_m = _LOWER_BOUND_RE.search(text_to_parse)
                 if numeric_vals and (up_m is not None or lo_m is not None):
                     if up_m is not None:
-                        thresh = float(up_m.group(1) or up_m.group(2))
+                        thresh = float(up_m.group(1) or up_m.group(3))
+                        thresh_unit = str(up_m.group(2) or up_m.group(4) or "")
                         op_mode = "gt"
-                        exp_sum = f"> {thresh}"
+                        exp_sum = f"> {thresh}" + (f" {thresh_unit}" if thresh_unit else "")
                     else:
                         assert lo_m is not None
-                        thresh = float(lo_m.group(1) or lo_m.group(2))
+                        thresh = float(lo_m.group(1) or lo_m.group(3))
+                        thresh_unit = str(lo_m.group(2) or lo_m.group(4) or "")
                         op_mode = "lt"
-                        exp_sum = f"< {thresh}"
-                    numeric_vals.sort(
-                        key=lambda item: (0 if item[0].startswith("var_") else 1, item[0])
+                        exp_sum = f"< {thresh}" + (f" {thresh_unit}" if thresh_unit else "")
+                    # Prefer matching concept label, compatible physical unit, WorldVariableNode, and most-recent (MM-011).
+                    c_norm = _norm_term(node.label)
+
+                    def _rank_num(
+                        item: tuple[str, float, str, float],
+                    ) -> tuple[int, int, int, float, str]:
+                        nid, mval, munit, mts = item
+                        ok_u, _, _, _ = _check_unit_compatibility(mval, munit, thresh, thresh_unit)
+                        name_match = 0 if (c_norm and c_norm in nid.lower()) else 1
+                        return (
+                            0 if ok_u else 1,
+                            name_match,
+                            0 if nid.startswith("var_") else 1,
+                            -mts,
+                            nid,
+                        )
+
+                    numeric_vals.sort(key=_rank_num)
+                    ev_id, num_measured, meas_unit, _meas_ts = numeric_vals[0]
+                    compat, cmp_meas, cmp_thresh, unit_err = _check_unit_compatibility(
+                        num_measured, meas_unit, thresh, thresh_unit
                     )
-                    ev_id, num_measured = numeric_vals[0]
+                    if not compat:
+                        checks.append(
+                            BookEvidenceCheck(
+                                belief_id=belief.id,
+                                statement=belief.statement,
+                                verdict="insufficient",
+                                evidence_node_ids=(ev_id,),
+                                measured_value=num_measured,
+                                expected_summary=unit_err,
+                            )
+                        )
+                        continue
                     measured = num_measured
                     satisfied = (
-                        (num_measured >= thresh) if op_mode == "gt" else (num_measured <= thresh)
+                        (cmp_meas >= cmp_thresh) if op_mode == "gt" else (cmp_meas <= cmp_thresh)
                     )
-                    delta = abs(num_measured - thresh)
-                    err_mag = min(1.0, delta / max(1.0, abs(thresh)))
+                    delta = abs(cmp_meas - cmp_thresh)
+                    err_mag = min(1.0, delta / max(1.0, abs(cmp_thresh)))
                 elif motion_kinds:
                     motion_match: tuple[str, bool] | None = None
                     for kind_val, pat in _MOTION_EXPECTATION_PATTERNS:

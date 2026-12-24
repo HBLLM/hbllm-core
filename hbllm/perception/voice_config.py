@@ -97,6 +97,8 @@ class AudioPipelineConfig:
     # Streaming settings
     stream_sample_rate: int = 16000
     stream_max_buffer_seconds: float = 15.0
+    # Privacy / locality policy (MM-004 / MM-030)
+    allow_cloud_fallback: bool = False
 
 
 class VoiceRegistry:

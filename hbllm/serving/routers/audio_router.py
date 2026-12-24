@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
 from typing import Any
 
@@ -25,21 +26,29 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+_MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024
+
+
 @router.post("/v1/audio/transcribe")
 async def audio_transcribe(api_req: Request, file: UploadFile = File(...)) -> Any:
-    """Upload an audio file and transcribe it to text using NVIDIA Whisper / Local fallback."""
-    import asyncio
+    """Upload an audio file and transcribe it locally (authenticated, bounded, no side-effect)."""
     import os
-    import shutil
     import tempfile
 
-    from fastapi import HTTPException
+    from hbllm.serving.auth import resolve_authenticated_principal
+
+    tenant_id = require_authenticated_tenant(api_req)
+    principal_id = resolve_authenticated_principal(api_req, tenant_id)
+
+    raw_bytes = await file.read(_MAX_AUDIO_UPLOAD_BYTES + 1)
+    if len(raw_bytes) > _MAX_AUDIO_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Audio upload exceeds maximum size limit")
 
     # Write file to temp location
     suffix = os.path.splitext(file.filename or "audio.wav")[1] or ".wav"
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
         temp_file_path = tmp.name
-        shutil.copyfileobj(file.file, tmp)
+        tmp.write(raw_bytes)
 
     try:
         bus = _state.get("bus")
@@ -48,15 +57,21 @@ async def audio_transcribe(api_req: Request, file: UploadFile = File(...)) -> An
                 msg = Message(
                     type=MessageType.QUERY,
                     source_node_id="api_server",
+                    tenant_id=tenant_id,
                     topic="sensory.audio.in",
-                    payload={"file_path": temp_file_path},
+                    payload={
+                        "file_path": temp_file_path,
+                        "principal_id": principal_id,
+                        "dispatch_dialogue": False,
+                        "read_only": True,
+                    },
                 )
                 resp = await asyncio.wait_for(
                     bus.request("sensory.audio.in", msg, timeout=30.0), timeout=30.0
                 )
                 if resp and resp.type != MessageType.ERROR:
                     text = resp.payload.get("text", "")
-                    return {"text": text}
+                    return {"text": text, "tenant_id": tenant_id, "principal_id": principal_id}
             except Exception as e:
                 logger.debug(
                     "Transcription via message bus failed: %s. Falling back to direct call.", e
@@ -67,8 +82,10 @@ async def audio_transcribe(api_req: Request, file: UploadFile = File(...)) -> An
 
         node = AudioInputNode(node_id="api_temp_audio_in")
         text = await node._transcribe_file(temp_file_path)
-        return {"text": text}
+        return {"text": text, "tenant_id": tenant_id, "principal_id": principal_id}
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("Audio transcription endpoint failed: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
@@ -82,12 +99,15 @@ async def audio_transcribe(api_req: Request, file: UploadFile = File(...)) -> An
 
 @router.post("/v1/audio/synthesize")
 async def audio_synthesize(api_req: Request, request: dict) -> Any:
-    """Synthesize text to audio using NVIDIA Riva / Local SpeechT5 fallback."""
+    """Synthesize text to audio locally-first (authenticated, tenant/principal scoped)."""
     import os
 
-    from fastapi import HTTPException
     from fastapi.responses import FileResponse
 
+    from hbllm.serving.auth import resolve_authenticated_principal
+
+    tenant_id = require_authenticated_tenant(api_req)
+    principal_id = resolve_authenticated_principal(api_req, tenant_id)
     text = request.get("text", "")
     if not text:
         raise HTTPException(status_code=400, detail="Missing 'text' parameter in JSON request body")
@@ -99,8 +119,9 @@ async def audio_synthesize(api_req: Request, request: dict) -> Any:
                 msg = Message(
                     type=MessageType.QUERY,
                     source_node_id="api_server",
+                    tenant_id=tenant_id,
                     topic="sensory.audio.out",
-                    payload={"text": text},
+                    payload={"text": text, "principal_id": principal_id},
                 )
                 resp = await asyncio.wait_for(
                     bus.request("sensory.audio.out", msg, timeout=30.0), timeout=30.0
@@ -121,8 +142,9 @@ async def audio_synthesize(api_req: Request, request: dict) -> Any:
         msg = Message(
             type=MessageType.QUERY,
             source_node_id="api_server",
+            tenant_id=tenant_id,
             topic="sensory.audio.out",
-            payload={"text": text},
+            payload={"text": text, "principal_id": principal_id},
         )
         resp = await node.handle_synthesize(msg)
         if resp and resp.type != MessageType.ERROR:
@@ -131,6 +153,8 @@ async def audio_synthesize(api_req: Request, request: dict) -> Any:
                 return FileResponse(audio_path, media_type="audio/wav")
         raise HTTPException(status_code=500, detail="Audio synthesis failed")
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("Audio synthesis endpoint failed: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
@@ -274,6 +298,7 @@ async def audio_websocket(ws: WebSocket) -> None:
 
     # ── Auth (fail closed unless JWT verifies tenant_id) ──
     token = ws.query_params.get("token", "")
+    device_id = (ws.query_params.get("device_id") or "audio_ws").strip() or "audio_ws"
     session_id = str(uuid.uuid4())
     unsafe_dev_auth = os.environ.get("HBLLM_UNSAFE_DEV_AUTH", "").strip().lower() in (
         "1",
@@ -304,21 +329,38 @@ async def audio_websocket(ws: WebSocket) -> None:
         if not secret_key:
             await ws.close(code=1011, reason="Server auth not configured")
             return
+        decode_kwargs: dict[str, Any] = {
+            "algorithms": ["HS256"],
+            "options": {"require": ["tenant_id", "exp"]},
+        }
+        expected_iss = os.environ.get("HBLLM_JWT_ISSUER", "").strip()
+        expected_aud = os.environ.get("HBLLM_JWT_AUDIENCE", "").strip()
+        if expected_iss:
+            decode_kwargs["issuer"] = expected_iss
+        if expected_aud:
+            decode_kwargs["audience"] = expected_aud
         try:
-            payload = pyjwt.decode(
-                token, secret_key, algorithms=["HS256"], options={"require": ["tenant_id"]}
-            )
+            payload = pyjwt.decode(token, secret_key, **decode_kwargs)
             tenant_id = payload.get("tenant_id", "")
             if not tenant_id:
                 await ws.close(code=1008, reason="Token missing tenant_id")
                 return
-            user_id = payload.get("user_id") or tenant_id
+            raw_uid = payload.get("user_id") or payload.get("sub") or ""
+            user_id = str(raw_uid).strip()
+            if not user_id:
+                await ws.close(code=1008, reason="Token missing user_id/sub")
+                return
+            token_exp: float | None = (
+                float(payload["exp"]) if payload.get("exp") is not None else None
+            )
         except pyjwt.ExpiredSignatureError:
             await ws.close(code=1008, reason="Token expired")
             return
         except pyjwt.InvalidTokenError:
             await ws.close(code=1008, reason="Invalid token")
             return
+    if "token_exp" not in locals():
+        token_exp = None
 
     await ws.accept()
     logger.info("Audio WebSocket connected: tenant=%s user=%s", tenant_id, user_id)
@@ -329,19 +371,49 @@ async def audio_websocket(ws: WebSocket) -> None:
         await ws.close(code=1011)
         return
 
-    # ── Subscribe to audio response chunks ──
-    audio_queue: asyncio.Queue[dict] = asyncio.Queue()
+    # ── Subscribe to audio response chunks (bounded + tenant/principal-verified, CU-R06/MM-037) ──
+    audio_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=128)
+    dropped_frames = 0
+
+    def _enqueue_bounded(item: dict) -> None:
+        nonlocal dropped_frames
+        try:
+            audio_queue.put_nowait(item)
+        except asyncio.QueueFull:
+            dropped_frames += 1
+            if item.get("is_final") or item.get("type") == "error":
+                try:
+                    audio_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+                try:
+                    audio_queue.put_nowait({**item, "overflow_dropped": dropped_frames})
+                except asyncio.QueueFull:
+                    pass
+            logger.warning(
+                "Audio WS queue full for tenant=%s session=%s; dropped=%d",
+                tenant_id,
+                session_id[:8],
+                dropped_frames,
+            )
+
+    def _principal_allowed(msg: Message) -> bool:
+        """Fail-closed outbound scoping (CU-R06): require matching principal and device."""
+        msg_pid = str(msg.payload.get("principal_id") or "").strip()
+        if not msg_pid or msg_pid != user_id:
+            return False
+        msg_dev = str(getattr(msg, "device_id", "") or msg.payload.get("device_id") or "").strip()
+        if msg_dev and msg_dev != device_id:
+            return False
+        return True
 
     async def _on_audio_chunk(msg: Message) -> None:
-        if msg.session_id == session_id:
-            logger.info(
-                "[AudioWS] Received audio chunk for session %s: %d hex chars, sr=%s, final=%s",
-                session_id[:8],
-                len(msg.payload.get("audio", "")),
-                msg.payload.get("sample_rate"),
-                msg.payload.get("is_final"),
-            )
-            await audio_queue.put(
+        if (
+            msg.session_id == session_id
+            and (msg.tenant_id or "") == tenant_id
+            and _principal_allowed(msg)
+        ):
+            _enqueue_bounded(
                 {
                     "type": "audio_chunk",
                     "audio": msg.payload.get("audio", ""),
@@ -352,38 +424,32 @@ async def audio_websocket(ws: WebSocket) -> None:
             )
 
     async def _on_output(msg: Message) -> None:
-        logger.info(
-            "[AudioWS] sensory.output received: session=%s (ours=%s), text=%s",
-            (msg.session_id or "")[:8],
-            session_id[:8],
-            (msg.payload.get("text", ""))[:50],
-        )
-        if msg.session_id == session_id:
+        if (
+            msg.session_id == session_id
+            and (msg.tenant_id or "") == tenant_id
+            and _principal_allowed(msg)
+        ):
             text = msg.payload.get("text", "")
-            await audio_queue.put(
-                {
-                    "type": "response_text",
-                    "text": text,
-                }
-            )
-            # Auto-trigger TTS for voice chat responses
+            _enqueue_bounded({"type": "response_text", "text": text})
             if text.strip():
-                logger.info(
-                    "[AudioWS] Triggering TTS for session %s: '%s'", session_id[:8], text[:50]
-                )
                 tts_msg = Message(
                     type=MessageType.QUERY,
                     source_node_id="audio_ws",
                     tenant_id=tenant_id,
                     session_id=session_id,
+                    device_id=device_id,
                     topic="sensory.audio.out",
-                    payload={"text": text, "stream": True},
+                    payload={"text": text, "stream": True, "principal_id": user_id},
                 )
                 await bus.publish("sensory.audio.out", tts_msg)
 
     async def _on_transcription(msg: Message) -> None:
-        if msg.session_id == session_id:
-            await audio_queue.put(
+        if (
+            msg.session_id == session_id
+            and (msg.tenant_id or "") == tenant_id
+            and _principal_allowed(msg)
+        ):
+            _enqueue_bounded(
                 {
                     "type": "transcription",
                     "text": msg.payload.get("text", ""),
@@ -402,6 +468,12 @@ async def audio_websocket(ws: WebSocket) -> None:
         try:
             while True:
                 data = await audio_queue.get()
+                if token_exp is not None and time.time() >= token_exp:
+                    try:
+                        await ws.close(code=1008, reason="Token expired before outbound send")
+                    except Exception as exc:
+                        logger.debug("Audio WS expired close failed: %s", exc)
+                    break
                 try:
                     await ws.send_json(data)
                 except Exception:
@@ -413,7 +485,19 @@ async def audio_websocket(ws: WebSocket) -> None:
 
     try:
         while True:
-            data = await ws.receive_json()
+            if token_exp is not None and time.time() >= token_exp:
+                await ws.close(code=1008, reason="Token expired mid-session")
+                break
+            idle_timeout = (
+                max(0.1, min(30.0, token_exp - time.time())) if token_exp is not None else 30.0
+            )
+            try:
+                data = await asyncio.wait_for(ws.receive_json(), timeout=idle_timeout)
+            except asyncio.TimeoutError:
+                if token_exp is not None and time.time() >= token_exp:
+                    await ws.close(code=1008, reason="Token expired while idle")
+                    break
+                continue
             msg_type = data.get("type", "audio")
 
             if msg_type == "audio":
@@ -430,25 +514,29 @@ async def audio_websocket(ws: WebSocket) -> None:
                     source_node_id="audio_ws",
                     tenant_id=tenant_id,
                     session_id=session_id,
+                    device_id=device_id,
                     topic="sensory.audio.stream",
                     payload={
                         "chunk": chunk_data,
                         "sample_rate": data.get("sample_rate", 16000),
                         "is_final": data.get("is_final", False),
+                        "principal_id": user_id,
                     },
                 )
                 await bus.publish("sensory.audio.stream", stream_msg)
 
             elif msg_type == "config":
-                # Update voice config
+                # Update voice config (honest dispatched ack, not unverified "updated")
                 config_msg = Message(
                     type=MessageType.EVENT,
                     source_node_id="audio_ws",
                     tenant_id=tenant_id,
                     session_id=session_id,
+                    device_id=device_id,
                     topic="voice.config",
                     payload={
                         "tenant_id": tenant_id,
+                        "principal_id": user_id,
                         "voice_id": data.get("voice_id", "af_heart"),
                         "speed": data.get("speed", 1.0),
                         "backend": data.get("backend", "kokoro"),
@@ -456,7 +544,9 @@ async def audio_websocket(ws: WebSocket) -> None:
                     },
                 )
                 await bus.publish("voice.config", config_msg)
-                await ws.send_json({"type": "config_ack", "status": "updated"})
+                await ws.send_json(
+                    {"type": "config_ack", "status": "dispatched", "verified": False}
+                )
 
             elif msg_type == "synthesize":
                 # Direct TTS request
@@ -465,10 +555,12 @@ async def audio_websocket(ws: WebSocket) -> None:
                     source_node_id="audio_ws",
                     tenant_id=tenant_id,
                     session_id=session_id,
+                    device_id=device_id,
                     topic="sensory.audio.out",
                     payload={
                         "text": data.get("text", ""),
                         "stream": True,
+                        "principal_id": user_id,
                     },
                 )
                 await bus.publish("sensory.audio.out", tts_msg)
@@ -477,7 +569,9 @@ async def audio_websocket(ws: WebSocket) -> None:
                 # Client-side transcribed text → send to brain for response + TTS
                 text = data.get("text", "").strip()
                 if text:
-                    logger.info("Voice query from %s: '%s'", tenant_id, text[:80])
+                    logger.info(
+                        "Voice query from tenant=%s chars=%d [redacted]", tenant_id, len(text)
+                    )
 
                     # Send transcription event so frontend gets confirmation
                     trans_msg = Message(
@@ -485,8 +579,9 @@ async def audio_websocket(ws: WebSocket) -> None:
                         source_node_id="audio_ws",
                         tenant_id=tenant_id,
                         session_id=session_id,
+                        device_id=device_id,
                         topic="sensory.transcription",
-                        payload={"text": text},
+                        payload={"text": text, "principal_id": user_id},
                     )
                     await bus.publish("sensory.transcription", trans_msg)
 
@@ -496,8 +591,9 @@ async def audio_websocket(ws: WebSocket) -> None:
                         source_node_id="audio_ws",
                         tenant_id=tenant_id,
                         session_id=session_id,
+                        device_id=device_id,
                         topic="router.query",
-                        payload={"text": text, "source": "voice_chat"},
+                        payload={"text": text, "source": "voice_chat", "principal_id": user_id},
                     )
                     asyncio.create_task(bus.publish("router.query", query_msg))
 

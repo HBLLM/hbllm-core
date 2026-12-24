@@ -1,11 +1,61 @@
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any
 
 from hbllm.hcir.grounding.contracts.enums import ActionLifecycleState
 from hbllm.hcir.grounding.contracts.references import GroundedRef
+
+
+class OperationLifecycleState(StrEnum):
+    """Canonical lifecycle states for durable effect operations (MM-022 / CU-R07)."""
+
+    VALIDATED = "validated"
+    AUTHORIZED = "authorized"
+    RESERVED = "reserved"
+    SENT = "sent"
+    REPORTED = "reported"
+    VERIFIED = "verified"
+    FAILED = "failed"
+    UNKNOWN = "unknown"
+    DENIED = "denied"
+    SIMULATED = "simulated"
+
+
+@dataclass(frozen=True)
+class ExecutionEnvelope:
+    """Immutable, gateway-signed execution envelope binding validated payload JSON to actuator send."""
+
+    operation_id: str
+    intent_id: str
+    payload_id: str
+    validation_id: str
+    tenant_id: str
+    principal_id: str
+    actor_id: str
+    device_id: str
+    driver_generation: int
+    world_revision: int
+    action_id: Any
+    semantic_intent: str
+    execution_channel: str
+    payload_json: str
+    payload_digest: str
+    action_digest: str
+    issued_at: float
+    expires_at: float
+    policy_version: int = 1
+    client_operation_id: str = ""
+    mode: str = "live"
+    envelope_mac: str = ""
+
+    def payload_data_copy(self) -> dict[str, Any]:
+        """Return a fresh detached copy of the signed canonical payload JSON."""
+        data = json.loads(self.payload_json) if self.payload_json else {}
+        return dict(data) if isinstance(data, dict) else {}
 
 
 @dataclass(frozen=True)
@@ -85,3 +135,15 @@ class ActionExecutionRecord:
     outcome_verified: bool = False
     surprise_detected: bool = False
     error_message: str = ""
+    validation_id: str = ""
+    payload_digest: str = ""
+    tenant_id: str = ""
+    principal_id: str = ""
+    execution_channel: str = ""
+    expires_at: float = 0.0
+    action_digest: str = ""
+    dispatch_mac: str = ""
+    operation_id: str = ""
+    device_id: str = ""
+    driver_generation: int = 0
+    world_revision: int = 0

@@ -248,7 +248,12 @@ class JWTAuthMiddleware(BaseHTTPMiddleware):
 
             # Securely inject the verified identity triplet and PrincipalContext into request.state
             request.state.tenant_id = tenant_id
-            request.state.user_id = payload.get("user_id", "default")
+            request.state.user_id = str(
+                payload.get("principal_id")
+                or payload.get("user_id")
+                or payload.get("sub")
+                or "default"
+            )
             request.state.device_id = payload.get("device_id", "default")
             role_tag = str(payload.get("role", "member") or "member")
             request.state.role = role_tag

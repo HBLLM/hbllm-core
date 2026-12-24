@@ -18,6 +18,7 @@ Verifies that:
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -69,12 +70,18 @@ class _FakeResolver:
 
 class _SpyReplayCortex:
     def __init__(self, n_trajectories: int = 6) -> None:
-        self.successful_trajectories = [[{"step": i}] for i in range(n_trajectories)]
-        self.replayed: list[list[dict[str, int]]] = []
+        self.successful_trajectories = [
+            SimpleNamespace(
+                steps=[{"step": i}],
+                terminal_reward=1.0,
+                verified=True,
+                outcome_verified=True,
+            )
+            for i in range(n_trajectories)
+        ]
+        self.replayed: list[Any] = []
 
-    def replay_forward_and_reverse(
-        self, traj: list[dict[str, int]], *, terminal_reward: float = 1.0
-    ) -> None:
+    def replay_forward_and_reverse(self, traj: Any, *, terminal_reward: float = 1.0) -> None:
         self.replayed.append(traj)
 
 

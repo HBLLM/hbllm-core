@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -168,13 +169,38 @@ class VoiceStreamBridge(Node):
             capabilities=["voice_streaming", "sentence_tts", "barge_in"],
         )
         self.config = config or VoiceStreamConfig()
-        self._buffers: dict[str, _SentenceBuffer] = {}
-        self._active_sessions: set[str] = set()
-        self._interrupted_sessions: set[str] = set()
+        self._buffers: dict[tuple[str, str, str, str], _SentenceBuffer] = {}
+        self._active_turns: set[tuple[str, str, str, str]] = set()
+        self._interrupted_turns: set[tuple[str, str, str, str]] = set()
+        self._active_sessions: set[tuple[str, str, str]] = set()
+        self._interrupted_sessions: set[tuple[str, str, str]] = set()
+        self._last_dispatched: dict[tuple[str, str, str, str], str] = {}
+        self._seen_event_ids: dict[tuple[str, str, str, str], deque[str]] = {}
+        self._seen_fragment_ids: dict[tuple[str, str, str, str], deque[str]] = {}
+        self._terminated_turns: deque[tuple[str, str, str, str]] = deque(maxlen=256)
+        self._terminated_turn_set: set[tuple[str, str, str, str]] = set()
 
         # Stats
         self._total_sentences: int = 0
         self._total_interruptions: int = 0
+        self._deduplicated_sentences: int = 0
+
+    @staticmethod
+    def _session_key(
+        session_id: str, tenant_id: str = "", principal_id: str = ""
+    ) -> tuple[str, str, str]:
+        return (str(tenant_id or ""), str(principal_id or ""), str(session_id or "default"))
+
+    @staticmethod
+    def _turn_key(
+        session_id: str, tenant_id: str = "", principal_id: str = "", turn_id: str = ""
+    ) -> tuple[str, str, str, str]:
+        return (
+            str(tenant_id or ""),
+            str(principal_id or ""),
+            str(session_id or "default"),
+            str(turn_id or ""),
+        )
 
     async def on_start(self) -> None:
         """Subscribe to stream events and barge-in signals."""
@@ -188,10 +214,28 @@ class VoiceStreamBridge(Node):
             self.config.allow_barge_in,
         )
 
+    def _mark_turn_terminated(self, tkey: tuple[str, str, str, str]) -> None:
+        if tkey in self._terminated_turn_set:
+            return
+        if len(self._terminated_turns) == self._terminated_turns.maxlen:
+            evicted = self._terminated_turns.popleft()
+            self._terminated_turn_set.discard(evicted)
+        self._terminated_turns.append(tkey)
+        self._terminated_turn_set.add(tkey)
+
+    def _sync_session_flags(self, skey: tuple[str, str, str]) -> None:
+        if not any(tk[:3] == skey for tk in self._active_turns):
+            self._active_sessions.discard(skey)
+        if not any(tk[:3] == skey for tk in self._interrupted_turns):
+            self._interrupted_sessions.discard(skey)
+
     async def on_stop(self) -> None:
         """Clean up buffers."""
         self._buffers.clear()
+        self._active_turns.clear()
+        self._interrupted_turns.clear()
         self._active_sessions.clear()
+        self._interrupted_sessions.clear()
         logger.info("VoiceStreamBridge stopped")
 
     async def handle_message(self, message: Message) -> Message | None:
@@ -213,43 +257,135 @@ class VoiceStreamBridge(Node):
             return
 
         session_id = getattr(fragment, "session_id", "default")
+        tenant_id = str(getattr(fragment, "tenant_id", "") or "")
+        principal_id = str(getattr(fragment, "principal_id", "") or "")
+        turn_id = str(
+            getattr(fragment, "turn_id", "")
+            or getattr(fragment, "correlation_id", "")
+            or getattr(fragment, "message_id", "")
+            or ""
+        )
+        event_id = str(
+            getattr(fragment, "event_id", "")
+            or getattr(fragment, "sequence_id", "")
+            or getattr(fragment, "seq", "")
+            or ""
+        )
+        skey = self._session_key(session_id, tenant_id, principal_id)
+        tkey = self._turn_key(session_id, tenant_id, principal_id, turn_id)
 
-        # Check if session was interrupted
-        if session_id in self._interrupted_sessions:
+        # MM-032: Reject late fragments arriving after turn termination.
+        if turn_id and tkey in self._terminated_turn_set:
             return
 
-        # Get or create buffer
-        if session_id not in self._buffers:
-            self._buffers[session_id] = _SentenceBuffer(self.config)
-            self._active_sessions.add(session_id)
+        # Check if this turn or session was interrupted
+        if tkey in self._interrupted_turns or skey in self._interrupted_sessions:
+            return
 
-        buf = self._buffers[session_id]
+        # MM-032: Deduplicate retransmitted fragments BEFORE appending to buffer!
+        if event_id:
+            seen_frags = self._seen_fragment_ids.setdefault(tkey, deque(maxlen=128))
+            if event_id in seen_frags:
+                self._deduplicated_sentences += 1
+                return
+            seen_frags.append(event_id)
+
+        # Get or create per-turn buffer so interleaved turns never corrupt each other.
+        if tkey not in self._buffers:
+            self._buffers[tkey] = _SentenceBuffer(self.config)
+        self._active_turns.add(tkey)
+        self._active_sessions.add(skey)
+
+        buf = self._buffers[tkey]
         sentences = buf.add(text)
 
-        for sentence in sentences:
-            await self._dispatch_sentence(session_id, sentence, is_final=False)
+        for idx, sentence in enumerate(sentences):
+            chunk_event_id = f"{event_id}#{idx}" if event_id else ""
+            await self._dispatch_sentence(
+                session_id,
+                sentence,
+                is_final=False,
+                tenant_id=tenant_id,
+                principal_id=principal_id,
+                turn_id=turn_id,
+                event_id=chunk_event_id,
+            )
 
     # ── Bus Event Handlers ───────────────────────────────────────────────
 
     async def _on_stream_end(self, message: Message) -> None:
-        """Handle end of a response stream — flush remaining buffer."""
+        """Handle end of a response stream — emit exactly one final marker per turn (MM-032)."""
         session_id = message.session_id or "default"
+        tenant_id = str(getattr(message, "tenant_id", "") or "")
+        payload = message.payload or {}
+        principal_id = str(payload.get("principal_id") or "")
+        turn_id = str(payload.get("turn_id") or getattr(message, "correlation_id", "") or "")
+        skey = self._session_key(session_id, tenant_id, principal_id)
+        tkey = self._turn_key(session_id, tenant_id, principal_id, turn_id)
 
-        if session_id in self._buffers:
-            remaining = self._buffers[session_id].flush()
-            for sentence in remaining:
-                await self._dispatch_sentence(session_id, sentence, is_final=True)
-            del self._buffers[session_id]
+        # MM-032: Suppress duplicate terminal events BEFORE any await (race-free).
+        if turn_id and tkey in self._terminated_turn_set:
+            return
+        if turn_id:
+            self._mark_turn_terminated(tkey)
 
-        self._active_sessions.discard(session_id)
-        self._interrupted_sessions.discard(session_id)
+        remaining: list[str] = []
+        buf = self._buffers.pop(tkey, None)
+        if buf is None and not turn_id:
+            buf = self._buffers.pop(self._turn_key(session_id, tenant_id, principal_id, ""), None)
+        if buf is not None:
+            remaining = buf.flush()
+
+        # Clear turn-scoped state only; keep sibling interleaved turns intact.
+        self._active_turns.discard(tkey)
+        self._interrupted_turns.discard(tkey)
+        self._last_dispatched.pop(tkey, None)
+        self._seen_event_ids.pop(tkey, None)
+        self._seen_fragment_ids.pop(tkey, None)
+        self._sync_session_flags(skey)
+
+        if remaining:
+            for idx, sentence in enumerate(remaining):
+                await self._dispatch_sentence(
+                    session_id,
+                    sentence,
+                    is_final=(idx == len(remaining) - 1),
+                    tenant_id=tenant_id,
+                    principal_id=principal_id,
+                    turn_id=turn_id,
+                )
+        else:
+            await self._dispatch_sentence(
+                session_id,
+                "",
+                is_final=True,
+                tenant_id=tenant_id,
+                principal_id=principal_id,
+                turn_id=turn_id,
+            )
 
     async def _on_barge_in(self, message: Message) -> None:
         """Handle barge-in (user speaking while system is talking)."""
         session_id = message.session_id or "default"
+        tenant_id = str(getattr(message, "tenant_id", "") or "")
+        payload = message.payload or {}
+        principal_id = str(payload.get("principal_id") or "")
+        turn_id = str(payload.get("turn_id") or "")
+        skey = self._session_key(session_id, tenant_id, principal_id)
+        tkey = self._turn_key(session_id, tenant_id, principal_id, turn_id)
 
-        if session_id in self._active_sessions:
-            self._interrupted_sessions.add(session_id)
+        interrupted = False
+        if turn_id:
+            if tkey in self._active_turns:
+                self._interrupted_turns.add(tkey)
+                interrupted = True
+        elif skey in self._active_sessions:
+            for active_tk in [tk for tk in self._active_turns if tk[:3] == skey]:
+                self._interrupted_turns.add(active_tk)
+            self._interrupted_sessions.add(skey)
+            interrupted = True
+
+        if interrupted:
             self._total_interruptions += 1
 
             logger.info(
@@ -263,16 +399,54 @@ class VoiceStreamBridge(Node):
                 Message(
                     type=MessageType.EVENT,
                     source_node_id=self.node_id,
+                    tenant_id=tenant_id,
                     session_id=session_id,
                     topic="sensory.audio.out.cancel",
-                    payload={"reason": "barge_in"},
+                    payload={
+                        "reason": "barge_in",
+                        "principal_id": principal_id,
+                        "turn_id": turn_id,
+                    },
                 ),
             )
 
     # ── Sentence Dispatch ────────────────────────────────────────────────
 
-    async def _dispatch_sentence(self, session_id: str, sentence: str, is_final: bool) -> None:
-        """Send a sentence to AudioOutNode for TTS synthesis."""
+    async def _dispatch_sentence(
+        self,
+        session_id: str,
+        sentence: str,
+        is_final: bool,
+        *,
+        tenant_id: str = "",
+        principal_id: str = "",
+        turn_id: str = "",
+        event_id: str = "",
+    ) -> None:
+        """Send a sentence to AudioOutNode with event/turn-scoped dedup (MM-032).
+
+        When ``event_id`` is supplied, retries are deduplicated strictly by
+        ``(turn_id, event_id)`` so legitimate repeated sentences in the same turn
+        are preserved. Empty ``is_final=True`` markers are always emitted.
+        """
+        tkey = self._turn_key(session_id, tenant_id, principal_id, turn_id)
+        norm = " ".join(sentence.strip().split())
+        if not norm and not is_final:
+            return
+        if event_id:
+            ev_key = f"{turn_id}:{event_id}"
+            seen = self._seen_event_ids.setdefault(tkey, deque(maxlen=64))
+            if not is_final and ev_key in seen:
+                self._deduplicated_sentences += 1
+                return
+            seen.append(ev_key)
+        else:
+            dedup_key = f"{turn_id}:{norm}" if turn_id else norm
+            if not is_final and self._last_dispatched.get(tkey) == dedup_key:
+                self._deduplicated_sentences += 1
+                return
+            if norm:
+                self._last_dispatched[tkey] = dedup_key
         self._total_sentences += 1
 
         await self.bus.publish(
@@ -280,6 +454,7 @@ class VoiceStreamBridge(Node):
             Message(
                 type=MessageType.EVENT,
                 source_node_id=self.node_id,
+                tenant_id=tenant_id,
                 session_id=session_id,
                 topic="sensory.audio.out.stream",
                 payload={
@@ -288,6 +463,9 @@ class VoiceStreamBridge(Node):
                     "voice_id": self.config.default_voice_id,
                     "speed": self.config.speed,
                     "sentence_index": self._total_sentences,
+                    "principal_id": principal_id,
+                    "turn_id": turn_id,
+                    "event_id": event_id,
                 },
             ),
         )
@@ -301,21 +479,40 @@ class VoiceStreamBridge(Node):
 
     # ── Public API ───────────────────────────────────────────────────────
 
-    def start_session(self, session_id: str) -> None:
-        """Explicitly start voice streaming for a session."""
-        self._buffers[session_id] = _SentenceBuffer(self.config)
-        self._active_sessions.add(session_id)
-        self._interrupted_sessions.discard(session_id)
+    def start_session(
+        self, session_id: str, *, tenant_id: str = "", principal_id: str = ""
+    ) -> None:
+        """Explicitly start voice streaming for a scoped session."""
+        skey = self._session_key(session_id, tenant_id, principal_id)
+        tkey = self._turn_key(session_id, tenant_id, principal_id, "")
+        self._buffers[tkey] = _SentenceBuffer(self.config)
+        self._active_turns.add(tkey)
+        self._active_sessions.add(skey)
+        self._interrupted_turns.discard(tkey)
+        self._interrupted_sessions.discard(skey)
+        self._last_dispatched.pop(tkey, None)
 
-    def stop_session(self, session_id: str) -> None:
-        """Stop voice streaming for a session."""
-        self._buffers.pop(session_id, None)
-        self._active_sessions.discard(session_id)
-        self._interrupted_sessions.discard(session_id)
+    def stop_session(self, session_id: str, *, tenant_id: str = "", principal_id: str = "") -> None:
+        """Stop voice streaming for a scoped session."""
+        skey = self._session_key(session_id, tenant_id, principal_id)
+        for tk in [k for k in self._buffers if k[:3] == skey]:
+            self._buffers.pop(tk, None)
+        for tk in [k for k in self._seen_fragment_ids if k[:3] == skey]:
+            self._seen_fragment_ids.pop(tk, None)
+        for tk in [k for k in self._seen_event_ids if k[:3] == skey]:
+            self._seen_event_ids.pop(tk, None)
+        for tk in [k for k in self._last_dispatched if k[:3] == skey]:
+            self._last_dispatched.pop(tk, None)
+        for tk in [k for k in self._active_turns if k[:3] == skey]:
+            self._active_turns.discard(tk)
+        for tk in [k for k in self._interrupted_turns if k[:3] == skey]:
+            self._interrupted_turns.discard(tk)
+        self._active_sessions.discard(skey)
+        self._interrupted_sessions.discard(skey)
 
-    def is_active(self, session_id: str) -> bool:
-        """Check if a session has active voice streaming."""
-        return session_id in self._active_sessions
+    def is_active(self, session_id: str, *, tenant_id: str = "", principal_id: str = "") -> bool:
+        """Check if a scoped session has active voice streaming."""
+        return self._session_key(session_id, tenant_id, principal_id) in self._active_sessions
 
     def stats(self) -> dict[str, Any]:
         """Return bridge statistics."""

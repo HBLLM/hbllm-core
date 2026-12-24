@@ -167,7 +167,11 @@ class EpistemicCalibrator:
             p = float(raw_p)
             if not math.isfinite(p) or p < 0.0 or p > 1.0:
                 raise ValueError(f"Predicted confidence at index {idx} out of [0, 1]: {raw_p!r}")
-            validated_pairs.append((p, bool(raw_outcome)))
+            if not isinstance(raw_outcome, bool):
+                raise ValueError(
+                    f"Invalid outcome type at index {idx}: expected bool, got {type(raw_outcome).__name__}"
+                )
+            validated_pairs.append((p, raw_outcome))
 
         brier = round(
             sum((p - (1.0 if a else 0.0)) ** 2 for p, a in validated_pairs) / n,

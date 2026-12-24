@@ -913,6 +913,7 @@ class ContextNavigatorOperator:
         tolerance_policy: AcceptanceTolerancePolicy | None = None,
         min_relevance_score: float = 0.015,
         score_margin_ratio: float = 0.72,
+        authorized_doc_ids: frozenset[str] | set[str] | None = None,
     ) -> tuple[EvidenceBundle, bool]:
         """Navigate an authorized multi-document project collection with temporal & conflict awareness."""
         store = span_store or self._span_store
@@ -931,6 +932,8 @@ class ContextNavigatorOperator:
             as_of_date=as_of_date,
             include_superseded=include_superseded,
         )
+        if authorized_doc_ids is not None:
+            manifests = [m for m in manifests if m.doc_id in authorized_doc_ids]
         allowed_doc_ids = [m.doc_id for m in manifests]
         manifest_by_id = {m.doc_id: m for m in manifests}
         scope_doc_id = f"collection:{project_id}:{collection_id}"
@@ -1216,14 +1219,21 @@ class ContextNavigatorOperator:
             candidates = _prune_candidates(candidates, apply_abstention=True)
 
         elif mode == NavigatorTaskMode.GLOBAL_ENUMERATION:
-            all_spans = store.list_collection_spans(
-                tenant_id,
-                project_id=project_id,
-                collection_id=collection_id,
-                authorized_project_ids=authorized_project_ids,
-                as_of_date=as_of_date,
-                include_superseded=include_superseded,
-            )
+            if authorized_doc_ids is not None:
+                all_spans = [
+                    sp
+                    for did in allowed_doc_ids
+                    for sp in store.list_document_spans(tenant_id, did)
+                ]
+            else:
+                all_spans = store.list_collection_spans(
+                    tenant_id,
+                    project_id=project_id,
+                    collection_id=collection_id,
+                    authorized_project_ids=authorized_project_ids,
+                    as_of_date=as_of_date,
+                    include_superseded=include_superseded,
+                )
             p_size = max(1, int(partition_size))
             partitions = [all_spans[i : i + p_size] for i in range(0, len(all_spans), p_size)]
             total_partitions = len(partitions)
@@ -1303,15 +1313,23 @@ class ContextNavigatorOperator:
                 hierarchical_index=hier,
                 claim_store=claim_store,
                 tolerance_policy=tolerance_policy,
+                authorized_doc_ids=frozenset(allowed_doc_ids),
             )
-            all_spans = store.list_collection_spans(
-                tenant_id,
-                project_id=project_id,
-                collection_id=collection_id,
-                authorized_project_ids=authorized_project_ids,
-                as_of_date=as_of_date,
-                include_superseded=include_superseded,
-            )
+            if authorized_doc_ids is not None:
+                all_spans = [
+                    sp
+                    for did in allowed_doc_ids
+                    for sp in store.list_document_spans(tenant_id, did)
+                ]
+            else:
+                all_spans = store.list_collection_spans(
+                    tenant_id,
+                    project_id=project_id,
+                    collection_id=collection_id,
+                    authorized_project_ids=authorized_project_ids,
+                    as_of_date=as_of_date,
+                    include_superseded=include_superseded,
+                )
             total_partitions = max(
                 1, (len(all_spans) + max(1, partition_size) - 1) // max(1, partition_size)
             )

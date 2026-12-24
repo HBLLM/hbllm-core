@@ -59,6 +59,8 @@ class Notification:
 
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     tenant_id: str = ""
+    principal_id: str | None = None
+    audience: str = "principal"
     title: str = ""
     body: str = ""
     priority: NotificationPriority = NotificationPriority.INFO
@@ -191,6 +193,14 @@ class NotificationGateway:
             self._queues[tenant_id] = deque(maxlen=self._max_per_tenant)
         return self._queues[tenant_id]
 
+    @staticmethod
+    def _visible_to_principal(notification: Notification, principal_id: str | None) -> bool:
+        if principal_id is None:
+            return True
+        if notification.audience == "tenant_broadcast":
+            return True
+        return notification.principal_id == principal_id
+
     def push(
         self,
         tenant_id: str,
@@ -199,6 +209,9 @@ class NotificationGateway:
         priority: NotificationPriority = NotificationPriority.INFO,
         category: NotificationCategory = NotificationCategory.SYSTEM,
         metadata: dict[str, Any] | None = None,
+        *,
+        principal_id: str | None = None,
+        audience: str = "principal",
     ) -> Notification:
         """
         Push a new notification to a tenant's queue.
@@ -207,6 +220,8 @@ class NotificationGateway:
         """
         notification = Notification(
             tenant_id=tenant_id,
+            principal_id=principal_id,
+            audience=audience,
             title=title,
             body=body,
             priority=priority,
@@ -239,14 +254,18 @@ class NotificationGateway:
         tenant_id: str,
         category: NotificationCategory | None = None,
         limit: int = 50,
+        *,
+        principal_id: str | None = None,
     ) -> list[Notification]:
-        """Get unread notifications for a tenant, newest first."""
+        """Get unread notifications for a tenant (and optional principal), newest first."""
         queue = self._queues.get(tenant_id)
         if not queue:
             return []
         results = []
         for n in reversed(queue):
             if n.is_read:
+                continue
+            if not self._visible_to_principal(n, principal_id):
                 continue
             if category and n.category != category:
                 continue
@@ -260,8 +279,10 @@ class NotificationGateway:
         tenant_id: str,
         limit: int = 100,
         include_read: bool = False,
+        *,
+        principal_id: str | None = None,
     ) -> list[Notification]:
-        """Get all notifications for a tenant, newest first."""
+        """Get all notifications for a tenant (and optional principal), newest first."""
         queue = self._queues.get(tenant_id)
         if not queue:
             return []
@@ -269,41 +290,56 @@ class NotificationGateway:
         for n in reversed(queue):
             if not include_read and n.is_read:
                 continue
+            if not self._visible_to_principal(n, principal_id):
+                continue
             results.append(n)
             if len(results) >= limit:
                 break
         return results
 
-    def mark_read(self, tenant_id: str, notification_id: str) -> bool:
-        """Mark a single notification as read."""
+    def mark_read(
+        self,
+        tenant_id: str,
+        notification_id: str,
+        *,
+        principal_id: str | None = None,
+    ) -> bool:
+        """Mark a single notification as read if visible to *principal_id*."""
         queue = self._queues.get(tenant_id)
         if not queue:
             return False
         for n in queue:
-            if n.id == notification_id:
+            if n.id == notification_id and self._visible_to_principal(n, principal_id):
                 n.read_at = time.time()
                 return True
         return False
 
-    def mark_all_read(self, tenant_id: str) -> int:
-        """Mark all unread notifications as read. Returns count marked."""
+    def mark_all_read(
+        self,
+        tenant_id: str,
+        *,
+        principal_id: str | None = None,
+    ) -> int:
+        """Mark all visible unread notifications as read. Returns count marked."""
         queue = self._queues.get(tenant_id)
         if not queue:
             return 0
         count = 0
         now = time.time()
         for n in queue:
-            if not n.is_read:
+            if not n.is_read and self._visible_to_principal(n, principal_id):
                 n.read_at = now
                 count += 1
         return count
 
-    def unread_count(self, tenant_id: str) -> int:
-        """Count of unread notifications for a tenant."""
+    def unread_count(self, tenant_id: str, *, principal_id: str | None = None) -> int:
+        """Count of visible unread notifications for a tenant."""
         queue = self._queues.get(tenant_id)
         if not queue:
             return 0
-        return sum(1 for n in queue if not n.is_read)
+        return sum(
+            1 for n in queue if not n.is_read and self._visible_to_principal(n, principal_id)
+        )
 
     def on_notification(self, tenant_id: str, callback: Callable[[Notification], Any]) -> None:
         """Register a real-time callback for new notifications."""

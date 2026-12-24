@@ -28,7 +28,9 @@ router = APIRouter()
 async def studio_voice(request: Request) -> Any:
     """Voice pipeline status: ASR backend, TTS backend, VAD, per-tenant voice config."""
     tenant_id = get_tenant_id(request)
-    node_map = get_node_map()
+    brain = get_brain()
+    brain_tenant = getattr(brain, "tenant_id", None) if brain is not None else None
+    node_map = get_node_map() if (brain is not None and brain_tenant == tenant_id) else {}
 
     result: dict[str, Any] = {
         "status": "not_loaded",
@@ -134,10 +136,18 @@ async def studio_voice_update_config(request: Request) -> Any:
             "emotion": "happy"
         }
     """
+    from hbllm.hcir.types import TrustTier
     from hbllm.perception.voice_config import TTSBackend, VoiceConfig, VoiceRegistry
+    from hbllm.serving.auth import extract_principal_context
 
     body = await request.json()
     tenant_id = get_tenant_id(request)
+    req_tenant = body.get("tenant_id")
+    if req_tenant is not None and str(req_tenant).strip() and str(req_tenant).strip() != tenant_id:
+        raise HTTPException(status_code=403, detail="Cross-tenant voice config update denied")
+    principal = extract_principal_context(request)
+    if principal.principal_id == "anonymous" or principal.trust_tier < TrustTier.MEMBER:
+        raise HTTPException(status_code=403, detail="Authenticated member principal required")
 
     data_dir = os.environ.get("HBLLM_DATA_DIR", "data")
     db_path = os.path.join(data_dir, "voice_preferences.db")
@@ -152,8 +162,13 @@ async def studio_voice_update_config(request: Request) -> Any:
     )
     registry.set(tenant_id, voice)
 
-    # Also publish to live bus if available
-    bus = getattr(get_brain(), "bus", None)
+    # Also publish to live bus if tenant-matched
+    brain = get_brain()
+    bus = (
+        getattr(brain, "bus", None)
+        if brain is not None and getattr(brain, "tenant_id", None) == tenant_id
+        else None
+    )
     if bus:
         config_msg = Message(
             type=MessageType.EVENT,
@@ -162,6 +177,7 @@ async def studio_voice_update_config(request: Request) -> Any:
             topic="voice.config",
             payload={
                 "tenant_id": tenant_id,
+                "principal_id": principal.principal_id,
                 "voice_id": voice.voice_id,
                 "speed": voice.speed,
                 "backend": voice.backend.value,
@@ -170,7 +186,12 @@ async def studio_voice_update_config(request: Request) -> Any:
         )
         await bus.publish("voice.config", config_msg)
 
-    return {"status": "updated", "tenant_id": tenant_id, "voice_id": voice.voice_id}
+    return {
+        "status": "updated",
+        "tenant_id": tenant_id,
+        "principal_id": principal.principal_id,
+        "voice_id": voice.voice_id,
+    }
 
 
 @router.post("/studio/voice/test")

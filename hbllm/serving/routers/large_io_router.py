@@ -206,22 +206,78 @@ async def large_io_discover_math(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _resolve_request_principal(api_req: Request | None, tenant_id: str) -> Any:
+    """Resolve authenticated PrincipalContext from request state or canonical auth helper."""
+    from hbllm.hcir.kernel.normative import PrincipalContext
+    from hbllm.hcir.types import TrustTier
+
+    state = getattr(api_req, "state", None) if api_req is not None else None
+    principal = getattr(state, "principal", None) if state is not None else None
+    if principal is not None:
+        return principal
+    pid: str | None = None
+    if api_req is not None:
+        try:
+            from hbllm.serving.auth import resolve_authenticated_principal
+
+            pid = resolve_authenticated_principal(api_req, tenant_id)
+        except Exception:
+            pid = None
+    if not isinstance(pid, str) or not pid.strip():
+        raw_pid = getattr(state, "principal_id", None) if state is not None else None
+        uid = getattr(state, "user_id", None) if state is not None else None
+        if isinstance(raw_pid, str) and raw_pid.strip():
+            pid = raw_pid.strip()
+        elif isinstance(uid, str) and uid.strip():
+            pid = uid.strip()
+        else:
+            pid = f"api_tenant:{tenant_id}"
+    return PrincipalContext(
+        principal_id=pid,
+        role_tag="tenant_member",
+        trust_tier=TrustTier.MEMBER,
+        auth_method="api_auth",
+        auth_confidence=1.0,
+    )
+
+
 async def _exec_tenant_capability(
-    tenant_id: str, capability: str, params: dict[str, Any]
+    tenant_id: str,
+    capability: str,
+    params: dict[str, Any],
+    *,
+    api_req: Request | None = None,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     from hbllm.serving.cognitive_registry import get_cognitive_registry
 
+    principal = _resolve_request_principal(api_req, tenant_id)
     registry = _state.get("cognitive_registry") or get_cognitive_registry()
     _state.setdefault("cognitive_registry", registry)
     override_system = _state.get("cognitive_system")
-    payload = {**params, "capability": capability, "tenant_id": tenant_id}
+    payload = {
+        **params,
+        "capability": capability,
+        "tenant_id": tenant_id,
+        "principal_id": getattr(principal, "principal_id", f"api_tenant:{tenant_id}"),
+    }
+    if read_only:
+        payload["read_only"] = True
     if override_system is not None:
         return dict(
             await override_system.services.capability_resolver.resolve_and_execute(
                 capability, payload
             )
         )
-    return dict(await registry.execute_capability(tenant_id, capability, payload))
+    return dict(
+        await registry.execute_capability(
+            tenant_id,
+            capability,
+            payload,
+            principal=principal,
+            read_only=read_only,
+        )
+    )
 
 
 @router.post("/v1/math/eval")
@@ -238,6 +294,8 @@ async def kernel_math_eval(api_req: Request, request: MathEvalRequest) -> dict[s
             "variables": request.variables,
             "fuel": request.fuel,
         },
+        api_req=api_req,
+        read_only=True,
     )
 
 
@@ -245,7 +303,9 @@ async def kernel_math_eval(api_req: Request, request: MathEvalRequest) -> dict[s
 async def kernel_list_agents(api_req: Request) -> dict[str, Any]:
     """List tenant-scoped peer agents registered with the kernel MultiAgentCoordinator."""
     tenant_id = require_authenticated_tenant(api_req)
-    return await _exec_tenant_capability(tenant_id, "agents.list", {})
+    return await _exec_tenant_capability(
+        tenant_id, "agents.list", {}, api_req=api_req, read_only=True
+    )
 
 
 @router.post("/v1/kernel/agents/register")
@@ -264,6 +324,8 @@ async def kernel_register_agent(
             "endpoint": request.endpoint,
             "metadata": request.metadata,
         },
+        api_req=api_req,
+        read_only=False,
     )
 
 
@@ -284,6 +346,8 @@ async def kernel_delegate_agent_task(
             "timeout_s": request.timeout_s,
             "priority": request.priority,
         },
+        api_req=api_req,
+        read_only=False,
     )
 
 
@@ -291,4 +355,10 @@ async def kernel_delegate_agent_task(
 async def kernel_remove_agent(api_req: Request, agent_id: str) -> dict[str, Any]:
     """Remove a peer agent from the kernel MultiAgentCoordinator."""
     tenant_id = require_authenticated_tenant(api_req)
-    return await _exec_tenant_capability(tenant_id, "agents.remove", {"agent_id": agent_id})
+    return await _exec_tenant_capability(
+        tenant_id,
+        "agents.remove",
+        {"agent_id": agent_id},
+        api_req=api_req,
+        read_only=False,
+    )

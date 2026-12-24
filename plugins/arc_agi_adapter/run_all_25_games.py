@@ -463,6 +463,7 @@ def run_all_25_games(
             agent.ACTIONS_PER_LEVEL = max_level_steps
         cognitive_engine = CognitiveAgentAdapter(agent)
 
+        quarantined_unknown = False
         for attempt in range(retries + 1):
             attempts_taken += 1
             if attempt > 0:
@@ -529,9 +530,24 @@ def run_all_25_games(
                     telemetry.stop(STOP_RUNNER_EXCEPTION, step, repr(e))
                     break
                 cycle_ms = (time.perf_counter() - _t_step) * 1000.0
+                info = feedback.info or {}
+                if (
+                    info.get("operation_state") == "unknown"
+                    and info.get("reconciliation_required") is True
+                ):
+                    err_detail = str(info.get("error") or "unknown driver/transport failure")
+                    logger.error(
+                        "execute_cognitive_step quarantined uncertain outcome (game=%s attempt=%d step=%d): %s",
+                        gid,
+                        attempt,
+                        step,
+                        err_detail,
+                    )
+                    telemetry.stop(STOP_RUNNER_EXCEPTION, step, err_detail)
+                    quarantined_unknown = True
+                    break
                 game_steps += 1
                 current_level_steps += 1
-                info = feedback.info
                 lvl = int(info.get("levels_completed", 0))
                 state_str = str(info.get("state", "RUNNING"))
 
@@ -731,7 +747,7 @@ def run_all_25_games(
                 best_elapsed = round(elapsed, 2)
                 best_telemetry = telemetry
 
-            if is_win:
+            if is_win or quarantined_unknown:
                 break
             elif attempt < retries:
                 print(

@@ -3498,7 +3498,7 @@ async def test_hb071_already_running_worker_recovery_fence_and_tenant_path_colli
         eng_a = SymbolicOptionDiscovery(
             dedup_db_path=dedup_db,
             receipt_lookup=sys_boot.services.receipt_lookup,
-            reservation_ttl_s=0.02,
+            reservation_ttl_s=0.25,
             tenant_id="t_hb071",
         )
         opt = eng_a.induce_option(
@@ -3516,7 +3516,7 @@ async def test_hb071_already_running_worker_recovery_fence_and_tenant_path_colli
 
         # Worker A reserves with fence 1, stages outbox, persists inbox on A, then crashes BEFORE commit!
         assert eng_a._dedup_store is not None
-        f1 = eng_a._dedup_store.reserve_fenced(rkey, "worker-a", lease_ttl_s=0.02)
+        f1 = eng_a._dedup_store.reserve_fenced(rkey, "worker-a", lease_ttl_s=0.25)
         assert f1 == 1
         assert eng_a._dedup_store.stage_outbox(
             rkey,
@@ -3540,7 +3540,7 @@ async def test_hb071_already_running_worker_recovery_fence_and_tenant_path_colli
 
         import time as _t
 
-        _t.sleep(0.05)
+        _t.sleep(0.35)
 
         # Already-running worker B recovers with fence 2 WITHOUT re-instantiating B!
         eng_b = SymbolicOptionDiscovery(

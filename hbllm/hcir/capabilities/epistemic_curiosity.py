@@ -56,6 +56,9 @@ class EpistemicCuriosityController:
         fetch_top_result: bool = True,
         grant: Any | None = None,
         neuromodulation: Any | None = None,
+        tenant_id: str = "default",
+        principal_id: str | None = None,
+        allow_network: bool = True,
     ) -> None:
         self._resolver = capability_resolver
         self._tiered_workspace = tiered_workspace
@@ -65,6 +68,13 @@ class EpistemicCuriosityController:
         self._fetch_top_result = fetch_top_result
         self._grant = grant
         self._neuromodulation = neuromodulation
+        if tenant_id == "default" and tiered_workspace is not None:
+            tw_tenant = str(getattr(tiered_workspace, "tenant_id", "") or "").strip()
+            self._tenant_id = tw_tenant or tenant_id
+        else:
+            self._tenant_id = tenant_id
+        self._principal_id = principal_id
+        self._allow_network = bool(allow_network)
         self._recent_queries: deque[str] = deque(maxlen=max(1, self._max_session_queries))
 
     @property
@@ -98,9 +108,33 @@ class EpistemicCuriosityController:
         *,
         query_mode: str = "definition",
         uncertainty: float = 1.0,
+        read_only: bool = False,
+        tenant_id: str | None = None,
+        principal_id: str | None = None,
     ) -> CuriosityResult:
         """Execute a governed web search (+ optional fetch) and ingest findings."""
+        import os
+
         clean = concept.strip().lower()
+        if read_only:
+            return CuriosityResult(
+                researched=False,
+                concept=clean,
+                error="read_only_curiosity_denied",
+                disposition="denied_read_only",
+            )
+        offline_env = os.environ.get("HBLLM_OFFLINE_MODE", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        if not self._allow_network or offline_env:
+            return CuriosityResult(
+                researched=False,
+                concept=clean,
+                error="network_disabled",
+                disposition="denied_offline",
+            )
         if self._session_query_count >= self._max_session_queries:
             return CuriosityResult(
                 researched=False,
@@ -110,6 +144,9 @@ class EpistemicCuriosityController:
             )
         if not self.should_research(clean, uncertainty=uncertainty):
             return CuriosityResult(researched=False, concept=clean, disposition="deferred")
+
+        eff_tenant = tenant_id or self._tenant_id
+        eff_principal = principal_id if principal_id is not None else self._principal_id
 
         self._recent_queries.append(clean)
         self._session_query_count += 1
@@ -180,7 +217,11 @@ class EpistemicCuriosityController:
         # retrieved lead snippet as a provenance-backed BeliefNode & ConceptNode
         if total_ingested == 0 and lead_snippet:
             stored = self._commit_summary_belief(
-                clean, lead_snippet, sources[0] if sources else "web.search"
+                clean,
+                lead_snippet,
+                sources[0] if sources else "web.search",
+                tenant_id=eff_tenant,
+                principal_id=eff_principal,
             )
             if stored:
                 total_ingested = 1
@@ -201,8 +242,16 @@ class EpistemicCuriosityController:
             disposition="ingested_testimony" if total_ingested > 0 else "no_evidence_found",
         )
 
-    def _commit_summary_belief(self, concept: str, snippet: str, source_url: str) -> bool:
-        """Transactionally store a provenance-backed testimony belief and verify commit ack."""
+    def _commit_summary_belief(
+        self,
+        concept: str,
+        snippet: str,
+        source_url: str,
+        *,
+        tenant_id: str | None = None,
+        principal_id: str | None = None,
+    ) -> bool:
+        """Transactionally store a scoped, provenance-backed testimony belief and verify commit ack."""
         if self._tiered_workspace is None:
             return False
 
@@ -212,6 +261,15 @@ class EpistemicCuriosityController:
 
         grant = self._grant or getattr(workspace, "system_grant", None)
         import hashlib as _hashlib
+
+        from hbllm.hcir.types import Scope
+
+        eff_tenant = tenant_id or self._tenant_id
+        eff_principal = principal_id if principal_id is not None else self._principal_id
+        node_scope = Scope(tenant_id=eff_tenant)
+        extra_props: dict[str, Any] = {}
+        if eff_principal:
+            extra_props["owner_principal_id"] = eff_principal
 
         url_digest = _hashlib.sha256(source_url.encode("utf-8")).hexdigest()[:12]
         content_digest = _hashlib.sha256(snippet.strip().encode("utf-8")).hexdigest()[:12]
@@ -233,8 +291,10 @@ class EpistemicCuriosityController:
                 label=concept,
                 definition=snippet[:300],
                 domain="web_curiosity",
+                scope=node_scope,
                 provenance=prov,
                 tags=["web_curiosity", "autonomous_research", "unverified_testimony"],
+                properties=dict(extra_props),
             )
             ops.append(
                 TransactionOperation(
@@ -249,6 +309,7 @@ class EpistemicCuriosityController:
             claim=f"{concept}: {snippet[:260]}",
             statement=f"{concept}: {snippet[:260]}",
             confidence=0.45,
+            scope=node_scope,
             provenance=prov,
             tags=["web_curiosity", "autonomous_research", "unverified_testimony", source_url],
             properties={
@@ -259,6 +320,7 @@ class EpistemicCuriosityController:
                 "concept": concept,
                 "verified_evidence": False,
                 "evidence_role": "unverified_testimony",
+                **extra_props,
             },
         )
         ops.append(
@@ -269,11 +331,43 @@ class EpistemicCuriosityController:
             )
         )
         try:
-            tx = workspace.commit_operations(ops, author="epistemic_curiosity", grant=grant)
+            tx = workspace.commit_operations(
+                ops, author="epistemic_curiosity", grant=grant, tenant_id=eff_tenant
+            )
             return tx is not None and getattr(tx, "is_committed", None) is True
         except Exception as exc:
             logger.warning("EpistemicCuriosity: failed to commit summary belief: %s", exc)
             return False
+
+    def retract_testimony(
+        self, concept: str, source_url: str, *, tenant_id: str | None = None
+    ) -> int:
+        """Retract unverified testimony beliefs matching *(concept, source_url)* within tenant."""
+        if self._tiered_workspace is None:
+            return 0
+        workspace = getattr(self._tiered_workspace, "persistent", None) or self._tiered_workspace
+        ws_graph = getattr(workspace, "graph", None)
+        if ws_graph is None or not hasattr(workspace, "commit_operations"):
+            return 0
+        eff_tenant = tenant_id or self._tenant_id
+        clean = concept.strip().lower()
+        ops: list[TransactionOperation] = []
+        for node in list(ws_graph.all_nodes()):
+            if getattr(getattr(node, "scope", None), "tenant_id", None) != eff_tenant:
+                continue
+            props = getattr(node, "properties", None) or {}
+            if (
+                props.get("evidence_role") == "unverified_testimony"
+                and props.get("concept") == clean
+                and props.get("source_uri") == source_url
+            ):
+                ops.append(TransactionOperation(op=TransactionOp.REMOVE_NODE, node_id=node.id))
+        if not ops:
+            return 0
+        tx = workspace.commit_operations(
+            ops, author="epistemic_curiosity", grant=self._grant, tenant_id=eff_tenant
+        )
+        return len(ops) if tx is not None and getattr(tx, "is_committed", None) is True else 0
 
     def reset_session(self) -> None:
         """Clear session deduplication cache and query counter."""

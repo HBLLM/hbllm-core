@@ -72,12 +72,16 @@ class ProactiveEvent:
     category: NotificationCategory = NotificationCategory.INSIGHT
     source_event_id: str = ""
     correlation_id: str = ""
+    principal_id: str | None = None
+    audience: str = "principal"
     created_at: float = field(default_factory=time.time)
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "tenant_id": self.tenant_id,
+            "principal_id": self.principal_id,
+            "audience": self.audience,
             "title": self.title,
             "body": self.body,
             "priority": self.priority.value,
@@ -93,19 +97,32 @@ class SSEChannel:
     """Server-Sent Events channel for real-time proactive push.
 
     Each subscribed client receives its own bounded ``asyncio.Queue`` fan-out
-    so disconnect or slow consumption by one subscriber never disrupts peers.
+    scoped to ``(tenant_id, principal_id)`` so disconnect or slow consumption
+    never disrupts peers and private events never leak across principals.
     """
 
     def __init__(self, max_queue_size: int = 100) -> None:
         self._queues: dict[str, asyncio.Queue[ProactiveEvent]] = {}
-        self._subscribers: dict[str, dict[str, asyncio.Queue[ProactiveEvent]]] = {}
+        self._subscribers: dict[
+            str, dict[str, tuple[str | None, asyncio.Queue[ProactiveEvent]]]
+        ] = {}
         self._max_queue_size = max_queue_size
 
-    def subscribe(self, tenant_id: str) -> tuple[str, asyncio.Queue[ProactiveEvent]]:
-        """Register an owned per-connection queue for *tenant_id*."""
+    @staticmethod
+    def _audience_matches(sub_principal_id: str | None, event: ProactiveEvent) -> bool:
+        if event.audience == "tenant_broadcast":
+            return True
+        if event.principal_id is not None:
+            return sub_principal_id == event.principal_id
+        return sub_principal_id is None
+
+    def subscribe(
+        self, tenant_id: str, *, principal_id: str | None = None
+    ) -> tuple[str, asyncio.Queue[ProactiveEvent]]:
+        """Register an owned per-connection queue for ``(tenant_id, principal_id)``."""
         sub_id = uuid.uuid4().hex
         queue: asyncio.Queue[ProactiveEvent] = asyncio.Queue(maxsize=self._max_queue_size)
-        self._subscribers.setdefault(tenant_id, {})[sub_id] = queue
+        self._subscribers.setdefault(tenant_id, {})[sub_id] = (principal_id, queue)
         return sub_id, queue
 
     def unsubscribe(self, tenant_id: str, subscriber_id: str) -> None:
@@ -124,44 +141,54 @@ class SSEChannel:
         return self._queues[tenant_id]
 
     async def push(self, event: ProactiveEvent) -> bool:
-        """Fan out *event* to all active per-subscriber queues for ``event.tenant_id``."""
+        """Fan out *event* to authorized per-subscriber queues for ``event.tenant_id``."""
         subs = self._subscribers.get(event.tenant_id)
         if subs:
             delivered_any = False
-            for sub_id, q in list(subs.items()):
+            for sub_id, (sub_principal_id, q) in list(subs.items()):
+                if not self._audience_matches(sub_principal_id, event):
+                    continue
                 try:
                     q.put_nowait(event)
                     delivered_any = True
                 except asyncio.QueueFull:
                     logger.warning(
-                        "SSE subscriber queue full for tenant '%s' (sub=%s), dropping event: %s",
+                        "SSE subscriber queue full for tenant '%s' (sub=%s, category=%s, source=%s)",
                         event.tenant_id,
                         sub_id,
-                        event.title,
+                        event.category.value,
+                        event.source_event_id,
                     )
             legacy_q = self._queues.get(event.tenant_id)
-            if legacy_q is not None:
+            if legacy_q is not None and (
+                event.audience == "tenant_broadcast" or event.principal_id is None
+            ):
                 try:
                     legacy_q.put_nowait(event)
                 except asyncio.QueueFull:
                     pass
             return delivered_any
 
+        if event.principal_id is not None and event.audience != "tenant_broadcast":
+            return False
         queue = self.get_queue(event.tenant_id)
         try:
             queue.put_nowait(event)
             return True
         except asyncio.QueueFull:
             logger.warning(
-                "SSE queue full for tenant '%s', dropping event: %s",
+                "SSE queue full for tenant '%s' (category=%s, source=%s)",
                 event.tenant_id,
-                event.title,
+                event.category.value,
+                event.source_event_id,
             )
             return False
 
-    async def stream(self, tenant_id: str) -> AsyncIterator[ProactiveEvent]:
+    async def stream(
+        self, tenant_id: str, *, principal_id: str | None = None
+    ) -> AsyncIterator[ProactiveEvent]:
         """Async iterator with per-subscriber queue ownership."""
-        sub_id, queue = self.subscribe(tenant_id)
+        sub_id, queue = self.subscribe(tenant_id, principal_id=principal_id)
         try:
             while True:
                 event = await queue.get()
@@ -170,8 +197,9 @@ class SSEChannel:
             self.unsubscribe(tenant_id, sub_id)
 
     def remove_tenant(self, tenant_id: str) -> None:
-        """Remove a tenant's legacy queue (does not evict active named subscribers)."""
+        """Remove both the tenant's legacy queue and all active named subscribers."""
         self._queues.pop(tenant_id, None)
+        self._subscribers.pop(tenant_id, None)
 
 
 # ── ProactiveProcessor ───────────────────────────────────────────────────────

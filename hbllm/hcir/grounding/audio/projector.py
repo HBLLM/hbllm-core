@@ -71,7 +71,12 @@ def _extract_placement(node: EventNode) -> tuple[float, float, float, float, flo
     return (float(node.event_timestamp), 0.25, 0.6, 0.0, 0.0)
 
 
-def _resolve_base_sound(graph: CognitiveGraph, node: EventNode) -> SoundNode:
+def _resolve_base_sound(
+    graph: CognitiveGraph,
+    node: EventNode,
+    *,
+    allow_default_tone_fallback: bool = False,
+) -> SoundNode | None:
     sound_form = node.event_data.get("sound_form")
     if isinstance(sound_form, dict) and "op" in sound_form:
         base = SoundNode.from_dict(sound_form)
@@ -83,6 +88,20 @@ def _resolve_base_sound(graph: CognitiveGraph, node: EventNode) -> SoundNode:
             continue
         for tgt_id in edge.targets:
             concept = graph.get_node(tgt_id)
+            if concept is None:
+                continue
+            # MM-042: Honor canonical Scope.user_id/security_level + legacy owner_principal_id ACL on prototypes.
+            n_uid = str(
+                (node.scope.user_id if node.scope.user_id not in ("default", "system") else "")
+                or node.properties.get("owner_principal_id")
+                or ""
+            ).strip()
+            if not concept.scope.allows_principal(
+                tenant_id=node.scope.tenant_id,
+                principal_id=n_uid or None,
+                properties=concept.properties,
+            ):
+                continue
             if isinstance(concept, AcousticConceptNode):
                 sound_ast = concept.properties.get("sound_ast")
                 if isinstance(sound_ast, dict) and "op" in sound_ast:
@@ -96,7 +115,9 @@ def _resolve_base_sound(graph: CognitiveGraph, node: EventNode) -> SoundNode:
                     slots = node.event_data.get("slots")
                     return base.substitute_slots(slots) if isinstance(slots, dict) else base
 
-    return SoundNode(op=SoundOp.TONE, id=node.id, f0_hz=440.0)
+    if allow_default_tone_fallback:
+        return SoundNode(op=SoundOp.TONE, id=node.id, f0_hz=440.0)
+    return None
 
 
 def _flatten_sound_node(
@@ -262,7 +283,13 @@ def _synthesize_python(
 
 def _compute_audio_residual_python(wav_a_bytes: bytes, wav_b_bytes: bytes) -> float:
     sr_a, a = _decode_wav_python(wav_a_bytes)
-    _, b = _decode_wav_python(wav_b_bytes)
+    sr_b, b = _decode_wav_python(wav_b_bytes)
+    # MM-045: Resample wav_b to sr_a before spectral residual comparison when rates differ.
+    if sr_b != sr_a and b.size > 0 and sr_b > 0:
+        new_len = max(1, int(round(b.size * (float(sr_a) / float(sr_b)))))
+        x_old = np.linspace(0.0, 1.0, num=b.size, endpoint=True)
+        x_new = np.linspace(0.0, 1.0, num=new_len, endpoint=True)
+        b = np.interp(x_new, x_old, b.astype(np.float32)).astype(np.float32)
     max_len = max(a.size, b.size)
     pa = np.zeros(max_len, dtype=np.float32)
     pb = np.zeros(max_len, dtype=np.float32)
@@ -326,7 +353,7 @@ class SymbolicAudioProjector:
         ev: EventNode,
         children_by_parent: dict[str, list[EventNode]],
         visited: set[str],
-    ) -> SoundNode:
+    ) -> SoundNode | None:
         visited.add(ev.id)
         base = _resolve_base_sound(graph, ev)
         kids = children_by_parent.get(ev.id, [])
@@ -334,11 +361,13 @@ class SymbolicAudioProjector:
             return base
 
         parent_pl = _extract_placement(ev)
-        children: list[SoundNode] = [base]
+        children: list[SoundNode] = [base] if base is not None else []
         for child in sorted(kids, key=lambda n: (float(n.event_timestamp), n.id)):
             if child.id in visited:
                 continue
             child_sound = self._assemble_composite_sound(graph, child, children_by_parent, visited)
+            if child_sound is None:
+                continue
             cpl = _extract_placement(child)
             offset_s = float(child.event_data.get("local_offset_s", cpl[0] - parent_pl[0]))
             children.append(
@@ -463,6 +492,8 @@ class SymbolicAudioProjector:
         new_state: dict[str, tuple[str, tuple[float, float, float, float, float]]] = {}
         for ev in root_events:
             composite = self._assemble_composite_sound(graph, ev, children_by_parent, set())
+            if composite is None:
+                continue
             chash = composite.content_hash()
             placement = _extract_placement(ev)
             track = int(ev.event_data.get("track", 0))
@@ -515,6 +546,12 @@ class SymbolicAudioProjector:
         self, patch: AudioPatch, *, use_native: bool = True, synthesize_speech: bool = False
     ) -> bytes:
         """Synthesize an ``AudioPatch`` into 16-bit PCM WAV bytes."""
+        # MM-043: Reject ANY patch targeting base_revision > 0 without CLEAR/prior base state
+        # (even mixed UPSERT + MODULATE/REMOVE patches!).
+        if patch.base_revision > 0 and not any(op.op == AudioPatchOpType.CLEAR for op in patch.ops):
+            raise ValueError(
+                f"Cannot apply incremental AudioPatch (base_revision={patch.base_revision}) without base state"
+            )
         materialized: dict[
             str, tuple[int, tuple[float, float, float, float, float], SoundNode]
         ] = {}
@@ -584,13 +621,15 @@ class SymbolicAudioProjector:
         _, base_samples = _decode_wav_python(base_wav)
         buf = base_samples.astype(np.float32).copy()
         for sp_start, sp_gain, sp_text in speech_items:
-            try:
-                sp_wav = synthesize_text_speech(
-                    sp_text, sample_rate=max(8000, sr), use_native=use_native
-                )
-            except ValueError:
-                continue
-            _, sp_pcm = _decode_wav_python(sp_wav)
+            sp_sr_req = max(8000, sr)
+            sp_wav = synthesize_text_speech(sp_text, sample_rate=sp_sr_req, use_native=use_native)
+            sp_sr, sp_pcm = _decode_wav_python(sp_wav)
+            # MM-045: Resample mismatched speech sample rate explicitly before mixing.
+            if sp_sr != sr and sp_pcm.size > 0:
+                new_len = max(1, int(round(sp_pcm.size * (float(sr) / float(sp_sr)))))
+                x_old = np.linspace(0.0, 1.0, num=sp_pcm.size, endpoint=True)
+                x_new = np.linspace(0.0, 1.0, num=new_len, endpoint=True)
+                sp_pcm = np.interp(x_new, x_old, sp_pcm.astype(np.float32)).astype(np.float32)
             st_idx = max(0, int(round(sp_start * sr)))
             needed = st_idx + int(sp_pcm.size)
             if needed > buf.size:

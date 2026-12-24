@@ -124,7 +124,7 @@ class TestActionValidationGateway:
         )
 
         renderer = KinematicRenderer()
-        payload = renderer.render(intent)
+        payload = renderer.render(intent, {"target_position": (1.0, 1.0)})
 
         # Missing target & failed precondition
         world_state = {
@@ -152,7 +152,7 @@ class TestActionValidationGateway:
         )
 
         renderer = KinematicRenderer()
-        payload = renderer.render(intent)
+        payload = renderer.render(intent, {"target_position": (1.0, 1.0)})
         world_state = {"tracked_entities": {"e_box": {"confidence": 0.9}}}
 
         val = gateway.validate_action(intent, payload, world_state)

@@ -153,7 +153,8 @@ def test_ncio_031_gateway_renderers_and_comm_moderation() -> None:
             intent_id="i2",
             action_type="CLICK",
             target_ref=GroundedRef(id="btn_1"),
-        )
+        ),
+        {"element_bbox": (10.0, 20.0, 40.0, 20.0)},
     )
     assert "target_coordinates" in gui.payload_data
 

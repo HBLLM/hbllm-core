@@ -253,6 +253,23 @@ def test_runner_records_telemetry_per_game(tmp_path, monkeypatch):
     assert boom_stops[0]["stop_reason"] == "runner_exception"
     assert boom_stops[0]["stop_step"] == 1
 
+    # Quarantined unknown outcome must NOT be auto-retried even when retries > 0.
+    sc_retry = tmp_path / "scorecard_retry.json"
+    tr_retry = tmp_path / "traces_retry"
+    r25.run_all_25_games(
+        scorecard_file=str(sc_retry),
+        trace_dir=str(tr_retry),
+        max_steps_per_game=5,
+        retries=2,
+        resume=False,
+        seed=0,
+    )
+    boom_retry_stops = [
+        r for r in _read_jsonl(tr_retry / "boom01" / "runner.jsonl") if r["event"] == "stop"
+    ]
+    assert len(boom_retry_stops) == 1
+    assert boom_retry_stops[0]["stop_reason"] == "runner_exception"
+
     # ── trace_analysis matches the scorecard ────────────────────────────
     from plugins.arc_agi_adapter.trace_analysis import analyze_trace_dir
 

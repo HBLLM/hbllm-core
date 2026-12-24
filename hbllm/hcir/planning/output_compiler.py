@@ -13,10 +13,18 @@ Zero LLM dependencies in core runtime.
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import hashlib
+import hmac
 import json
+import os
 import re
+import secrets
+import shutil
+import sys
 import threading
+import uuid
 from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -176,6 +184,770 @@ def _format_bounded_prompt_context(ctx: SynthesisContext, *, max_chars: int = 40
     return "\n\n".join(parts)[:max_chars]
 
 
+_VERIFIER_ATTESTATION_KEY_ID = "output_compiler_authority_v2"
+_AUTHORITY_CAP = object()
+_VERIFY_RESULT_MARKER = "__HBLLM_VERIFY_RESULT__="
+_ORACLE_RECEIPT_PREFIX = "__HBLLM_ORACLE_RECEIPT__"
+
+
+def _derive_attestation_key() -> tuple[str, bytes]:
+    """Use configured durable signing key when set; otherwise ephemeral local secret."""
+    raw = os.environ.get("HBLLM_VERIFIER_ATTESTATION_KEY", "").strip()
+    if raw:
+        digest = hashlib.sha256(raw.encode("utf-8")).digest()
+        return f"{_VERIFIER_ATTESTATION_KEY_ID}_env", digest
+    return _VERIFIER_ATTESTATION_KEY_ID, _EPHEMERAL_ATTESTATION_KEY
+
+
+_EPHEMERAL_ATTESTATION_KEY: bytes = secrets.token_bytes(32)
+
+
+class _VerifierAttestationAuthority:
+    """Internal signing authority tracking authorized independent verification runs (CU-R12)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._authorized_runs: dict[str, tuple[str, str, str, str]] = {}
+
+    def authorize_run(
+        self,
+        *,
+        verifier_id: str,
+        artifact_digest: str,
+        spec_digest: str,
+        test_manifest_digest: str,
+    ) -> str:
+        run_id = f"vrun_{uuid.uuid4().hex[:12]}"
+        with self._lock:
+            self._authorized_runs[run_id] = (
+                verifier_id,
+                artifact_digest,
+                spec_digest,
+                test_manifest_digest,
+            )
+        return run_id
+
+    def consume_run(
+        self,
+        *,
+        run_id: str,
+        verifier_id: str,
+        artifact_digest: str,
+        spec_digest: str,
+        test_manifest_digest: str,
+    ) -> bool:
+        expected = (verifier_id, artifact_digest, spec_digest, test_manifest_digest)
+        with self._lock:
+            recorded = self._authorized_runs.pop(run_id, None)
+        return recorded == expected
+
+
+_ATTESTATION_AUTHORITY = _VerifierAttestationAuthority()
+
+
+_APPROVED_SUBSTANTIVE_PROFILES = frozenset({"os_sandbox_isolated", "container_isolated"})
+_APPROVED_SUBSTANTIVE_ORACLES = frozenset({"host_independent_oracle"})
+
+
+@dataclass(frozen=True)
+class OracleTestCase:
+    """Host-evaluated independent oracle test case (CU-R12).
+
+    Expected outputs stay strictly inside the host process; the sandboxed
+    candidate runner only invokes ``entrypoint(*args, **kwargs)`` and returns
+    raw observed JSON outputs.
+    """
+
+    case_id: str
+    entrypoint: str
+    args: tuple[Any, ...] = ()
+    kwargs: dict[str, Any] = field(default_factory=dict)
+    expected: Any = None
+
+
+def _run_coro_sync(coro: Any) -> Any:
+    """Run an async coroutine safely whether or not an event loop is already running."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def _sign_verification_evidence(
+    *,
+    run_id: str,
+    verifier_id: str,
+    profile: str,
+    oracle_kind: str,
+    artifact_digest: str,
+    spec_digest: str,
+    test_manifest_digest: str,
+    tests_executed: int,
+    assertions_passed: int,
+    passed: bool,
+    evidence_digest: str,
+) -> tuple[str, str]:
+    key_id, key = _derive_attestation_key()
+    msg = (
+        f"{run_id}|{verifier_id}|{profile}|{oracle_kind}|{artifact_digest}|{spec_digest}|"
+        f"{test_manifest_digest}|{tests_executed}|{assertions_passed}|{int(passed)}|{evidence_digest}"
+    ).encode()
+    return key_id, hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+@dataclass(frozen=True)
+class SemanticVerificationEvidence:
+    """Authority-attested independent verification evidence for ``substantive_verified=True`` (CU-R12)."""
+
+    verifier_id: str
+    artifact_digest: str
+    spec_digest: str
+    tests_executed: int
+    assertions_passed: int
+    oracle_kind: str
+    passed: bool
+    run_id: str = ""
+    profile: str = "sandbox_subprocess"
+    test_manifest_digest: str = ""
+    attestation_key_id: str = ""
+    signature: str = ""
+    evidence_digest: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.evidence_digest:
+            raw = (
+                f"{self.verifier_id}:{self.artifact_digest}:{self.spec_digest}:"
+                f"{self.test_manifest_digest}:{self.tests_executed}:{self.assertions_passed}:"
+                f"{self.oracle_kind}:{self.passed}"
+            )
+            object.__setattr__(
+                self, "evidence_digest", hashlib.sha256(raw.encode("utf-8")).hexdigest()
+            )
+
+    @classmethod
+    def issue_attested(
+        cls,
+        *,
+        verifier_id: str,
+        artifact_digest: str,
+        spec_digest: str,
+        tests_executed: int,
+        assertions_passed: int,
+        oracle_kind: str,
+        passed: bool,
+        profile: str = "sandbox_subprocess",
+        test_manifest_digest: str = "",
+        run_id: str = "",
+        _authority_token: object | None = None,
+    ) -> SemanticVerificationEvidence:
+        if _authority_token is not _AUTHORITY_CAP:
+            raise PermissionError("Unauthorized SemanticVerificationEvidence attestation attempt")
+        eff_run_id = run_id or _ATTESTATION_AUTHORITY.authorize_run(
+            verifier_id=verifier_id,
+            artifact_digest=artifact_digest,
+            spec_digest=spec_digest,
+            test_manifest_digest=test_manifest_digest,
+        )
+        raw = (
+            f"{verifier_id}:{artifact_digest}:{spec_digest}:"
+            f"{test_manifest_digest}:{tests_executed}:{assertions_passed}:{oracle_kind}:{passed}"
+        )
+        ev_digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        key_id, sig = _sign_verification_evidence(
+            run_id=eff_run_id,
+            verifier_id=verifier_id,
+            profile=profile,
+            oracle_kind=oracle_kind,
+            artifact_digest=artifact_digest,
+            spec_digest=spec_digest,
+            test_manifest_digest=test_manifest_digest,
+            tests_executed=tests_executed,
+            assertions_passed=assertions_passed,
+            passed=passed,
+            evidence_digest=ev_digest,
+        )
+        return cls(
+            verifier_id=verifier_id,
+            artifact_digest=artifact_digest,
+            spec_digest=spec_digest,
+            tests_executed=tests_executed,
+            assertions_passed=assertions_passed,
+            oracle_kind=oracle_kind,
+            passed=passed,
+            run_id=eff_run_id,
+            profile=profile,
+            test_manifest_digest=test_manifest_digest,
+            attestation_key_id=key_id,
+            signature=sig,
+            evidence_digest=ev_digest,
+        )
+
+    def is_valid_for(self, *, content_hash: str, spec_digest: str) -> bool:
+        if self.passed is not True:
+            return False
+        if not self.verifier_id.strip() or not self.run_id.strip():
+            return False
+        if not self.test_manifest_digest.strip():
+            return False
+        if self.oracle_kind in ("", "self_declared_noop"):
+            return False
+        if (
+            isinstance(self.tests_executed, bool)
+            or not isinstance(self.tests_executed, int)
+            or isinstance(self.assertions_passed, bool)
+            or not isinstance(self.assertions_passed, int)
+        ):
+            return False
+        if self.tests_executed < 1 or self.assertions_passed != self.tests_executed:
+            return False
+        if self.artifact_digest != content_hash or self.spec_digest != spec_digest:
+            return False
+        expected_ev_digest = hashlib.sha256(
+            (
+                f"{self.verifier_id}:{self.artifact_digest}:{self.spec_digest}:"
+                f"{self.test_manifest_digest}:{self.tests_executed}:{self.assertions_passed}:"
+                f"{self.oracle_kind}:{self.passed}"
+            ).encode()
+        ).hexdigest()
+        if not hmac.compare_digest(self.evidence_digest, expected_ev_digest):
+            return False
+        active_key_id, _ = _derive_attestation_key()
+        if self.attestation_key_id != active_key_id or not self.signature:
+            return False
+        _, expected_sig = _sign_verification_evidence(
+            run_id=self.run_id,
+            verifier_id=self.verifier_id,
+            profile=self.profile,
+            oracle_kind=self.oracle_kind,
+            artifact_digest=self.artifact_digest,
+            spec_digest=self.spec_digest,
+            test_manifest_digest=self.test_manifest_digest,
+            tests_executed=self.tests_executed,
+            assertions_passed=self.assertions_passed,
+            passed=self.passed,
+            evidence_digest=self.evidence_digest,
+        )
+        if self.profile not in _APPROVED_SUBSTANTIVE_PROFILES:
+            return False
+        if self.oracle_kind not in _APPROVED_SUBSTANTIVE_ORACLES:
+            return False
+        if not hmac.compare_digest(self.signature, expected_sig):
+            return False
+        return True
+
+
+class IndependentExecutionVerifier:
+    """Runs isolated candidate code + separate oracle driver inside OS subprocess sandbox (CU-R12).
+
+    NEVER executes synthesized code in-process. Isolates candidate stdout/exit
+    from the host oracle receipt channel using an unpredictable per-run nonce
+    and fails closed if the OS sandbox is unavailable unless explicitly opted
+    into ``allow_local_dev_profile=True``.
+    """
+
+    verifies_semantics = True
+
+    def __init__(
+        self,
+        *,
+        verifier_id: str,
+        test_code: str = "",
+        cases: Sequence[OracleTestCase] = (),
+        oracle_kind: str = "sandboxed_python_oracle",
+        timeout_s: float = 5.0,
+        max_memory_mb: int = 128,
+        max_cpu_seconds: int = 3,
+        max_output_bytes: int = 256 * 1024,
+        strict_isolation: bool = True,
+        allow_local_dev_profile: bool = False,
+    ) -> None:
+        has_code = isinstance(test_code, str) and bool(test_code.strip())
+        eff_cases = tuple(cases)
+        if not has_code and not eff_cases:
+            raise ValueError("IndependentExecutionVerifier requires non-empty test_code or cases")
+        self._verifier_id = verifier_id
+        self._test_code = test_code
+        if eff_cases:
+            seen_case_ids: set[str] = set()
+            pinned_cases: list[OracleTestCase] = []
+            for c in eff_cases:
+                cid = str(c.case_id or "").strip()
+                if not cid or cid in seen_case_ids:
+                    raise ValueError(f"Duplicate or empty OracleTestCase.case_id: {c.case_id!r}")
+                seen_case_ids.add(cid)
+                pinned_cases.append(
+                    OracleTestCase(
+                        case_id=cid,
+                        entrypoint=str(c.entrypoint),
+                        args=copy.deepcopy(tuple(c.args)),
+                        kwargs=copy.deepcopy(dict(c.kwargs)),
+                        expected=copy.deepcopy(c.expected),
+                    )
+                )
+            self._cases: tuple[OracleTestCase, ...] = tuple(pinned_cases)
+            manifest_raw = json.dumps(
+                [
+                    {
+                        "case_id": c.case_id,
+                        "entrypoint": c.entrypoint,
+                        "args": list(c.args),
+                        "kwargs": c.kwargs,
+                        "expected": c.expected,
+                    }
+                    for c in self._cases
+                ],
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            self._test_manifest_digest = hashlib.sha256(manifest_raw.encode("utf-8")).hexdigest()
+            self._oracle_kind = (
+                "host_independent_oracle"
+                if oracle_kind == "sandboxed_python_oracle"
+                else oracle_kind
+            )
+        else:
+            if oracle_kind in _APPROVED_SUBSTANTIVE_ORACLES:
+                raise ValueError(
+                    "Legacy test_code verifier cannot claim an approved substantive "
+                    "oracle_kind; supply structured oracle_cases instead"
+                )
+            self._cases = ()
+            self._test_manifest_digest = hashlib.sha256(test_code.encode("utf-8")).hexdigest()
+            self._oracle_kind = "legacy_single_interpreter_structural"
+        self._timeout_s = max(0.5, min(float(timeout_s), 30.0))
+        self._max_memory_mb = max(32, min(int(max_memory_mb), 512))
+        self._max_cpu_seconds = max(1, min(int(max_cpu_seconds), 15))
+        self._max_output_bytes = max(1024, min(int(max_output_bytes), 4 * 1024 * 1024))
+        self._strict_isolation = bool(strict_isolation)
+        self._allow_local_dev_profile = bool(allow_local_dev_profile)
+        self.last_evidence: SemanticVerificationEvidence | None = None
+
+    @property
+    def test_manifest_digest(self) -> str:
+        return self._test_manifest_digest
+
+    def verify(
+        self, spec: ArtifactUnitSpec, content: str, context: SynthesisContext
+    ) -> list[ContractViolation]:
+        del context
+        self.last_evidence = None
+        content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        spec_dig = spec.spec_digest()
+        from hbllm.hcir.kernel.subprocess_sandbox import _has_unshare, run_sandboxed_python
+
+        has_os_jail = (
+            _has_unshare()
+            if sys.platform != "darwin"
+            else (shutil.which("sandbox-exec") is not None)
+        )
+        if self._strict_isolation and not has_os_jail and not self._allow_local_dev_profile:
+            return [
+                ContractViolation(
+                    contract_id=self._verifier_id,
+                    kind=ContractKind.INVARIANT,
+                    unit_id=spec.unit_id,
+                    severity="HARD",
+                    reason="Approved OS sandbox unavailable for untrusted verification",
+                    repair_hint="Run in an environment with unshare/sandbox-exec or enable trusted profile.",
+                )
+            ]
+
+        eff_strict = self._strict_isolation and has_os_jail
+        profile_name = "os_sandbox_isolated" if eff_strict else "local_dev_audit_hook"
+        run_id = _ATTESTATION_AUTHORITY.authorize_run(
+            verifier_id=self._verifier_id,
+            artifact_digest=content_hash,
+            spec_digest=spec_dig,
+            test_manifest_digest=self._test_manifest_digest,
+        )
+        run_nonce = secrets.token_hex(16)
+        receipt_prefix = f"{_ORACLE_RECEIPT_PREFIX}_{run_nonce}="
+
+        if self._cases:
+            return self._verify_two_domain_cases(
+                spec=spec,
+                content=content,
+                content_hash=content_hash,
+                spec_dig=spec_dig,
+                run_id=run_id,
+                receipt_prefix=receipt_prefix,
+                profile_name=profile_name,
+                eff_strict=eff_strict,
+                run_sandboxed_python=run_sandboxed_python,
+            )
+
+        # Driver isolates candidate stdout & sys.exit() from the oracle receipt channel.
+        driver = (
+            "import io as _drv_io, json as _drv_json, sys as _drv_sys, traceback as _drv_tb\n"
+            f"_drv_max_out = {int(self._max_output_bytes)}\n"
+            "class _DrvBoundedOut(_drv_io.StringIO):\n"
+            "    def __init__(self, cap):\n"
+            "        super().__init__()\n"
+            "        self._cap = cap\n"
+            "        self._used = 0\n"
+            "    def write(self, s):\n"
+            "        n = len(str(s).encode('utf-8', errors='replace'))\n"
+            "        self._used += n\n"
+            "        if self._used > self._cap:\n"
+            "            raise BufferError(f'Sandbox output limit exceeded ({self._cap} bytes)')\n"
+            "        return super().write(s)\n"
+            "_drv_real_out = _drv_sys.stdout\n"
+            "_drv_real_sys_out = _drv_sys.__stdout__\n"
+            "_drv_cand_out = _DrvBoundedOut(_drv_max_out)\n"
+            "_drv_sys.stdout = _drv_cand_out\n"
+            "_drv_sys.__stdout__ = _drv_cand_out\n"
+            f"_drv_cand_src = {content!r}\n"
+            f"_drv_oracle_src = {self._test_code!r}\n"
+            f"_drv_manifest = {self._test_manifest_digest!r}\n"
+            f"_drv_receipt_prefix = {receipt_prefix!r}\n"
+            "_drv_cand_ns = {'__name__': '__hbllm_candidate__'}\n"
+            "try:\n"
+            "    exec(compile(_drv_cand_src, '<candidate>', 'exec'), _drv_cand_ns)\n"
+            "except BaseException as _drv_cex:\n"
+            "    _drv_sys.stdout = _drv_real_out\n"
+            "    _drv_sys.__stdout__ = _drv_real_sys_out\n"
+            "    _drv_sys.stderr.write(f'Candidate failed or exited early: {type(_drv_cex).__name__}: {_drv_cex}\\n')\n"
+            "    _drv_sys.exit(2)\n"
+            "_drv_oracle_out = _DrvBoundedOut(_drv_max_out)\n"
+            "_drv_sys.stdout = _drv_oracle_out\n"
+            "_drv_sys.__stdout__ = _drv_oracle_out\n"
+            "_drv_oracle_ns = {\n"
+            "    k: v for k, v in _drv_cand_ns.items()\n"
+            "    if not (k.startswith('__') and k.endswith('__'))\n"
+            "}\n"
+            "_drv_oracle_ns['__name__'] = '__hbllm_oracle__'\n"
+            "_drv_oracle_ns['_hbllm_json'] = _drv_json\n"
+            "try:\n"
+            "    exec(compile(_drv_oracle_src, '<oracle>', 'exec'), _drv_oracle_ns)\n"
+            "except BaseException as _drv_oex:\n"
+            "    _drv_sys.stdout = _drv_real_out\n"
+            "    _drv_sys.__stdout__ = _drv_real_sys_out\n"
+            "    _drv_tb.print_exc(file=_drv_sys.stderr)\n"
+            "    _drv_sys.exit(3)\n"
+            "_drv_raw_out = _drv_oracle_out.getvalue()\n"
+            "_drv_marker = None\n"
+            "for _drv_line in reversed(_drv_raw_out.splitlines()):\n"
+            f"    if _drv_line.startswith({_VERIFY_RESULT_MARKER!r}):\n"
+            "        try:\n"
+            f"            _drv_parsed = _drv_json.loads(_drv_line[{len(_VERIFY_RESULT_MARKER)}: ])\n"
+            "            if isinstance(_drv_parsed, dict):\n"
+            "                _drv_marker = _drv_parsed\n"
+            "                break\n"
+            "        except Exception:\n"
+            "            break\n"
+            "_drv_sys.stdout = _drv_real_out\n"
+            "_drv_sys.__stdout__ = _drv_real_sys_out\n"
+            "_drv_real_out.write(\n"
+            "    _drv_receipt_prefix + _drv_json.dumps({\n"
+            "        'cand_exit': 'ok',\n"
+            "        'oracle_exit': 'ok',\n"
+            "        'manifest_digest': _drv_manifest,\n"
+            "        'marker': _drv_marker,\n"
+            "    }) + '\\n'\n"
+            ")\n"
+            "_drv_real_out.flush()\n"
+        )
+        res = _run_coro_sync(
+            run_sandboxed_python(
+                driver,
+                timeout=self._timeout_s,
+                max_memory_mb=self._max_memory_mb,
+                max_cpu_seconds=self._max_cpu_seconds,
+                max_output_bytes=self._max_output_bytes,
+                allow_network=False,
+                allow_filesystem=False,
+                allow_subprocess=False,
+                strict_isolation=eff_strict,
+                strict_rlimits=False if sys.platform == "darwin" else None,
+            )
+        )
+        if not res.success:
+            err_detail = res.stderr.strip() or f"sandbox_status={res.status}"
+            _ATTESTATION_AUTHORITY.consume_run(
+                run_id=run_id,
+                verifier_id=self._verifier_id,
+                artifact_digest=content_hash,
+                spec_digest=spec_dig,
+                test_manifest_digest=self._test_manifest_digest,
+            )
+            self.last_evidence = SemanticVerificationEvidence.issue_attested(
+                verifier_id=self._verifier_id,
+                artifact_digest=content_hash,
+                spec_digest=spec_dig,
+                tests_executed=1,
+                assertions_passed=0,
+                oracle_kind=self._oracle_kind,
+                passed=False,
+                profile=profile_name,
+                test_manifest_digest=self._test_manifest_digest,
+                run_id=run_id,
+                _authority_token=_AUTHORITY_CAP,
+            )
+            return [
+                ContractViolation(
+                    contract_id=self._verifier_id,
+                    kind=ContractKind.INVARIANT,
+                    unit_id=spec.unit_id,
+                    severity="HARD",
+                    reason=f"Sandboxed independent test failed: {err_detail}",
+                    repair_hint="Fix implementation so isolated oracle assertions pass.",
+                )
+            ]
+
+        receipt_payload: dict[str, Any] | None = None
+        for line in reversed((res.stdout or "").splitlines()):
+            if line.startswith(receipt_prefix):
+                try:
+                    parsed = json.loads(line[len(receipt_prefix) :])
+                    if isinstance(parsed, dict):
+                        receipt_payload = parsed
+                        break
+                except json.JSONDecodeError:
+                    break
+
+        marker_payload = (
+            receipt_payload.get("marker")
+            if receipt_payload
+            and receipt_payload.get("cand_exit") == "ok"
+            and receipt_payload.get("oracle_exit") == "ok"
+            and receipt_payload.get("manifest_digest") == self._test_manifest_digest
+            and isinstance(receipt_payload.get("marker"), dict)
+            else None
+        )
+        tests_exec = marker_payload.get("tests_executed") if marker_payload else None
+        asserts_ok = marker_payload.get("assertions_passed") if marker_payload else None
+        valid_counts = (
+            isinstance(tests_exec, int)
+            and not isinstance(tests_exec, bool)
+            and isinstance(asserts_ok, int)
+            and not isinstance(asserts_ok, bool)
+            and tests_exec >= 1
+            and asserts_ok == tests_exec
+        )
+        authorized_ok = _ATTESTATION_AUTHORITY.consume_run(
+            run_id=run_id,
+            verifier_id=self._verifier_id,
+            artifact_digest=content_hash,
+            spec_digest=spec_dig,
+            test_manifest_digest=self._test_manifest_digest,
+        )
+        if not valid_counts or not authorized_ok:
+            self.last_evidence = SemanticVerificationEvidence.issue_attested(
+                verifier_id=self._verifier_id,
+                artifact_digest=content_hash,
+                spec_digest=spec_dig,
+                tests_executed=0,
+                assertions_passed=0,
+                oracle_kind=self._oracle_kind,
+                passed=False,
+                profile=profile_name,
+                test_manifest_digest=self._test_manifest_digest,
+                run_id=run_id,
+                _authority_token=_AUTHORITY_CAP,
+            )
+            return [
+                ContractViolation(
+                    contract_id=self._verifier_id,
+                    kind=ContractKind.INVARIANT,
+                    unit_id=spec.unit_id,
+                    severity="HARD",
+                    reason="Isolated oracle did not emit valid nonce-bound receipt",
+                    repair_hint="Ensure candidate completes cleanly and oracle emits positive __HBLLM_VERIFY_RESULT__ counts.",
+                )
+            ]
+
+        assert isinstance(tests_exec, int) and isinstance(asserts_ok, int)
+        self.last_evidence = SemanticVerificationEvidence.issue_attested(
+            verifier_id=self._verifier_id,
+            artifact_digest=content_hash,
+            spec_digest=spec_dig,
+            tests_executed=tests_exec,
+            assertions_passed=asserts_ok,
+            oracle_kind=self._oracle_kind,
+            passed=True,
+            profile=profile_name,
+            test_manifest_digest=self._test_manifest_digest,
+            run_id=run_id,
+            _authority_token=_AUTHORITY_CAP,
+        )
+        return []
+
+    def _verify_two_domain_cases(
+        self,
+        *,
+        spec: ArtifactUnitSpec,
+        content: str,
+        content_hash: str,
+        spec_dig: str,
+        run_id: str,
+        receipt_prefix: str,
+        profile_name: str,
+        eff_strict: bool,
+        run_sandboxed_python: Any,
+    ) -> list[ContractViolation]:
+        """Two-domain oracle: subprocess observes outputs only; host asserts expectations (CU-R12)."""
+        case_inputs = [
+            {
+                "case_id": c.case_id,
+                "entrypoint": c.entrypoint,
+                "args": list(c.args),
+                "kwargs": c.kwargs,
+            }
+            for c in self._cases
+        ]
+        # Candidate subprocess NEVER receives expected values, assertions, or pass counts.
+        driver = (
+            "import io as _drv_io, json as _drv_json, sys as _drv_sys\n"
+            f"_drv_max_out = {int(self._max_output_bytes)}\n"
+            "class _DrvBoundedOut(_drv_io.StringIO):\n"
+            "    def __init__(self, cap):\n"
+            "        super().__init__()\n"
+            "        self._cap = cap\n"
+            "        self._used = 0\n"
+            "    def write(self, s):\n"
+            "        n = len(str(s).encode('utf-8', errors='replace'))\n"
+            "        self._used += n\n"
+            "        if self._used > self._cap:\n"
+            "            raise BufferError(f'Sandbox output limit exceeded ({self._cap} bytes)')\n"
+            "        return super().write(s)\n"
+            "_drv_real_out = _drv_sys.stdout\n"
+            "_drv_real_sys_out = _drv_sys.__stdout__\n"
+            "_drv_cand_out = _DrvBoundedOut(_drv_max_out)\n"
+            "_drv_sys.stdout = _drv_cand_out\n"
+            "_drv_sys.__stdout__ = _drv_cand_out\n"
+            f"_drv_cand_src = {content!r}\n"
+            f"_drv_inputs = {case_inputs!r}\n"
+            f"_drv_receipt_prefix = {receipt_prefix!r}\n"
+            "_drv_cand_ns = {'__name__': '__hbllm_candidate__'}\n"
+            "try:\n"
+            "    exec(compile(_drv_cand_src, '<candidate>', 'exec'), _drv_cand_ns)\n"
+            "except BaseException as _drv_cex:\n"
+            "    _drv_sys.stdout = _drv_real_out\n"
+            "    _drv_sys.__stdout__ = _drv_real_sys_out\n"
+            "    _drv_sys.stderr.write(f'Candidate failed or exited early: {type(_drv_cex).__name__}: {_drv_cex}\\n')\n"
+            "    _drv_sys.exit(2)\n"
+            "_drv_obs = []\n"
+            "for _drv_c in _drv_inputs:\n"
+            "    _drv_fn = _drv_cand_ns.get(_drv_c['entrypoint'])\n"
+            "    if not callable(_drv_fn):\n"
+            "        _drv_obs.append({'case_id': _drv_c['case_id'], 'ok': False, 'error': 'missing_entrypoint'})\n"
+            "        continue\n"
+            "    try:\n"
+            "        _drv_val = _drv_fn(*_drv_c['args'], **_drv_c['kwargs'])\n"
+            "        _drv_obs.append({'case_id': _drv_c['case_id'], 'ok': True, 'value': _drv_val})\n"
+            "    except BaseException as _drv_exc:\n"
+            "        _drv_obs.append({'case_id': _drv_c['case_id'], 'ok': False, 'error': type(_drv_exc).__name__})\n"
+            "_drv_sys.stdout = _drv_real_out\n"
+            "_drv_sys.__stdout__ = _drv_real_sys_out\n"
+            "_drv_real_out.write(_drv_receipt_prefix + _drv_json.dumps(_drv_obs) + '\\n')\n"
+            "_drv_real_out.flush()\n"
+        )
+        res = _run_coro_sync(
+            run_sandboxed_python(
+                driver,
+                timeout=self._timeout_s,
+                max_memory_mb=self._max_memory_mb,
+                max_cpu_seconds=self._max_cpu_seconds,
+                max_output_bytes=self._max_output_bytes,
+                allow_network=False,
+                allow_filesystem=False,
+                allow_subprocess=False,
+                strict_isolation=eff_strict,
+                strict_rlimits=False if sys.platform == "darwin" else None,
+            )
+        )
+        observed_by_id: dict[str, dict[str, Any]] = {}
+        expected_ids = {c.case_id for c in self._cases}
+        protocol_error = ""
+        if res.success:
+            for line in reversed((res.stdout or "").splitlines()):
+                if line.startswith(receipt_prefix):
+                    try:
+                        parsed = json.loads(line[len(receipt_prefix) :])
+                        if isinstance(parsed, list):
+                            if len(parsed) != len(self._cases):
+                                protocol_error = (
+                                    f"expected {len(self._cases)} observations, got {len(parsed)}"
+                                )
+                                break
+                            for item in parsed:
+                                if not isinstance(item, dict) or not isinstance(
+                                    item.get("case_id"), str
+                                ):
+                                    protocol_error = "malformed observation item"
+                                    observed_by_id.clear()
+                                    break
+                                cid = item["case_id"]
+                                if cid not in expected_ids or cid in observed_by_id:
+                                    protocol_error = f"unexpected or duplicate case_id={cid!r}"
+                                    observed_by_id.clear()
+                                    break
+                                observed_by_id[cid] = item
+                            break
+                    except json.JSONDecodeError:
+                        protocol_error = "invalid observation JSON"
+                        break
+
+        tests_exec = len(self._cases)
+        assertions_ok = 0
+        failures: list[str] = []
+        if not res.success:
+            failures.append(res.stderr.strip() or f"sandbox_status={res.status}")
+        elif protocol_error:
+            failures.append(protocol_error)
+        else:
+            for c in self._cases:
+                obs = observed_by_id.get(c.case_id)
+                if obs is None:
+                    failures.append(f"case {c.case_id}: missing observation")
+                elif obs.get("ok") is not True:
+                    failures.append(f"case {c.case_id}: error={obs.get('error')}")
+                elif obs.get("value") != c.expected or type(obs.get("value")) is not type(
+                    c.expected
+                ):
+                    failures.append(
+                        f"case {c.case_id}: expected {c.expected!r}, got {obs.get('value')!r}"
+                    )
+                else:
+                    assertions_ok += 1
+
+        authorized_ok = _ATTESTATION_AUTHORITY.consume_run(
+            run_id=run_id,
+            verifier_id=self._verifier_id,
+            artifact_digest=content_hash,
+            spec_digest=spec_dig,
+            test_manifest_digest=self._test_manifest_digest,
+        )
+        all_passed = res.success and authorized_ok and assertions_ok == tests_exec
+        self.last_evidence = SemanticVerificationEvidence.issue_attested(
+            verifier_id=self._verifier_id,
+            artifact_digest=content_hash,
+            spec_digest=spec_dig,
+            tests_executed=tests_exec,
+            assertions_passed=assertions_ok,
+            oracle_kind=self._oracle_kind,
+            passed=all_passed,
+            profile=profile_name,
+            test_manifest_digest=self._test_manifest_digest,
+            run_id=run_id,
+            _authority_token=_AUTHORITY_CAP,
+        )
+        if not all_passed:
+            return [
+                ContractViolation(
+                    contract_id=self._verifier_id,
+                    kind=ContractKind.INVARIANT,
+                    unit_id=spec.unit_id,
+                    severity="HARD",
+                    reason="Host-evaluated independent oracle failed: " + "; ".join(failures[:5]),
+                    repair_hint="Ensure candidate entrypoints return exact expected values.",
+                )
+            ]
+        return []
+
+
 @dataclass(frozen=True)
 class CompiledArtifactUnit:
     """Verified or failed compiled output unit stored transactionally in HCIR + SpanStore."""
@@ -199,6 +971,9 @@ class CompiledArtifactUnit:
     file_path: str = ""
     repair_traces: tuple[RepairAttemptRecord, ...] = ()
     synthesis_prompt_context: str = ""
+    is_scaffold: bool = True
+    substantive_verified: bool = False
+    semantic_evidence: tuple[SemanticVerificationEvidence, ...] = ()
 
     def to_concept_node(self, *, tenant_id: str, blueprint_id: str) -> ConceptNode:
         return ConceptNode(
@@ -230,6 +1005,8 @@ class CompiledArtifactUnit:
                 "exported_symbols": list(self.exported_symbols[:32]),
                 "span_doc_id": self.span_doc_id,
                 "file_path": self.file_path,
+                "is_scaffold": self.is_scaffold,
+                "substantive_verified": self.substantive_verified,
             },
         )
 
@@ -252,6 +1029,8 @@ class CompiledArtifactResult:
     resumed_count: int
     total_repairs: int
     passed: bool
+    substantive_verified_count: int = 0
+    scaffold_count: int = 0
 
     def get_unit_content(self, unit_id: str, *, span_store: ISpanStore | None = None) -> str | None:
         unit = self.units.get(unit_id)
@@ -284,7 +1063,21 @@ class UnitVerifier(Protocol):
 
 
 class DeterministicArtifactSynthesizer:
-    """Zero-LLM synthesizer & violation-guided repair engine across Markdown/Python/JSON/HTML/Text."""
+    """Zero-LLM scaffold synthesizer & violation-guided repair engine.
+
+    Produces explicitly labeled structural scaffolds without repetitive padding by default
+    (``enable_token_padding=False``). Padding for synthetic scale benchmarks must be opted
+    into explicitly and is bounded by ``max_target_chars``.
+    """
+
+    def __init__(
+        self,
+        *,
+        enable_token_padding: bool = False,
+        max_target_chars: int = 131_072,
+    ) -> None:
+        self._enable_token_padding = bool(enable_token_padding)
+        self._max_target_chars = max(0, int(max_target_chars))
 
     def synthesize(self, context: SynthesisContext) -> str:
         unit = context.unit
@@ -304,24 +1097,33 @@ class DeterministicArtifactSynthesizer:
             content = self._apply_targeted_repairs(content, context)
         return content
 
-    @staticmethod
     def _pad_to_target(
+        self,
         lines: list[str],
         unit: ArtifactUnitSpec,
         comment_prefix: str = "",
         comment_suffix: str = "",
     ) -> str:
         text = "\n".join(lines).rstrip() + "\n"
-        target_chars = max(0, int(unit.target_tokens_est) * 4)
+        if not self._enable_token_padding:
+            return text
+        target_chars = min(max(0, int(unit.target_tokens_est) * 4), self._max_target_chars)
         if len(text) < target_chars and target_chars > 256:
             # Pad deterministically using grounded spec notes without invalidating syntax
+            safe_uid = str(unit.unit_id)
+            safe_title = str(unit.title)
+            if comment_prefix.startswith("<!--"):
+                import html as _html
+
+                safe_uid = _html.escape(safe_uid, quote=True).replace("--", "- -")
+                safe_title = _html.escape(safe_title, quote=True).replace("--", "- -")
             pad_lines: list[str] = []
             idx = 0
             cur_len = len(text)
             while cur_len < target_chars:
                 msg = (
-                    f"{comment_prefix}Specification trace [{unit.unit_id}] block {idx:04d}: "
-                    f"{unit.title} maintains deterministic provenance & contract compliance.{comment_suffix}"
+                    f"{comment_prefix}Specification trace [{safe_uid}] block {idx:04d}: "
+                    f"{safe_title} maintains deterministic provenance & contract compliance.{comment_suffix}"
                 )
                 pad_lines.append(msg)
                 cur_len += len(msg) + 1
@@ -358,6 +1160,8 @@ class DeterministicArtifactSynthesizer:
             f'"""Auto-compiled module {unit.unit_id}: {unit.title}."""',
             "",
             "from __future__ import annotations",
+            "",
+            "# ARTIFACT_STATUS: SCAFFOLD (not substantively verified executable)",
             "",
         ]
         # Reference upstream exports safely via documented symbol tuple + optional import comment
@@ -414,12 +1218,19 @@ class DeterministicArtifactSynthesizer:
         return json.dumps(payload, indent=2, sort_keys=True) + "\n"
 
     def _synth_html(self, context: SynthesisContext) -> str:
+        import html as _html
+
         unit = context.unit
-        body = [f'<section id="{unit.unit_id}">', f"  <h2>{unit.title}</h2>"]
+        safe_id = _html.escape(str(unit.unit_id), quote=True)
+        safe_title = _html.escape(str(unit.title), quote=True)
+        body = [
+            f'<section id="{safe_id}" data-artifact-status="scaffold">',
+            f"  <h2>{safe_title}</h2>",
+        ]
         if unit.spec_text:
-            body.append(f"  <p>{unit.spec_text}</p>")
+            body.append(f"  <p>{_html.escape(str(unit.spec_text), quote=True)}</p>")
         for clm in unit.required_claims:
-            body.append(f"  <p>{clm}</p>")
+            body.append(f"  <p>{_html.escape(str(clm), quote=True)}</p>")
         body.append("</section>")
         return self._pad_to_target(body, unit, comment_prefix="<!-- ", comment_suffix=" -->")
 
@@ -975,6 +1786,8 @@ class OutputCompiler:
                 last_contradiction_v = contradiction_v
 
                 for hook in self._verifiers:
+                    if hasattr(hook, "last_evidence"):
+                        hook.last_evidence = None
                     extra_v.extend(hook.verify(spec, content, ctx))
                 hard_extra = [v for v in extra_v if v.severity == "HARD"]
                 passed = len(hard_extra) == 0
@@ -1021,12 +1834,25 @@ class OutputCompiler:
                         commit_batch_size=32,
                     )
 
+            is_scaffold = isinstance(self._synthesizer, DeterministicArtifactSynthesizer)
+            # CU-R12: A self-declared verifies_semantics=True hook returning no valid
+            # SemanticVerificationEvidence MUST NOT stamp substantive_verified=True.
+            collected_evidence: list[SemanticVerificationEvidence] = []
+            spec_dig = spec.spec_digest()
+            for hook in self._verifiers:
+                ev = getattr(hook, "last_evidence", None)
+                if isinstance(ev, SemanticVerificationEvidence) and ev.is_valid_for(
+                    content_hash=content_hash, spec_digest=spec_dig
+                ):
+                    collected_evidence.append(ev)
+            substantive_verified = unit_passed and not is_scaffold and len(collected_evidence) > 0
+
             cunit = CompiledArtifactUnit(
                 unit_id=spec.unit_id,
                 ordinal=spec.ordinal,
                 status=status,
                 artifact_format=spec.artifact_format,
-                spec_digest=spec.spec_digest(),
+                spec_digest=spec_dig,
                 content_hash=content_hash,
                 token_estimate=tok_est,
                 byte_len=len(raw_b),
@@ -1041,6 +1867,9 @@ class OutputCompiler:
                 file_path=spec.file_path,
                 repair_traces=tuple(repair_records),
                 synthesis_prompt_context=prompt_ctx_snapshot,
+                is_scaffold=is_scaffold,
+                substantive_verified=substantive_verified,
+                semantic_evidence=tuple(collected_evidence),
             )
 
             # Commit unit ConceptNode + PART_OF / DEPENDS_ON edges transactionally
@@ -1228,6 +2057,12 @@ class OutputCompiler:
         # Mark blueprint GoalNode resolved if every unit compiled and verified
         verified_cnt = sum(1 for u in compiled_units.values() if u.status == UnitStatus.VERIFIED)
         failed_cnt = sum(1 for u in compiled_units.values() if u.status == UnitStatus.FAILED)
+        substantive_cnt = sum(
+            1
+            for u in compiled_units.values()
+            if u.status == UnitStatus.VERIFIED and u.substantive_verified
+        )
+        scaffold_cnt = sum(1 for u in compiled_units.values() if u.is_scaffold)
         all_complete = len(compiled_units) == len(blueprint.units) and failed_cnt == 0
 
         if target_ws is not None and all_complete:
@@ -1258,6 +2093,8 @@ class OutputCompiler:
             resumed_count=resumed_count,
             total_repairs=total_repairs,
             passed=all_complete,
+            substantive_verified_count=substantive_cnt,
+            scaffold_count=scaffold_cnt,
         )
 
 

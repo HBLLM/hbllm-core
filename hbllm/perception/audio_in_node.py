@@ -68,8 +68,9 @@ class AudioInputNode(Node):
         # VAD model (lazy-loaded)
         self._vad_model: Any | None = None
 
-        # Streaming state: session_id → buffer
-        self._stream_buffers: dict[str, _StreamBuffer] = {}
+        # Streaming state: (tenant_id, principal_id, session_id, device_id) → buffer (CU-R06)
+        self._stream_buffers: dict[tuple[str, str, str, str], _StreamBuffer] = {}
+        self._max_active_streams: int = 128
 
     # ── Model loading ────────────────────────────────────────────────────
 
@@ -168,15 +169,21 @@ class AudioInputNode(Node):
 
             resp = message.create_response({"text": transcription})
 
-            # Forward to the brain
-            query_msg = Message(
-                type=MessageType.QUERY,
-                source_node_id=self.node_id,
-                topic="router.query",
-                payload={"text": transcription, "source": "audio"},
-                correlation_id=message.id,
-            )
-            asyncio.create_task(self.bus.publish("router.query", query_msg))
+            # Forward to the brain only when dialogue dispatch is requested and not read-only.
+            if bool(payload.get("dispatch_dialogue", True)) and not bool(
+                payload.get("read_only", False)
+            ):
+                query_msg = Message(
+                    type=MessageType.QUERY,
+                    source_node_id=self.node_id,
+                    tenant_id=message.tenant_id,
+                    session_id=message.session_id,
+                    device_id=message.device_id,
+                    topic="router.query",
+                    payload={"text": transcription, "source": "audio"},
+                    correlation_id=message.id,
+                )
+                asyncio.create_task(self.bus.publish("router.query", query_msg))
 
             return resp
 
@@ -197,15 +204,21 @@ class AudioInputNode(Node):
         """
         payload = message.payload
         session_id = message.session_id or "default"
+        tenant_id = message.tenant_id or "default"
+        principal_id = str(payload.get("principal_id") or "")
+        device_id = str(message.device_id or "")
+        buffer_key = (tenant_id, principal_id, session_id, device_id)
         chunk_hex = str(payload.get("chunk", ""))
         is_final = bool(payload.get("is_final", False))
 
         if not chunk_hex and not is_final:
             return None
 
-        # Initialize buffer for this session
-        if session_id not in self._stream_buffers:
-            self._stream_buffers[session_id] = _StreamBuffer(
+        # Initialize buffer scoped by structured tuple (no delimiter collision, CU-R06 / MM-034)
+        if buffer_key not in self._stream_buffers:
+            if len(self._stream_buffers) >= self._max_active_streams:
+                return message.create_error("Too many active audio streams")
+            self._stream_buffers[buffer_key] = _StreamBuffer(
                 sample_rate=payload.get("sample_rate", self.config.stream_sample_rate),
                 vad_threshold=self.config.vad_threshold,
                 max_silence_ms=self.config.vad_max_silence_ms,
@@ -213,7 +226,7 @@ class AudioInputNode(Node):
                 device_id=message.device_id,
             )
 
-        buf = self._stream_buffers[session_id]
+        buf = self._stream_buffers[buffer_key]
 
         # Append chunk
         if chunk_hex:
@@ -226,30 +239,43 @@ class AudioInputNode(Node):
         should_flush = is_final or buf.should_flush(self._vad_model)
 
         if should_flush and buf.has_audio:
-            # If the caller explicitly marked is_final, treat as speech
-            # (the client confirmed end-of-utterance)
             if is_final:
                 buf._speech_detected = True
-            await self._flush_stream(session_id, message, is_final=is_final)
+            await self._flush_stream(
+                buffer_key,
+                message,
+                original_session_id=session_id,
+                principal_id=principal_id,
+                is_final=is_final,
+            )
 
         return None
 
     async def _flush_stream(
-        self, session_id: str, message: Message, *, is_final: bool = False
+        self,
+        buffer_key: tuple[str, str, str, str] | str,
+        message: Message,
+        *,
+        original_session_id: str | None = None,
+        principal_id: str = "",
+        is_final: bool = False,
     ) -> None:
-        """Transcribe buffered audio and forward to router."""
-        buf = self._stream_buffers.pop(session_id, None)
+        """Transcribe buffered audio and forward with original session_id + scope (CU-R06)."""
+        buf = self._stream_buffers.pop(buffer_key, None)  # type: ignore[arg-type]
         if not buf or not buf.has_audio:
             return
+        session_id = original_session_id or (
+            buffer_key[2] if isinstance(buffer_key, tuple) else str(buffer_key)
+        )
+        eff_principal = principal_id or (buffer_key[1] if isinstance(buffer_key, tuple) else "")
 
         try:
             pcm_bytes = buf.get_audio_bytes()
             sample_rate = buf.sample_rate
 
-            # Debug: log audio buffer stats
             duration_s = len(pcm_bytes) / (2 * sample_rate)
             logger.info(
-                "Flushing audio buffer (%s): %d bytes, %.2fs, %d chunks, sr=%d, speech=%s",
+                "Flushing audio buffer (session=%s): %d bytes, %.2fs, %d chunks, sr=%d, speech=%s",
                 session_id[:8],
                 len(pcm_bytes),
                 duration_s,
@@ -258,13 +284,10 @@ class AudioInputNode(Node):
                 buf._speech_detected,
             )
 
-            # Skip if no speech was detected (silence-only buffer from always-on mic)
             if not buf._speech_detected:
                 logger.info("Skipping silence-only buffer (no speech detected)")
                 return
 
-            # Skip very short audio (< 0.5s) unless the client explicitly
-            # marked is_final (they confirmed the utterance is complete)
             if duration_s < 0.5 and not is_final:
                 logger.info("Skipping too-short audio (%.2fs < 0.5s)", duration_s)
                 return
@@ -275,15 +298,13 @@ class AudioInputNode(Node):
             transcription = await self._transcribe_pcm(pcm_bytes, sample_rate)
             elapsed = _time.monotonic() - t0
             logger.info(
-                "Transcription result (%s): '%s' (took %.1fs)",
+                "Transcription completed (session=%s, chars=%d, took=%.1fs, transcript=[redacted])",
                 session_id[:8],
-                transcription[:80] if transcription else "<empty>",
+                len(transcription) if transcription else 0,
                 elapsed,
             )
 
             if transcription:
-                logger.info("Stream transcribed (%s): '%s'", session_id, transcription[:80])
-
                 # Identify the speaker from the same audio
                 speaker_id = "unknown"
                 speaker_name = ""
@@ -293,11 +314,13 @@ class AudioInputNode(Node):
                         type=MessageType.QUERY,
                         source_node_id=self.node_id,
                         tenant_id=message.tenant_id,
+                        device_id=buf.device_id,
                         session_id=session_id,
                         topic="speaker.identify",
                         payload={
                             "pcm_bytes": pcm_bytes.hex(),
                             "sample_rate": sample_rate,
+                            "principal_id": eff_principal,
                         },
                     )
                     speaker_result = await asyncio.wait_for(
@@ -307,19 +330,12 @@ class AudioInputNode(Node):
                     speaker_id = speaker_result.payload.get("speaker_id", "unknown")
                     speaker_name = speaker_result.payload.get("speaker_name", "")
                     speaker_confidence = speaker_result.payload.get("confidence", 0.0)
-                    if speaker_id != "unknown":
-                        logger.info(
-                            "Speaker identified: %s (%s) confidence=%.2f",
-                            speaker_id,
-                            speaker_name,
-                            speaker_confidence,
-                        )
                 except (TimeoutError, asyncio.TimeoutError):
                     logger.debug("Speaker identification timed out, continuing as unknown")
                 except Exception as e:
                     logger.debug("Speaker identification unavailable: %s", e)
 
-                # Publish transcription event for the WebSocket to forward to browser
+                # Publish transcription event preserving original session_id + scope
                 transcription_msg = Message(
                     type=MessageType.EVENT,
                     source_node_id=self.node_id,
@@ -332,11 +348,12 @@ class AudioInputNode(Node):
                         "speaker_id": speaker_id,
                         "speaker_name": speaker_name,
                         "speaker_confidence": speaker_confidence,
+                        "principal_id": eff_principal,
                     },
                 )
                 await self.bus.publish("sensory.transcription", transcription_msg)
 
-                # Forward to the brain for response
+                # Forward to the brain preserving original session_id + scope
                 query_msg = Message(
                     type=MessageType.QUERY,
                     source_node_id=self.node_id,
@@ -350,6 +367,7 @@ class AudioInputNode(Node):
                         "speaker_id": speaker_id,
                         "speaker_name": speaker_name,
                         "speaker_confidence": speaker_confidence,
+                        "principal_id": eff_principal,
                     },
                 )
                 asyncio.create_task(self.bus.publish("router.query", query_msg))
@@ -393,33 +411,48 @@ class AudioInputNode(Node):
     # ── Transcription backends ───────────────────────────────────────────
 
     async def _transcribe_file(self, file_path: str) -> str:
-        """Transcribe an audio file using provider or configured backend."""
+        """Transcribe an audio file using provider or local-first configured backend."""
         if self._speech_provider is not None:
             res = await self._speech_provider.transcribe(file_path)
             return res.transcript
 
         import os
 
-        # Try NVIDIA Cloud first if configured
-        nvidia_api_key = os.getenv("NVIDIA_API_KEY")
-        if nvidia_api_key:
-            result = await self._transcribe_nvidia(file_path, nvidia_api_key)
-            if result:
-                return result
-
-        # Use configured backend
         backend = self.config.asr_backend
+        if backend == ASRBackend.NVIDIA:
+            nvidia_api_key = os.getenv("NVIDIA_API_KEY")
+            if nvidia_api_key:
+                result = await self._transcribe_nvidia(file_path, nvidia_api_key)
+                if result:
+                    return result
+            try:
+                local_res = await self._transcribe_file_moonshine(file_path)
+                if local_res:
+                    return local_res
+            except (ImportError, RuntimeError):
+                pass
+            raise RuntimeError("NVIDIA ASR backend configured but unavailable")
 
         if backend == ASRBackend.MOONSHINE:
-            return await self._transcribe_file_moonshine(file_path)
+            text = await self._transcribe_file_moonshine(file_path)
         elif backend == ASRBackend.WHISPER:
-            return await self._transcribe_file_whisper(file_path)
+            text = await self._transcribe_file_whisper(file_path)
         else:
-            # Auto-detect: try Moonshine first, fall back to Whisper
+            # Auto-detect local backends: Moonshine first, then Whisper
             try:
-                return await self._transcribe_file_moonshine(file_path)
+                text = await self._transcribe_file_moonshine(file_path)
             except (ImportError, RuntimeError):
-                return await self._transcribe_file_whisper(file_path)
+                text = await self._transcribe_file_whisper(file_path)
+
+        if text:
+            return text
+        if getattr(self.config, "allow_cloud_fallback", False):
+            nvidia_api_key = os.getenv("NVIDIA_API_KEY")
+            if nvidia_api_key:
+                cloud_result = await self._transcribe_nvidia(file_path, nvidia_api_key)
+                if cloud_result:
+                    return cloud_result
+        return text
 
     async def _transcribe_file_spans(self, file_path: str) -> list[dict[str, Any]]:
         """Transcribe an audio file into timestamped speech spans ``{text, start_s, end_s, confidence, lang}``."""

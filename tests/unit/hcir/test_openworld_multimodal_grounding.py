@@ -138,6 +138,7 @@ def test_native_speech_seed_cross_speaker_continuous_and_dialogue() -> None:
         "A siphon cools the manifold.",
         ws,
         source_name="manual.md",
+        tenant_id=tenant,
     )
 
     spk = NativeSpeechGroundingEngine()

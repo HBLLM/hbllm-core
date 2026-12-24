@@ -74,6 +74,40 @@ class IEvidenceAuditStore(ABC):
         intervention_id: str,
     ) -> bool: ...
 
+    def commit_execution_and_conflicts(
+        self,
+        tenant_id: str,
+        execution_id: str,
+        project_id: str,
+        collection_id: str,
+        query: str,
+        mode: str,
+        recorded_at: float,
+        payload: Mapping[str, Any],
+        conflicts: Sequence[Mapping[str, Any]],
+        *,
+        expected_revisions: Mapping[str, tuple[str, str]] | None = None,
+        principal_id: str = "",
+    ) -> tuple[bool, list[dict[str, Any]]]:
+        """Persist an execution and its conflicts together (atomic in SQLite)."""
+        del expected_revisions, principal_id
+        persisted: list[dict[str, Any]] = []
+        for cf in conflicts:
+            self.upsert_conflict(tenant_id, cf)
+            stored = self.get_conflict(tenant_id, str(cf["conflict_id"]))
+            persisted.append(stored if stored is not None else dict(cf))
+        self.save_execution(
+            tenant_id,
+            execution_id,
+            project_id,
+            collection_id,
+            query,
+            mode,
+            recorded_at,
+            payload,
+        )
+        return (True, persisted)
+
     def close(self) -> None:
         """Release underlying connections (no-op for in-memory stores)."""
         return None
@@ -484,6 +518,142 @@ class SQLiteEvidenceAuditStore(IEvidenceAuditStore):
                 ),
             )
             self._conn.commit()
+
+    def commit_execution_and_conflicts(
+        self,
+        tenant_id: str,
+        execution_id: str,
+        project_id: str,
+        collection_id: str,
+        query: str,
+        mode: str,
+        recorded_at: float,
+        payload: Mapping[str, Any],
+        conflicts: Sequence[Mapping[str, Any]],
+        *,
+        expected_revisions: Mapping[str, tuple[str, str]] | None = None,
+        principal_id: str = "",
+    ) -> tuple[bool, list[dict[str, Any]]]:
+        """Atomically revalidate source docs/ACL and commit conflicts + execution in ONE tx."""
+        now_ts = float(recorded_at)
+        clean_pid = str(principal_id or "").strip()
+        with self._lock:
+            if self._conn.in_transaction:
+                raise RuntimeError(
+                    "commit_execution_and_conflicts cannot run inside an active uncommitted transaction"
+                )
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if expected_revisions:
+                    has_docs = self._conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hcir_documents'"
+                    ).fetchone()
+                    has_owners = self._conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='large_io_doc_owners'"
+                    ).fetchone()
+                    for doc_id, (exp_rev, exp_hash) in expected_revisions.items():
+                        if has_docs is not None:
+                            drow = self._conn.execute(
+                                "SELECT revision_id, content_hash FROM hcir_documents "
+                                "WHERE tenant_id = ? AND doc_id = ?",
+                                (tenant_id, doc_id),
+                            ).fetchone()
+                            if drow is None or str(drow[0]) != exp_rev or str(drow[1]) != exp_hash:
+                                self._conn.rollback()
+                                return (False, [])
+                        if clean_pid and has_owners is not None:
+                            orow = self._conn.execute(
+                                "SELECT owner_principal_id, visibility FROM large_io_doc_owners "
+                                "WHERE tenant_id = ? AND doc_id = ?",
+                                (tenant_id, doc_id),
+                            ).fetchone()
+                            if orow is None or (
+                                str(orow[0]) != clean_pid
+                                and str(orow[1] or "private").lower() != "public"
+                            ):
+                                self._conn.rollback()
+                                return (False, [])
+
+                persisted: list[dict[str, Any]] = []
+                for cf in conflicts:
+                    cid = str(cf["conflict_id"])
+                    stored = dict(cf)
+                    stored["tenant_id"] = tenant_id
+                    prev_row = self._conn.execute(
+                        "SELECT intervention_id FROM hcir_evidence_conflicts "
+                        "WHERE tenant_id = ? AND conflict_id = ?",
+                        (tenant_id, cid),
+                    ).fetchone()
+                    if prev_row is not None and prev_row[0] is not None:
+                        stored["intervention_id"] = str(prev_row[0])
+                    payload_json = json.dumps(stored, sort_keys=True)
+                    self._conn.execute(
+                        """
+                        INSERT INTO hcir_evidence_conflicts
+                            (tenant_id, conflict_id, project_id, collection_id, execution_id,
+                             conflict_class, doc_a, doc_b, requires_human_review, intervention_id,
+                             payload_json, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(tenant_id, conflict_id) DO UPDATE SET
+                            execution_id = COALESCE(excluded.execution_id, hcir_evidence_conflicts.execution_id),
+                            intervention_id = COALESCE(hcir_evidence_conflicts.intervention_id, excluded.intervention_id),
+                            payload_json = excluded.payload_json,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            tenant_id,
+                            cid,
+                            str(stored.get("project_id", "default")),
+                            str(stored.get("collection_id", "default")),
+                            stored.get("execution_id"),
+                            str(stored.get("conflict_class", "")),
+                            str(stored.get("doc_a", "")),
+                            str(stored.get("doc_b", "")),
+                            1 if stored.get("requires_human_review") else 0,
+                            stored.get("intervention_id"),
+                            payload_json,
+                            now_ts,
+                        ),
+                    )
+                    persisted.append(stored)
+
+                exec_payload = {
+                    **dict(payload),
+                    "tenant_id": tenant_id,
+                    "execution_id": execution_id,
+                    "project_id": project_id,
+                    "collection_id": collection_id,
+                    "query": query,
+                    "mode": mode,
+                    "recorded_at": now_ts,
+                }
+                if conflicts:
+                    exec_payload["conflicts"] = persisted
+                self._conn.execute(
+                    """
+                    INSERT INTO hcir_evidence_executions
+                        (tenant_id, execution_id, project_id, collection_id, query, mode, recorded_at, payload_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(tenant_id, execution_id) DO UPDATE SET
+                        payload_json = excluded.payload_json,
+                        recorded_at = excluded.recorded_at
+                    """,
+                    (
+                        tenant_id,
+                        execution_id,
+                        project_id,
+                        collection_id,
+                        query,
+                        mode,
+                        now_ts,
+                        json.dumps(exec_payload, sort_keys=True),
+                    ),
+                )
+                self._conn.commit()
+                return (True, persisted)
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def get_conflict(self, tenant_id: str, conflict_id: str) -> dict[str, Any] | None:
         with self._lock:

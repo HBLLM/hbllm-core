@@ -65,8 +65,11 @@ def test_text_commands_enable_planning_and_agent_orchestration(tmp_path: Path) -
     system = _make_system(tmp_path)
     try:
         plan_turn = system.process_dialogue("plan deploy verification pipeline")
-        assert plan_turn.is_success
-        assert "candidate plans" in plan_turn.response_text.lower()
+        assert not plan_turn.is_success
+        assert (
+            "no candidate actions" in plan_turn.response_text.lower()
+            or "no_result" in plan_turn.response_text.lower()
+        )
 
         empty_turn = system.process_dialogue("list agents")
         assert empty_turn.is_success

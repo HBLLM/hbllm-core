@@ -21,7 +21,6 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-from PIL import Image
 
 from hbllm.hcir.graph import HCIREdge
 from hbllm.hcir.nodes import (
@@ -34,6 +33,7 @@ from hbllm.hcir.nodes import (
 )
 from hbllm.hcir.transactions import TransactionOp, TransactionOperation
 from hbllm.hcir.types import Provenance, Scope
+from hbllm.perception.safe_image import safe_open_image_bytes
 
 
 @dataclass(frozen=True)
@@ -139,8 +139,8 @@ def _cosine_similarity(
 
 
 def _decode_rgba_array(image_bytes: bytes) -> np.ndarray:
-    with Image.open(io.BytesIO(image_bytes)) as img:
-        return np.asarray(img.convert("RGBA"), dtype=np.uint8)
+    with safe_open_image_bytes(image_bytes, convert_mode="RGBA") as img:
+        return np.asarray(img, dtype=np.uint8)
 
 
 def _extract_visual_descriptor_rgba_python(rgba: np.ndarray) -> tuple[float, ...]:
@@ -732,8 +732,7 @@ def match_multiscale_patch_bags(
 
 def _crop_png_bytes(image_bytes: bytes, bbox: tuple[float, float, float, float]) -> bytes:
     x, y, w, h = bbox
-    with Image.open(io.BytesIO(image_bytes)) as img:
-        rgba = img.convert("RGBA")
+    with safe_open_image_bytes(image_bytes, convert_mode="RGBA") as rgba:
         iw, ih = rgba.size
         x0 = max(0, min(iw - 1, int(round(x))))
         y0 = max(0, min(ih - 1, int(round(y))))
@@ -913,7 +912,7 @@ class VisualConceptGroundingEngine:
             raise ValueError("tenant_id must be non-empty")
 
         img_hash = hashlib.sha256(image_bytes).hexdigest()
-        with Image.open(io.BytesIO(image_bytes)) as img:
+        with safe_open_image_bytes(image_bytes) as img:
             iw, ih = img.size
 
         if extract_regions:

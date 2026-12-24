@@ -237,6 +237,7 @@ async def ingest_evidence_document(
             overlap_bytes=payload.overlap_bytes,
             authorized_project_ids=allowed_projects,
             rebuild_collection_graph=payload.rebuild_collection_graph,
+            principal_id=extract_principal_context(request).principal_id,
         )
     except (PermissionError, ValueError, KeyError) as exc:
         raise _map_domain_error(exc) from exc
@@ -316,6 +317,7 @@ async def upload_evidence_document(
             doc_metadata=merged_meta,
             authorized_project_ids=allowed_projects,
             rebuild_collection_graph=rebuild_collection_graph,
+            principal_id=extract_principal_context(request).principal_id,
         )
     except (PermissionError, ValueError, KeyError) as exc:
         raise _map_domain_error(exc) from exc
@@ -342,6 +344,8 @@ async def list_evidence_documents(
             as_of_date=as_of_date,
             include_superseded=include_superseded,
             authorized_project_ids=allowed_projects,
+            principal_id=extract_principal_context(request).principal_id,
+            require_principal=True,
         )
     except (PermissionError, ValueError) as exc:
         raise _map_domain_error(exc) from exc
@@ -376,6 +380,8 @@ async def query_evidence_collection(
             authorized_project_ids=allowed_projects,
             tolerance_policy=policy,
             use_transducer=payload.use_transducer,
+            principal_id=extract_principal_context(request).principal_id,
+            require_principal=True,
         )
     except (PermissionError, ValueError, KeyError) as exc:
         raise _map_domain_error(exc) from exc
@@ -408,6 +414,8 @@ async def list_evidence_conflicts(
             doc_id=doc_id,
             requires_human_review=requires_human_review,
             authorized_project_ids=allowed_projects,
+            principal_id=extract_principal_context(request).principal_id,
+            require_principal=True,
         )
     except (PermissionError, ValueError) as exc:
         raise _map_domain_error(exc) from exc
@@ -436,6 +444,8 @@ async def escalate_evidence_conflict(
             tenant_id=tenant_id,
             conflict_id=conflict_id,
             authorized_project_ids=allowed_projects,
+            principal_id=principal.principal_id,
+            require_principal=True,
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -481,6 +491,8 @@ async def escalate_evidence_conflict(
         conflict_id=conflict_id,
         intervention_id=str(ticket["intervention_id"]),
         authorized_project_ids=allowed_projects,
+        principal_id=principal.principal_id,
+        require_principal=True,
     )
     return {
         "conflict_id": conflict_id,
@@ -505,6 +517,8 @@ async def get_evidence_execution(
             tenant_id=tenant_id,
             execution_id=execution_id,
             authorized_project_ids=allowed_projects,
+            principal_id=extract_principal_context(request).principal_id,
+            require_principal=True,
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
