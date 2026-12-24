@@ -1345,15 +1345,16 @@ class LargeIOService:
             "indexed_claim_count": len(indexed_claims),
         }
 
-    def _serialize_classified_conflict(
+    def _build_conflict_record(
         self,
         *,
-        tenant_id: str,
         project_id: str,
         collection_id: str,
         cf_dict: Mapping[str, Any],
         execution_id: str | None = None,
+        source_revisions: Mapping[str, Mapping[str, str]] | None = None,
     ) -> dict[str, Any]:
+        """Construct a candidate conflict record in memory without persisting it."""
         conflict_id = str(cf_dict["conflict_id"])
         record: dict[str, Any] = {
             "conflict_id": conflict_id,
@@ -1374,6 +1375,26 @@ class LargeIOService:
             "collection_id": collection_id,
             "execution_id": execution_id,
         }
+        if source_revisions is not None:
+            record["source_revisions"] = {k: dict(v) for k, v in source_revisions.items()}
+        return record
+
+    def _serialize_classified_conflict(
+        self,
+        *,
+        tenant_id: str,
+        project_id: str,
+        collection_id: str,
+        cf_dict: Mapping[str, Any],
+        execution_id: str | None = None,
+    ) -> dict[str, Any]:
+        record = self._build_conflict_record(
+            project_id=project_id,
+            collection_id=collection_id,
+            cf_dict=cf_dict,
+            execution_id=execution_id,
+        )
+        conflict_id = str(record["conflict_id"])
         self.audit_store.upsert_conflict(tenant_id, record)
         stored = self.audit_store.get_conflict(tenant_id, conflict_id)
         return stored if stored is not None else record
@@ -1544,9 +1565,9 @@ class LargeIOService:
                 if str(cf.get("doc_a", "")) in owned_doc_ids
                 and str(cf.get("doc_b", "")) in owned_doc_ids
             )
+        # Build candidate conflicts in memory; do NOT persist until snapshot validation passes.
         conflicts = [
-            self._serialize_classified_conflict(
-                tenant_id=tenant_id,
+            self._build_conflict_record(
                 project_id=project_id,
                 collection_id=collection_id,
                 cf_dict=cf,
@@ -1566,8 +1587,9 @@ class LargeIOService:
             ]
         )
         # Revalidate that every referenced document remained authorized AND unchanged
-        # (revision_id, content_hash) across navigation/hydration before building output,
-        # invoking any reasoning provider, or persisting the audit record (11e4465a P0).
+        # (revision_id, content_hash) across navigation/hydration before persisting conflicts,
+        # building output, invoking any reasoning provider, or persisting the audit record.
+        snapshot_stale = False
         if pre_snap_by_id is not None and owned_doc_ids is not None:
             ref_ids: set[str] = set()
             for it_d in hydrated_items:
@@ -1581,7 +1603,6 @@ class LargeIOService:
             for er_d in enum_records:
                 if er_d.get("doc_id"):
                     ref_ids.add(str(er_d["doc_id"]))
-            snapshot_stale = False
             for rid in ref_ids:
                 cur_m = manifest_by_id.get(rid)
                 if (
@@ -1611,6 +1632,25 @@ class LargeIOService:
         if abstained:
             answer_text = f"[ABSTAINED] {abstention_reason}"
         else:
+            # Persist validated conflicts only after snapshot/ACL checks succeed (194726dd P1).
+            if conflicts:
+                persisted_conflicts: list[dict[str, Any]] = []
+                for rec in conflicts:
+                    src_revs: dict[str, dict[str, str]] = {}
+                    for dk in ("doc_a", "doc_b"):
+                        did = str(rec.get(dk, ""))
+                        if did and did in manifest_by_id:
+                            cm = manifest_by_id[did]
+                            src_revs[did] = {
+                                "revision_id": cm.revision_id,
+                                "content_hash": cm.content_hash,
+                            }
+                    if src_revs:
+                        rec["source_revisions"] = src_revs
+                    self.audit_store.upsert_conflict(tenant_id, rec)
+                    stored = self.audit_store.get_conflict(tenant_id, str(rec["conflict_id"]))
+                    persisted_conflicts.append(stored if stored is not None else rec)
+                conflicts = persisted_conflicts
             brief_lines = [
                 f"[{item['doc_id']}@{item['revision_id']}] {item['excerpt'].strip()}"
                 for item in hydrated_items

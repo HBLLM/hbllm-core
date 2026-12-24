@@ -4126,3 +4126,188 @@ def test_9fb7bc3f_swap_prevents_approval_and_create_races_and_hides_stage(tmp_pa
             lio_a.span_store.swap_document_from_stage("t_r", "d_a", "d_a")
     finally:
         lio_a.close()
+
+
+def test_194726dd_query_collection_defers_conflict_writes_until_validated(
+    tmp_path: Path,
+) -> None:
+    """194726dd P1: query_collection must NOT call upsert_conflict when validation fails."""
+    import asyncio
+    from types import SimpleNamespace as _NS
+
+    from hbllm.hcir.stores.evidence_audit_store import SQLiteEvidenceAuditStore
+    from hbllm.serving.large_io_service import LargeIOService
+
+    cf_fixture = {
+        "conflict_id": "cf_194726dd_stale",
+        "conflict_class": "contradiction",
+        "doc_a": "doc_a",
+        "doc_b": "doc_b",
+        "span_a": "sp_a",
+        "span_b": "sp_b",
+        "claim_a_text": "val is 10",
+        "claim_b_text": "val is 20",
+        "canonical_unit": "unit",
+        "lineage_explanation": "fixture conflict",
+        "requires_human_review": False,
+    }
+    bundle_fixture = _NS(
+        items=[],
+        provenance_summary={"classified_conflicts": [cf_fixture]},
+        enumerated_records=[],
+        graph_paths=[],
+        abstained=False,
+        abstention_reason="",
+        confidence=0.9,
+        partitions_scanned=1,
+        total_partitions=1,
+        coverage_score=1.0,
+        completeness_satisfied=True,
+    )
+
+    # 1. Stale revision change with real SQLiteEvidenceAuditStore + spy wrapper -> 0 writes
+    db_path = tmp_path / "conflict_defer.db"
+    lio = LargeIOService(rehydrate_on_boot=False, db_path=db_path)
+    try:
+        lio.ingest_collection_document(
+            tenant_id="t_cf",
+            project_id="p1",
+            collection_id="c1",
+            doc_id="doc_a",
+            content="Claim A: 10 units.\n",
+            revision_id="r1",
+            principal_id="alice",
+            visibility="public",
+            approval_status="draft",
+        )
+        lio.ingest_collection_document(
+            tenant_id="t_cf",
+            project_id="p1",
+            collection_id="c1",
+            doc_id="doc_b",
+            content="Claim B: 20 units.\n",
+            revision_id="r1",
+            principal_id="alice",
+            visibility="public",
+            approval_status="draft",
+        )
+
+        upsert_calls: list[dict[str, Any]] = []
+        orig_upsert = lio.audit_store.upsert_conflict
+
+        def _spy_upsert(tenant_id: str, rec: dict[str, Any]) -> None:
+            upsert_calls.append(dict(rec))
+            orig_upsert(tenant_id, rec)
+
+        lio.audit_store.upsert_conflict = _spy_upsert  # type: ignore[method-assign]
+        orig_nav = lio.navigator.navigate_collection
+
+        def _nav_with_revision_change(**_kw: Any) -> Any:
+            writer = LargeIOService(rehydrate_on_boot=False, db_path=db_path)
+            try:
+                writer.ingest_collection_document(
+                    tenant_id="t_cf",
+                    project_id="p1",
+                    collection_id="c1",
+                    doc_id="doc_b",
+                    content="Claim B: 99 units.\n",
+                    revision_id="r2",
+                    principal_id="alice",
+                    visibility="public",
+                    approval_status="draft",
+                )
+            finally:
+                writer.close()
+            return (bundle_fixture, False)
+
+        lio.navigator.navigate_collection = _nav_with_revision_change  # type: ignore[method-assign]
+        stale_res = asyncio.run(
+            lio.query_collection(
+                tenant_id="t_cf",
+                project_id="p1",
+                collection_id="c1",
+                query="audit conflicts",
+                mode="global_audit",
+                principal_id="bob",
+                require_principal=True,
+            )
+        )
+        assert stale_res["abstained"] is True
+        assert stale_res["conflicts"] == []
+        assert len(upsert_calls) == 0
+
+        # 2. Public-to-private swap on doc_a during navigation -> 0 writes
+        def _nav_with_acl_swap(**_kw: Any) -> Any:
+            writer = LargeIOService(rehydrate_on_boot=False, db_path=db_path)
+            try:
+                writer.ingest_collection_document(
+                    tenant_id="t_cf",
+                    project_id="p1",
+                    collection_id="c1",
+                    doc_id="doc_a",
+                    content="Private Claim A.\n",
+                    revision_id="r2",
+                    principal_id="alice",
+                    visibility="private",
+                    approval_status="draft",
+                )
+            finally:
+                writer.close()
+            return (bundle_fixture, False)
+
+        lio.navigator.navigate_collection = _nav_with_acl_swap  # type: ignore[method-assign]
+        priv_res = asyncio.run(
+            lio.query_collection(
+                tenant_id="t_cf",
+                project_id="p1",
+                collection_id="c1",
+                query="audit conflicts",
+                mode="global_audit",
+                principal_id="bob",
+                require_principal=True,
+            )
+        )
+        assert priv_res["abstained"] is True
+        assert priv_res["conflicts"] == []
+        assert len(upsert_calls) == 0
+
+        # Reopen SQLite audit store and confirm zero persisted conflicts
+        reopen = SQLiteEvidenceAuditStore(db_path)
+        try:
+            assert reopen.get_conflict("t_cf", "cf_194726dd_stale") is None
+        finally:
+            reopen.close()
+
+        # 3. Positive control: unchanged snapshot for owner persists 1 conflict with source_revisions
+        lio.navigator.navigate_collection = lambda **_kw: (bundle_fixture, False)  # type: ignore[method-assign]
+        ok_res = asyncio.run(
+            lio.query_collection(
+                tenant_id="t_cf",
+                project_id="p1",
+                collection_id="c1",
+                query="audit conflicts",
+                mode="global_audit",
+                principal_id="alice",
+                require_principal=True,
+            )
+        )
+        assert ok_res["abstained"] is False
+        assert len(ok_res["conflicts"]) == 1
+        assert len(upsert_calls) == 1
+        assert ok_res["conflicts"][0]["execution_id"] == ok_res["execution_id"]
+        assert ok_res["conflicts"][0]["source_revisions"]["doc_a"]["revision_id"] == "r2"
+        assert ok_res["conflicts"][0]["source_revisions"]["doc_b"]["revision_id"] == "r2"
+        lio.navigator.navigate_collection = orig_nav  # type: ignore[method-assign]
+        lio.audit_store.upsert_conflict = orig_upsert  # type: ignore[method-assign]
+    finally:
+        lio.close()
+
+    reopen_final = SQLiteEvidenceAuditStore(db_path)
+    try:
+        stored_cf = reopen_final.get_conflict("t_cf", "cf_194726dd_stale")
+        assert stored_cf is not None
+        assert stored_cf["conflict_id"] == "cf_194726dd_stale"
+        assert stored_cf["source_revisions"]["doc_a"]["revision_id"] == "r2"
+        assert stored_cf["source_revisions"]["doc_b"]["revision_id"] == "r2"
+    finally:
+        reopen_final.close()
