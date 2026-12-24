@@ -4311,3 +4311,153 @@ def test_194726dd_query_collection_defers_conflict_writes_until_validated(
         assert stored_cf["source_revisions"]["doc_b"]["revision_id"] == "r2"
     finally:
         reopen_final.close()
+
+
+def test_194726dd_durable_post_commit_derived_work_recovery(tmp_path: Path) -> None:
+    """194726dd P1 Item 2: atomic pending derived-work row + idempotent, generation-aware recovery."""
+    import sqlite3
+    import time as _time
+
+    from hbllm.serving.large_io_service import LargeIOService
+
+    db_path = tmp_path / "derived_work_recovery.db"
+
+    # 1. Seed r1 (public) in collection
+    svc1 = LargeIOService(rehydrate_on_boot=False, db_path=db_path)
+    try:
+        svc1.ingest_collection_document(
+            tenant_id="t_rec",
+            project_id="p1",
+            collection_id="c1",
+            doc_id="doc_rec",
+            content="Boiler temperature is 100 C.\n",
+            revision_id="r1",
+            principal_id="alice",
+            visibility="public",
+            approval_status="draft",
+            rebuild_collection_graph=True,
+        )
+        assert svc1.get_pending_derived_work("t_rec") == []
+
+        # 2. Inject failure in post-commit claim cleanup during r2 (private) swap
+        orig_del = svc1.claim_store.delete_document_claims
+
+        def _boom_claims(*_a: Any, **_kw: Any) -> None:
+            raise OSError("injected claim cleanup failure")
+
+        svc1.claim_store.delete_document_claims = _boom_claims  # type: ignore[method-assign]
+        with pytest.raises(OSError, match="injected claim cleanup failure"):
+            svc1.ingest_collection_document(
+                tenant_id="t_rec",
+                project_id="p1",
+                collection_id="c1",
+                doc_id="doc_rec",
+                content="PRIVATE_BOILER_R2 temperature is 250 C.\n",
+                revision_id="r2",
+                principal_id="alice",
+                visibility="private",
+                approval_status="draft",
+                rebuild_collection_graph=True,
+            )
+        svc1.claim_store.delete_document_claims = orig_del  # type: ignore[method-assign]
+
+        # r2 committed with private visibility AND durable pending derived-work row + error
+        m_live = svc1.span_store.get_document_manifest("t_rec", "doc_rec")
+        assert m_live is not None and m_live.revision_id == "r2"
+        assert (
+            svc1.list_collection_documents(
+                tenant_id="t_rec",
+                project_id="p1",
+                collection_id="c1",
+                principal_id="bob",
+                require_principal=True,
+            )
+            == []
+        )
+        pending = svc1.get_pending_derived_work("t_rec")
+        assert len(pending) == 1
+        assert pending[0]["revision_id"] == "r2"
+        assert pending[0]["kind"] == "collection"
+        assert "injected claim cleanup failure" in pending[0]["last_error"]
+    finally:
+        svc1.close()
+
+    # 3. Restart 1: recovers pending work, clears queue, real search/claims/visibility reflect r2
+    svc2 = LargeIOService(rehydrate_on_boot=True, db_path=db_path)
+    try:
+        assert svc2.get_pending_derived_work("t_rec") == []
+        hits = svc2.hybrid_index.query(tenant_id="t_rec", query_text="PRIVATE_BOILER_R2", top_k=5)
+        assert any(h.doc_id == "doc_rec" for h in hits)
+        old_hits = svc2.hybrid_index.query(tenant_id="t_rec", query_text="100 C", top_k=5)
+        assert all(
+            "100 C" not in (svc2.span_store.read_span_text("t_rec", h.span_id) or "")
+            for h in old_hits
+        )
+        assert (
+            svc2.list_collection_documents(
+                tenant_id="t_rec",
+                project_id="p1",
+                collection_id="c1",
+                principal_id="bob",
+                require_principal=True,
+            )
+            == []
+        )
+    finally:
+        svc2.close()
+
+    # 4. Restart 2: idempotent, queue stays empty, standalone ingest failure also queues durably
+    svc3 = LargeIOService(rehydrate_on_boot=True, db_path=db_path)
+    try:
+        assert svc3.get_pending_derived_work("t_rec") == []
+        orig_rm = svc3.hybrid_index.remove_document
+
+        def _boom_idx(*_a: Any, **_kw: Any) -> None:
+            raise OSError("injected standalone index failure")
+
+        svc3.hybrid_index.remove_document = _boom_idx  # type: ignore[method-assign]
+        with pytest.raises(OSError, match="injected standalone index failure"):
+            svc3.ingest_document(
+                tenant_id="t_rec",
+                doc_id="doc_std",
+                content="Standalone v1 content.\n",
+                principal_id="alice",
+            )
+        svc3.hybrid_index.remove_document = orig_rm  # type: ignore[method-assign]
+        pend_std = svc3.get_pending_derived_work("t_rec")
+        assert len(pend_std) == 1
+        assert pend_std[0]["doc_id"] == "doc_std"
+        assert pend_std[0]["kind"] == "standalone"
+        assert "injected standalone index failure" in pend_std[0]["last_error"]
+        rec_res = svc3.recover_pending_derived_work("t_rec")
+        assert rec_res["recovered"] == 1
+        assert svc3.get_pending_derived_work("t_rec") == []
+
+        # 5. Subsequent replacement r3 + stale r1 pending row MUST be superseded, not replayed
+        svc3.ingest_collection_document(
+            tenant_id="t_rec",
+            project_id="p1",
+            collection_id="c1",
+            doc_id="doc_rec",
+            content="FINAL_BOILER_R3 temperature is 300 C.\n",
+            revision_id="r3",
+            principal_id="alice",
+            visibility="private",
+            approval_status="draft",
+            rebuild_collection_graph=True,
+        )
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO large_io_derived_work "
+                "(tenant_id, doc_id, revision_id, content_hash, project_id, collection_id, "
+                "rebuild_collection_graph, kind, status, last_error, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?)",
+                ("t_rec", "doc_rec", "r1", "stale_hash", "p1", "c1", 0, "collection", _time.time()),
+            )
+        sup_res = svc3.recover_pending_derived_work("t_rec")
+        assert sup_res == {"recovered": 0, "superseded": 1, "failed": 0}
+        assert svc3.get_pending_derived_work("t_rec") == []
+        r3_hits = svc3.hybrid_index.query(tenant_id="t_rec", query_text="FINAL_BOILER_R3", top_k=5)
+        assert any(h.doc_id == "doc_rec" for h in r3_hits)
+    finally:
+        svc3.close()

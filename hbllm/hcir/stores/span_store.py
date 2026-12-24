@@ -897,6 +897,7 @@ class InMemorySpanStore(ISpanStore):
         visibility: str | None = None,
         owner_principal_id: str | None = None,
         sync_owner_table: bool = False,
+        pending_derived_work: Mapping[str, Any] | None = None,
     ) -> DocumentManifest:
         """Atomically promote a completely staged document to *live_doc_id*."""
         if stage_doc_id == live_doc_id:
@@ -1523,6 +1524,7 @@ class SQLiteSpanStore(ISpanStore):
         visibility: str | None = None,
         owner_principal_id: str | None = None,
         sync_owner_table: bool = False,
+        pending_derived_work: Mapping[str, Any] | None = None,
     ) -> DocumentManifest:
         """Atomically promote staged document rows to *live_doc_id* in ONE SQLite transaction."""
         if stage_doc_id == live_doc_id:
@@ -1664,6 +1666,55 @@ class SQLiteSpanStore(ISpanStore):
                                 "WHERE tenant_id = ? AND doc_id = ?",
                                 (vis, time.time(), tenant_id, live_doc_id),
                             )
+                if pending_derived_work is not None:
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS large_io_derived_work (
+                            tenant_id TEXT NOT NULL,
+                            doc_id TEXT NOT NULL,
+                            revision_id TEXT NOT NULL,
+                            content_hash TEXT NOT NULL,
+                            project_id TEXT NOT NULL DEFAULT 'default',
+                            collection_id TEXT NOT NULL DEFAULT 'default',
+                            rebuild_collection_graph INTEGER NOT NULL DEFAULT 0,
+                            kind TEXT NOT NULL DEFAULT 'collection',
+                            status TEXT NOT NULL DEFAULT 'pending',
+                            last_error TEXT NOT NULL DEFAULT '',
+                            updated_at REAL NOT NULL,
+                            PRIMARY KEY (tenant_id, doc_id)
+                        )
+                        """
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO large_io_derived_work (
+                            tenant_id, doc_id, revision_id, content_hash,
+                            project_id, collection_id, rebuild_collection_graph,
+                            kind, status, last_error, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?)
+                        ON CONFLICT(tenant_id, doc_id) DO UPDATE SET
+                            revision_id = excluded.revision_id,
+                            content_hash = excluded.content_hash,
+                            project_id = excluded.project_id,
+                            collection_id = excluded.collection_id,
+                            rebuild_collection_graph = excluded.rebuild_collection_graph,
+                            kind = excluded.kind,
+                            status = 'pending',
+                            last_error = '',
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            tenant_id,
+                            live_doc_id,
+                            staged_m.revision_id,
+                            staged_m.content_hash,
+                            str(pending_derived_work.get("project_id", staged_m.project_id)),
+                            str(pending_derived_work.get("collection_id", staged_m.collection_id)),
+                            1 if pending_derived_work.get("rebuild_collection_graph") else 0,
+                            str(pending_derived_work.get("kind", "collection")),
+                            time.time(),
+                        ),
+                    )
                 conn.commit()
                 return replace(staged_m, doc_id=live_doc_id)
             except Exception:

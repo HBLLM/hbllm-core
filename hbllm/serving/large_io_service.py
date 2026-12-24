@@ -218,6 +218,24 @@ class LargeIOService:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS large_io_derived_work (
+                    tenant_id TEXT NOT NULL,
+                    doc_id TEXT NOT NULL,
+                    revision_id TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    project_id TEXT NOT NULL DEFAULT 'default',
+                    collection_id TEXT NOT NULL DEFAULT 'default',
+                    rebuild_collection_graph INTEGER NOT NULL DEFAULT 0,
+                    kind TEXT NOT NULL DEFAULT 'collection',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    last_error TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (tenant_id, doc_id)
+                )
+                """
+            )
             for trow in conn.execute(
                 "SELECT tenant_id, doc_id FROM large_io_doc_tombstones"
             ).fetchall():
@@ -416,7 +434,188 @@ class LargeIOService:
                 project_id=project_id,
                 collection_id=collection_id,
             )
+        self.recover_pending_derived_work()
         return reloaded
+
+    def _clear_derived_work(
+        self,
+        tenant_id: str,
+        doc_id: str,
+        revision_id: str,
+        content_hash: str,
+    ) -> None:
+        """Delete a pending derived-work marker only if it still matches this generation."""
+        if not self._owner_db_path:
+            return
+        from hbllm.persistence.sqlite_profiles import open_connection
+
+        with closing(
+            open_connection(self._owner_db_path, profile="event_log", isolation_level=None)
+        ) as conn:
+            conn.execute(
+                "DELETE FROM large_io_derived_work "
+                "WHERE tenant_id = ? AND doc_id = ? AND revision_id = ? AND content_hash = ?",
+                (tenant_id, doc_id, revision_id, content_hash),
+            )
+
+    def _record_derived_work_error(
+        self,
+        tenant_id: str,
+        doc_id: str,
+        revision_id: str,
+        content_hash: str,
+        error: Exception,
+    ) -> None:
+        """Record the latest post-commit derived-work failure without clearing the pending row."""
+        if not self._owner_db_path:
+            return
+        from hbllm.persistence.sqlite_profiles import open_connection
+
+        with closing(
+            open_connection(self._owner_db_path, profile="event_log", isolation_level=None)
+        ) as conn:
+            conn.execute(
+                "UPDATE large_io_derived_work SET last_error = ?, updated_at = ? "
+                "WHERE tenant_id = ? AND doc_id = ? AND revision_id = ? AND content_hash = ?",
+                (str(error)[:500], time.time(), tenant_id, doc_id, revision_id, content_hash),
+            )
+
+    def get_pending_derived_work(self, tenant_id: str | None = None) -> list[dict[str, Any]]:
+        """List durable pending post-commit derived-work items."""
+        if not self._owner_db_path:
+            return []
+        from hbllm.persistence.sqlite_profiles import open_connection
+
+        with closing(
+            open_connection(self._owner_db_path, profile="event_log", isolation_level=None)
+        ) as conn:
+            if tenant_id is not None:
+                rows = conn.execute(
+                    "SELECT tenant_id, doc_id, revision_id, content_hash, project_id, "
+                    "collection_id, rebuild_collection_graph, kind, status, last_error, updated_at "
+                    "FROM large_io_derived_work WHERE status = 'pending' AND tenant_id = ? "
+                    "ORDER BY updated_at ASC",
+                    (tenant_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT tenant_id, doc_id, revision_id, content_hash, project_id, "
+                    "collection_id, rebuild_collection_graph, kind, status, last_error, updated_at "
+                    "FROM large_io_derived_work WHERE status = 'pending' "
+                    "ORDER BY updated_at ASC"
+                ).fetchall()
+        return [
+            {
+                "tenant_id": str(r[0]),
+                "doc_id": str(r[1]),
+                "revision_id": str(r[2]),
+                "content_hash": str(r[3]),
+                "project_id": str(r[4]),
+                "collection_id": str(r[5]),
+                "rebuild_collection_graph": bool(r[6]),
+                "kind": str(r[7]),
+                "status": str(r[8]),
+                "last_error": str(r[9]),
+                "updated_at": float(r[10]),
+            }
+            for r in rows
+        ]
+
+    def recover_pending_derived_work(self, tenant_id: str | None = None) -> dict[str, int]:
+        """Idempotently replay durable pending derived work for the live document generation."""
+        pending = self.get_pending_derived_work(tenant_id=tenant_id)
+        recovered = 0
+        superseded = 0
+        failed = 0
+        for item in pending:
+            t_id = item["tenant_id"]
+            d_id = item["doc_id"]
+            rev_id = item["revision_id"]
+            c_hash = item["content_hash"]
+            proj_id = item["project_id"]
+            col_id = item["collection_id"]
+            live = self.span_store.get_document_manifest(t_id, d_id)
+            if (
+                live is None
+                or (t_id, d_id) in self._doc_tombstones
+                or live.revision_id != rev_id
+                or live.content_hash != c_hash
+            ):
+                # Stale generation or forgotten document — drop without mutating live indexes.
+                self._clear_derived_work(t_id, d_id, rev_id, c_hash)
+                superseded += 1
+                continue
+            try:
+                if item["kind"] == "standalone":
+                    self.hybrid_index.remove_document(t_id, d_id)
+                    self.hierarchical_index.remove_document(t_id, d_id)
+                    for sp in self.span_store.list_document_spans(t_id, d_id):
+                        txt = self.span_store.read_span_bytes(
+                            t_id, sp.span_id, include_overlap=True
+                        )
+                        if txt is not None:
+                            self.hybrid_index.upsert_span(
+                                tenant_id=t_id,
+                                span_id=sp.span_id,
+                                doc_id=d_id,
+                                ordinal=sp.ordinal,
+                                text=txt.decode("utf-8", errors="replace"),
+                                symbols=sp.symbols,
+                                section_path=sp.section_path,
+                            )
+                    self.hierarchical_index.build_from_span_store(
+                        self.span_store,
+                        tenant_id=t_id,
+                        doc_id=d_id,
+                        workspace=self._workspace,
+                        candidate_extractor=self._candidate_extractor,
+                        use_discourse_propositions=live.span_count <= 200,
+                    )
+                else:
+                    self.claim_store.delete_document_claims(t_id, d_id)
+                    self.hybrid_index.remove_document(t_id, d_id)
+                    self.hierarchical_index.remove_document(t_id, d_id)
+                    for sp in self.span_store.list_document_spans(t_id, d_id):
+                        txt = self.span_store.read_span_bytes(
+                            t_id, sp.span_id, include_overlap=True
+                        )
+                        if txt is not None:
+                            self.hybrid_index.upsert_span(
+                                tenant_id=t_id,
+                                span_id=sp.span_id,
+                                doc_id=d_id,
+                                ordinal=sp.ordinal,
+                                text=txt.decode("utf-8", errors="replace"),
+                                symbols=sp.symbols,
+                                section_path=sp.section_path,
+                            )
+                    col_manifests = self.span_store.list_documents(
+                        t_id,
+                        project_id=proj_id,
+                        collection_id=col_id,
+                        include_superseded=True,
+                    )
+                    index_document_claims(
+                        self.span_store,
+                        self.claim_store,
+                        tenant_id=t_id,
+                        doc_id=d_id,
+                        doc_ids_in_collection=frozenset(m.doc_id for m in col_manifests),
+                    )
+                    if item["rebuild_collection_graph"]:
+                        self.hierarchical_index.build_collection_from_span_store(
+                            self.span_store,
+                            tenant_id=t_id,
+                            project_id=proj_id,
+                            collection_id=col_id,
+                            candidate_extractor=self._candidate_extractor,
+                        )
+                self._clear_derived_work(t_id, d_id, rev_id, c_hash)
+                recovered += 1
+            except Exception as exc:
+                self._record_derived_work_error(t_id, d_id, rev_id, c_hash, exc)
+                failed += 1
+        return {"recovered": recovered, "superseded": superseded, "failed": failed}
 
     def attach_verifiers(self, verifiers: Sequence[UnitVerifier]) -> None:
         self._verifiers = tuple(verifiers)
@@ -542,45 +741,74 @@ class LargeIOService:
                     min_span_bytes=min_span_bytes,
                     overlap_bytes=overlap_bytes,
                 )
+            same_db_doc = (
+                bool(self._owner_db_path)
+                and getattr(self.span_store, "_db_path", None) == self._owner_db_path
+            )
+            swap_kwargs_doc: dict[str, Any] = {
+                "expect_absent": existing is None,
+                "expected_revision_id": existing.revision_id if existing is not None else None,
+                "expected_content_hash": existing.content_hash if existing is not None else None,
+                "expected_approval_status": existing.approval_status
+                if existing is not None
+                else None,
+            }
+            if same_db_doc:
+                swap_kwargs_doc["pending_derived_work"] = {
+                    "kind": "standalone",
+                    "project_id": "default",
+                    "collection_id": "default",
+                    "rebuild_collection_graph": False,
+                }
             manifest = self.span_store.swap_document_from_stage(
                 tenant_id,
                 stage_doc_id,
                 doc_id,
-                expect_absent=existing is None,
-                expected_revision_id=existing.revision_id if existing is not None else None,
-                expected_content_hash=existing.content_hash if existing is not None else None,
-                expected_approval_status=existing.approval_status if existing is not None else None,
+                **swap_kwargs_doc,
             )
         finally:
             self.span_store.delete_document(tenant_id, stage_doc_id)
 
         # Refresh secondary indexes only AFTER the atomic span-store swap commits.
-        self.hybrid_index.remove_document(tenant_id, doc_id)
-        self.hierarchical_index.remove_document(tenant_id, doc_id)
-        for sp in self.span_store.list_document_spans(tenant_id, doc_id):
-            txt = self.span_store.read_span_bytes(tenant_id, sp.span_id, include_overlap=True)
-            if txt is not None:
-                self.hybrid_index.upsert_span(
-                    tenant_id=tenant_id,
-                    span_id=sp.span_id,
-                    doc_id=doc_id,
-                    ordinal=sp.ordinal,
-                    text=txt.decode("utf-8", errors="replace"),
-                    symbols=sp.symbols,
-                    section_path=sp.section_path,
-                )
+        # On failure, preserve the committed manifest and durable pending marker for recovery.
+        try:
+            self.hybrid_index.remove_document(tenant_id, doc_id)
+            self.hierarchical_index.remove_document(tenant_id, doc_id)
+            for sp in self.span_store.list_document_spans(tenant_id, doc_id):
+                txt = self.span_store.read_span_bytes(tenant_id, sp.span_id, include_overlap=True)
+                if txt is not None:
+                    self.hybrid_index.upsert_span(
+                        tenant_id=tenant_id,
+                        span_id=sp.span_id,
+                        doc_id=doc_id,
+                        ordinal=sp.ordinal,
+                        text=txt.decode("utf-8", errors="replace"),
+                        symbols=sp.symbols,
+                        section_path=sp.section_path,
+                    )
 
-        ext = candidate_extractor if candidate_extractor is not None else self._candidate_extractor
-        cmap = self.hierarchical_index.build_from_span_store(
-            self.span_store,
-            tenant_id=tenant_id,
-            doc_id=doc_id,
-            workspace=resolved_ws,
-            max_spans_per_section=max_spans_per_section,
-            min_spans_per_section=max(1, min(4, max_spans_per_section // 2)),
-            candidate_extractor=ext,
-            use_discourse_propositions=manifest.span_count <= 200,
-        )
+            ext = (
+                candidate_extractor
+                if candidate_extractor is not None
+                else self._candidate_extractor
+            )
+            cmap = self.hierarchical_index.build_from_span_store(
+                self.span_store,
+                tenant_id=tenant_id,
+                doc_id=doc_id,
+                workspace=resolved_ws,
+                max_spans_per_section=max_spans_per_section,
+                min_spans_per_section=max(1, min(4, max_spans_per_section // 2)),
+                candidate_extractor=ext,
+                use_discourse_propositions=manifest.span_count <= 200,
+            )
+        except Exception as exc:
+            self._record_derived_work_error(
+                tenant_id, doc_id, manifest.revision_id, manifest.content_hash, exc
+            )
+            raise
+        if same_db_doc:
+            self._clear_derived_work(tenant_id, doc_id, manifest.revision_id, manifest.content_hash)
         return {
             "tenant_id": tenant_id,
             "doc_id": doc_id,
@@ -1260,6 +1488,13 @@ class LargeIOService:
                 if existing is not None
                 else None,
             }
+            if same_db:
+                swap_kwargs["pending_derived_work"] = {
+                    "kind": "collection",
+                    "project_id": project_id,
+                    "collection_id": collection_id,
+                    "rebuild_collection_graph": bool(rebuild_collection_graph),
+                }
             if same_db and clean_vis:
                 swap_kwargs["visibility"] = clean_vis
                 swap_kwargs["owner_principal_id"] = principal_id
@@ -1280,49 +1515,57 @@ class LargeIOService:
             else:
                 self._set_doc_visibility(tenant_id, doc_id, clean_vis)
 
-        if existing is not None:
-            # Refresh derived claims/indexes strictly AFTER atomic swap succeeds so a
-            # conflicted/rejected writer NEVER deletes the active document's claims or indexes.
-            self.claim_store.delete_document_claims(tenant_id, doc_id)
-            self.hybrid_index.remove_document(tenant_id, doc_id)
-            self.hierarchical_index.remove_document(tenant_id, doc_id)
+        try:
+            if existing is not None:
+                # Refresh derived claims/indexes strictly AFTER atomic swap succeeds so a
+                # conflicted/rejected writer NEVER deletes the active document's claims or indexes.
+                self.claim_store.delete_document_claims(tenant_id, doc_id)
+                self.hybrid_index.remove_document(tenant_id, doc_id)
+                self.hierarchical_index.remove_document(tenant_id, doc_id)
 
-        for sp in self.span_store.list_document_spans(tenant_id, doc_id):
-            txt = self.span_store.read_span_bytes(tenant_id, sp.span_id, include_overlap=True)
-            if txt is not None:
-                self.hybrid_index.upsert_span(
-                    tenant_id=tenant_id,
-                    span_id=sp.span_id,
-                    doc_id=doc_id,
-                    ordinal=sp.ordinal,
-                    text=txt.decode("utf-8", errors="replace"),
-                    symbols=sp.symbols,
-                    section_path=sp.section_path,
-                )
+            for sp in self.span_store.list_document_spans(tenant_id, doc_id):
+                txt = self.span_store.read_span_bytes(tenant_id, sp.span_id, include_overlap=True)
+                if txt is not None:
+                    self.hybrid_index.upsert_span(
+                        tenant_id=tenant_id,
+                        span_id=sp.span_id,
+                        doc_id=doc_id,
+                        ordinal=sp.ordinal,
+                        text=txt.decode("utf-8", errors="replace"),
+                        symbols=sp.symbols,
+                        section_path=sp.section_path,
+                    )
 
-        col_manifests = self.span_store.list_documents(
-            tenant_id,
-            project_id=project_id,
-            collection_id=collection_id,
-            authorized_project_ids=authorized_project_ids,
-            include_superseded=True,
-        )
-        indexed_claims = index_document_claims(
-            self.span_store,
-            self.claim_store,
-            tenant_id=tenant_id,
-            doc_id=doc_id,
-            doc_ids_in_collection=frozenset(m.doc_id for m in col_manifests),
-        )
-        if rebuild_collection_graph:
-            self.hierarchical_index.build_collection_from_span_store(
-                self.span_store,
-                tenant_id=tenant_id,
+            col_manifests = self.span_store.list_documents(
+                tenant_id,
                 project_id=project_id,
                 collection_id=collection_id,
                 authorized_project_ids=authorized_project_ids,
-                candidate_extractor=self._candidate_extractor,
+                include_superseded=True,
             )
+            indexed_claims = index_document_claims(
+                self.span_store,
+                self.claim_store,
+                tenant_id=tenant_id,
+                doc_id=doc_id,
+                doc_ids_in_collection=frozenset(m.doc_id for m in col_manifests),
+            )
+            if rebuild_collection_graph:
+                self.hierarchical_index.build_collection_from_span_store(
+                    self.span_store,
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                    collection_id=collection_id,
+                    authorized_project_ids=authorized_project_ids,
+                    candidate_extractor=self._candidate_extractor,
+                )
+        except Exception as exc:
+            self._record_derived_work_error(
+                tenant_id, doc_id, manifest.revision_id, manifest.content_hash, exc
+            )
+            raise
+        if same_db:
+            self._clear_derived_work(tenant_id, doc_id, manifest.revision_id, manifest.content_hash)
 
         existing_cols = {
             (c["project_id"], c["collection_id"])
