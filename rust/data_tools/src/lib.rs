@@ -29,13 +29,15 @@
 
 pub mod clean;
 pub mod dedup;
+
+#[cfg(feature = "python")]
 pub mod python;
 
-use pyo3::prelude::*;
-
 /// Python module entry point
-#[pymodule]
-fn hbllm_data_tools_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+#[cfg(feature = "python")]
+#[pyo3::prelude::pymodule]
+fn hbllm_data_tools_rs(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
+    use pyo3::prelude::*;
     m.add_function(wrap_pyfunction!(python::fast_clean_text, m)?)?;
     m.add_function(wrap_pyfunction!(python::fast_clean_batch, m)?)?;
     m.add_class::<python::PyDeduplicator>()?;

@@ -9,9 +9,10 @@ name = "hbllm_knowledge_graph"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-pyo3 = { version = "0.25", features = ["abi3-py311"] }
+pyo3 = { version = "0.25", features = ["abi3-py311"], optional = true }
 rayon = "1.8.0"
 
 [features]
-default = ["extension-module"]
-extension-module = ["pyo3/extension-module"]
+default = ["python", "extension-module"]
+python = ["dep:pyo3"]
+extension-module = ["python", "pyo3/extension-module"]

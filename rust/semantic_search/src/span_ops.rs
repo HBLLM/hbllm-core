@@ -13,8 +13,11 @@ use std::sync::LazyLock;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
+#[cfg(feature = "python")]
 use pyo3::exceptions::PyValueError;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyBytes;
 use rayon::prelude::*;
 use regex::Regex;
@@ -299,6 +302,7 @@ pub fn chunk_bytes_core(
 }
 
 /// Compress a span payload with the ``HBZ1`` magic header when beneficial.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (data, threshold=256))]
 pub fn compress_span_blob<'py>(
@@ -311,6 +315,7 @@ pub fn compress_span_blob<'py>(
 }
 
 /// Decompress a span payload if prefixed with ``HBZ1``; otherwise return raw bytes verbatim.
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn decompress_span_blob<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
     let out = py
@@ -320,6 +325,7 @@ pub fn decompress_span_blob<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound
 }
 
 /// Split raw bytes into UTF-8 & structurally aligned spans, hashes, sections, and symbols.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (data, target_span_bytes=6144, min_span_bytes=2048, overlap_bytes=512, initial_section=None))]
 pub fn native_chunk_and_extract(
@@ -343,6 +349,7 @@ pub fn native_chunk_and_extract(
 }
 
 /// Scan span texts in parallel via Rayon and return matching indices for regex filter.
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn native_filter_matching_indices(
     py: Python<'_>,
@@ -362,6 +369,7 @@ pub fn native_filter_matching_indices(
 }
 
 /// Scan spans in parallel via Rayon for lines containing all lowercase query terms.
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn native_scan_terms_lines(
     py: Python<'_>,

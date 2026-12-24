@@ -6,7 +6,9 @@
 //! - Co-occurrence clustering
 //! - Rule extraction from query patterns
 
-use pyo3::prelude::*;
+pub mod constructions;
+pub mod propositions;
+
 use regex::Regex;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -26,7 +28,7 @@ static STOPWORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 
 // ── Keyword Extraction ──────────────────────────────────────────────────────
 
-fn extract_keywords(text: &str) -> HashSet<String> {
+pub fn extract_keywords(text: &str) -> HashSet<String> {
     WORD_RE
         .find_iter(&text.to_lowercase())
         .map(|m| m.as_str().to_string())
@@ -34,7 +36,7 @@ fn extract_keywords(text: &str) -> HashSet<String> {
         .collect()
 }
 
-fn count_keywords_batch(texts: &[String]) -> HashMap<String, usize> {
+pub fn count_keywords_batch(texts: &[String]) -> HashMap<String, usize> {
     let mut freq: HashMap<String, usize> = HashMap::new();
     for text in texts {
         let unique = extract_keywords(text);
@@ -49,7 +51,7 @@ fn count_keywords_batch(texts: &[String]) -> HashMap<String, usize> {
 
 /// Cluster queries by co-occurring significant keywords.
 /// Returns Vec<(keywords, matching_query_indices)>.
-fn cluster_queries(
+pub fn cluster_queries(
     queries: &[String],
     min_frequency: usize,
     min_keyword_count: usize,
@@ -88,7 +90,7 @@ fn cluster_queries(
 
 // ── Rule Extraction ─────────────────────────────────────────────────────────
 
-fn extract_rules(queries: &[String]) -> Vec<String> {
+pub fn extract_rules(queries: &[String]) -> Vec<String> {
     let mut rules = Vec::new();
     let len = queries.len();
     if len == 0 {
@@ -125,212 +127,219 @@ fn extract_rules(queries: &[String]) -> Vec<String> {
 
 // ── Python Bindings ─────────────────────────────────────────────────────────
 
-/// Count keyword frequencies across a batch of texts.
-/// Returns dict[str, int] of keyword → frequency.
-#[pyfunction]
-fn batch_keyword_count(texts: Vec<String>) -> HashMap<String, usize> {
-    count_keywords_batch(&texts)
-}
-
-/// Cluster queries by co-occurring keywords.
-/// Returns list of (keywords, query_indices) tuples.
-#[pyfunction]
-#[pyo3(signature = (queries, min_frequency=3, min_keyword_count=2))]
-fn cluster_by_keywords(
-    queries: Vec<String>,
-    min_frequency: usize,
-    min_keyword_count: usize,
-) -> Vec<(Vec<String>, Vec<usize>)> {
-    cluster_queries(&queries, min_frequency, min_keyword_count)
-}
-
-/// Extract generalized rules from a set of queries.
-#[pyfunction]
-fn extract_query_rules(queries: Vec<String>) -> Vec<String> {
-    extract_rules(&queries)
-}
-
-pub mod constructions;
-pub mod propositions;
-
-type PropTuple = (
-    String,
-    String,
-    String,
-    String,
-    bool,
-    Vec<(String, String)>,
-    usize,
-    usize,
-);
-
-/// Extract keywords from a single text (with stopword removal).
-#[pyfunction]
-fn extract_text_keywords(text: &str) -> Vec<String> {
-    extract_keywords(text).into_iter().collect()
-}
-
-/// Extract structured propositions from one document in Rust.
-#[pyfunction]
-#[pyo3(signature = (text, include_extended=true, max_len=600))]
-fn extract_propositions_text(
-    py: Python<'_>,
-    text: &str,
-    include_extended: bool,
-    max_len: usize,
-) -> Vec<PropTuple> {
-    py.allow_threads(|| {
-        propositions::extract_propositions_doc(text, include_extended, max_len)
-            .into_iter()
-            .map(|p| {
-                (
-                    p.subject,
-                    p.relation,
-                    p.obj,
-                    p.sentence,
-                    p.polarity,
-                    p.modifiers,
-                    p.paragraph_idx,
-                    p.sentence_idx,
-                )
-            })
-            .collect()
-    })
-}
-
-/// Extract structured propositions from a batch of `(doc_id, text)` items in parallel via Rayon.
-#[pyfunction]
-#[pyo3(signature = (docs, include_extended=true, max_len=600))]
-fn extract_propositions_batch(
-    py: Python<'_>,
-    docs: Vec<(String, String)>,
-    include_extended: bool,
-    max_len: usize,
-) -> Vec<Vec<PropTuple>> {
-    py.allow_threads(move || {
-        let borrowed: Vec<(&str, &str)> = docs
-            .iter()
-            .map(|(did, txt)| (did.as_str(), txt.as_str()))
-            .collect();
-        propositions::extract_propositions_parallel(&borrowed, include_extended, max_len)
-            .into_iter()
-            .map(|items| {
-                items
-                    .into_iter()
-                    .map(|p| {
-                        (
-                            p.subject,
-                            p.relation,
-                            p.obj,
-                            p.sentence,
-                            p.polarity,
-                            p.modifiers,
-                            p.paragraph_idx,
-                            p.sentence_idx,
-                        )
-                    })
-                    .collect()
-            })
-            .collect()
-    })
-}
-
-type TemplateMatchTuple = (String, f64, bool, Vec<(String, String)>);
-type BoundedMatchStatsTuple = (bool, String, usize, usize, usize, usize, bool);
-
-/// Match an utterance against word-blind construction templates without holding the GIL.
-#[pyfunction]
-#[pyo3(signature = (utterance, templates, min_score=0.55))]
-fn match_construction_templates(
-    py: Python<'_>,
-    utterance: &str,
-    templates: Vec<(String, String, Vec<String>, f64)>,
-    min_score: f64,
-) -> Vec<TemplateMatchTuple> {
-    let utt = utterance.to_string();
-    py.allow_threads(move || {
-        constructions::match_construction_templates(&utt, &templates, min_score)
-    })
-}
-
-/// Bounded matcher returning `(matches, (budget_exceeded, reason, steps_used, templates_evaluated, truncated_templates, rejected_duplicate_slot_templates, truncated_tokens))`.
-#[pyfunction]
-#[pyo3(signature = (
-    utterance,
-    templates,
-    min_score=0.55,
-    max_input_bytes=32768,
-    max_tokens=128,
-    max_template_parts=32,
-    max_slots=8,
-    max_templates=1000,
-    max_steps=4096
-))]
-#[allow(clippy::too_many_arguments)]
-fn match_construction_templates_bounded(
-    py: Python<'_>,
-    utterance: &str,
-    templates: Vec<(String, String, Vec<String>, f64)>,
-    min_score: f64,
-    max_input_bytes: usize,
-    max_tokens: usize,
-    max_template_parts: usize,
-    max_slots: usize,
-    max_templates: usize,
-    max_steps: usize,
-) -> (Vec<TemplateMatchTuple>, BoundedMatchStatsTuple) {
-    let utt = utterance.to_string();
-    let budget = constructions::MatchBudget {
-        max_input_bytes,
-        max_tokens,
-        max_template_parts,
-        max_slots,
-        max_templates,
-        max_steps,
-        ..constructions::MatchBudget::default()
+#[cfg(feature = "python")]
+mod python {
+    use super::{
+        cluster_queries, constructions, count_keywords_batch, extract_keywords, extract_rules,
+        propositions,
     };
-    py.allow_threads(move || {
-        let (matches, st) = constructions::match_construction_templates_bounded(
-            &utt, &templates, min_score, budget,
-        );
-        (
-            matches,
+    use pyo3::prelude::*;
+    use std::collections::HashMap;
+
+    type PropTuple = (
+        String,
+        String,
+        String,
+        String,
+        bool,
+        Vec<(String, String)>,
+        usize,
+        usize,
+    );
+
+    type TemplateMatchTuple = (String, f64, bool, Vec<(String, String)>);
+    type BoundedMatchStatsTuple = (bool, String, usize, usize, usize, usize, bool);
+
+    /// Count keyword frequencies across a batch of texts.
+    /// Returns dict[str, int] of keyword → frequency.
+    #[pyfunction]
+    fn batch_keyword_count(texts: Vec<String>) -> HashMap<String, usize> {
+        count_keywords_batch(&texts)
+    }
+
+    /// Cluster queries by co-occurring keywords.
+    /// Returns list of (keywords, query_indices) tuples.
+    #[pyfunction]
+    #[pyo3(signature = (queries, min_frequency=3, min_keyword_count=2))]
+    fn cluster_by_keywords(
+        queries: Vec<String>,
+        min_frequency: usize,
+        min_keyword_count: usize,
+    ) -> Vec<(Vec<String>, Vec<usize>)> {
+        cluster_queries(&queries, min_frequency, min_keyword_count)
+    }
+
+    /// Extract generalized rules from a set of queries.
+    #[pyfunction]
+    fn extract_query_rules(queries: Vec<String>) -> Vec<String> {
+        extract_rules(&queries)
+    }
+
+    /// Extract keywords from a single text (with stopword removal).
+    #[pyfunction]
+    fn extract_text_keywords(text: &str) -> Vec<String> {
+        extract_keywords(text).into_iter().collect()
+    }
+
+    /// Extract structured propositions from one document in Rust.
+    #[pyfunction]
+    #[pyo3(signature = (text, include_extended=true, max_len=600))]
+    fn extract_propositions_text(
+        py: Python<'_>,
+        text: &str,
+        include_extended: bool,
+        max_len: usize,
+    ) -> Vec<PropTuple> {
+        py.allow_threads(|| {
+            propositions::extract_propositions_doc(text, include_extended, max_len)
+                .into_iter()
+                .map(|p| {
+                    (
+                        p.subject,
+                        p.relation,
+                        p.obj,
+                        p.sentence,
+                        p.polarity,
+                        p.modifiers,
+                        p.paragraph_idx,
+                        p.sentence_idx,
+                    )
+                })
+                .collect()
+        })
+    }
+
+    /// Extract structured propositions from a batch of `(doc_id, text)` items in parallel via Rayon.
+    #[pyfunction]
+    #[pyo3(signature = (docs, include_extended=true, max_len=600))]
+    fn extract_propositions_batch(
+        py: Python<'_>,
+        docs: Vec<(String, String)>,
+        include_extended: bool,
+        max_len: usize,
+    ) -> Vec<Vec<PropTuple>> {
+        py.allow_threads(move || {
+            let borrowed: Vec<(&str, &str)> = docs
+                .iter()
+                .map(|(did, txt)| (did.as_str(), txt.as_str()))
+                .collect();
+            propositions::extract_propositions_parallel(&borrowed, include_extended, max_len)
+                .into_iter()
+                .map(|items| {
+                    items
+                        .into_iter()
+                        .map(|p| {
+                            (
+                                p.subject,
+                                p.relation,
+                                p.obj,
+                                p.sentence,
+                                p.polarity,
+                                p.modifiers,
+                                p.paragraph_idx,
+                                p.sentence_idx,
+                            )
+                        })
+                        .collect()
+                })
+                .collect()
+        })
+    }
+
+    /// Match an utterance against word-blind construction templates without holding the GIL.
+    #[pyfunction]
+    #[pyo3(signature = (utterance, templates, min_score=0.55))]
+    fn match_construction_templates(
+        py: Python<'_>,
+        utterance: &str,
+        templates: Vec<(String, String, Vec<String>, f64)>,
+        min_score: f64,
+    ) -> Vec<TemplateMatchTuple> {
+        let utt = utterance.to_string();
+        py.allow_threads(move || {
+            constructions::match_construction_templates(&utt, &templates, min_score)
+        })
+    }
+
+    /// Bounded matcher returning `(matches, (budget_exceeded, reason, steps_used, templates_evaluated, truncated_templates, rejected_duplicate_slot_templates, truncated_tokens))`.
+    #[pyfunction]
+    #[pyo3(signature = (
+        utterance,
+        templates,
+        min_score=0.55,
+        max_input_bytes=32768,
+        max_tokens=128,
+        max_template_parts=32,
+        max_slots=8,
+        max_templates=1000,
+        max_steps=4096
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn match_construction_templates_bounded(
+        py: Python<'_>,
+        utterance: &str,
+        templates: Vec<(String, String, Vec<String>, f64)>,
+        min_score: f64,
+        max_input_bytes: usize,
+        max_tokens: usize,
+        max_template_parts: usize,
+        max_slots: usize,
+        max_templates: usize,
+        max_steps: usize,
+    ) -> (Vec<TemplateMatchTuple>, BoundedMatchStatsTuple) {
+        let utt = utterance.to_string();
+        let budget = constructions::MatchBudget {
+            max_input_bytes,
+            max_tokens,
+            max_template_parts,
+            max_slots,
+            max_templates,
+            max_steps,
+            ..constructions::MatchBudget::default()
+        };
+        py.allow_threads(move || {
+            let (matches, st) = constructions::match_construction_templates_bounded(
+                &utt, &templates, min_score, budget,
+            );
             (
-                st.budget_exceeded,
-                st.reason,
-                st.steps_used,
-                st.templates_evaluated,
-                st.truncated_templates,
-                st.rejected_duplicate_slot_templates,
-                st.truncated_tokens,
-            ),
-        )
-    })
-}
+                matches,
+                (
+                    st.budget_exceeded,
+                    st.reason,
+                    st.steps_used,
+                    st.templates_evaluated,
+                    st.truncated_templates,
+                    st.rejected_duplicate_slot_templates,
+                    st.truncated_tokens,
+                ),
+            )
+        })
+    }
 
-/// Induce literal and `{slot}` construction pairs from raw `(input, reply)` turns without the GIL.
-#[pyfunction]
-#[pyo3(signature = (pairs, min_support=2))]
-fn anti_unify_surface_pairs(
-    py: Python<'_>,
-    pairs: Vec<(String, String)>,
-    min_support: usize,
-) -> Vec<(String, Vec<String>, usize)> {
-    py.allow_threads(move || constructions::anti_unify_surface_pairs(&pairs, min_support))
-}
+    /// Induce literal and `{slot}` construction pairs from raw `(input, reply)` turns without the GIL.
+    #[pyfunction]
+    #[pyo3(signature = (pairs, min_support=2))]
+    fn anti_unify_surface_pairs(
+        py: Python<'_>,
+        pairs: Vec<(String, String)>,
+        min_support: usize,
+    ) -> Vec<(String, Vec<String>, usize)> {
+        py.allow_threads(move || constructions::anti_unify_surface_pairs(&pairs, min_support))
+    }
 
-#[pymodule]
-fn hbllm_concept_extract(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(batch_keyword_count, m)?)?;
-    m.add_function(wrap_pyfunction!(cluster_by_keywords, m)?)?;
-    m.add_function(wrap_pyfunction!(extract_query_rules, m)?)?;
-    m.add_function(wrap_pyfunction!(extract_text_keywords, m)?)?;
-    m.add_function(wrap_pyfunction!(extract_propositions_text, m)?)?;
-    m.add_function(wrap_pyfunction!(extract_propositions_batch, m)?)?;
-    m.add_function(wrap_pyfunction!(match_construction_templates, m)?)?;
-    m.add_function(wrap_pyfunction!(match_construction_templates_bounded, m)?)?;
-    m.add_function(wrap_pyfunction!(anti_unify_surface_pairs, m)?)?;
-    Ok(())
+    #[pymodule]
+    fn hbllm_concept_extract(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(batch_keyword_count, m)?)?;
+        m.add_function(wrap_pyfunction!(cluster_by_keywords, m)?)?;
+        m.add_function(wrap_pyfunction!(extract_query_rules, m)?)?;
+        m.add_function(wrap_pyfunction!(extract_text_keywords, m)?)?;
+        m.add_function(wrap_pyfunction!(extract_propositions_text, m)?)?;
+        m.add_function(wrap_pyfunction!(extract_propositions_batch, m)?)?;
+        m.add_function(wrap_pyfunction!(match_construction_templates, m)?)?;
+        m.add_function(wrap_pyfunction!(match_construction_templates_bounded, m)?)?;
+        m.add_function(wrap_pyfunction!(anti_unify_surface_pairs, m)?)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -6,7 +6,6 @@
 //! - String similarity for entity disambiguation (Jaccard)
 //! - Neighbor lookups via adjacency list
 
-use pyo3::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 pub mod quantity_alu;
@@ -132,12 +131,9 @@ fn find_similar_entities(entities: &[String], threshold: f64) -> Vec<(String, St
     results
 }
 
-// ── Python Bindings ─────────────────────────────────────────────────────────
+// ── Pure-Rust Public API ────────────────────────────────────────────────────
 
-/// Fast BFS shortest path on an adjacency list.
-/// adj_list: dict[str, list[tuple[str, str]]]  (node → [(neighbor, relation)])
-#[pyfunction]
-fn shortest_path(
+pub fn shortest_path(
     adj_list: HashMap<String, Vec<(String, String)>>,
     start: &str,
     end: &str,
@@ -146,10 +142,7 @@ fn shortest_path(
     bfs_shortest_path(&adj_list, start, end, max_depth)
 }
 
-/// Extract subgraph around a center node.
-/// Returns (node_list, edge_list) where edges are (source, relation, target).
-#[pyfunction]
-fn subgraph(
+pub fn subgraph(
     adj_list: HashMap<String, Vec<(String, String)>>,
     center: &str,
     depth: usize,
@@ -157,71 +150,12 @@ fn subgraph(
     extract_subgraph(&adj_list, center, depth)
 }
 
-/// Find similar entity pairs above a similarity threshold.
-#[pyfunction]
-fn disambiguate_entities(entities: Vec<String>, threshold: f64) -> Vec<(String, String, f64)> {
+pub fn disambiguate_entities(entities: Vec<String>, threshold: f64) -> Vec<(String, String, f64)> {
     find_similar_entities(&entities, threshold)
 }
 
-/// Compute Jaccard bigram similarity between two strings.
-#[pyfunction]
-fn entity_similarity(a: &str, b: &str) -> f64 {
+pub fn entity_similarity(a: &str, b: &str) -> f64 {
     jaccard_similarity(a, b)
-}
-
-/// Normalize `(value, unit)` into canonical SI / binary units.
-#[pyfunction]
-fn normalize_quantity(value: f64, unit: &str) -> Option<(f64, String)> {
-    quantity_alu::normalize_quantity(value, unit)
-}
-
-/// Return true when *unit_a* and *unit_b* share the same canonical physical dimension.
-#[pyfunction]
-fn dimensions_compatible(unit_a: &str, unit_b: &str) -> bool {
-    quantity_alu::dimensions_compatible(unit_a, unit_b)
-}
-
-/// Evaluate whether two normalized quantitative intervals `(op, lo, hi)` are compatible.
-#[pyfunction]
-#[pyo3(signature = (op_a, lo_a, hi_a, op_b, lo_b, hi_b, rel_tol=1e-6, abs_tol=0.0))]
-#[allow(clippy::too_many_arguments)]
-fn intervals_compatible(
-    op_a: &str,
-    lo_a: f64,
-    hi_a: f64,
-    op_b: &str,
-    lo_b: f64,
-    hi_b: f64,
-    rel_tol: f64,
-    abs_tol: f64,
-) -> bool {
-    quantity_alu::intervals_compatible(op_a, lo_a, hi_a, op_b, lo_b, hi_b, rel_tol, abs_tol)
-}
-
-#[pyfunction]
-#[pyo3(signature = (operators, lows, highs, token_sets, rel_tol=1e-6, abs_tol=0.0, min_shared_tokens=2))]
-#[allow(clippy::too_many_arguments)]
-fn find_incompatible_claim_pairs(
-    py: Python<'_>,
-    operators: Vec<String>,
-    lows: Vec<f64>,
-    highs: Vec<f64>,
-    token_sets: Vec<Vec<String>>,
-    rel_tol: f64,
-    abs_tol: f64,
-    min_shared_tokens: usize,
-) -> Vec<(usize, usize)> {
-    py.allow_threads(|| {
-        quantity_alu::find_incompatible_claim_pairs(
-            &operators,
-            &lows,
-            &highs,
-            &token_sets,
-            rel_tol,
-            abs_tol,
-            min_shared_tokens,
-        )
-    })
 }
 
 // ── Incremental Multi-Tenant Cross-Span Graph (Phase P1-B) ──────────────────
@@ -585,7 +519,6 @@ impl TenantCrossSpanGraph {
 }
 
 /// Persistent incremental multi-tenant entity/symbol/span graph for Phase P1-B.
-#[pyclass]
 pub struct NativeCrossSpanGraph {
     tenants: HashMap<String, TenantCrossSpanGraph>,
 }
@@ -596,16 +529,13 @@ impl Default for NativeCrossSpanGraph {
     }
 }
 
-#[pymethods]
 impl NativeCrossSpanGraph {
-    #[new]
     pub fn new() -> Self {
         Self {
             tenants: HashMap::new(),
         }
     }
 
-    #[pyo3(signature = (tenant_id, node_id, meta_json=""))]
     pub fn put_node(&mut self, tenant_id: &str, node_id: &str, meta_json: &str) {
         self.tenants
             .entry(tenant_id.to_string())
@@ -613,7 +543,6 @@ impl NativeCrossSpanGraph {
             .upsert_node(node_id, meta_json);
     }
 
-    #[pyo3(signature = (tenant_id, source, relation, target, doc_id=""))]
     pub fn link_edge(
         &mut self,
         tenant_id: &str,
@@ -651,7 +580,6 @@ impl NativeCrossSpanGraph {
             .and_then(|tg| tg.node_meta.get(node_id).cloned())
     }
 
-    #[pyo3(signature = (tenant_id, node_id, relation_filter=None, direction="both", allowed_docs=None))]
     pub fn neighbors(
         &self,
         tenant_id: &str,
@@ -672,7 +600,6 @@ impl NativeCrossSpanGraph {
         })
     }
 
-    #[pyo3(signature = (tenant_id, start, end, max_depth=6, relation_filter=None, undirected=true, allowed_docs=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn bfs_shortest_path(
         &self,
@@ -700,7 +627,6 @@ impl NativeCrossSpanGraph {
         )
     }
 
-    #[pyo3(signature = (tenant_id, center, depth=2, max_nodes=256, relation_filter=None, undirected=true, allowed_docs=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn extract_subgraph(
         &self,
@@ -735,18 +661,213 @@ impl NativeCrossSpanGraph {
     }
 }
 
-#[pymodule]
-fn hbllm_knowledge_graph(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(shortest_path, m)?)?;
-    m.add_function(wrap_pyfunction!(subgraph, m)?)?;
-    m.add_function(wrap_pyfunction!(disambiguate_entities, m)?)?;
-    m.add_function(wrap_pyfunction!(entity_similarity, m)?)?;
-    m.add_function(wrap_pyfunction!(normalize_quantity, m)?)?;
-    m.add_function(wrap_pyfunction!(dimensions_compatible, m)?)?;
-    m.add_function(wrap_pyfunction!(intervals_compatible, m)?)?;
-    m.add_function(wrap_pyfunction!(find_incompatible_claim_pairs, m)?)?;
-    m.add_class::<NativeCrossSpanGraph>()?;
-    Ok(())
+#[cfg(feature = "python")]
+mod python {
+    use super::{
+        bfs_shortest_path, extract_subgraph, find_similar_entities, jaccard_similarity,
+        quantity_alu, EdgeBatchItem, EdgeTriple, NativeCrossSpanGraph, SubgraphResult,
+    };
+    use pyo3::prelude::*;
+    use std::collections::HashMap;
+
+    #[pyfunction]
+    fn shortest_path(
+        adj_list: HashMap<String, Vec<(String, String)>>,
+        start: &str,
+        end: &str,
+        max_depth: usize,
+    ) -> Vec<String> {
+        bfs_shortest_path(&adj_list, start, end, max_depth)
+    }
+
+    #[pyfunction]
+    fn subgraph(
+        adj_list: HashMap<String, Vec<(String, String)>>,
+        center: &str,
+        depth: usize,
+    ) -> (Vec<String>, Vec<(String, String, String)>) {
+        extract_subgraph(&adj_list, center, depth)
+    }
+
+    #[pyfunction]
+    fn disambiguate_entities(entities: Vec<String>, threshold: f64) -> Vec<(String, String, f64)> {
+        find_similar_entities(&entities, threshold)
+    }
+
+    #[pyfunction]
+    fn entity_similarity(a: &str, b: &str) -> f64 {
+        jaccard_similarity(a, b)
+    }
+
+    #[pyfunction]
+    fn normalize_quantity(value: f64, unit: &str) -> Option<(f64, String)> {
+        quantity_alu::normalize_quantity(value, unit)
+    }
+
+    #[pyfunction]
+    fn dimensions_compatible(unit_a: &str, unit_b: &str) -> bool {
+        quantity_alu::dimensions_compatible(unit_a, unit_b)
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (op_a, lo_a, hi_a, op_b, lo_b, hi_b, rel_tol=1e-6, abs_tol=0.0))]
+    #[allow(clippy::too_many_arguments)]
+    fn intervals_compatible(
+        op_a: &str,
+        lo_a: f64,
+        hi_a: f64,
+        op_b: &str,
+        lo_b: f64,
+        hi_b: f64,
+        rel_tol: f64,
+        abs_tol: f64,
+    ) -> bool {
+        quantity_alu::intervals_compatible(op_a, lo_a, hi_a, op_b, lo_b, hi_b, rel_tol, abs_tol)
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (operators, lows, highs, token_sets, rel_tol=1e-6, abs_tol=0.0, min_shared_tokens=2))]
+    #[allow(clippy::too_many_arguments)]
+    fn find_incompatible_claim_pairs(
+        py: Python<'_>,
+        operators: Vec<String>,
+        lows: Vec<f64>,
+        highs: Vec<f64>,
+        token_sets: Vec<Vec<String>>,
+        rel_tol: f64,
+        abs_tol: f64,
+        min_shared_tokens: usize,
+    ) -> Vec<(usize, usize)> {
+        py.allow_threads(|| {
+            quantity_alu::find_incompatible_claim_pairs(
+                &operators,
+                &lows,
+                &highs,
+                &token_sets,
+                rel_tol,
+                abs_tol,
+                min_shared_tokens,
+            )
+        })
+    }
+
+    #[pyclass(name = "NativeCrossSpanGraph")]
+    pub struct PyNativeCrossSpanGraph(NativeCrossSpanGraph);
+
+    #[pymethods]
+    impl PyNativeCrossSpanGraph {
+        #[new]
+        pub fn new() -> Self {
+            Self(NativeCrossSpanGraph::new())
+        }
+
+        #[pyo3(signature = (tenant_id, node_id, meta_json=""))]
+        pub fn put_node(&mut self, tenant_id: &str, node_id: &str, meta_json: &str) {
+            self.0.put_node(tenant_id, node_id, meta_json);
+        }
+
+        #[pyo3(signature = (tenant_id, source, relation, target, doc_id=""))]
+        pub fn link_edge(
+            &mut self,
+            tenant_id: &str,
+            source: &str,
+            relation: &str,
+            target: &str,
+            doc_id: &str,
+        ) -> bool {
+            self.0
+                .link_edge(tenant_id, source, relation, target, doc_id)
+        }
+
+        pub fn link_edges_batch(&mut self, tenant_id: &str, edges: Vec<EdgeBatchItem>) -> usize {
+            self.0.link_edges_batch(tenant_id, edges)
+        }
+
+        pub fn remove_document(&mut self, tenant_id: &str, doc_id: &str) -> usize {
+            self.0.remove_document(tenant_id, doc_id)
+        }
+
+        pub fn get_node_meta(&self, tenant_id: &str, node_id: &str) -> Option<String> {
+            self.0.get_node_meta(tenant_id, node_id)
+        }
+
+        #[pyo3(signature = (tenant_id, node_id, relation_filter=None, direction="both", allowed_docs=None))]
+        pub fn neighbors(
+            &self,
+            tenant_id: &str,
+            node_id: &str,
+            relation_filter: Option<&str>,
+            direction: &str,
+            allowed_docs: Option<Vec<String>>,
+        ) -> Vec<EdgeTriple> {
+            self.0
+                .neighbors(tenant_id, node_id, relation_filter, direction, allowed_docs)
+        }
+
+        #[pyo3(signature = (tenant_id, start, end, max_depth=6, relation_filter=None, undirected=true, allowed_docs=None))]
+        #[allow(clippy::too_many_arguments)]
+        pub fn bfs_shortest_path(
+            &self,
+            tenant_id: &str,
+            start: &str,
+            end: &str,
+            max_depth: usize,
+            relation_filter: Option<Vec<String>>,
+            undirected: bool,
+            allowed_docs: Option<Vec<String>>,
+        ) -> Vec<EdgeTriple> {
+            self.0.bfs_shortest_path(
+                tenant_id,
+                start,
+                end,
+                max_depth,
+                relation_filter,
+                undirected,
+                allowed_docs,
+            )
+        }
+
+        #[pyo3(signature = (tenant_id, center, depth=2, max_nodes=256, relation_filter=None, undirected=true, allowed_docs=None))]
+        #[allow(clippy::too_many_arguments)]
+        pub fn extract_subgraph(
+            &self,
+            tenant_id: &str,
+            center: &str,
+            depth: usize,
+            max_nodes: usize,
+            relation_filter: Option<Vec<String>>,
+            undirected: bool,
+            allowed_docs: Option<Vec<String>>,
+        ) -> SubgraphResult {
+            self.0.extract_subgraph(
+                tenant_id,
+                center,
+                depth,
+                max_nodes,
+                relation_filter,
+                undirected,
+                allowed_docs,
+            )
+        }
+
+        pub fn stats(&self, tenant_id: &str) -> (usize, usize) {
+            self.0.stats(tenant_id)
+        }
+    }
+
+    #[pymodule]
+    fn hbllm_knowledge_graph(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(shortest_path, m)?)?;
+        m.add_function(wrap_pyfunction!(subgraph, m)?)?;
+        m.add_function(wrap_pyfunction!(disambiguate_entities, m)?)?;
+        m.add_function(wrap_pyfunction!(entity_similarity, m)?)?;
+        m.add_function(wrap_pyfunction!(normalize_quantity, m)?)?;
+        m.add_function(wrap_pyfunction!(dimensions_compatible, m)?)?;
+        m.add_function(wrap_pyfunction!(intervals_compatible, m)?)?;
+        m.add_function(wrap_pyfunction!(find_incompatible_claim_pairs, m)?)?;
+        m.add_class::<PyNativeCrossSpanGraph>()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

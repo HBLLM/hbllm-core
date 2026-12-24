@@ -1,5 +1,6 @@
 //! Incremental multi-tenant hybrid span index (exact, symbol, BM25, sparse TF-IDF, optional dense).
 
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -596,23 +597,25 @@ impl TenantIndex {
 }
 
 /// Incremental multi-tenant hybrid span search index (exact + symbol + BM25 + sparse + optional dense).
-#[pyclass]
 pub struct NativeHybridSpanIndex {
     tenants: HashMap<String, TenantIndex>,
 }
 
-#[pymethods]
+impl Default for NativeHybridSpanIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl NativeHybridSpanIndex {
-    #[new]
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             tenants: HashMap::new(),
         }
     }
 
-    #[pyo3(signature = (tenant_id, span_id, doc_id, ordinal, text, symbols=vec![], dense_vec=vec![], section_path=None))]
     #[allow(clippy::too_many_arguments)]
-    fn upsert_span(
+    pub fn upsert_span(
         &mut self,
         tenant_id: String,
         span_id: String,
@@ -635,8 +638,7 @@ impl NativeHybridSpanIndex {
         );
     }
 
-    /// Upsert an entire batch of spans across tenants in a single PyO3 call.
-    fn upsert_spans_batch(&mut self, items: Vec<BatchSpanItem>) -> usize {
+    pub fn upsert_spans_batch(&mut self, items: Vec<BatchSpanItem>) -> usize {
         let count = items.len();
         for (tenant_id, span_id, doc_id, ordinal, text, symbols, dense_vec, section_path) in items {
             let idx = self.tenants.entry(tenant_id).or_default();
@@ -653,8 +655,7 @@ impl NativeHybridSpanIndex {
         count
     }
 
-    /// Return the stored section_path tuple for an indexed span, if recorded.
-    fn get_section_path(&self, tenant_id: &str, span_id: &str) -> Vec<String> {
+    pub fn get_section_path(&self, tenant_id: &str, span_id: &str) -> Vec<String> {
         self.tenants
             .get(tenant_id)
             .and_then(|t| t.section_paths.get(span_id))
@@ -662,7 +663,7 @@ impl NativeHybridSpanIndex {
             .unwrap_or_default()
     }
 
-    fn remove_span(&mut self, tenant_id: &str, span_id: &str) -> bool {
+    pub fn remove_span(&mut self, tenant_id: &str, span_id: &str) -> bool {
         let Some(t) = self.tenants.get_mut(tenant_id) else {
             return false;
         };
@@ -674,18 +675,17 @@ impl NativeHybridSpanIndex {
         false
     }
 
-    fn remove_document(&mut self, tenant_id: &str, doc_id: &str) -> usize {
+    pub fn remove_document(&mut self, tenant_id: &str, doc_id: &str) -> usize {
         self.tenants
             .get_mut(tenant_id)
             .map_or(0, |t| t.remove_document(doc_id))
     }
 
-    fn span_count(&self, tenant_id: &str) -> usize {
+    pub fn span_count(&self, tenant_id: &str) -> usize {
         self.tenants.get(tenant_id).map_or(0, |t| t.active_count)
     }
 
-    #[pyo3(signature = (tenant_id, query_text, top_k=10, query_vec=None, doc_filter=None, doc_ids=None))]
-    fn query(
+    pub fn query(
         &self,
         tenant_id: &str,
         query_text: &str,
@@ -710,7 +710,7 @@ impl NativeHybridSpanIndex {
     }
 
     /// Persist all active tenant spans into an atomic compressed `.hbhs` snapshot file.
-    fn save_snapshot(&self, path: &str) -> PyResult<usize> {
+    pub fn save_snapshot(&self, path: &str) -> std::io::Result<usize> {
         let mut sorted_tenants: Vec<(&str, &TenantIndex)> = self
             .tenants
             .iter()
@@ -747,11 +747,10 @@ impl NativeHybridSpanIndex {
             tenant_count,
             streamed_tenants,
         )
-        .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))
     }
 
     /// Replace index state from an existing compressed `.hbhs` snapshot file.
-    fn load_snapshot(&mut self, path: &str) -> PyResult<usize> {
+    pub fn load_snapshot(&mut self, path: &str) -> std::io::Result<usize> {
         let mut next_tenants: HashMap<String, TenantIndex> = HashMap::new();
         let total = crate::snapshot_io::read_index_snapshot_streaming(
             std::path::Path::new(path),
@@ -772,18 +771,107 @@ impl NativeHybridSpanIndex {
                     sec,
                 );
             },
-        )
-        .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+        )?;
         self.tenants = next_tenants;
         Ok(total)
     }
 
     /// Construct a new `NativeHybridSpanIndex` directly from a `.hbhs` snapshot file.
-    #[staticmethod]
-    fn load_from_snapshot(path: &str) -> PyResult<Self> {
+    pub fn load_from_snapshot(path: &str) -> std::io::Result<Self> {
         let mut idx = Self::new();
         idx.load_snapshot(path)?;
         Ok(idx)
+    }
+}
+
+#[cfg(feature = "python")]
+#[pyclass(name = "NativeHybridSpanIndex")]
+pub struct PyNativeHybridSpanIndex(pub NativeHybridSpanIndex);
+
+#[cfg(feature = "python")]
+#[pymethods]
+impl PyNativeHybridSpanIndex {
+    #[new]
+    fn new() -> Self {
+        Self(NativeHybridSpanIndex::new())
+    }
+
+    #[pyo3(signature = (tenant_id, span_id, doc_id, ordinal, text, symbols=vec![], dense_vec=vec![], section_path=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_span(
+        &mut self,
+        tenant_id: String,
+        span_id: String,
+        doc_id: String,
+        ordinal: usize,
+        text: String,
+        symbols: Vec<String>,
+        dense_vec: Vec<f64>,
+        section_path: Option<Vec<String>>,
+    ) {
+        self.0.upsert_span(
+            tenant_id,
+            span_id,
+            doc_id,
+            ordinal,
+            text,
+            symbols,
+            dense_vec,
+            section_path,
+        );
+    }
+
+    fn upsert_spans_batch(&mut self, items: Vec<BatchSpanItem>) -> usize {
+        self.0.upsert_spans_batch(items)
+    }
+
+    fn get_section_path(&self, tenant_id: &str, span_id: &str) -> Vec<String> {
+        self.0.get_section_path(tenant_id, span_id)
+    }
+
+    fn remove_span(&mut self, tenant_id: &str, span_id: &str) -> bool {
+        self.0.remove_span(tenant_id, span_id)
+    }
+
+    fn remove_document(&mut self, tenant_id: &str, doc_id: &str) -> usize {
+        self.0.remove_document(tenant_id, doc_id)
+    }
+
+    fn span_count(&self, tenant_id: &str) -> usize {
+        self.0.span_count(tenant_id)
+    }
+
+    #[pyo3(signature = (tenant_id, query_text, top_k=10, query_vec=None, doc_filter=None, doc_ids=None))]
+    fn query(
+        &self,
+        tenant_id: &str,
+        query_text: &str,
+        top_k: usize,
+        query_vec: Option<Vec<f64>>,
+        doc_filter: Option<&str>,
+        doc_ids: Option<Vec<String>>,
+    ) -> Vec<HitTuple> {
+        self.0
+            .query(tenant_id, query_text, top_k, query_vec, doc_filter, doc_ids)
+    }
+
+    fn save_snapshot(&self, path: &str) -> PyResult<usize> {
+        self.0
+            .save_snapshot(path)
+            .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))
+    }
+
+    fn load_snapshot(&mut self, path: &str) -> PyResult<usize> {
+        self.0
+            .load_snapshot(path)
+            .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))
+    }
+
+    #[staticmethod]
+    fn load_from_snapshot(path: &str) -> PyResult<Self> {
+        NativeHybridSpanIndex::load_from_snapshot(path)
+            .map(Self)
+            .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))
     }
 }
 

@@ -34,14 +34,17 @@
 //! assert_eq!(decoded, "hello world");
 //! ```
 
-use pyo3::prelude::*;
-
 pub mod trainer;
 pub mod vocab;
 
+#[cfg(feature = "python")]
+pub mod python;
+
 /// Python module entry point
-#[pymodule]
-fn hbllm_tokenizer_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+#[cfg(feature = "python")]
+#[pyo3::prelude::pymodule]
+fn hbllm_tokenizer_rs(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
+    use pyo3::prelude::*;
     m.add_class::<python::PyVocab>()?;
     m.add_class::<python::PyTrainer>()?;
     Ok(())
@@ -50,8 +53,6 @@ fn hbllm_tokenizer_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
 // Re-export main types
 pub use trainer::{Trainer, TrainerConfig};
 pub use vocab::Vocab;
-
-pub mod python;
 
 #[cfg(test)]
 mod tests {

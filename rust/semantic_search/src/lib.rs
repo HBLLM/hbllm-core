@@ -6,22 +6,32 @@
 //! - Content hashing (MD5) for deduplication
 
 use md5::{Digest, Md5};
+#[cfg(feature = "python")]
 use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 use rayon::prelude::*;
+#[cfg(feature = "python")]
 use regex::Regex;
+#[cfg(feature = "python")]
 use std::collections::HashMap;
+#[cfg(feature = "python")]
 use std::sync::LazyLock;
 
 mod hybrid_index;
 pub use hybrid_index::NativeHybridSpanIndex;
+#[cfg(feature = "python")]
+pub use hybrid_index::PyNativeHybridSpanIndex;
 mod snapshot_io;
 mod span_ops;
+pub use span_ops::{chunk_bytes_core, compress_blob_raw, decompress_blob_raw};
+#[cfg(feature = "python")]
 pub use span_ops::{
     compress_span_blob, decompress_span_blob, native_chunk_and_extract,
     native_filter_matching_indices, native_scan_terms_lines,
 };
 
+#[cfg(feature = "python")]
 static WORD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\w+\b").unwrap());
 
 // ── Cosine Similarity ───────────────────────────────────────────────────────
@@ -36,7 +46,7 @@ fn norm(v: &[f64]) -> f64 {
 
 /// Compute cosine similarity between a query vector and a matrix of document vectors.
 /// Returns a Vec of similarity scores.
-fn cosine_similarity_batch(
+pub fn cosine_similarity_batch(
     query: &[f64],
     matrix: &[f64],
     n_rows: usize,
@@ -63,6 +73,7 @@ fn cosine_similarity_batch(
 
 // ── TF-IDF ──────────────────────────────────────────────────────────────────
 
+#[cfg(feature = "python")]
 #[pyclass]
 struct TfIdfEncoder {
     vocab: HashMap<String, usize>,
@@ -71,6 +82,7 @@ struct TfIdfEncoder {
     doc_count: usize,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl TfIdfEncoder {
     #[new]
@@ -158,6 +170,7 @@ impl TfIdfEncoder {
 // ── Python-Facing Functions ─────────────────────────────────────────────────
 
 /// Batch cosine similarity: query (1D) × matrix (2D) → scores (1D).
+#[cfg(feature = "python")]
 #[pyfunction]
 fn batch_cosine_similarity<'py>(
     py: Python<'py>,
@@ -184,17 +197,18 @@ fn batch_cosine_similarity<'py>(
 }
 
 /// MD5 content hash for deduplication.
-#[pyfunction]
-fn content_hash(text: &str) -> String {
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn content_hash(text: &str) -> String {
     let mut hasher = Md5::new();
     hasher.update(text.as_bytes());
     format!("{:x}", hasher.finalize())
 }
 
+#[cfg(feature = "python")]
 #[pymodule]
 fn hbllm_semantic_search(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TfIdfEncoder>()?;
-    m.add_class::<NativeHybridSpanIndex>()?;
+    m.add_class::<PyNativeHybridSpanIndex>()?;
     m.add_function(wrap_pyfunction!(batch_cosine_similarity, m)?)?;
     m.add_function(wrap_pyfunction!(content_hash, m)?)?;
     m.add_function(wrap_pyfunction!(compress_span_blob, m)?)?;
