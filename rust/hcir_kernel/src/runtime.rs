@@ -86,6 +86,7 @@ pub struct WorkspaceRuntime {
     /// Detects unpersisted local mutations before allowing refresh from disk.
     last_disk_revision: u64,
     max_snapshot_bytes: Option<usize>,
+    max_replay_records: usize,
     fenced: bool,
     supported_features: BTreeSet<String>,
     transformers: BTreeMap<TransformerKey, Arc<dyn ProjectionTransformer>>,
@@ -169,6 +170,7 @@ impl WorkspaceRuntime {
             last_disk_digest,
             last_disk_revision,
             max_snapshot_bytes: None,
+            max_replay_records: MAX_REPLAY_RECORDS,
             fenced: false,
             supported_features: supported_features.clone(),
             transformers: registry,
@@ -191,6 +193,23 @@ impl WorkspaceRuntime {
 
     pub fn set_max_snapshot_bytes(&mut self, max_bytes: Option<usize>) {
         self.max_snapshot_bytes = max_bytes;
+    }
+
+    /// Configure a bounded replay capacity quota `1..=MAX_REPLAY_RECORDS` (`R30-06`).
+    /// Never evicts existing records; if existing records already meet/exceed `limit`,
+    /// existing records remain readable/replayable and new turns return `ReplayCapacityExceeded`.
+    pub fn set_max_replay_records(&mut self, limit: usize) -> Result<(), KernelError> {
+        if limit == 0 || limit > MAX_REPLAY_RECORDS {
+            return Err(KernelError::InvalidReceipt(format!(
+                "replay capacity limit must be in 1..={MAX_REPLAY_RECORDS}"
+            )));
+        }
+        self.max_replay_records = limit;
+        Ok(())
+    }
+
+    pub fn max_replay_records(&self) -> usize {
+        self.max_replay_records
     }
 
     pub fn is_fenced(&self) -> bool {
@@ -654,16 +673,17 @@ impl WorkspaceRuntime {
         self.host.get_replay_record(&self.ws, idempotency_key)
     }
 
-    /// Safely verify disk snapshot presence and refresh ONLY if local live state
-    /// has zero unpersisted modifications (`R29-01`, `R29-02`).
+    /// Safely verify disk snapshot presence, freshness, and monotonic replay lineage,
+    /// refreshing ONLY if local live state has zero unpersisted modifications (`R29-01`, `R29-02`, `R30-04`).
     fn sync_disk_if_clean_locked(&mut self) -> Result<(), KernelError> {
+        self.host.ensure_no_volatile_turns(&self.ws)?;
         let live_rev = self.host.tx_revision(&self.ws)?;
-        let disk_digest = DurableWorkspaceStore::peek_disk_digest_locked(
+        let disk_info = DurableWorkspaceStore::peek_disk_lineage_locked(
             &self.snapshot_path,
             &self.ws.partition_clone(),
             &self.supported_features,
         )?;
-        match (self.last_disk_digest.as_deref(), disk_digest.as_deref()) {
+        match (self.last_disk_digest.as_deref(), disk_info) {
             (Some(_), None) => Err(KernelError::Io(
                 "authoritative snapshot missing on disk".to_string(),
             )),
@@ -673,13 +693,41 @@ impl WorkspaceRuntime {
                 }
                 Ok(())
             }
-            (Some(exp), Some(cur)) if exp == cur => {
+            (Some(exp), Some((cur, _, _))) if exp == cur => {
                 if live_rev != self.last_disk_revision {
                     return Err(KernelError::DirtyLocalState);
                 }
                 Ok(())
             }
-            (_, Some(_)) => {
+            (Some(_), Some((_cur, incoming_rev, incoming_replay))) => {
+                if live_rev != self.last_disk_revision {
+                    return Err(KernelError::DirtyLocalState);
+                }
+                if incoming_rev < self.last_disk_revision {
+                    return Err(KernelError::StaleRevision);
+                }
+                if incoming_rev == self.last_disk_revision {
+                    return Err(KernelError::Conflict);
+                }
+                let local_replay = self.host.durable_replay_records_snapshot(&self.ws)?;
+                for (k, local_rec) in &local_replay {
+                    match incoming_replay.get(k) {
+                        Some(inc_rec) if inc_rec == local_rec => {}
+                        _ => return Err(KernelError::Conflict),
+                    }
+                }
+                let (_h, refreshed, new_rev) = DurableWorkspaceStore::restore_owned_locked(
+                    &self.snapshot_path,
+                    &self.host,
+                    &self.ws,
+                    Some(self.last_disk_revision),
+                    &self.supported_features,
+                )?;
+                self.last_disk_digest = Some(refreshed);
+                self.last_disk_revision = new_rev;
+                Ok(())
+            }
+            (None, Some((_cur, _incoming_rev, _incoming_replay))) => {
                 if live_rev != self.last_disk_revision {
                     return Err(KernelError::DirtyLocalState);
                 }
@@ -776,7 +824,7 @@ impl WorkspaceRuntime {
 
         // Stage ALL mutations + validated versioned replay envelope privately (`R29-01`, `R29-03`).
         let (base_rev, mut candidate) = self.host.capture_candidate(&self.ws)?;
-        if candidate.replay_records.len() >= MAX_REPLAY_RECORDS {
+        if candidate.replay_records.len() >= self.max_replay_records {
             return Err(KernelError::ReplayCapacityExceeded);
         }
         let next_rev = candidate

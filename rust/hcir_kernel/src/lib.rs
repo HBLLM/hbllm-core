@@ -19,10 +19,11 @@ pub mod runtime;
 pub mod store;
 
 pub use authority::{
-    compute_response_digest, validate_extension_key, CommitPort, DurableReplayRecord, GrantEpoch,
-    Host, KernelError, NodeContribution, NodeOwner, Partition, ReadView, RecoveryCapability,
-    RecoveryContext, RecoveryOp, RecoveryReceipt, WorkspaceHandle, MAX_REPLAY_RECORDS,
-    RECEIPT_SCHEMA_VERSION, RESERVED_REPLAY_EXT_PREFIX,
+    compute_response_digest, infer_historical_receipt_kind, is_recognized_receipt_kind,
+    validate_extension_key, CommitPort, DurableReplayRecord, GrantEpoch, Host, KernelError,
+    NodeContribution, NodeOwner, Partition, ReadView, RecoveryCapability, RecoveryContext,
+    RecoveryOp, RecoveryReceipt, WorkspaceHandle, INTEGRATED_TURN_RECEIPT_KIND, MAX_REPLAY_RECORDS,
+    RECEIPT_SCHEMA_VERSION, RESERVED_REPLAY_EXT_PREFIX, VM_TURN_RECEIPT_KIND,
 };
 pub use contracts::{
     select_metacognitive_action, validate_bootstrap_asset, validate_promotion, BootstrapProfile,

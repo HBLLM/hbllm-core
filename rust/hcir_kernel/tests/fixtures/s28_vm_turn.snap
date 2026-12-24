@@ -1,0 +1,74 @@
+{
+  "body": {
+    "schema_version": "hcir-schema/1.0",
+    "codec_version": "hcir-codec/1.0",
+    "storage_version": "hcir-storage/1.0",
+    "capability_abi_version": "hcir-cap-abi/1.0",
+    "owner_partition": {
+      "tenant_id": "t1",
+      "workspace_id": "w1",
+      "principal_id": "alice"
+    },
+    "tx_revision": 1,
+    "graph_canonical_hash": "758ef1e2318df97c62506c659c5e0545d1db7c196ac8bf89a747d8575bec79ed",
+    "optional_extensions": {},
+    "required_features": [],
+    "node_owners": {
+      "mem:s28_1": [
+        {
+          "kind": "Standalone"
+        }
+      ]
+    },
+    "node_contributions": {
+      "mem:s28_1": [
+        [
+          {
+            "kind": "Standalone"
+          },
+          {
+            "node_type": "concept",
+            "lifecycle": "ACTIVE",
+            "properties": {
+              "label": "door-open",
+              "lang": "en"
+            },
+            "created_at_bits": 0
+          }
+        ]
+      ]
+    },
+    "replay_records": {
+      "s28-vm-1": {
+        "idempotency_key": "s28-vm-1",
+        "owner_partition": {
+          "tenant_id": "t1",
+          "workspace_id": "w1",
+          "principal_id": "alice"
+        },
+        "payload_digest": "128359c71cd3334196533ed6577897b5d66b5a67e358f7c7a587b6b60ce8543b",
+        "response_json": "{\"idempotency_key\":\"s28-vm-1\",\"payload_digest\":\"128359c71cd3334196533ed6577897b5d66b5a67e358f7c7a587b6b60ce8543b\",\"meaning\":{\"language_tag\":\"en\",\"original_text_digest\":\"6dc1810637bcbaccec6e81780fa5bdc8312401f99658a8434062a712112afc3e\",\"tokens\":[{\"surface\":\"open\",\"normalized\":\"open\",\"byte_start\":0,\"byte_end\":4,\"is_word\":true,\"script\":\"latin\"},{\"surface\":\"door\",\"normalized\":\"door\",\"byte_start\":5,\"byte_end\":9,\"is_word\":true,\"script\":\"latin\"}],\"slots\":{},\"dominant_script\":\"latin\"},\"retrieved_node_count\":1,\"memory_committed\":true,\"sensor_recorded\":false,\"action_status\":\"none\",\"revision_after\":1,\"receipt_digest\":\"1b80727ad6335dbfd1bda4655f59fd168449131e8ccea1888f330583c2eed307\",\"replayed\":false}",
+        "revision_after": 1
+      }
+    },
+    "graph": {
+      "nodes": [
+        {
+          "id": "mem:s28_1",
+          "node_type": "concept",
+          "lifecycle": "ACTIVE",
+          "properties": {
+            "label": "door-open",
+            "lang": "en"
+          },
+          "created_at": 0.0
+        }
+      ],
+      "edges": []
+    },
+    "publication": {
+      "docs": {}
+    }
+  },
+  "payload_digest": "f7e0cca888069107e1043ad15eb9777cd8088382294e803bd60d3a47823f8667"
+}

@@ -255,7 +255,21 @@ fn r28_03_04_05_20_durable_turn_protection_failure_and_crash_replay() {
             "crash-k1",
             "digest-crash-1",
             vec![node("n_crash", "durable")],
-            |rev, count| Ok(format!(r#"{{"rev":{rev},"count":{count}}}"#)),
+            |rev, count| {
+                Ok(serde_json::json!({
+                    "idempotency_key": "crash-k1",
+                    "payload_digest": "digest-crash-1",
+                    "meaning": {"language_tag": "en", "tokens": []},
+                    "retrieved_node_count": count,
+                    "memory_committed": true,
+                    "sensor_recorded": false,
+                    "action_status": "none",
+                    "revision_after": rev,
+                    "receipt_digest": "rcpt-crash-1",
+                    "replayed": false
+                })
+                .to_string())
+            },
             || Ok(()),
         );
         unreachable!();
@@ -284,7 +298,21 @@ fn r28_03_04_05_20_durable_turn_protection_failure_and_crash_replay() {
             "fail-k1",
             "digest-fail-1",
             vec![node("n_fail", "should-not-exist")],
-            |rev, count| Ok(format!(r#"{{"rev":{rev},"count":{count}}}"#)),
+            |rev, count| {
+                Ok(serde_json::json!({
+                    "idempotency_key": "fail-k1",
+                    "payload_digest": "digest-fail-1",
+                    "meaning": {"language_tag": "en", "tokens": []},
+                    "retrieved_node_count": count,
+                    "memory_committed": true,
+                    "sensor_recorded": false,
+                    "action_status": "none",
+                    "revision_after": rev,
+                    "receipt_digest": "rcpt-fail-1",
+                    "replayed": false
+                })
+                .to_string())
+            },
             || Ok(()),
         )
         .is_err());

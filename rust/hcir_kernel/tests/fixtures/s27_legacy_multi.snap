@@ -1,0 +1,95 @@
+{
+  "body": {
+    "schema_version": "hcir-schema/1.0",
+    "codec_version": "hcir-codec/1.0",
+    "storage_version": "hcir-storage/1.0",
+    "capability_abi_version": "hcir-cap-abi/1.0",
+    "owner_partition": {
+      "tenant_id": "t1",
+      "workspace_id": "w1",
+      "principal_id": "alice"
+    },
+    "tx_revision": 2,
+    "graph_canonical_hash": "363e0787f5709727f6be70b1a04a2e6142742ada76530be75e542bdfaf4669ca",
+    "optional_extensions": {
+      "turn_receipt:s27-m-int": "{\"payload_digest\":\"544cac20d0a979ff4e9000bf8c1c05628ea6e245b02f9ae149f753c5a4174c64\",\"response\":{\"idempotency_key\":\"s27-m-int\",\"payload_digest\":\"544cac20d0a979ff4e9000bf8c1c05628ea6e245b02f9ae149f753c5a4174c64\",\"meaning\":{\"language_tag\":\"en\",\"original_text_digest\":\"6302a264bd119310f36edca8c570f58be42a982a5e7705a9495bf29a2d3e0c76\",\"tokens\":[{\"surface\":\"sense\",\"normalized\":\"sense\",\"byte_start\":0,\"byte_end\":5,\"is_word\":true,\"script\":\"latin\"},{\"surface\":\"heat\",\"normalized\":\"heat\",\"byte_start\":6,\"byte_end\":10,\"is_word\":true,\"script\":\"latin\"}],\"slots\":{},\"dominant_script\":\"latin\"},\"retrieved_node_count\":2,\"memory_committed\":true,\"sensor_recorded\":false,\"action_status\":\"none\",\"revision_after\":2,\"receipt_digest\":\"45a4ef05271a1ca61469d4e4dad77021ebda1497cc702ccda194f830e7f208e9\",\"replayed\":false}}",
+      "turn_receipt:s27-m-vm": "{\"payload_digest\":\"16e768b8dbc39e52ff23a8669943db07d76e7212b6d3e2832e077e52719f366e\",\"response\":{\"idempotency_key\":\"s27-m-vm\",\"payload_digest\":\"16e768b8dbc39e52ff23a8669943db07d76e7212b6d3e2832e077e52719f366e\",\"meaning\":{\"language_tag\":\"en\",\"original_text_digest\":\"cab66cdd56af4dea3fd09b05bf0d22ec306d9bfc9fdbd73430d49c8c4f469638\",\"tokens\":[{\"surface\":\"check\",\"normalized\":\"check\",\"byte_start\":0,\"byte_end\":5,\"is_word\":true,\"script\":\"latin\"},{\"surface\":\"status\",\"normalized\":\"status\",\"byte_start\":6,\"byte_end\":12,\"is_word\":true,\"script\":\"latin\"}],\"slots\":{},\"dominant_script\":\"latin\"},\"retrieved_node_count\":1,\"memory_committed\":true,\"sensor_recorded\":false,\"action_status\":\"none\",\"revision_after\":1,\"receipt_digest\":\"09daa18409ba35d5476d8e06681f68f55eca2c97a1eb12bbc59caca8f44279cd\",\"replayed\":false}}"
+    },
+    "required_features": [],
+    "node_owners": {
+      "mem:s27_m1": [
+        {
+          "kind": "Standalone"
+        }
+      ],
+      "mem:s27_m2": [
+        {
+          "kind": "Standalone"
+        }
+      ]
+    },
+    "node_contributions": {
+      "mem:s27_m1": [
+        [
+          {
+            "kind": "Standalone"
+          },
+          {
+            "node_type": "concept",
+            "lifecycle": "ACTIVE",
+            "properties": {
+              "label": "status-ok",
+              "lang": "en"
+            },
+            "created_at_bits": 0
+          }
+        ]
+      ],
+      "mem:s27_m2": [
+        [
+          {
+            "kind": "Standalone"
+          },
+          {
+            "node_type": "concept",
+            "lifecycle": "ACTIVE",
+            "properties": {
+              "label": "heat-high",
+              "lang": "en"
+            },
+            "created_at_bits": 0
+          }
+        ]
+      ]
+    },
+    "graph": {
+      "nodes": [
+        {
+          "id": "mem:s27_m1",
+          "node_type": "concept",
+          "lifecycle": "ACTIVE",
+          "properties": {
+            "label": "status-ok",
+            "lang": "en"
+          },
+          "created_at": 0.0
+        },
+        {
+          "id": "mem:s27_m2",
+          "node_type": "concept",
+          "lifecycle": "ACTIVE",
+          "properties": {
+            "label": "heat-high",
+            "lang": "en"
+          },
+          "created_at": 0.0
+        }
+      ],
+      "edges": []
+    },
+    "publication": {
+      "docs": {}
+    }
+  },
+  "payload_digest": "b1e09963ad5dcf1753ccc01ff10a7f50eb125fd79367cef2ab80cadd6a1eb49b"
+}

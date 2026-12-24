@@ -1,0 +1,116 @@
+{
+  "body": {
+    "schema_version": "hcir-schema/1.0",
+    "codec_version": "hcir-codec/1.0",
+    "storage_version": "hcir-storage/1.0",
+    "capability_abi_version": "hcir-cap-abi/1.0",
+    "owner_partition": {
+      "tenant_id": "t1",
+      "workspace_id": "w1",
+      "principal_id": "alice"
+    },
+    "tx_revision": 2,
+    "graph_canonical_hash": "78a4c48e902b40143f940c6240ca9c014140a517fa847391aed471298b5bb188",
+    "optional_extensions": {},
+    "required_features": [],
+    "node_owners": {
+      "mem:s28_m1": [
+        {
+          "kind": "Standalone"
+        }
+      ],
+      "mem:s28_m2": [
+        {
+          "kind": "Standalone"
+        }
+      ]
+    },
+    "node_contributions": {
+      "mem:s28_m1": [
+        [
+          {
+            "kind": "Standalone"
+          },
+          {
+            "node_type": "concept",
+            "lifecycle": "ACTIVE",
+            "properties": {
+              "label": "status-ok",
+              "lang": "en"
+            },
+            "created_at_bits": 0
+          }
+        ]
+      ],
+      "mem:s28_m2": [
+        [
+          {
+            "kind": "Standalone"
+          },
+          {
+            "node_type": "concept",
+            "lifecycle": "ACTIVE",
+            "properties": {
+              "label": "heat-high",
+              "lang": "en"
+            },
+            "created_at_bits": 0
+          }
+        ]
+      ]
+    },
+    "replay_records": {
+      "s28-m-int": {
+        "idempotency_key": "s28-m-int",
+        "owner_partition": {
+          "tenant_id": "t1",
+          "workspace_id": "w1",
+          "principal_id": "alice"
+        },
+        "payload_digest": "20af3e9139a0daac53ec5fa9fec5e38fac72106c8316bec79ccb1aba5cf6e863",
+        "response_json": "{\"turn\":{\"idempotency_key\":\"s28-m-int\",\"payload_digest\":\"20af3e9139a0daac53ec5fa9fec5e38fac72106c8316bec79ccb1aba5cf6e863\",\"meaning\":{\"language_tag\":\"en\",\"original_text_digest\":\"6302a264bd119310f36edca8c570f58be42a982a5e7705a9495bf29a2d3e0c76\",\"tokens\":[{\"surface\":\"sense\",\"normalized\":\"sense\",\"byte_start\":0,\"byte_end\":5,\"is_word\":true,\"script\":\"latin\"},{\"surface\":\"heat\",\"normalized\":\"heat\",\"byte_start\":6,\"byte_end\":10,\"is_word\":true,\"script\":\"latin\"}],\"slots\":{},\"dominant_script\":\"latin\"},\"retrieved_node_count\":2,\"memory_committed\":true,\"sensor_recorded\":false,\"action_status\":\"none\",\"revision_after\":2,\"receipt_digest\":\"675a3ffc3f0a0f91ce03bc0cc465f9dc46d3ad2db7f0e22c6b701952bc49a468\",\"replayed\":false},\"snn_spike_count\":1,\"fuzzy_combined_grade\":0.5029733718731741,\"plan_order\":[],\"plan_total_cost\":0,\"integrated_digest\":\"83f9da2bdf93bb139a7fef3ffd8afdf506928defa4f50b5853d3d63303e9559c\"}",
+        "revision_after": 2
+      },
+      "s28-m-vm": {
+        "idempotency_key": "s28-m-vm",
+        "owner_partition": {
+          "tenant_id": "t1",
+          "workspace_id": "w1",
+          "principal_id": "alice"
+        },
+        "payload_digest": "dfe16a4ec6989a7a3573baefac5acd59a085f3388bb505771b2ebb1c9e3ed951",
+        "response_json": "{\"idempotency_key\":\"s28-m-vm\",\"payload_digest\":\"dfe16a4ec6989a7a3573baefac5acd59a085f3388bb505771b2ebb1c9e3ed951\",\"meaning\":{\"language_tag\":\"en\",\"original_text_digest\":\"cab66cdd56af4dea3fd09b05bf0d22ec306d9bfc9fdbd73430d49c8c4f469638\",\"tokens\":[{\"surface\":\"check\",\"normalized\":\"check\",\"byte_start\":0,\"byte_end\":5,\"is_word\":true,\"script\":\"latin\"},{\"surface\":\"status\",\"normalized\":\"status\",\"byte_start\":6,\"byte_end\":12,\"is_word\":true,\"script\":\"latin\"}],\"slots\":{},\"dominant_script\":\"latin\"},\"retrieved_node_count\":1,\"memory_committed\":true,\"sensor_recorded\":false,\"action_status\":\"none\",\"revision_after\":1,\"receipt_digest\":\"57367216d0362ddffe79c133ac94daa0cfaa5892295e7fb821272cd83fa040a8\",\"replayed\":false}",
+        "revision_after": 1
+      }
+    },
+    "graph": {
+      "nodes": [
+        {
+          "id": "mem:s28_m1",
+          "node_type": "concept",
+          "lifecycle": "ACTIVE",
+          "properties": {
+            "label": "status-ok",
+            "lang": "en"
+          },
+          "created_at": 0.0
+        },
+        {
+          "id": "mem:s28_m2",
+          "node_type": "concept",
+          "lifecycle": "ACTIVE",
+          "properties": {
+            "label": "heat-high",
+            "lang": "en"
+          },
+          "created_at": 0.0
+        }
+      ],
+      "edges": []
+    },
+    "publication": {
+      "docs": {}
+    }
+  },
+  "payload_digest": "19749bf528fde20ebe94fddc1c490e66c24db529b554795266b97143ca0a81d9"
+}

@@ -9,10 +9,11 @@ use hbllm_hcir_graph::{FastEdge, FastNode, GraphState};
 use serde::{Deserialize, Serialize};
 
 use crate::authority::{
-    compute_response_digest, validate_extension_key, DurableReplayRecord, Host, KernelError,
-    NodeContribution, NodeOwner, Partition, PartitionState, PendingFinalizedRecovery,
-    RecoveryCapability, RecoveryContext, RecoveryOp, RecoveryReceipt, StorageIdentity,
-    WorkspaceHandle, WorkspaceSnapshotCapture, RECEIPT_SCHEMA_VERSION, RESERVED_REPLAY_EXT_PREFIX,
+    compute_response_digest, infer_historical_receipt_kind, validate_extension_key,
+    DurableReplayRecord, Host, KernelError, NodeContribution, NodeOwner, Partition, PartitionState,
+    PendingFinalizedRecovery, RecoveryCapability, RecoveryContext, RecoveryOp, RecoveryReceipt,
+    StorageIdentity, WorkspaceHandle, WorkspaceSnapshotCapture, MAX_REPLAY_RECORDS,
+    RECEIPT_SCHEMA_VERSION, RESERVED_REPLAY_EXT_PREFIX,
 };
 use crate::ontology::{
     Envelope, CAPABILITY_ABI_VERSION, CODEC_VERSION, SCHEMA_VERSION, STORAGE_VERSION,
@@ -294,9 +295,95 @@ struct PersistedSnapshot {
     payload_digest: String,
 }
 
+/// Historical Session 28 (`1e1e133a`) 5-field replay record schema (`R30-01`).
+/// Preserves the exact original serialized field set so integrity hashing uses
+/// the historical format without injecting Session 29+ fields.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct DurableReplayRecordV28 {
+    idempotency_key: String,
+    owner_partition: Partition,
+    payload_digest: String,
+    response_json: String,
+    revision_after: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SnapshotBodyV28 {
+    schema_version: String,
+    codec_version: String,
+    storage_version: String,
+    capability_abi_version: String,
+    owner_partition: Partition,
+    #[serde(default)]
+    tx_revision: u64,
+    graph_canonical_hash: String,
+    optional_extensions: BTreeMap<String, String>,
+    required_features: BTreeSet<String>,
+    #[serde(default)]
+    node_owners: BTreeMap<String, BTreeSet<NodeOwner>>,
+    #[serde(default)]
+    node_contributions: BTreeMap<String, Vec<(NodeOwner, NodeContribution)>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    replay_records: BTreeMap<String, DurableReplayRecordV28>,
+    graph: PersistedGraph,
+    publication: PublicationLedger,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedSnapshotV28 {
+    body: SnapshotBodyV28,
+    payload_digest: String,
+}
+
 fn digest_body(body: &SnapshotBody) -> Result<String, KernelError> {
     let bytes = serde_json::to_vec(body).map_err(|e| KernelError::Codec(e.to_string()))?;
     Ok(blake3::hash(&bytes).to_hex().to_string())
+}
+
+fn digest_body_v28(body: &SnapshotBodyV28) -> Result<String, KernelError> {
+    let bytes = serde_json::to_vec(body).map_err(|e| KernelError::Codec(e.to_string()))?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
+}
+
+/// Detect whether raw snapshot bytes use Session 28's 5-field `replay_records` schema (`R30-01`).
+/// Returns `Ok(true)` if ALL replay records lack modern envelope fields, `Ok(false)` if absent
+/// or ALL carry modern fields, and `Err(UnsupportedSchema)` if mixed/ambiguous.
+fn is_session28_replay_schema(bytes: &[u8]) -> Result<bool, KernelError> {
+    let raw: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
+    let Some(records) = raw
+        .get("body")
+        .and_then(|b| b.get("replay_records"))
+        .and_then(|r| r.as_object())
+    else {
+        return Ok(false);
+    };
+    if records.is_empty() {
+        return Ok(false);
+    }
+    let mut v28_count = 0usize;
+    let mut modern_count = 0usize;
+    for val in records.values() {
+        let Some(obj) = val.as_object() else {
+            return Err(KernelError::UnsupportedSchema(
+                "replay_records entry must be a JSON object".into(),
+            ));
+        };
+        let has_modern = obj.contains_key("schema_version")
+            || obj.contains_key("receipt_kind")
+            || obj.contains_key("response_digest");
+        if has_modern {
+            modern_count += 1;
+        } else {
+            v28_count += 1;
+        }
+    }
+    if v28_count > 0 && modern_count > 0 {
+        return Err(KernelError::UnsupportedSchema(
+            "mixed Session 28 and modern replay_records schemas in single snapshot".into(),
+        ));
+    }
+    Ok(v28_count > 0)
 }
 
 const META_DIR_NAME: &str = ".hcir_meta";
@@ -969,24 +1056,85 @@ struct ValidatedSnapshot {
 
 /// Shared integrity, schema, ownership, and graph-hash validator used by
 /// `write_capture_locked`, `peek_disk_digest_locked`, and `restore_owned_locked` (`M1-21-01`).
+/// Supports genuine historical Session 27 (`turn_receipt:*`), Session 28 (5-field
+/// `replay_records`), and Session 29+ (v1 envelope) snapshots by verifying each
+/// generation's original historical integrity digest BEFORE semantic migration (`R30-01`).
 fn validate_snapshot_bytes(
     bytes: &[u8],
     expected_partition: &Partition,
     supported_features: &BTreeSet<String>,
 ) -> Result<ValidatedSnapshot, KernelError> {
-    let mut snap: PersistedSnapshot =
-        serde_json::from_slice(bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
-
-    // Check ownership BEFORE digest/schema/graph checks so foreign tenants
-    // cannot probe integrity or schema details of another workspace's file.
-    if snap.body.owner_partition != *expected_partition {
-        return Err(KernelError::Denied);
-    }
-
-    let computed = digest_body(&snap.body)?;
-    if computed != snap.payload_digest {
-        return Err(KernelError::Conflict);
-    }
+    let mut snap: PersistedSnapshot = if is_session28_replay_schema(bytes)? {
+        let s28: PersistedSnapshotV28 =
+            serde_json::from_slice(bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
+        // Ownership check BEFORE integrity/schema checks (`M1-21-01`).
+        if s28.body.owner_partition != *expected_partition {
+            return Err(KernelError::Denied);
+        }
+        // Verify ORIGINAL Session 28 digest BEFORE adding any v1 fields (`R30-01`).
+        let computed = digest_body_v28(&s28.body)?;
+        if computed != s28.payload_digest {
+            return Err(KernelError::Conflict);
+        }
+        if s28.body.replay_records.len() > MAX_REPLAY_RECORDS {
+            return Err(KernelError::ReplayCapacityExceeded);
+        }
+        let mut upgraded = BTreeMap::new();
+        for (map_key, old) in s28.body.replay_records {
+            if old.owner_partition != *expected_partition {
+                return Err(KernelError::Denied);
+            }
+            if old.idempotency_key != map_key || map_key.is_empty() {
+                return Err(KernelError::UnsupportedSchema(format!(
+                    "Session 28 replay record key mismatch for {map_key:?}"
+                )));
+            }
+            let kind = infer_historical_receipt_kind(&old.response_json)?;
+            let rec = DurableReplayRecord {
+                schema_version: RECEIPT_SCHEMA_VERSION,
+                receipt_kind: kind.to_string(),
+                idempotency_key: old.idempotency_key,
+                owner_partition: old.owner_partition,
+                payload_digest: old.payload_digest,
+                response_digest: compute_response_digest(&old.response_json),
+                response_json: old.response_json,
+                revision_after: old.revision_after,
+            };
+            upgraded.insert(map_key, rec);
+        }
+        PersistedSnapshot {
+            body: SnapshotBody {
+                schema_version: s28.body.schema_version,
+                codec_version: s28.body.codec_version,
+                storage_version: s28.body.storage_version,
+                capability_abi_version: s28.body.capability_abi_version,
+                owner_partition: s28.body.owner_partition,
+                tx_revision: s28.body.tx_revision,
+                graph_canonical_hash: s28.body.graph_canonical_hash,
+                optional_extensions: s28.body.optional_extensions,
+                required_features: s28.body.required_features,
+                node_owners: s28.body.node_owners,
+                node_contributions: s28.body.node_contributions,
+                replay_records: upgraded,
+                graph: s28.body.graph,
+                publication: s28.body.publication,
+            },
+            payload_digest: s28.payload_digest,
+        }
+    } else {
+        let modern: PersistedSnapshot =
+            serde_json::from_slice(bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
+        // Check ownership BEFORE digest/schema/graph checks so foreign tenants
+        // cannot probe integrity or schema details of another workspace's file.
+        if modern.body.owner_partition != *expected_partition {
+            return Err(KernelError::Denied);
+        }
+        let computed = digest_body(&modern.body)?;
+        if computed != modern.payload_digest {
+            return Err(KernelError::Conflict);
+        }
+        modern
+    };
 
     let env = Envelope {
         schema_version: snap.body.schema_version.clone(),
@@ -1018,12 +1166,15 @@ fn validate_snapshot_bytes(
     {
         return Err(KernelError::Denied);
     }
-    // 1. Validate every kernel-owned durable replay record (`R29-03`).
+    if snap.body.replay_records.len() > MAX_REPLAY_RECORDS {
+        return Err(KernelError::ReplayCapacityExceeded);
+    }
+    // 1. Strictly validate every kernel-owned durable replay record (`R30-05`).
     for (map_key, rec) in &snap.body.replay_records {
         rec.validate(map_key, expected_partition, snap.body.tx_revision)?;
     }
-    // 2. Explicit atomic migration of Session 27 legacy `turn_receipt:*` extensions (`R29-04`).
-    // Fails explicitly on malformed/missing-provenance/conflicting records; never drops history.
+    // 2. Explicit atomic migration of Session 27 legacy `turn_receipt:*` extensions (`R30-01`, `R30-02`).
+    // Fails explicitly on malformed/incomplete/missing-provenance/conflicting records; never drops history.
     let legacy_keys: Vec<String> = snap
         .body
         .optional_extensions
@@ -1086,9 +1237,10 @@ fn validate_snapshot_bytes(
                 "legacy turn_receipt migration failed for {key:?}: {e}"
             ))
         })?;
+        let inferred_kind = infer_historical_receipt_kind(&resp_json)?;
         let migrated = DurableReplayRecord {
             schema_version: RECEIPT_SCHEMA_VERSION,
-            receipt_kind: "legacy_turn_v0".to_string(),
+            receipt_kind: inferred_kind.to_string(),
             idempotency_key: key.clone(),
             owner_partition: expected_partition.clone(),
             payload_digest: payload_digest.clone(),
@@ -1098,12 +1250,17 @@ fn validate_snapshot_bytes(
         };
         migrated.validate(&key, expected_partition, snap.body.tx_revision)?;
         if let Some(existing) = snap.body.replay_records.get(&key) {
-            if existing.payload_digest != migrated.payload_digest
+            if existing.receipt_kind != migrated.receipt_kind
+                || existing.payload_digest != migrated.payload_digest
                 || existing.response_json != migrated.response_json
+                || existing.revision_after != migrated.revision_after
             {
                 return Err(KernelError::Conflict);
             }
         } else {
+            if snap.body.replay_records.len() >= MAX_REPLAY_RECORDS {
+                return Err(KernelError::ReplayCapacityExceeded);
+            }
             snap.body.replay_records.insert(key, migrated);
         }
     }
@@ -1133,6 +1290,8 @@ fn validate_snapshot_bytes(
 /// Atomic, integrity-checked, OS-locked, authority-scoped persistence helper (items 1, 4, 5, 8).
 pub struct DurableWorkspaceStore;
 
+pub(crate) type DiskLineage = (String, u64, BTreeMap<String, DurableReplayRecord>);
+
 impl DurableWorkspaceStore {
     /// Fail closed before `open_or_init`'s missing-file branch if ANY unresolved
     /// recovery metadata or ambiguous legacy `.fence` exists (`Session 23 §4`, `S5`).
@@ -1144,14 +1303,13 @@ impl DurableWorkspaceStore {
         ensure_no_unresolved_recovery(path, &paths, expected_partition)
     }
 
-    /// Read and validate the on-disk snapshot `payload_digest` while holding `acquire_snapshot_os_lock`.
-    /// Fails closed on unresolved recovery metadata (`S5`/`S6`), ownership, integrity,
-    /// schema, I/O, and codec errors (`M1-21-01`).
-    pub(crate) fn peek_disk_digest_locked(
+    /// Read and validate the on-disk snapshot `(payload_digest, tx_revision, replay_records)`
+    /// while holding `acquire_snapshot_os_lock` for freshness and lineage checks (`R30-04`).
+    pub(crate) fn peek_disk_lineage_locked(
         path: &Path,
         expected_partition: &Partition,
         supported_features: &BTreeSet<String>,
-    ) -> Result<Option<String>, KernelError> {
+    ) -> Result<Option<DiskLineage>, KernelError> {
         let paths = derive_snapshot_meta_paths(path)?;
         ensure_no_unresolved_recovery(path, &paths, expected_partition)?;
         let bytes = match fs::read(path) {
@@ -1160,7 +1318,25 @@ impl DurableWorkspaceStore {
             Err(e) => return Err(KernelError::Io(e.to_string())),
         };
         let validated = validate_snapshot_bytes(&bytes, expected_partition, supported_features)?;
-        Ok(Some(validated.snap.payload_digest))
+        Ok(Some((
+            validated.snap.payload_digest,
+            validated.snap.body.tx_revision,
+            validated.snap.body.replay_records,
+        )))
+    }
+
+    /// Read and validate the on-disk snapshot `payload_digest` while holding `acquire_snapshot_os_lock`.
+    /// Fails closed on unresolved recovery metadata (`S5`/`S6`), ownership, integrity,
+    /// schema, I/O, and codec errors (`M1-21-01`).
+    pub(crate) fn peek_disk_digest_locked(
+        path: &Path,
+        expected_partition: &Partition,
+        supported_features: &BTreeSet<String>,
+    ) -> Result<Option<String>, KernelError> {
+        Ok(
+            Self::peek_disk_lineage_locked(path, expected_partition, supported_features)?
+                .map(|(d, _, _)| d),
+        )
     }
 
     /// Workspace-owned consistent snapshot save (items 1, 2, 9, 10).
@@ -1279,6 +1455,8 @@ impl DurableWorkspaceStore {
         if capture.owner_partition != ws.partition_clone() {
             return Err(KernelError::Denied);
         }
+        // Fail closed if unpromoted volatile turn mutations exist (`R30-03`).
+        host.ensure_no_volatile_turns(ws)?;
         // Fail closed on ANY unresolved recovery metadata (including legacy `.fence`)
         // before reading, staging, or replacing the snapshot (`Session 23 §4`, `S5`/`S6`).
         ensure_no_unresolved_recovery(path, &paths, &ws.partition_clone())?;

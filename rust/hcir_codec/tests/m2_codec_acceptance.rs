@@ -443,4 +443,33 @@ fn r28_16_cross_language_python_reference_golden_vectors() {
         format_canonical(&parsed[0]).unwrap(),
         doc["expected_canonical"].as_str().unwrap()
     );
+    if let Some(cases) = doc.get("canonical_cases").and_then(|v| v.as_array()) {
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let input = case["input"].as_str().unwrap();
+            let expected = case["expected_canonical"].as_str().unwrap();
+            let forms = parse_sexprs(input, ParseLimits::default())
+                .unwrap_or_else(|e| panic!("failed parsing golden case {name}: {e}"));
+            assert_eq!(forms.len(), 1, "case {name}");
+            let actual = format_canonical(&forms[0])
+                .unwrap_or_else(|e| panic!("failed formatting golden case {name}: {e}"));
+            assert_eq!(actual, expected, "canonical mismatch on case {name}");
+        }
+    }
+    if let Some(invalids) = doc.get("invalid_inputs").and_then(|v| v.as_array()) {
+        for case in invalids {
+            let name = case["name"].as_str().unwrap();
+            let input = case["input"].as_str().unwrap();
+            assert!(
+                case["python_rejected"].as_bool().unwrap_or(false),
+                "Python must reject {name}"
+            );
+            assert!(
+                parse_sexprs(input, ParseLimits::default()).is_err(),
+                "Rust must reject invalid input {name}"
+            );
+        }
+    }
+    assert!(doc["nan_rejected"].as_bool().unwrap_or(false));
+    assert!(format_float(f64::NAN).is_err());
 }

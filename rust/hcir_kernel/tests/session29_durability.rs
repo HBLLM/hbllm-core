@@ -51,7 +51,14 @@ fn valid_resp(key: &str, digest: &str, rev: u64) -> String {
     serde_json::json!({
         "idempotency_key": key,
         "payload_digest": digest,
-        "revision_after": rev
+        "meaning": {"language_tag": "en", "tokens": []},
+        "retrieved_node_count": 1,
+        "memory_committed": true,
+        "sensor_recorded": false,
+        "action_status": "none",
+        "revision_after": rev,
+        "receipt_digest": compute_response_digest(&format!("{key}:{digest}:{rev}")),
+        "replayed": false
     })
     .to_string()
 }
@@ -345,14 +352,10 @@ fn r29_04_legacy_turn_receipt_migration_and_conflict_rejection() {
         std::fs::write(out_path, final_json).unwrap();
     };
 
-    // 1. Valid legacy receipt migrates cleanly into `replay_records` and survives restart!
+    // 1. Valid legacy receipt migrates cleanly into `replay_records` as `vm_turn` and survives restart!
     let valid_leg = serde_json::json!({
         "payload_digest": "d-leg-1",
-        "response": {
-            "idempotency_key": "leg-k1",
-            "payload_digest": "d-leg-1",
-            "revision_after": 1
-        }
+        "response": serde_json::from_str::<serde_json::Value>(&valid_resp("leg-k1", "d-leg-1", 1)).unwrap()
     })
     .to_string();
     let leg_ok = dir.join("leg_ok.snap");
@@ -362,7 +365,7 @@ fn r29_04_legacy_turn_receipt_migration_and_conflict_rejection() {
     hm.set_access("t1", "w1", "alice", true).unwrap();
     let mut rtm = open_rt(&hm, &leg_ok);
     let rec = rtm
-        .lookup_durable_replay_if_clean("legacy_turn_v0", "leg-k1", "d-leg-1")
+        .lookup_durable_replay_if_clean("vm_turn", "leg-k1", "d-leg-1")
         .unwrap()
         .expect("migrated legacy receipt present");
     assert_eq!(rec.payload_digest, "d-leg-1");

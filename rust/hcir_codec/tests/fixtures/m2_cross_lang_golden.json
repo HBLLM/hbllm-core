@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "generator": "rust/hcir_codec/scripts/generate_golden.py",
   "samples": [
     {
@@ -18,13 +18,28 @@
       "blake3": "968cb1de8460d77c219f91aeea3cd7dc667a1e51cdfe403db99cad40bc784992"
     },
     {
+      "name": "unicode_si_combining",
+      "raw": "ශ්‍රී ලංකා",
+      "blake3": "01725e221fd3b73c12769b53e93cc881549c46dced22fd9973e7ae7d455ece9e"
+    },
+    {
+      "name": "unicode_ta_combining",
+      "raw": "தமிழ் மொழி",
+      "blake3": "07c72df211cacebe03c7cea9ef5fc0e72d401379874e19b3c70504f7349a6d0d"
+    },
+    {
       "name": "escaped_quotes_and_newlines",
-      "raw": "line1\n\"quoted\"\\slash",
-      "blake3": "142c79d9c612a2b61623e00fbb10bb42df68e4a7361d375600c3f31766e68176"
+      "raw": "line1\n\"quoted\"\\slash\tindented",
+      "blake3": "4d335c6ceadea7b545ce003a3ab1abcbbe0589afc0d8608065caed548cf58c5b"
     },
     {
       "name": "neg_zero_fmt",
       "value": -0.0,
+      "expected_fmt": "0.0"
+    },
+    {
+      "name": "pos_zero_fmt",
+      "value": 0.0,
       "expected_fmt": "0.0"
     },
     {
@@ -38,9 +53,73 @@
       "expected_fmt": "-inf"
     }
   ],
+  "canonical_cases": [
+    {
+      "name": "concept_si_neg_zero",
+      "input": "(concept \"c1\" :label \"දොර අරින්න\" :weight -0.0)",
+      "expected_canonical": "(concept \"c1\" :label \"දොර අරින්න\" :weight 0.0)",
+      "expected_python_pretty": "(concept \"c1\"\n  :label \"දොර අරින්න\"\n  :weight 0.0)"
+    },
+    {
+      "name": "nested_symbolic_ta",
+      "input": "(rel \"r1\" (node \"n1\" :text \"தமிழ் மொழி\") (edge :w 1.5))",
+      "expected_canonical": "(rel \"r1\" (node \"n1\" :text \"தமிழ் மொழி\") (edge :w 1.5))",
+      "expected_python_pretty": "(rel \"r1\" (node \"n1\" :text \"தமிழ் மொழி\") (edge :w 1.5))"
+    },
+    {
+      "name": "typed_atoms",
+      "input": "(atoms nil true false 0 -42 9223372036854775807 -9223372036854775808)",
+      "expected_canonical": "(atoms nil true false 0 -42 9223372036854775807 -9223372036854775808)",
+      "expected_python_pretty": "(atoms nil true false 0 -42 9223372036854775807 -9223372036854775808)"
+    },
+    {
+      "name": "escaped_strings",
+      "input": "(str \"line1\\n\\\"q\\\"\\\\s\\t\")",
+      "expected_canonical": "(str \"line1\\n\\\"q\\\"\\\\s\\t\")",
+      "expected_python_pretty": "(str \"line1\\n\\\"q\\\"\\\\s\\t\")"
+    },
+    {
+      "name": "encoded_list",
+      "input": "(list 1 \"two\" true nil 0.0)",
+      "expected_canonical": "(list 1 \"two\" true nil 0.0)",
+      "expected_python_pretty": "(list 1 \"two\" true nil 0.0)"
+    },
+    {
+      "name": "encoded_tuple",
+      "input": "(tuple \"x\" 7 2.5)",
+      "expected_canonical": "(tuple \"x\" 7 2.5)",
+      "expected_python_pretty": "(tuple \"x\" 7 2.5)"
+    },
+    {
+      "name": "encoded_sorted_map",
+      "input": "(map (\"a\" \"දොර\") (\"m\" (list false 3)) (\"z\" 1))",
+      "expected_canonical": "(map (\"a\" \"දොර\") (\"m\" (list false 3)) (\"z\" 1))",
+      "expected_python_pretty": "(map (\"a\" \"දොර\") (\"m\" (list false 3)) (\"z\" 1))"
+    }
+  ],
+  "invalid_inputs": [
+    {
+      "name": "unclosed_paren",
+      "input": "(concept \"x\"",
+      "python_rejected": true
+    },
+    {
+      "name": "stray_close_paren",
+      "input": ")",
+      "python_rejected": true
+    },
+    {
+      "name": "unterminated_string",
+      "input": "(concept \"oops)",
+      "python_rejected": true
+    }
+  ],
+  "nan_rejected": true,
   "sexpr_roundtrip": "(concept \"c1\" :label \"දොර අරින්න\" :weight -0.0)",
   "expected_canonical": "(concept \"c1\" :label \"දොර අරින්න\" :weight 0.0)",
   "unsupported_parity_notes": [
+    "Multiline pretty-printing (>88 columns / _MULTILINE_HEADS) is Python-only; Rust `format_canonical` emits single-line canonical forms.",
+    "Arbitrary-precision Python integers outside signed 64-bit range are rejected by Rust i64 AST.",
     "Typed HCIRNode/YAML seed emission parity remains pending in M2 follow-on wave."
   ]
 }
