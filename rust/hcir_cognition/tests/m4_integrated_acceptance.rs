@@ -184,6 +184,7 @@ fn r27_14_integrated_request_identity_mismatch_and_multimodal_turn() {
         }],
         plan_budget_limit: 10,
         policy_version: "p1".to_string(),
+        knowledge_version: "k1".to_string(),
     };
     let mut facts = BTreeSet::new();
     facts.insert("calibrated".to_string());
@@ -194,11 +195,25 @@ fn r27_14_integrated_request_identity_mismatch_and_multimodal_turn() {
     assert_eq!(receipt.plan_order, vec!["check"]);
     assert_eq!(receipt.turn.action_status, ActionStatus::Denied);
 
+    // R28-17: Replay returns identical IntegratedReceipt digest without recomputing!
+    let replay = rt.execute_turn(&host, &ws, &req, &facts, None).unwrap();
+    assert!(replay.turn.replayed);
+    assert_eq!(replay.integrated_digest, receipt.integrated_digest);
+
     // Same key with DIFFERENT SNN stimulus MUST fail with IdempotencyPayloadMismatch!
     let mut changed = req.clone();
     changed.snn_stimulus = vec![0.0, 0.0, 0.0, 0.0];
     assert_eq!(
         rt.execute_turn(&host, &ws, &changed, &facts, None)
+            .unwrap_err(),
+        IntegratedError::Turn(TurnError::IdempotencyPayloadMismatch)
+    );
+
+    // Same key with DIFFERENT knowledge_version MUST fail with IdempotencyPayloadMismatch!
+    let mut changed_kv = req.clone();
+    changed_kv.knowledge_version = "k2".to_string();
+    assert_eq!(
+        rt.execute_turn(&host, &ws, &changed_kv, &facts, None)
             .unwrap_err(),
         IntegratedError::Turn(TurnError::IdempotencyPayloadMismatch)
     );

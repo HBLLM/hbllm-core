@@ -1,10 +1,10 @@
 //! Standalone pure-Rust composition root (`hbllm-node`): zero Python, zero PyO3.
 //!
-//! Phase F guarantees:
-//! - Zero hardcoded demonstration SNN/fuzzy/actuator values in the production turn path.
-//! - Uses unified M1 `WorkspaceRuntime::open_or_init` and `WorkspaceRuntime::persist`
-//!   (never duplicates recovery logic).
-//! - Supports durable cold-restart replay via authoritative workspace state.
+//! Session 28 guarantees:
+//! - Uses `IntegratedRuntime::execute_durable_turn` (single write-ahead durable
+//!   transaction; zero commit-then-persist sequencing!).
+//! - Zero hardcoded SNN/fuzzy/sensor/actuator demonstration values.
+//! - Never reports persistence success prematurely.
 
 #![forbid(unsafe_code)]
 
@@ -42,9 +42,8 @@ fn execute_node_turn(
     let host = Host::new();
     host.set_access(&cfg.tenant_id, &cfg.workspace_id, &cfg.principal_id, true)
         .map_err(|e| format!("{e:?}"))?;
-    // Unified M1 startup & recovery contract — never duplicates snapshot recovery logic!
     let (mut runtime, _recovered) = WorkspaceRuntime::open_or_init(
-        host.clone(),
+        host,
         &cfg.tenant_id,
         &cfg.workspace_id,
         &cfg.principal_id,
@@ -53,19 +52,15 @@ fn execute_node_turn(
         &BTreeSet::new(),
     )
     .map_err(|e| format!("{e:?}"))?;
+
+    // Single authoritative durable turn transaction (zero commit-then-persist gap!).
     let engine = IntegratedRuntime::new();
     let receipt = engine
-        .execute_turn(&host, runtime.workspace(), req, &BTreeSet::new(), None)
+        .execute_durable_turn(&mut runtime, req, &BTreeSet::new(), None, None)
         .map_err(|e| format!("{e:?}"))?;
-    // Persist ONLY when turn actually mutated state (durable replay is a pure read!).
-    let saved_digest = if !receipt.turn.replayed {
-        Some(runtime.persist().map_err(|e| format!("{e:?}"))?)
-    } else {
-        None
-    };
     serde_json::to_string_pretty(&serde_json::json!({
         "receipt": receipt,
-        "saved_digest": saved_digest,
+        "durable": true,
     }))
     .map_err(|e| e.to_string())
 }
@@ -141,7 +136,6 @@ fn run() -> Result<String, String> {
             let key = args.get(3).ok_or_else(|| usage().to_string())?;
             let text = args.get(4).ok_or_else(|| usage().to_string())?;
             let mem_id = args.get(5).cloned();
-            // Zero fabricated SNN, fuzzy, sensor, planning, or actuator values (`F`, `R27-18`).
             let req = IntegratedRequest {
                 idempotency_key: key.clone(),
                 text_query: text.clone(),
@@ -159,6 +153,7 @@ fn run() -> Result<String, String> {
                 plan_steps: Vec::new(),
                 plan_budget_limit: 0,
                 policy_version: String::new(),
+                knowledge_version: String::new(),
             };
             execute_node_turn(&cfg, Path::new(snap_s), &req)
         }

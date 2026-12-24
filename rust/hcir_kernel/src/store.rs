@@ -9,9 +9,9 @@ use hbllm_hcir_graph::{FastEdge, FastNode, GraphState};
 use serde::{Deserialize, Serialize};
 
 use crate::authority::{
-    Host, KernelError, NodeContribution, NodeOwner, Partition, PartitionState, RecoveryCapability,
-    RecoveryContext, RecoveryOp, RecoveryReceipt, StorageIdentity, WorkspaceHandle,
-    WorkspaceSnapshotCapture,
+    DurableReplayRecord, Host, KernelError, NodeContribution, NodeOwner, Partition, PartitionState,
+    PendingFinalizedRecovery, RecoveryCapability, RecoveryContext, RecoveryOp, RecoveryReceipt,
+    StorageIdentity, WorkspaceHandle, WorkspaceSnapshotCapture,
 };
 use crate::ontology::{
     Envelope, CAPABILITY_ABI_VERSION, CODEC_VERSION, SCHEMA_VERSION, STORAGE_VERSION,
@@ -280,6 +280,9 @@ struct SnapshotBody {
     /// Per-source node contributions stored as sorted `(NodeOwner, NodeContribution)` pairs (`M1-19-06`).
     #[serde(default)]
     node_contributions: BTreeMap<String, Vec<(NodeOwner, NodeContribution)>>,
+    /// Kernel-owned durable replay records (`B02`; omitted when empty for backward compatibility).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    replay_records: BTreeMap<String, DurableReplayRecord>,
     graph: PersistedGraph,
     publication: PublicationLedger,
 }
@@ -1014,6 +1017,15 @@ fn validate_snapshot_bytes(
     {
         return Err(KernelError::Denied);
     }
+    // Validate every kernel-owned durable replay record (`B02`).
+    for (map_key, rec) in &snap.body.replay_records {
+        if rec.owner_partition != *expected_partition {
+            return Err(KernelError::Denied);
+        }
+        if map_key.is_empty() || rec.idempotency_key != *map_key || rec.payload_digest.is_empty() {
+            return Err(KernelError::Conflict);
+        }
+    }
 
     // Migrate pre-Session-19 pending_by_kind/visible_by_kind/pending_deletions_by_kind
     // losslessly into Session 19's `pending_obligations` and `materialized_targets`.
@@ -1103,6 +1115,7 @@ impl DurableWorkspaceStore {
             required_features: capture.required_features.clone(),
             node_owners: capture.node_owners.clone(),
             node_contributions: capture.node_contributions.clone(),
+            replay_records: capture.replay_records.clone(),
         };
         let (graph_hash, digest) = Self::write_capture_locked(
             path,
@@ -1152,6 +1165,7 @@ impl DurableWorkspaceStore {
             required_features: candidate.required_features.clone(),
             node_owners: candidate.node_owners.clone(),
             node_contributions: candidate.node_contributions.clone(),
+            replay_records: candidate.replay_records.clone(),
         };
         Self::write_capture_locked(
             path,
@@ -1221,6 +1235,7 @@ impl DurableWorkspaceStore {
             required_features: capture.required_features.clone(),
             node_owners: capture.node_owners.clone(),
             node_contributions: capture.node_contributions.clone(),
+            replay_records: capture.replay_records.clone(),
         };
         let graph_canonical_hash = capture.graph.canonical_hash();
         let mut nodes: Vec<CanonicalNode> = capture
@@ -1257,6 +1272,7 @@ impl DurableWorkspaceStore {
             required_features: capture.required_features,
             node_owners: capture.node_owners,
             node_contributions,
+            replay_records: capture.replay_records,
             graph: PersistedGraph { nodes, edges },
             publication: capture.publication,
         };
@@ -1474,6 +1490,7 @@ impl DurableWorkspaceStore {
             required_features: validated.snap.body.required_features,
             node_owners: validated.snap.body.node_owners,
             node_contributions: validated.node_contributions,
+            replay_records: validated.snap.body.replay_records,
         };
         // Pre-validate host authority, expected_tx_revision, StorageIdentity, and lineage
         // BEFORE syncing/removing durable recovery metadata (`Session 23 §5`, `S7`/`S8`).
@@ -1523,34 +1540,69 @@ impl DurableWorkspaceStore {
     /// `RecoveryRecord v2` metadata (`M1-23-03`, `M1-24-03`).
     /// Requires explicit recovery-admin status on `ws` (ordinary workspace handles
     /// are rejected with `Err(KernelError::Denied)`).
-    /// Read-only helper returning the active recovery `operation_id` (if any) for `path`,
-    /// enabling explicit capability issuance bound to that exact recovery transaction (`B01`).
+    /// Unified authoritative recovery operation identity derivation (`A01`).
+    /// Covers current recovery records, legacy `.fence` sidecars, in-memory
+    /// recovery contexts, and pending-finalized abortion contexts uniformly.
+    fn derive_authoritative_op_id(
+        paths: &SnapshotMetaPaths,
+        loaded_rec: &LoadedRecovery,
+        mem_ctx: Option<&RecoveryContext>,
+        pending_fin: Option<&PendingFinalizedRecovery>,
+    ) -> Result<String, KernelError> {
+        match loaded_rec {
+            LoadedRecovery::Current(r) if !r.operation_id.is_empty() => Ok(r.operation_id.clone()),
+            LoadedRecovery::Current(_) => Err(KernelError::Conflict),
+            LoadedRecovery::Legacy(leg) => Ok(format!(
+                "legacy-{}-rev{}-{}",
+                paths.storage_key, leg.base_revision, leg.candidate_digest
+            )),
+            LoadedRecovery::None => {
+                if let Some(pf) = pending_fin {
+                    if pf.storage_key == paths.storage_key {
+                        return Ok(pf.operation_id.clone());
+                    }
+                }
+                if let Some(ctx) = mem_ctx {
+                    return Ok(format!(
+                        "mem-{}-rev{}-{}",
+                        paths.storage_key, ctx.base_revision, ctx.candidate_digest
+                    ));
+                }
+                Err(KernelError::Conflict)
+            }
+        }
+    }
+
+    /// Read-only helper returning the authoritative recovery `operation_id` (if any) for `path`,
+    /// covering current, legacy, pending-finalized, and in-memory recovery contexts (`A01`).
     pub fn peek_recovery_operation_id(
         path: &Path,
         host: &Host,
         ws: &WorkspaceHandle,
     ) -> Result<Option<String>, KernelError> {
         let paths = derive_snapshot_meta_paths(path)?;
-        match read_recovery_record_checked(path, &paths)? {
-            LoadedRecovery::Current(rec) => {
-                if rec.partition != ws.partition_clone() {
-                    return Err(KernelError::Denied);
-                }
-                if rec.operation_id.is_empty() {
-                    Ok(None)
-                } else {
-                    Ok(Some(rec.operation_id))
-                }
+        let loaded = read_recovery_record_checked(path, &paths)?;
+        if let LoadedRecovery::Current(ref rec) = loaded {
+            if rec.partition != ws.partition_clone() {
+                return Err(KernelError::Denied);
             }
-            LoadedRecovery::None => Ok(host
-                .pending_finalized_recovery(ws)
-                .map(|pf| pf.operation_id)),
-            LoadedRecovery::Legacy(_) => Ok(None),
+        }
+        let mem_ctx = host.recovery_context(ws)?;
+        let pending_fin = host.pending_finalized_recovery(ws);
+        match Self::derive_authoritative_op_id(
+            &paths,
+            &loaded,
+            mem_ctx.as_ref(),
+            pending_fin.as_ref(),
+        ) {
+            Ok(id) => Ok(Some(id)),
+            Err(KernelError::Conflict) => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
-    /// Reconcile a fenced partition to a strictly newer authoritative snapshot (`B01`).
-    /// Binds an internal single-use capability strictly to the current recovery `operation_id`.
+    /// Reconcile a fenced partition to a strictly newer authoritative snapshot (`A01`, `B01`).
+    /// Binds an internal single-use capability strictly to the authoritative recovery `operation_id`.
     pub fn reconcile_fenced_to_authoritative(
         path: &Path,
         host: &Host,
@@ -1563,22 +1615,15 @@ impl DurableWorkspaceStore {
         let tx_lock = host.partition_tx_lock(ws)?;
         let _tx_guard = tx_lock.lock();
         let paths = derive_snapshot_meta_paths(path)?;
-        let op_id = match read_recovery_record_checked(path, &paths)? {
-            LoadedRecovery::Current(r) if !r.operation_id.is_empty() => r.operation_id,
-            LoadedRecovery::Current(_) => return Err(KernelError::Conflict),
-            LoadedRecovery::Legacy(_) => {
-                format!("legacy-reconcile-{}", paths.storage_key)
-            }
-            LoadedRecovery::None => {
-                let Some(ctx) = host.recovery_context(ws)? else {
-                    return Err(KernelError::Conflict);
-                };
-                format!(
-                    "mem-reconcile-{}-{}",
-                    paths.storage_key, ctx.candidate_digest
-                )
-            }
-        };
+        let loaded = read_recovery_record_checked(path, &paths)?;
+        let mem_ctx = host.recovery_context(ws)?;
+        let pending_fin = host.pending_finalized_recovery(ws);
+        let op_id = Self::derive_authoritative_op_id(
+            &paths,
+            &loaded,
+            mem_ctx.as_ref(),
+            pending_fin.as_ref(),
+        )?;
         let cap = host.issue_recovery_capability(
             ws,
             RecoveryOp::ReconcileAuthoritative,
@@ -1638,16 +1683,18 @@ impl DurableWorkspaceStore {
         host.validate_recovery_capability(cap, ws, RecoveryOp::ReconcileAuthoritative, path, None)?;
         let paths = derive_snapshot_meta_paths(path)?;
         let loaded_rec = read_recovery_record_checked(path, &paths)?;
-        let rec_op_id = match &loaded_rec {
-            LoadedRecovery::Current(r) if !r.operation_id.is_empty() => {
-                Some(r.operation_id.as_str())
-            }
-            _ => None,
-        };
-        if let Some(op_id) = rec_op_id {
-            if cap.operation_id() != Some(op_id) {
-                return Err(KernelError::Denied);
-            }
+        let mem_ctx = host.recovery_context(ws)?;
+        let pending_fin = host.pending_finalized_recovery(ws);
+        // Unconditionally bind destructive reconciliation to the exact authoritative
+        // operation identity across current, legacy, pending-finalized, and in-memory contexts (`A01`).
+        let expected_op_id = Self::derive_authoritative_op_id(
+            &paths,
+            &loaded_rec,
+            mem_ctx.as_ref(),
+            pending_fin.as_ref(),
+        )?;
+        if cap.operation_id() != Some(expected_op_id.as_str()) {
+            return Err(KernelError::Denied);
         }
         let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
         let validated = validate_snapshot_bytes(&bytes, &ws.partition_clone(), supported_features)?;
@@ -1722,6 +1769,7 @@ impl DurableWorkspaceStore {
                 required_features: validated.snap.body.required_features,
                 node_owners: validated.snap.body.node_owners,
                 node_contributions: validated.node_contributions,
+                replay_records: validated.snap.body.replay_records,
             },
             expected_base_revision,
             expected_disk_digest,
@@ -1730,7 +1778,7 @@ impl DurableWorkspaceStore {
             durable_bounds,
         )?;
         let receipt = RecoveryReceipt {
-            operation_id: rec_op_id.unwrap_or("reconcile").to_string(),
+            operation_id: expected_op_id,
             op: RecoveryOp::ReconcileAuthoritative,
             previous_revision: Some(req_base),
             resulting_revision: tx_rev,
@@ -1937,6 +1985,7 @@ impl DurableWorkspaceStore {
                     required_features: cand_validated.snap.body.required_features,
                     node_owners: cand_validated.snap.body.node_owners,
                     node_contributions: cand_validated.node_contributions,
+                    replay_records: cand_validated.snap.body.replay_records,
                 };
                 host.validate_restore_preconditions(
                     ws,
@@ -2087,6 +2136,7 @@ impl DurableWorkspaceStore {
                         required_features: v.snap.body.required_features,
                         node_owners: v.snap.body.node_owners,
                         node_contributions: v.node_contributions,
+                        replay_records: v.snap.body.replay_records,
                     };
                     // Step 1: Strictly NON-MUTATING prevalidation (`M1-25-02`).
                     // Rejects populated secondary hosts BEFORE removing recovery evidence!

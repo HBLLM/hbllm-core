@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "generator": "hbllm.hcir.sexpr_blake3 + hbllm.hcir.sexpr_ast",
+  "samples": [
+    {
+      "name": "unicode_en",
+      "raw": "hello world",
+      "blake3": "d74981efa70a0c880b8d8c1985d075dbcbf679b99a5f9914e5aaf96b831a9e24"
+    },
+    {
+      "name": "unicode_si",
+      "raw": "දොර අරින්න",
+      "blake3": "cd1ba6422d2943f8b9af8f76a48fc4faddad6ef7d0b4d70a16d61a37fd4e2f0e"
+    },
+    {
+      "name": "unicode_ta",
+      "raw": "கதவை திறக்கவும்",
+      "blake3": "968cb1de8460d77c219f91aeea3cd7dc667a1e51cdfe403db99cad40bc784992"
+    },
+    {
+      "name": "neg_zero_fmt",
+      "value": -0.0,
+      "expected_fmt": "0.0"
+    },
+    {
+      "name": "pos_inf_fmt",
+      "value": "inf",
+      "expected_fmt": "+inf"
+    },
+    {
+      "name": "neg_inf_fmt",
+      "value": "-inf",
+      "expected_fmt": "-inf"
+    }
+  ],
+  "sexpr_roundtrip": "(concept \"c1\" :label \"දොර අරින්න\" :weight -0.0)",
+  "expected_canonical": "(concept \"c1\" :label \"දොර අරින්න\" :weight 0.0)"
+}

@@ -408,3 +408,39 @@ fn r27_04_05_numeric_boundaries_and_golden_fixtures() {
         }
     }
 }
+
+#[test]
+fn r28_16_cross_language_python_reference_golden_vectors() {
+    use hbllm_hcir_codec::{exact_bytes_digest, format_float};
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/m2_cross_lang_golden.json");
+    let raw = std::fs::read_to_string(path).expect("read m2_cross_lang_golden.json");
+    let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    for sample in doc["samples"].as_array().unwrap() {
+        if let Some(s) = sample.get("raw").and_then(|v| v.as_str()) {
+            let expected_hex = sample["blake3"].as_str().unwrap();
+            assert_eq!(
+                exact_bytes_digest(s.as_bytes()),
+                expected_hex,
+                "cross-language BLAKE3 mismatch on {}",
+                sample["name"]
+            );
+        } else if let Some(exp) = sample.get("expected_fmt").and_then(|v| v.as_str()) {
+            let val = match sample["value"].as_str() {
+                Some("inf") => f64::INFINITY,
+                Some("-inf") => f64::NEG_INFINITY,
+                _ => sample["value"].as_f64().unwrap(),
+            };
+            assert_eq!(format_float(val).unwrap(), exp, "sample {}", sample["name"]);
+        }
+    }
+    let parsed = parse_sexprs(
+        doc["sexpr_roundtrip"].as_str().unwrap(),
+        ParseLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        format_canonical(&parsed[0]).unwrap(),
+        doc["expected_canonical"].as_str().unwrap()
+    );
+}

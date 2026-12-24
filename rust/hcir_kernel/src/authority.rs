@@ -136,10 +136,28 @@ impl NodeContribution {
     }
 }
 
+/// Reserved prefix forbidden on ordinary `optional_extensions` (`B02`, `R28-05`).
+pub const RESERVED_REPLAY_EXT_PREFIX: &str = "turn_receipt:";
+
+/// Explicit bounded retention limit for kernel-owned durable replay records (`B02`).
+/// Never silently evicts records (which could allow duplicate execution); returns
+/// `Err(KernelError::Exhausted)` when full.
+pub const MAX_REPLAY_RECORDS: usize = 10_000;
+
+/// Kernel-controlled, partition-bound durable turn replay record (`B02`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DurableReplayRecord {
+    pub idempotency_key: String,
+    pub owner_partition: Partition,
+    pub payload_digest: String,
+    pub response_json: String,
+    pub revision_after: u64,
+}
+
 /// Single authoritative per-workspace state owned inside `Host`'s mutex.
 /// Graph, transaction position, publication ledger (generations, pending work,
-/// visible projections, tombstones), node ownership/contributions, and schema
-/// extensions always move together under ONE transaction boundary.
+/// visible projections, tombstones), node ownership/contributions, kernel-owned
+/// replay records, and schema extensions always move together under ONE transaction boundary.
 #[derive(Clone, Default)]
 pub(crate) struct PartitionState {
     pub(crate) graph: GraphState,
@@ -151,6 +169,8 @@ pub(crate) struct PartitionState {
     pub(crate) node_owners: BTreeMap<String, BTreeSet<NodeOwner>>,
     /// Per-source node contributions for deterministic re-materialization (`M1-19-06`).
     pub(crate) node_contributions: BTreeMap<String, BTreeMap<NodeOwner, NodeContribution>>,
+    /// Kernel-owned durable turn replay records (protected from `optional_extensions`).
+    pub(crate) replay_records: BTreeMap<String, DurableReplayRecord>,
 }
 
 impl PartitionState {
@@ -395,6 +415,7 @@ pub(crate) struct WorkspaceSnapshotCapture {
     pub(crate) required_features: BTreeSet<String>,
     pub(crate) node_owners: BTreeMap<String, BTreeSet<NodeOwner>>,
     pub(crate) node_contributions: BTreeMap<String, BTreeMap<NodeOwner, NodeContribution>>,
+    pub(crate) replay_records: BTreeMap<String, DurableReplayRecord>,
 }
 
 /// Host-local identity of the authoritative snapshot file (never serialized into portable snapshots).
@@ -944,6 +965,7 @@ impl Host {
             required_features: ps.required_features.clone(),
             node_owners: ps.node_owners.clone(),
             node_contributions: ps.node_contributions.clone(),
+            replay_records: ps.replay_records.clone(),
         })
     }
 
@@ -1108,6 +1130,7 @@ impl Host {
                 required_features: snap.required_features,
                 node_owners: snap.node_owners,
                 node_contributions: snap.node_contributions,
+                replay_records: snap.replay_records,
             },
         );
         // Verified restore from authoritative storage clears the uncertain-commit fence.
@@ -1173,6 +1196,7 @@ impl Host {
                 required_features: snap.required_features,
                 node_owners: snap.node_owners,
                 node_contributions: snap.node_contributions,
+                replay_records: snap.replay_records,
             },
         );
         st.fenced_partitions.remove(&ws.partition);
@@ -1253,6 +1277,7 @@ impl Host {
                 required_features: snap.required_features,
                 node_owners: snap.node_owners,
                 node_contributions: snap.node_contributions,
+                replay_records: snap.replay_records,
             },
         );
         st.fenced_partitions.remove(&ws.partition);
@@ -1288,6 +1313,7 @@ impl Host {
                 || existing.graph.node_count() != 0
                 || existing.graph.edge_count() != 0
                 || !existing.optional_extensions.is_empty()
+                || !existing.replay_records.is_empty()
                 || !existing
                     .publication
                     .pending_tickets_for(&ws.partition.canonical_id())
@@ -1441,6 +1467,23 @@ impl Host {
         Ok(ps.publication.begin_deletion(ticket))
     }
 
+    /// Direct O(log n) lookup of a kernel-owned replay record without cloning extensions (`B02`).
+    pub fn get_replay_record(
+        &self,
+        ws: &WorkspaceHandle,
+        idempotency_key: &str,
+    ) -> Result<Option<DurableReplayRecord>, KernelError> {
+        if ws.host_id != self.host_id {
+            return Err(KernelError::Denied);
+        }
+        let st = self.state.lock();
+        check_grant_and_not_fenced(&st, &ws.partition, ws.epoch)?;
+        Ok(st
+            .partitions
+            .get(&ws.partition)
+            .and_then(|p| p.replay_records.get(idempotency_key).cloned()))
+    }
+
     /// Read-only access to the workspace's preserved optional schema extensions.
     pub fn optional_extensions(
         &self,
@@ -1528,6 +1571,7 @@ fn is_valid_recovery_successor_state(
         || snap.node_contributions != candidate.node_contributions
         || snap.optional_extensions != candidate.optional_extensions
         || snap.required_features != candidate.required_features
+        || snap.replay_records != candidate.replay_records
     {
         return false;
     }
@@ -1739,11 +1783,16 @@ impl CommitPort {
 
     /// Attach or update an unknown optional schema extension preserved across all
     /// subsequent workspace persistence cycles.
+    /// Rejects reserved replay prefixes (`turn_receipt:`) with `Err(KernelError::Denied)` (`B02`).
     pub fn set_optional_extension(
         &self,
         key: impl Into<String>,
         value: impl Into<String>,
     ) -> Result<(), KernelError> {
+        let key_s = key.into();
+        if key_s.starts_with(RESERVED_REPLAY_EXT_PREFIX) {
+            return Err(KernelError::Denied);
+        }
         let tx_lock = self.lock_tx();
         let _tx_guard = tx_lock.lock();
         let mut st = self.state.lock();
@@ -1753,7 +1802,7 @@ impl CommitPort {
             .tx_revision
             .checked_add(1)
             .ok_or(KernelError::Exhausted)?;
-        ps.optional_extensions.insert(key.into(), value.into());
+        ps.optional_extensions.insert(key_s, value.into());
         ps.tx_revision = next_rev;
         Ok(())
     }
@@ -1787,24 +1836,31 @@ impl CommitPort {
         Ok(ps.graph.canonical_hash())
     }
 
-    /// Atomically commit a staged batch of nodes together with a durable optional
-    /// extension entry (such as a workspace-scoped turn replay receipt) under ONE
-    /// transaction revision (`D02`, `D03`). Fails closed with zero partial mutation
+    /// Atomically commit a staged batch of nodes together with a **kernel-owned**
+    /// durable replay record under ONE transaction revision (`B02`, `D02`, `D03`).
+    /// Never touches `optional_extensions`. Fails closed with zero partial mutation
     /// if the partition is revoked, fenced, revision-drifted, ownership-violated,
-    /// or already has `receipt_key` recorded.
+    /// full (`MAX_REPLAY_RECORDS`), or already has `idempotency_key` recorded.
     pub fn commit_turn_atomic(
         &self,
         expected_revision: Option<u64>,
         nodes: Vec<FastNode>,
-        receipt_key: impl Into<String>,
-        receipt_json: impl Into<String>,
+        idempotency_key: impl Into<String>,
+        payload_digest: impl Into<String>,
+        response_json: impl Into<String>,
     ) -> Result<(u64, String), KernelError> {
         let tx_lock = self.lock_tx();
         let _tx_guard = lock_with_tx_contention_hook(&tx_lock);
         let mut st = self.state.lock();
         check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
-        let rkey = receipt_key.into();
-        let rval = receipt_json.into();
+        let key = idempotency_key.into();
+        let digest = payload_digest.into();
+        let resp = response_json.into();
+        if key.is_empty() || digest.is_empty() {
+            return Err(KernelError::Codec(
+                "replay key and payload digest must be non-empty".to_string(),
+            ));
+        }
         let cur_rev = st
             .partitions
             .get(&self.partition)
@@ -1814,12 +1870,13 @@ impl CommitPort {
                 return Err(KernelError::StaleRevision);
             }
         }
-        if st
-            .partitions
-            .get(&self.partition)
-            .is_some_and(|p| p.optional_extensions.contains_key(&rkey))
-        {
-            return Err(KernelError::Conflict);
+        if let Some(ps_ref) = st.partitions.get(&self.partition) {
+            if ps_ref.replay_records.contains_key(&key) {
+                return Err(KernelError::Conflict);
+            }
+            if ps_ref.replay_records.len() >= MAX_REPLAY_RECORDS {
+                return Err(KernelError::Exhausted);
+            }
         }
         let ps = st.partitions.entry(self.partition.clone()).or_default();
         let mut candidate = ps.graph.snapshot();
@@ -1831,9 +1888,66 @@ impl CommitPort {
             .checked_add(1)
             .ok_or(KernelError::Exhausted)?;
         ps.replace_graph_preserving_ownership(candidate)?;
-        ps.optional_extensions.insert(rkey, rval);
+        ps.replay_records.insert(
+            key.clone(),
+            DurableReplayRecord {
+                idempotency_key: key,
+                owner_partition: self.partition.clone(),
+                payload_digest: digest,
+                response_json: resp,
+                revision_after: next_rev,
+            },
+        );
         ps.tx_revision = next_rev;
         Ok((next_rev, ps.graph.canonical_hash()))
+    }
+
+    /// Atomic expected-revision branch commit (`C01`, `R28-12`): verifies `expected_revision`
+    /// under the **exact same `tx_lock` + `HostState` mutex** that authorizes the commit!
+    pub fn in_branch_if_revision<F, T>(
+        &self,
+        expected_revision: u64,
+        f: F,
+    ) -> Result<(T, String, u64), KernelError>
+    where
+        F: FnOnce(&mut GraphState) -> Result<T, KernelError>,
+    {
+        let (base_hash, mut branch) = {
+            let st = self.state.lock();
+            check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
+            let ps = st.partitions.get(&self.partition);
+            let rev = ps.map_or(0, |p| p.tx_revision);
+            if rev != expected_revision {
+                return Err(KernelError::StaleRevision);
+            }
+            let current = ps.map(|p| p.graph.clone()).unwrap_or_default();
+            (current.canonical_hash(), current.snapshot())
+        };
+        let value = f(&mut branch)?;
+        let tx_lock = self.lock_tx();
+        let _tx_guard = lock_with_tx_contention_hook(&tx_lock);
+        let mut st = self.state.lock();
+        check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
+        let current_rev = st
+            .partitions
+            .get(&self.partition)
+            .map_or(0, |p| p.tx_revision);
+        let current_hash = st
+            .partitions
+            .get(&self.partition)
+            .map(|p| p.graph.canonical_hash())
+            .unwrap_or_else(|| GraphState::default().canonical_hash());
+        if current_rev != expected_revision || current_hash != base_hash {
+            return Err(KernelError::StaleRevision);
+        }
+        let ps = st.partitions.entry(self.partition.clone()).or_default();
+        let next_rev = ps
+            .tx_revision
+            .checked_add(1)
+            .ok_or(KernelError::Exhausted)?;
+        ps.replace_graph_preserving_ownership(branch)?;
+        ps.tx_revision = next_rev;
+        Ok((value, ps.graph.canonical_hash(), next_rev))
     }
 
     /// Isolated branch helper: mutates a copy-on-write snapshot outside locks and

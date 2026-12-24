@@ -452,3 +452,211 @@ fn r27_11_12_13_atomic_merge_nested_fork_rollback_and_invalid_callee() {
         VmError::SideEffectInFork("sensor.read".to_string())
     );
 }
+
+#[test]
+fn r28_06_07_09_10_11_durable_concurrency_and_phase_cancellation() {
+    use hbllm_hcir_kernel::WorkspaceRuntime;
+    use hbllm_hcir_vm::TurnStageHook;
+    use std::sync::{atomic::Ordering, Barrier};
+    use std::thread;
+
+    let dir = std::env::temp_dir().join(format!("hbllm_m3_s28_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let snap = dir.join("turn.snap");
+
+    // R28-06 & R28-07: Concurrent identical & conflicting threads against shared Host/snapshot.
+    let host = Host::new();
+    host.set_access("t1", "w1", "alice", true).unwrap();
+    let req = TurnRequest {
+        idempotency_key: "conc-k1".to_string(),
+        text_query: "hello".to_string(),
+        language_tag: None,
+        sensor: Some(SensorObservation {
+            sensor_id: "s1".to_string(),
+            value: 10.0,
+            unit: "C".to_string(),
+        }),
+        memory_update: Some(MemoryUpdate {
+            node_id: "mem:1".to_string(),
+            label: "hello".to_string(),
+        }),
+        requested_actuator: None,
+    };
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let h = host.clone();
+        let b = Arc::clone(&barrier);
+        let r = req.clone();
+        handles.push(thread::spawn(move || {
+            let ws = h.open("t1", "w1", "alice").unwrap();
+            let eng = TurnEngine::new();
+            b.wait();
+            eng.handle_turn(&h, &ws, &r, None)
+        }));
+    }
+    let r1 = handles.remove(0).join().unwrap();
+    let r2 = handles.remove(0).join().unwrap();
+    // One commits; the other either replays cleanly OR gets conflict -> re-read returns exact replay.
+    let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+    assert!(ok_count >= 1);
+    let ws = host.open("t1", "w1", "alice").unwrap();
+    let replayed = TurnEngine::new()
+        .handle_turn(&host, &ws, &req, None)
+        .unwrap();
+    assert!(replayed.replayed);
+    let mut bad = req.clone();
+    bad.text_query = "conflict".to_string();
+    assert_eq!(
+        TurnEngine::new()
+            .handle_turn(&host, &ws, &bad, None)
+            .unwrap_err(),
+        TurnError::IdempotencyPayloadMismatch
+    );
+
+    // R28-18: Sensor observation namespace collision rejected explicitly!
+    let mut coll = req.clone();
+    coll.idempotency_key = "coll-1".to_string();
+    coll.memory_update = Some(MemoryUpdate {
+        node_id: "sensor:collide".to_string(),
+        label: "bad".to_string(),
+    });
+    assert!(matches!(
+        TurnEngine::new().handle_turn(&host, &ws, &coll, None),
+        Err(TurnError::IdentityCollision(_))
+    ));
+
+    // R28-09, R28-10, R28-11: Deterministic mid-execution cancellation hooks on durable turn!
+    let h_dur = Host::new();
+    h_dur.set_access("t1", "w1", "alice", true).unwrap();
+    let (mut rt, _) = WorkspaceRuntime::open_or_init(
+        h_dur.clone(),
+        "t1",
+        "w1",
+        "alice",
+        &snap,
+        vec![],
+        &std::collections::BTreeSet::new(),
+    )
+    .unwrap();
+    let eng = TurnEngine::new();
+    for (key, target_hook) in [
+        ("c-sensor", TurnStageHook::AfterSensorStaging),
+        ("c-mem", TurnStageHook::AfterMemoryStaging),
+    ] {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c_hook = Arc::clone(&cancel);
+        let hook = move |pt: TurnStageHook| {
+            if pt == target_hook {
+                c_hook.store(true, Ordering::SeqCst);
+            }
+        };
+        let mut rq = req.clone();
+        rq.idempotency_key = key.to_string();
+        assert_eq!(
+            eng.execute_durable_turn(&mut rt, &rq, None, Some(&cancel), Some(&hook))
+                .unwrap_err(),
+            TurnError::Cancelled
+        );
+        assert!(rt.get_replay_record(key).unwrap().is_none());
+    }
+
+    // R28-11: Cancel AFTER durable commit -> turn stays committed & replays cleanly!
+    let cancel_after = Arc::new(AtomicBool::new(false));
+    let c_after = Arc::clone(&cancel_after);
+    let hook_after = move |pt: TurnStageHook| {
+        if pt == TurnStageHook::AfterDurableCommitBeforeReturn {
+            c_after.store(true, Ordering::SeqCst);
+        }
+    };
+    let mut rq_after = req;
+    rq_after.idempotency_key = "c-after-commit".to_string();
+    assert_eq!(
+        eng.execute_durable_turn(
+            &mut rt,
+            &rq_after,
+            None,
+            Some(&cancel_after),
+            Some(&hook_after)
+        )
+        .unwrap_err(),
+        TurnError::Cancelled
+    );
+    let re = eng
+        .execute_durable_turn(&mut rt, &rq_after, None, None, None)
+        .unwrap();
+    assert!(re.replayed);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r28_12_13_14_15_stale_fork_race_var_rollback_and_staged_retract() {
+    let host = Host::new();
+    host.set_access("t1", "w1", "alice", true).unwrap();
+    let ws = host.open("t1", "w1", "alice").unwrap();
+    let vm = HcirVm::new(Arc::new(EchoSyscall));
+
+    // R28-12: Atomic expected-revision commit rejects competing writer drift!
+    let rev0 = host.tx_revision(&ws).unwrap();
+    let mut tx_err = ws.commit_port().in_branch_if_revision(rev0, |branch| {
+        // Competing writer commits while branch closure is running!
+        let ws2 = host.open("t1", "w1", "alice").unwrap();
+        ws2.commit_port()
+            .upsert_node(hbllm_hcir_graph::FastNode {
+                id: "competitor".to_string(),
+                node_type: "concept".to_string(),
+                lifecycle: "ACTIVE".to_string(),
+                properties: std::collections::HashMap::new(),
+                created_at: 1.0,
+            })
+            .unwrap();
+        *branch = branch.with_node_added(hbllm_hcir_graph::FastNode {
+            id: "stale_write".to_string(),
+            node_type: "concept".to_string(),
+            lifecycle: "ACTIVE".to_string(),
+            properties: std::collections::HashMap::new(),
+            created_at: 1.0,
+        });
+        Ok(())
+    });
+    assert!(tx_err.is_err());
+    assert!(ws.read_view().get_node("stale_write").unwrap().is_none());
+    assert!(ws.read_view().get_node("competitor").unwrap().is_some());
+    let _ = &mut tx_err;
+
+    // R28-13 & R28-14 & R28-15: Speculative vars restored on ROLLBACK + coherent ASSERT->RETRACT->QUERY!
+    let stream = InstructionStream {
+        id: "coherent".to_string(),
+        author: "u".to_string(),
+        description: "".to_string(),
+        instructions: vec![
+            ins(Opcode::Fork, None, &[]),
+            ins(Opcode::Assert, None, &[("id", serde_json::json!("tmp"))]),
+            ins(
+                Opcode::Query,
+                None,
+                &[
+                    ("id", serde_json::json!("tmp")),
+                    ("bind_var", serde_json::json!("?v_tmp")),
+                ],
+            ),
+            ins(Opcode::Retract, None, &[("id", serde_json::json!("tmp"))]),
+            ins(
+                Opcode::Query,
+                None,
+                &[
+                    ("id", serde_json::json!("tmp")),
+                    ("bind", serde_json::json!("$r0")),
+                ],
+            ),
+            ins(Opcode::Rollback, None, &[]),
+        ],
+    };
+    let out = vm
+        .execute(&stream, &host, &ws, &VmConfig::default())
+        .unwrap();
+    assert!(!out.vars.contains_key("?v_tmp"), "vars must roll back!");
+    assert!(!out.registers.contains_key("$r0"), "regs must roll back!");
+    assert!(ws.read_view().get_node("tmp").unwrap().is_none());
+}

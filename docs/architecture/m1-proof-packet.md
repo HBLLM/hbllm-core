@@ -1,6 +1,34 @@
 # V4 M0/M1 Rust Migration Proof Packet
 
-> **Current Summary (Session 27 — M1 Closure & M2–M5 Foundation Stabilization, layered on `c52166aed3407a6913137c18054068afe91d0517`):**
+> **Current Summary (Session 28 — Final M1 Authority Closure & Kernel-Owned Durable Cognitive Turns, layered on `690980adaca1fdc62b3f56ee8f9a99110e366a88`):**
+> - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
+> - **Milestone Decisions (Separate):**
+>   - **M1:** **`READY FOR FINAL REVIEW`** (`PRODUCTION_VERIFIED` local; remote Linux CI pending push)
+>   - **M2:** **`FOUNDATION VERIFIED`** (`CONTRACT_TESTED` / `INTEGRATION_VERIFIED`; Python-verified golden vectors; full `sexpr.py` typed-node/YAML parity `NOT_IMPLEMENTED`)
+>   - **M3:** **`FOUNDATION VERIFIED`** (`CONTRACT_TESTED` / `INTEGRATION_VERIFIED`; atomic `in_branch_if_revision`, coherent `StagedGraphView`, kernel-owned durable turns; full `interpreter.py` pattern unification/event bus `PARTIAL`)
+>   - **M4:** **`FOUNDATION VERIFIED`** (`PARTIAL` / `CONTRACT_TESTED`; exact committed `IntegratedReceipt` replay, strict context digest, sensor namespace isolation; temporal learning/negative evidence/promotion/retraction & full cortical/vision/audio/SNN parity `NOT_IMPLEMENTED`)
+>   - **M5:** **`FOUNDATION VERIFIED`** (`INTEGRATION_VERIFIED` CLI using `execute_durable_turn`; HTTP/MCP/SSE/WS/network/plugins/Docker `NOT_IMPLEMENTED`)
+> - **Verified Totals (Local):**
+>   - `cargo fmt --all -- --check` & `git diff --check`: clean
+>   - `cargo clippy --workspace --no-default-features --all-targets -- -D warnings`: **0 warnings** (all **15 crates**)
+>   - `cargo clippy -p hbllm_hcir_kernel --no-default-features --features failpoints --all-targets -- -D warnings`: **0 warnings**
+>   - `cargo test --workspace --no-default-features`: **229/229 passed, 0 failed** (`hcir_kernel`: **57/57**, `hcir_codec`: **9/9**, `hcir_vm`: **6/6**, `hcir_cognition`: **4/4**, `hbllm_node`: **1/1**)
+>   - `cargo test -p hbllm_hcir_kernel --no-default-features --features failpoints`: **89/89 passed** (**86** Session 27 baseline + **3/3** `session28_closure.rs`: `R28-01`–`R28-05`, `R28-20`)
+>   - `cargo test -p hbllm_semantic_search --no-default-features --features test-hooks`: **17/17 passed**
+>   - `cargo build --workspace --no-default-features` & PyO3 tree check: **pass / 0 PyO3 matches**
+>
+> **Session 28 Fixes (`R28-01`–`R28-20`):**
+> - **Phase A (`A01` — Unified recovery identity binding, `store.rs`):** Added single authoritative `DurableWorkspaceStore::derive_authoritative_op_id` covering current recovery records, legacy `.fence` sidecars, pending-finalized abortion contexts, and in-memory `RecoveryContext`s. `reconcile_fenced_authorized_locked` now unconditionally enforces exact `operation_id` equality (`R28-01` in-memory mismatch, `R28-02` legacy `.fence` mismatch).
+> - **Phase B (`B01`–`B04` — Kernel-owned durable turn transaction, `authority.rs`, `store.rs`, `runtime.rs`):** Added `DurableReplayRecord` directly on `PartitionState` & `SnapshotBody` (`#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]`, backward-compatible), direct O(log n) `Host::get_replay_record`, explicit `MAX_REPLAY_RECORDS = 10_000` (fails `Exhausted` rather than evicting), and blocked reserved `"turn_receipt:"` prefix on `set_optional_extension` (`R28-05`). Added `WorkspaceRuntime::execute_durable_turn` persisting staged nodes + replay record through M1's write-ahead private candidate protocol under `os_lock -> partition_tx_lock` (fixed re-entrant `flock` self-deadlock by using `peek_disk_digest_locked`!). Verified `R28-03` (persistence failure leaves zero live node/replay), `R28-04`/`R28-20` (genuine Unix `SIGABRT` post-commit crash replays idempotently in fresh process), `R28-06`/`R28-07` (concurrent replay & conflict), and `R28-09`–`R28-11` (deterministic mid-staging & post-commit cancellation hooks).
+> - **Phase C (`C01`–`C04` — VM transaction correctness, `authority.rs`, `vm.rs`):** Added `CommitPort::in_branch_if_revision(expected_revision, ...)` checking revision under the same `tx_lock` + `HostState` mutex authorizing commit (`R28-12`). Saved/restored `vars` alongside `regs` in `ForkFrame` & `CallFrame` (`R28-13`). Added coherent chronological `build_staged_view` resolving `ASSERT->QUERY`, `ASSERT->RETRACT`, `RETRACT->ASSERT`, type changes, and nested forks consistently (`R28-14`, `R28-15`).
+> - **Phase D (`R28-16` — Cross-language golden vectors):** Generated `rust/hcir_codec/tests/fixtures/m2_cross_lang_golden.json` directly from Python's `hbllm.hcir.sexpr_blake3` + `hbllm.hcir.sexpr_ast` (English, Sinhala, Tamil BLAKE3 digests, `-0.0`/`+inf`/`-inf`, canonical S-expr); verified exact Rust match.
+> - **Phase E (`E01`–`E04` — M4/M5 stabilization):** Added `IntegratedRuntime::execute_durable_turn` storing/replaying the **exact complete `IntegratedReceipt`**, strict `Result<String, IntegratedError>` digests (zero `.unwrap_or_default()`), `knowledge_version` in context identity (`R28-17`), and protected `"sensor:"` namespace collision rejection (`R28-18`). Switched `hbllm-node` to `IntegratedRuntime::execute_durable_turn` exclusively (single write-ahead transaction, zero commit-then-persist gap; `R28-08`, `R28-19`).
+>
+> **Dependency Audit Note:** Offline local environment does not execute `pip-audit` against PyPI; CI `dependency-audit` job runs separately. **M6** not started.
+>
+> ---
+>
+> **Prior Session 27 Summary (M1 Closure & M2–M5 Foundation Stabilization, layered on `c52166aed3407a6913137c18054068afe91d0517`):**
 > - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
 > - **Milestone Decisions (Separate):**
 >   - **M1:** **`READY FOR FINAL REVIEW`** (`PRODUCTION_VERIFIED` local; remote Linux CI pending push)

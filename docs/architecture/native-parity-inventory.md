@@ -1,6 +1,6 @@
 # Function-Level Native Rust Parity Inventory (V4 M0–M5 Status)
 
-> **Deployment distinction:** The Cargo workspace contains **15 pure-Rust crates** (all compile & pass **226/226** tests under `--no-default-features` with zero `pyo3`/`numpy`/`Python`) and **10 Python extension wheel crates** (`cdylib` via PyO3 selected dynamically via `cargo metadata` in `.github/workflows/ci.yml`). The 5 non-wheel pure-Rust crates are `hcir_kernel`, `hcir_codec`, `hcir_vm`, `hcir_cognition`, and `hcir_node`.
+> **Deployment distinction:** The Cargo workspace contains **15 pure-Rust crates** (all compile & pass **229/229** tests under `--no-default-features` with zero `pyo3`/`numpy`/`Python`) and **10 Python extension wheel crates** (`cdylib` via PyO3 selected dynamically via `cargo metadata` in `.github/workflows/ci.yml`). The 5 non-wheel pure-Rust crates are `hcir_kernel`, `hcir_codec`, `hcir_vm`, `hcir_cognition`, and `hcir_node`.
 >
 > **Honest M6 Status (NOT_IMPLEMENTED / NOT STARTED):** `699` `.py` files remain in `hbllm/` and `313` `.py` files remain in `plugins/`. Python reference implementations remain intact. Do not treat foundation crates as completed milestones.
 
@@ -9,11 +9,11 @@
 | Crate | Maturity Class | Pure-Rust Modules | Python Binding Layer | Evidence / Remaining Gaps |
 | :--- | :--- | :--- | :--- | :--- |
 | `hcir_graph` | `PRODUCTION_VERIFIED` *(local)* | `chunk`, `fold_events`, `graph`, `hash`, `algorithms` | `python.rs` | Parity tested; zero PyO3 under `--no-default-features` |
-| `hcir_kernel` *(M1/R0)* | `PRODUCTION_VERIFIED` *(local; CI pending)* | `authority`, `contracts`, `ontology`, `publication`, `runtime`, `store`, `bin/hcir-fixture-runner` | *(none — pure Rust)* | **57/57** default, **86/86** failpoints (`R27-01`–`R27-03`) |
-| `hcir_codec` *(M2/R1)* | `CONTRACT_TESTED` / `INTEGRATION_VERIFIED` | `ast`, `value`, `bytecode`, `seed`, `text`, `package`, `bin/hcir-codec` | *(none — pure Rust)* | **8/8** (`R27-04`–`R27-05`, golden fixture, 4 real seeds); full `sexpr.py` typed-node/YAML parity `NOT_IMPLEMENTED` |
-| `hcir_vm` *(M3/R2)* | `CONTRACT_TESTED` / `INTEGRATION_VERIFIED` | `registers`, `vm` (12 opcodes, nested `FORK`/atomic `MERGE`), `turn` (durable workspace-scoped `TurnEngine`) | *(none — pure Rust)* | **4/4** (`R27-06`–`R27-13`); full `interpreter.py` pattern unification, event bus & async stream `PARTIAL` |
-| `hcir_cognition` *(M4/R3)* | `PARTIAL` (`CONTRACT_TESTED` core) | `fuzzy`, `planning` (gates commit), `learning` (`auto_activated=false`), `integrated` (full context replay identity) | *(none — pure Rust)* | **4/4** (`R27-14`–`R27-15`); SNN/fuzzy receipt-only (not full arbitration); parameter abstraction, negative evidence, promotion/retraction & full cortical/vision/audio parity `NOT_IMPLEMENTED` |
-| `hcir_node` *(M5/R4)* | `INTEGRATION_VERIFIED` *(CLI only)* | `config`, `bin/hbllm-node` (unified M1 `WorkspaceRuntime`, zero hardcoded turn values, `turn-json`) | *(none — pure Rust)* | **1/1** (`R27-16`–`R27-18`); HTTP/MCP/SSE/WS/network/plugins/Docker `NOT_IMPLEMENTED` |
+| `hcir_kernel` *(M1/R0)* | `PRODUCTION_VERIFIED` *(local; CI pending)* | `authority`, `contracts`, `ontology`, `publication`, `runtime`, `store`, `bin/hcir-fixture-runner` | *(none — pure Rust)* | **57/57** default, **89/89** failpoints (`R28-01`–`R28-05`, `R28-20`); kernel-owned `DurableReplayRecord` + unified recovery op_id |
+| `hcir_codec` *(M2/R1)* | `CONTRACT_TESTED` / `INTEGRATION_VERIFIED` | `ast`, `value`, `bytecode`, `seed`, `text`, `package`, `bin/hcir-codec` | *(none — pure Rust)* | **9/9** (`R28-16` Python-generated golden vectors, 4 real seeds); full `sexpr.py` typed-node/YAML parity `NOT_IMPLEMENTED` |
+| `hcir_vm` *(M3/R2)* | `CONTRACT_TESTED` / `INTEGRATION_VERIFIED` | `registers`, `vm` (12 opcodes, `in_branch_if_revision`, `build_staged_view`, var rollback), `turn` (durable M1 tx) | *(none — pure Rust)* | **6/6** (`R28-06`–`R28-15`, `R28-18`); full `interpreter.py` pattern unification, event bus & async stream `PARTIAL` |
+| `hcir_cognition` *(M4/R3)* | `PARTIAL` (`CONTRACT_TESTED` core) | `fuzzy`, `planning` (gates commit), `learning` (`auto_activated=false`), `integrated` (durable exact receipt replay) | *(none — pure Rust)* | **4/4** (`R28-17`); temporal learning, cross-modal grounding, parameter abstraction, negative evidence, contradiction handling & outcome feedback `NOT_IMPLEMENTED` |
+| `hcir_node` *(M5/R4)* | `INTEGRATION_VERIFIED` *(CLI only)* | `config`, `bin/hbllm-node` (`execute_durable_turn`, zero hardcoded demo values, `turn-json`) | *(none — pure Rust)* | **1/1** (`R28-08`, `R28-19`); HTTP/MCP/SSE/WS/network/plugins/Docker `NOT_IMPLEMENTED` |
 | `data_tools` | `clean`, `dedup` | `python.rs` | ✅ **FULL** | None |
 | `tokenizer` | `trainer`, `vocab` | `python.rs` | ✅ **FULL** | None |
 | `structure_matcher` | `matcher` | `mod python` | ✅ **FULL** | None |

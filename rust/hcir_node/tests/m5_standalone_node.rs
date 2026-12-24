@@ -68,7 +68,7 @@ fn r27_16_17_18_standalone_node_replay_recovery_and_no_fabricated_inputs() {
         jr["receipt"]["turn"]["receipt_digest"],
         j1["receipt"]["turn"]["receipt_digest"]
     );
-    assert!(jr["saved_digest"].is_null());
+    assert_eq!(jr["durable"], true);
 
     // Second distinct turn sees both nodes.
     let t2 = Command::new(bin)

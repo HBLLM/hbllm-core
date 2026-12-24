@@ -1,13 +1,15 @@
 //! Pure-Rust 12-opcode ISA v2 register-unification VM executing strictly through
 //! `hbllm_hcir_kernel::Host` and `WorkspaceHandle` (State Ownership Invariant).
 //!
-//! Phase D guarantees:
-//! - Nested `FORK` isolation (inner `MERGE` merges into parent staging buffer;
-//!   outer `ROLLBACK` discards all nested changes).
-//! - Atomic root `MERGE` via `CommitPort::in_branch` (zero partial commits).
-//! - Staged read-your-writes for `QUERY`/`UNIFY`.
-//! - External side effects (`EXECUTE`) forbidden inside uncommitted forks.
-//! - Every registered/called skill passes `verify_stream` before execution.
+//! Phase C guarantees:
+//! - Atomic root `MERGE` via `CommitPort::in_branch_if_revision(fork.base_revision, ...)`
+//!   checked under the SAME `tx_lock` + `HostState` mutex authorizing the commit (`C01`).
+//! - Complete speculative isolation: `ROLLBACK` restores registers, variable bindings,
+//!   and nested staged graph operations (`C02`).
+//! - External side effects (`EXECUTE`) forbidden inside uncommitted speculative forks.
+//! - Coherent `StagedGraphView` resolving ID & type queries consistently across
+//!   `ASSERT`, `RETRACT`, `RETRACT->ASSERT`, type changes, and nested forks (`C03`).
+//! - Mandatory `verify_stream` at both `register_skill` and `Opcode::Call` (`C04`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -86,6 +88,7 @@ pub struct TraceStep {
 pub struct VmResult {
     pub yielded: BTreeMap<String, serde_json::Value>,
     pub registers: BTreeMap<String, serde_json::Value>,
+    pub vars: BTreeMap<String, serde_json::Value>,
     pub steps: Vec<TraceStep>,
     pub fuel_used: u64,
     pub final_revision: u64,
@@ -123,6 +126,7 @@ struct ForkFrame {
     base_revision: u64,
     staged: Vec<ForkOp>,
     registers: RegisterFile,
+    vars: BTreeMap<String, serde_json::Value>,
 }
 
 fn check_stream(stream: &InstructionStream, limits: StreamLimits) -> Result<(), VmError> {
@@ -136,8 +140,34 @@ fn check_stream(stream: &InstructionStream, limits: StreamLimits) -> Result<(), 
     })
 }
 
-/// Lookup a node respecting read-your-writes across nested `FORK` staging buffers.
-fn lookup_node_with_forks(
+/// Build a single coherent staged graph view applying all nested `FORK` frames
+/// in exact chronological order over the committed workspace snapshot (`C03`).
+/// Guarantees consistent semantics for `ASSERT->QUERY`, `ASSERT->RETRACT`,
+/// `RETRACT->ASSERT`, duplicate IDs, and node-type changes.
+fn build_staged_view(
+    forks: &[ForkFrame],
+    ws: &WorkspaceHandle,
+) -> Result<hbllm_hcir_graph::GraphState, VmError> {
+    let mut view = ws.read_view().snapshot()?;
+    for frame in forks {
+        for op in &frame.staged {
+            match op {
+                ForkOp::Upsert(n) => {
+                    view = view.with_node_added(n.clone());
+                }
+                ForkOp::Retract(id) => {
+                    if let Some(mut existing) = view.get_node(id).cloned() {
+                        existing.lifecycle = "RETRACTED".to_string();
+                        view = view.with_node_added(existing);
+                    }
+                }
+            }
+        }
+    }
+    Ok(view)
+}
+
+fn lookup_node_coherent(
     forks: &[ForkFrame],
     ws: &WorkspaceHandle,
     target_id: Option<&str>,
@@ -145,38 +175,19 @@ fn lookup_node_with_forks(
     regs: &RegisterFile,
     vars: &BTreeMap<String, serde_json::Value>,
 ) -> Result<Option<FastNode>, VmError> {
+    let view = build_staged_view(forks, ws)?;
     if let Some(id_raw) = target_id {
         let resolved = resolve_token(id_raw, regs, vars);
-        for frame in forks.iter().rev() {
-            for op in frame.staged.iter().rev() {
-                match op {
-                    ForkOp::Upsert(n) if n.id == resolved => return Ok(Some(n.clone())),
-                    ForkOp::Retract(id) if id == &resolved => {
-                        let mut existing = ws.read_view().get_node(&resolved)?;
-                        if let Some(ref mut n) = existing {
-                            n.lifecycle = "RETRACTED".to_string();
-                        }
-                        return Ok(existing);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        return Ok(ws.read_view().get_node(&resolved)?);
+        return Ok(view.get_node(&resolved).cloned());
     }
-
     let nt = node_type.unwrap_or("concept");
-    for frame in forks.iter().rev() {
-        for op in frame.staged.iter().rev() {
-            if let ForkOp::Upsert(n) = op {
-                if n.node_type == nt {
-                    return Ok(Some(n.clone()));
-                }
-            }
-        }
-    }
-    let snap = ws.read_view().snapshot()?;
-    Ok(snap.nodes_of_type(nt).into_iter().next().cloned())
+    let mut matches: Vec<&FastNode> = view
+        .nodes_of_type(nt)
+        .into_iter()
+        .filter(|n| n.lifecycle == "ACTIVE")
+        .collect();
+    matches.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(matches.into_iter().next().cloned())
 }
 
 /// Pure-Rust ISA v2 register-unification VM.
@@ -195,7 +206,7 @@ impl HcirVm {
         }
     }
 
-    /// Register a callable skill stream after strict static verification (`D05`).
+    /// Register a callable skill stream after strict static verification (`C04`).
     pub fn register_skill(
         &mut self,
         name: impl Into<String>,
@@ -219,6 +230,7 @@ impl HcirVm {
         let mut fuel = config.max_fuel;
         let mut regs = RegisterFile::new();
         let mut vars: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        let mut saved_caller_vars: Vec<BTreeMap<String, serde_json::Value>> = Vec::new();
         let mut call_stack = CallStack::new(config.max_call_depth);
         let mut forks: Vec<ForkFrame> = Vec::new();
         let mut steps = Vec::new();
@@ -243,6 +255,7 @@ impl HcirVm {
                     active_stream.pop();
                     pc_stack.pop();
                     regs = frame.registers;
+                    vars = saved_caller_vars.pop().unwrap_or_default();
                     if let Some(caller_pc) = pc_stack.last_mut() {
                         *caller_pc = frame.return_pc;
                     }
@@ -319,16 +332,17 @@ impl HcirVm {
                 Opcode::Query | Opcode::Unify => {
                     let target_id = ins.params.get("id").and_then(|v| v.as_str());
                     let node_type = ins.params.get("node_type").and_then(|v| v.as_str());
-                    let matched =
-                        lookup_node_with_forks(&forks, ws, target_id, node_type, &regs, &vars)?
-                            .map(|n| {
-                                serde_json::json!({
-                                    "id": n.id,
-                                    "node_type": n.node_type,
-                                    "lifecycle": n.lifecycle,
-                                    "properties": n.properties,
-                                })
-                            });
+                    let matched = lookup_node_coherent(
+                        &forks, ws, target_id, node_type, &regs, &vars,
+                    )?
+                    .map(|n| {
+                        serde_json::json!({
+                            "id": n.id,
+                            "node_type": n.node_type,
+                            "lifecycle": n.lifecycle,
+                            "properties": n.properties,
+                        })
+                    });
                     if let Some(val) = matched {
                         if let Some(bind) = ins.params.get("bind").and_then(|v| v.as_str()) {
                             regs.set(bind, val.clone())?;
@@ -349,7 +363,6 @@ impl HcirVm {
                         .ok_or_else(|| {
                             VmError::InvalidOperand("EXECUTE missing 'capability'".to_string())
                         })?;
-                    // External side effects cannot escape an uncommitted speculative fork (`D04`).
                     if !forks.is_empty() {
                         return Err(VmError::SideEffectInFork(cap.to_string()));
                     }
@@ -367,25 +380,19 @@ impl HcirVm {
                         base_revision: base_rev,
                         staged: Vec::new(),
                         registers: regs.clone(),
+                        vars: vars.clone(),
                     });
                     status = format!("fork_depth_{}", forks.len());
                 }
                 Opcode::Merge => {
                     let fork = forks.pop().ok_or(VmError::UnmatchedMerge)?;
                     if let Some(parent) = forks.last_mut() {
-                        // Nested merge promotes ONLY into parent fork's staging buffer (`D04`).
                         parent.staged.extend(fork.staged);
                         status = "merged_into_parent_fork".to_string();
-                    } else {
-                        // Root merge validates revision drift & commits atomically via `in_branch`!
-                        let cur_rev = host.tx_revision(ws)?;
-                        if cur_rev != fork.base_revision {
-                            return Err(VmError::Kernel(
-                                "Conflict: revision drifted during FORK".to_string(),
-                            ));
-                        }
-                        if !fork.staged.is_empty() {
-                            ws.commit_port().in_branch(|branch| {
+                    } else if !fork.staged.is_empty() {
+                        // Atomic expected-revision commit checked UNDER the same lock (`C01`)!
+                        ws.commit_port()
+                            .in_branch_if_revision(fork.base_revision, |branch| {
                                 for op in &fork.staged {
                                     match op {
                                         ForkOp::Upsert(n) => {
@@ -402,13 +409,20 @@ impl HcirVm {
                                 }
                                 Ok(())
                             })?;
-                        }
                         status = "merged".to_string();
+                    } else {
+                        // Empty fork still validates base revision under lock? No mutation needed.
+                        if host.tx_revision(ws)? != fork.base_revision {
+                            return Err(VmError::Kernel("StaleRevision".to_string()));
+                        }
+                        status = "merged_empty".to_string();
                     }
                 }
                 Opcode::Rollback => {
                     let fork = forks.pop().ok_or(VmError::UnmatchedRollback)?;
+                    // Restore BOTH registers AND variable bindings (`C02`, `R28-13`).
                     regs = fork.registers;
+                    vars = fork.vars;
                     status = "rolled_back".to_string();
                 }
                 Opcode::Branch => {
@@ -449,7 +463,6 @@ impl HcirVm {
                         .skills
                         .get(callee)
                         .ok_or_else(|| VmError::UnknownCallee(callee.to_string()))?;
-                    // Re-verify callee stream under active execution limits (`D05`).
                     check_stream(target, config.stream_limits)?;
                     let rev = host.tx_revision(ws)?;
                     let args_bytes = serde_json::to_vec(&ins.params)
@@ -462,6 +475,7 @@ impl HcirVm {
                         registers: regs.clone(),
                     };
                     call_stack.push(frame)?;
+                    saved_caller_vars.push(vars.clone());
                     active_stream.push(target);
                     pc_stack.push(0);
                     status = format!("call:{callee}");
@@ -490,6 +504,7 @@ impl HcirVm {
                         active_stream.pop();
                         pc_stack.pop();
                         regs = frame.registers;
+                        vars = saved_caller_vars.pop().unwrap_or_default();
                         for (k, v) in &yielded {
                             let _ = regs.set(k, v.clone());
                         }
@@ -542,6 +557,7 @@ impl HcirVm {
         Ok(VmResult {
             yielded,
             registers: regs.snapshot(),
+            vars,
             steps,
             fuel_used: config.max_fuel - fuel,
             final_revision,

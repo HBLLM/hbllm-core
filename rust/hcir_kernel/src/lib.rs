@@ -19,8 +19,9 @@ pub mod runtime;
 pub mod store;
 
 pub use authority::{
-    CommitPort, GrantEpoch, Host, KernelError, NodeContribution, NodeOwner, Partition, ReadView,
-    RecoveryCapability, RecoveryContext, RecoveryOp, RecoveryReceipt, WorkspaceHandle,
+    CommitPort, DurableReplayRecord, GrantEpoch, Host, KernelError, NodeContribution, NodeOwner,
+    Partition, ReadView, RecoveryCapability, RecoveryContext, RecoveryOp, RecoveryReceipt,
+    WorkspaceHandle, MAX_REPLAY_RECORDS, RESERVED_REPLAY_EXT_PREFIX,
 };
 pub use contracts::{
     select_metacognitive_action, validate_bootstrap_asset, validate_promotion, BootstrapProfile,

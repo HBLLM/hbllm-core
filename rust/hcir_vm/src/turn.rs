@@ -1,9 +1,14 @@
-//! M3/R2 durable, workspace-scoped, atomic cognitive turn coordinator (`D01`–`D03`).
+//! M3/R2 durable, workspace-scoped, atomic cognitive turn coordinator (`B01`–`B04`, `E02`).
 //!
-//! Replay state lives exclusively inside the authoritative M1 workspace
-//! (`optional_extensions["turn_receipt:<key>"]`) committed atomically alongside
-//! staged sensor/memory mutations via `CommitPort::commit_turn_atomic`.
-//! Zero process-local replay caches, zero duplicate databases.
+//! - Production path: [`TurnEngine::execute_durable_turn`] routes through M1's
+//!   `WorkspaceRuntime::execute_durable_turn` (single write-ahead durable transaction
+//!   boundary storing kernel-owned `DurableReplayRecord`s — zero `optional_extensions`,
+//!   zero commit-then-persist gap).
+//! - In-memory path: [`TurnEngine::handle_turn`] / [`TurnEngine::handle_turn_with_context`]
+//!   are explicitly **in-memory-only** convenience operations backed by kernel-owned
+//!   `CommitPort::commit_turn_atomic` (no disk durability claim).
+//! - Sensor observations live in the protected `"sensor:"` namespace and cannot collide
+//!   with user `memory_update.node_id` (`E02`, `R28-18`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,11 +16,11 @@ use std::sync::Arc;
 
 use hbllm_hcir_codec::{lower_to_meaning_ir, MeaningIr};
 use hbllm_hcir_graph::FastNode;
-use hbllm_hcir_kernel::{Host, KernelError, WorkspaceHandle};
+use hbllm_hcir_kernel::{Host, KernelError, WorkspaceHandle, WorkspaceRuntime};
 use serde::{Deserialize, Serialize};
 
-/// Prefix used inside authoritative workspace `optional_extensions` for durable turn receipts.
-pub const TURN_RECEIPT_EXT_PREFIX: &str = "turn_receipt:";
+/// Protected prefix reserved for measured sensor observation node IDs (`E02`).
+pub const SENSOR_NODE_PREFIX: &str = "sensor:";
 
 /// Measured sensor reading admitted during a turn.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -52,9 +57,10 @@ pub struct TurnRequest {
 }
 
 impl TurnRequest {
-    pub fn payload_digest(&self) -> String {
-        let bytes = serde_json::to_vec(self).unwrap_or_default();
-        blake3::hash(&bytes).to_hex().to_string()
+    /// Strict canonical payload digest (never substitutes a default digest on error).
+    pub fn payload_digest(&self) -> Result<String, TurnError> {
+        let bytes = serde_json::to_vec(self).map_err(|e| TurnError::Codec(e.to_string()))?;
+        Ok(blake3::hash(&bytes).to_hex().to_string())
     }
 }
 
@@ -73,17 +79,12 @@ pub struct TurnResponse {
     pub replayed: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct DurableTurnRecord {
-    payload_digest: String,
-    response: TurnResponse,
-}
-
 /// Errors emitted by [`TurnEngine`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TurnError {
     EmptyIdempotencyKey,
     IdempotencyPayloadMismatch,
+    IdentityCollision(String),
     Cancelled,
     InvalidSensorValue,
     Codec(String),
@@ -92,11 +93,149 @@ pub enum TurnError {
 
 impl From<KernelError> for TurnError {
     fn from(e: KernelError) -> Self {
-        TurnError::Kernel(e)
+        match e {
+            KernelError::Conflict => TurnError::IdempotencyPayloadMismatch,
+            other => TurnError::Kernel(other),
+        }
     }
 }
 
-/// Stateless workspace-scoped turn coordinator backed by durable M1 workspace state.
+/// Deterministic staging phase hooks for mid-execution cancellation tests (`B04`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TurnStageHook {
+    BeforeStaging,
+    AfterSensorStaging,
+    AfterMemoryStaging,
+    BeforeDurableCommit,
+    AfterDurableCommitBeforeReturn,
+}
+
+fn compute_combined_digest(
+    req: &TurnRequest,
+    extra_context_digest: Option<&str>,
+) -> Result<String, TurnError> {
+    let base = req.payload_digest()?;
+    Ok(match extra_context_digest {
+        Some(ctx) => {
+            let mut h = blake3::Hasher::new();
+            h.update(base.as_bytes());
+            h.update(b"::");
+            h.update(ctx.as_bytes());
+            h.finalize().to_hex().to_string()
+        }
+        None => base,
+    })
+}
+
+fn stage_turn_nodes(
+    req: &TurnRequest,
+    meaning: &MeaningIr,
+    cancel_token: Option<&Arc<AtomicBool>>,
+    hook: Option<&dyn Fn(TurnStageHook)>,
+) -> Result<(Vec<FastNode>, bool, bool), TurnError> {
+    if let Some(s) = &req.sensor {
+        if !s.value.is_finite() {
+            return Err(TurnError::InvalidSensorValue);
+        }
+        if s.sensor_id.is_empty() {
+            return Err(TurnError::InvalidSensorValue);
+        }
+    }
+    // Reject sensor/memory namespace collision explicitly (`E02`, `R28-18`).
+    if let Some(m) = &req.memory_update {
+        if m.node_id.starts_with(SENSOR_NODE_PREFIX) {
+            return Err(TurnError::IdentityCollision(m.node_id.clone()));
+        }
+    }
+    if let Some(cb) = hook {
+        cb(TurnStageHook::BeforeStaging);
+    }
+    if cancel_token.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Err(TurnError::Cancelled);
+    }
+
+    let mut staged = Vec::new();
+    let mut sensor_recorded = false;
+    if let Some(s) = &req.sensor {
+        let mut props = HashMap::new();
+        props.insert("value".to_string(), s.value.to_string());
+        props.insert("unit".to_string(), s.unit.clone());
+        staged.push(FastNode {
+            id: format!("{SENSOR_NODE_PREFIX}{}", s.sensor_id),
+            node_type: "observation".to_string(),
+            lifecycle: "ACTIVE".to_string(),
+            properties: props,
+            created_at: 0.0,
+        });
+        sensor_recorded = true;
+        if let Some(cb) = hook {
+            cb(TurnStageHook::AfterSensorStaging);
+        }
+        if cancel_token.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(TurnError::Cancelled);
+        }
+    }
+
+    let mut memory_committed = false;
+    if let Some(m) = &req.memory_update {
+        let mut props = HashMap::new();
+        props.insert("label".to_string(), m.label.clone());
+        props.insert("lang".to_string(), meaning.language_tag.clone());
+        staged.push(FastNode {
+            id: m.node_id.clone(),
+            node_type: "concept".to_string(),
+            lifecycle: "ACTIVE".to_string(),
+            properties: props,
+            created_at: 0.0,
+        });
+        memory_committed = true;
+        if let Some(cb) = hook {
+            cb(TurnStageHook::AfterMemoryStaging);
+        }
+        if cancel_token.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(TurnError::Cancelled);
+        }
+    }
+
+    Ok((staged, sensor_recorded, memory_committed))
+}
+
+fn build_response(
+    req: &TurnRequest,
+    digest: &str,
+    meaning: &MeaningIr,
+    retrieved_node_count: usize,
+    memory_committed: bool,
+    sensor_recorded: bool,
+    revision_after: u64,
+) -> Result<TurnResponse, TurnError> {
+    let action_status = if req.requested_actuator.is_some() {
+        ActionStatus::Denied
+    } else {
+        ActionStatus::None
+    };
+    let receipt_bytes = serde_json::to_vec(&serde_json::json!({
+        "key": req.idempotency_key,
+        "payload": digest,
+        "rev": revision_after,
+        "action": action_status,
+    }))
+    .map_err(|e| TurnError::Codec(e.to_string()))?;
+    Ok(TurnResponse {
+        idempotency_key: req.idempotency_key.clone(),
+        payload_digest: digest.to_string(),
+        meaning: meaning.clone(),
+        retrieved_node_count,
+        memory_committed,
+        sensor_recorded,
+        action_status,
+        revision_after,
+        receipt_digest: blake3::hash(&receipt_bytes).to_hex().to_string(),
+        replayed: false,
+    })
+}
+
+/// Stateless workspace-scoped turn coordinator backed by kernel-owned replay state.
 #[derive(Default)]
 pub struct TurnEngine;
 
@@ -105,11 +244,75 @@ impl TurnEngine {
         Self
     }
 
-    pub fn receipt_key(idempotency_key: &str) -> String {
-        format!("{TURN_RECEIPT_EXT_PREFIX}{idempotency_key}")
+    /// **Authoritative durable production turn execution (`B01`–`B04`).**
+    /// Persists staged nodes + kernel-owned replay record through M1's write-ahead
+    /// private candidate architecture BEFORE exposing live state or returning `Ok`.
+    pub fn execute_durable_turn(
+        &self,
+        runtime: &mut WorkspaceRuntime,
+        req: &TurnRequest,
+        extra_context_digest: Option<&str>,
+        cancel_token: Option<&Arc<AtomicBool>>,
+        stage_hook: Option<&dyn Fn(TurnStageHook)>,
+    ) -> Result<TurnResponse, TurnError> {
+        if req.idempotency_key.is_empty() {
+            return Err(TurnError::EmptyIdempotencyKey);
+        }
+        let digest = compute_combined_digest(req, extra_context_digest)?;
+        let meaning = lower_to_meaning_ir(&req.text_query, req.language_tag.as_deref());
+        let (staged, sensor_recorded, memory_committed) =
+            stage_turn_nodes(req, &meaning, cancel_token, stage_hook)?;
+
+        let (rec, replayed) = runtime
+            .execute_durable_turn(
+                &req.idempotency_key,
+                &digest,
+                staged,
+                |next_rev, predicted_count| {
+                    let resp = build_response(
+                        req,
+                        &digest,
+                        &meaning,
+                        predicted_count,
+                        memory_committed,
+                        sensor_recorded,
+                        next_rev,
+                    )
+                    .map_err(|e| KernelError::Codec(format!("{e:?}")))?;
+                    serde_json::to_string(&resp).map_err(|e| KernelError::Codec(e.to_string()))
+                },
+                || {
+                    if let Some(cb) = stage_hook {
+                        cb(TurnStageHook::BeforeDurableCommit);
+                    }
+                    if cancel_token.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                        return Err(KernelError::Codec("TURN_CANCELLED".to_string()));
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|e| match e {
+                KernelError::Codec(msg) if msg == "TURN_CANCELLED" => TurnError::Cancelled,
+                KernelError::Conflict => TurnError::IdempotencyPayloadMismatch,
+                other => TurnError::Kernel(other),
+            })?;
+        let mut resp: TurnResponse = serde_json::from_str(&rec.response_json)
+            .map_err(|e| TurnError::Codec(e.to_string()))?;
+        resp.replayed = replayed;
+
+        if !replayed {
+            if let Some(cb) = stage_hook {
+                cb(TurnStageHook::AfterDurableCommitBeforeReturn);
+            }
+            if cancel_token.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                return Err(TurnError::Cancelled);
+            }
+        }
+        Ok(resp)
     }
 
-    /// Execute one atomic, workspace-scoped, durable cognitive turn.
+    /// **In-memory-only** workspace-scoped turn (does NOT persist to disk; use
+    /// [`Self::execute_durable_turn`] for durable production execution).
     pub fn handle_turn(
         &self,
         host: &Host,
@@ -120,8 +323,7 @@ impl TurnEngine {
         self.handle_turn_with_context(host, ws, req, None, cancel_token)
     }
 
-    /// Same as [`Self::handle_turn`] but folds an extra caller payload digest (e.g., M4
-    /// integrated SNN/fuzzy/planning/policy inputs) into the authoritative replay identity (`E01`).
+    /// **In-memory-only** variant folding an extra caller context digest (`E01`).
     pub fn handle_turn_with_context(
         &self,
         host: &Host,
@@ -133,126 +335,46 @@ impl TurnEngine {
         if req.idempotency_key.is_empty() {
             return Err(TurnError::EmptyIdempotencyKey);
         }
-        if cancel_token.is_some_and(|c| c.load(Ordering::SeqCst)) {
-            return Err(TurnError::Cancelled);
-        }
+        let digest = compute_combined_digest(req, extra_context_digest)?;
 
-        let digest = match extra_context_digest {
-            Some(ctx) => {
-                let mut h = blake3::Hasher::new();
-                h.update(req.payload_digest().as_bytes());
-                h.update(b"::");
-                h.update(ctx.as_bytes());
-                h.finalize().to_hex().to_string()
-            }
-            None => req.payload_digest(),
-        };
-
-        // Check scope authority & durable workspace replay ledger BEFORE mutating anything!
-        let rkey = Self::receipt_key(&req.idempotency_key);
-        let exts = host.optional_extensions(ws)?;
-        if let Some(raw) = exts.get(&rkey) {
-            let rec: DurableTurnRecord =
-                serde_json::from_str(raw).map_err(|e| TurnError::Codec(e.to_string()))?;
-            if rec.payload_digest != digest {
+        if let Some(existing) = host.get_replay_record(ws, &req.idempotency_key)? {
+            if existing.payload_digest != digest {
                 return Err(TurnError::IdempotencyPayloadMismatch);
             }
-            let mut replay = rec.response;
+            let mut replay: TurnResponse = serde_json::from_str(&existing.response_json)
+                .map_err(|e| TurnError::Codec(e.to_string()))?;
             replay.replayed = true;
             return Ok(replay);
         }
 
-        if let Some(ref s) = req.sensor {
-            if !s.value.is_finite() {
-                return Err(TurnError::InvalidSensorValue);
-            }
-        }
-
         let base_rev = host.tx_revision(ws)?;
         let meaning = lower_to_meaning_ir(&req.text_query, req.language_tag.as_deref());
+        let (staged, sensor_recorded, memory_committed) =
+            stage_turn_nodes(req, &meaning, cancel_token, None)?;
 
-        // Stage ALL mutations privately before touching live workspace state (`D03`).
-        let mut staged_nodes = Vec::new();
-        let mut sensor_recorded = false;
-        if let Some(ref s) = req.sensor {
-            let mut props = HashMap::new();
-            props.insert("value".to_string(), s.value.to_string());
-            props.insert("unit".to_string(), s.unit.clone());
-            staged_nodes.push(FastNode {
-                id: format!("sensor:{}", s.sensor_id),
-                node_type: "observation".to_string(),
-                lifecycle: "ACTIVE".to_string(),
-                properties: props,
-                created_at: 0.0,
-            });
-            sensor_recorded = true;
-        }
-
-        // Cancellation check AFTER staging, BEFORE single atomic commit boundary (`D03`).
-        if cancel_token.is_some_and(|c| c.load(Ordering::SeqCst)) {
-            return Err(TurnError::Cancelled);
-        }
-
-        let mut memory_committed = false;
-        if let Some(ref m) = req.memory_update {
-            let mut props = HashMap::new();
-            props.insert("label".to_string(), m.label.clone());
-            props.insert("lang".to_string(), meaning.language_tag.clone());
-            staged_nodes.push(FastNode {
-                id: m.node_id.clone(),
-                node_type: "concept".to_string(),
-                lifecycle: "ACTIVE".to_string(),
-                properties: props,
-                created_at: 0.0,
-            });
-            memory_committed = true;
-        }
-
-        // Predict final node count cleanly from snapshot + staged additions.
         let mut preview = ws.read_view().snapshot()?;
-        for n in &staged_nodes {
+        for n in &staged {
             preview = preview.with_node_added(n.clone());
         }
-        let retrieved_node_count = preview.node_count();
-
-        let action_status = if req.requested_actuator.is_some() {
-            ActionStatus::Denied
-        } else {
-            ActionStatus::None
-        };
-
         let expected_rev_after = base_rev.checked_add(1).ok_or(KernelError::Exhausted)?;
-        let receipt_bytes = serde_json::to_vec(&serde_json::json!({
-            "key": req.idempotency_key,
-            "payload": digest,
-            "rev": expected_rev_after,
-            "action": action_status,
-        }))
-        .map_err(|e| TurnError::Codec(e.to_string()))?;
-        let resp = TurnResponse {
-            idempotency_key: req.idempotency_key.clone(),
-            payload_digest: digest.clone(),
-            meaning,
-            retrieved_node_count,
+        let resp = build_response(
+            req,
+            &digest,
+            &meaning,
+            preview.node_count(),
             memory_committed,
             sensor_recorded,
-            action_status,
-            revision_after: expected_rev_after,
-            receipt_digest: blake3::hash(&receipt_bytes).to_hex().to_string(),
-            replayed: false,
-        };
-        let dur_rec = DurableTurnRecord {
-            payload_digest: digest,
-            response: resp.clone(),
-        };
-        let dur_json =
-            serde_json::to_string(&dur_rec).map_err(|e| TurnError::Codec(e.to_string()))?;
-
-        // Single atomic transaction committing staged nodes + durable replay receipt together!
-        let (committed_rev, _hash) =
-            ws.commit_port()
-                .commit_turn_atomic(Some(base_rev), staged_nodes, rkey, dur_json)?;
-        debug_assert_eq!(committed_rev, expected_rev_after);
+            expected_rev_after,
+        )?;
+        let resp_json =
+            serde_json::to_string(&resp).map_err(|e| TurnError::Codec(e.to_string()))?;
+        ws.commit_port().commit_turn_atomic(
+            Some(base_rev),
+            staged,
+            req.idempotency_key.clone(),
+            digest,
+            resp_json,
+        )?;
         Ok(resp)
     }
 }

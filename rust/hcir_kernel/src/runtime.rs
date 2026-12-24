@@ -20,7 +20,10 @@ use std::sync::Arc;
 
 use hbllm_hcir_graph::FastNode;
 
-use crate::authority::{Host, KernelError, RecoveryContext, StorageIdentity, WorkspaceHandle};
+use crate::authority::{
+    DurableReplayRecord, Host, KernelError, RecoveryContext, StorageIdentity, WorkspaceHandle,
+    MAX_REPLAY_RECORDS,
+};
 use crate::publication::{
     DerivedWorkTicket, DurableDeletionReceipt, DurableIndexReceipt, ProjectionKind, PublishOutcome,
     TicketOperation,
@@ -630,6 +633,115 @@ impl WorkspaceRuntime {
             self.save_and_install_candidate_locked(base_rev, candidate)?;
         }
         Ok(outcome)
+    }
+
+    /// Read-only access to the underlying `Host` authority.
+    pub fn host(&self) -> &Host {
+        &self.host
+    }
+
+    /// Direct O(log n) lookup of a kernel-owned durable replay record (`B02`).
+    pub fn get_replay_record(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<Option<DurableReplayRecord>, KernelError> {
+        self.host.get_replay_record(&self.ws, idempotency_key)
+    }
+
+    /// Execute a single durable, atomic, workspace-scoped cognitive turn through the
+    /// existing M1 write-ahead private candidate persistence architecture (`B01`–`B04`).
+    ///
+    /// Live `HostState` and replay state remain 100% untouched until durable persistence,
+    /// directory sync, host installation, and recovery metadata finalization succeed.
+    /// Concurrent callers (same-host threads OR independent processes sharing disk)
+    /// serialize under `os_lock -> partition_tx_lock` so exactly ONE logical commit occurs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_durable_turn<F, C>(
+        &mut self,
+        idempotency_key: &str,
+        payload_digest: &str,
+        staged_nodes: Vec<FastNode>,
+        build_response_json: F,
+        before_commit: C,
+    ) -> Result<(DurableReplayRecord, bool), KernelError>
+    where
+        F: FnOnce(u64, usize) -> Result<String, KernelError>,
+        C: FnOnce() -> Result<(), KernelError>,
+    {
+        if idempotency_key.is_empty() || payload_digest.is_empty() {
+            return Err(KernelError::Codec(
+                "idempotency_key and payload_digest must be non-empty".to_string(),
+            ));
+        }
+        let _lock = crate::store::acquire_snapshot_os_lock(&self.snapshot_path)?;
+        let tx_lock = self.host.partition_tx_lock(&self.ws)?;
+        let _tx_guard = tx_lock.lock();
+        self.ensure_not_fenced()?;
+
+        // Check durable replay state directly under BOTH locks (`B03`).
+        // If another process updated the snapshot since we opened, refresh read-only first?
+        // Only if our snapshot path exists and differs from last_disk_digest!
+        if let Some(disk_digest) = DurableWorkspaceStore::peek_disk_digest_locked(
+            &self.snapshot_path,
+            &self.ws.partition_clone(),
+            &self.supported_features,
+        )? {
+            if self.last_disk_digest.as_deref() != Some(disk_digest.as_str()) {
+                let (_h, refreshed, _r) = DurableWorkspaceStore::restore_owned_locked(
+                    &self.snapshot_path,
+                    &self.host,
+                    &self.ws,
+                    self.last_disk_digest
+                        .as_deref()
+                        .map(|_| self.host.tx_revision(&self.ws).unwrap_or(0)),
+                    &self.supported_features,
+                )?;
+                self.last_disk_digest = Some(refreshed);
+            }
+        }
+
+        if let Some(existing) = self.host.get_replay_record(&self.ws, idempotency_key)? {
+            if existing.payload_digest != payload_digest {
+                return Err(KernelError::Conflict);
+            }
+            return Ok((existing, true));
+        }
+
+        // Stage ALL mutations + replay record privately inside `candidate` (`B01`).
+        let (base_rev, mut candidate) = self.host.capture_candidate(&self.ws)?;
+        if candidate.replay_records.len() >= MAX_REPLAY_RECORDS {
+            return Err(KernelError::Exhausted);
+        }
+        let next_rev = candidate
+            .tx_revision
+            .checked_add(1)
+            .ok_or(KernelError::Exhausted)?;
+        let mut next_graph = candidate.graph.snapshot();
+        for node in staged_nodes {
+            next_graph = next_graph.with_node_added(node);
+        }
+        let predicted_count = next_graph.node_count();
+        candidate.replace_graph_preserving_ownership(next_graph)?;
+        candidate.tx_revision = next_rev;
+
+        // Deterministic pre-commit cancellation hook (`B04`).
+        before_commit()?;
+
+        let response_json = build_response_json(next_rev, predicted_count)?;
+        let rec = DurableReplayRecord {
+            idempotency_key: idempotency_key.to_string(),
+            owner_partition: self.ws.partition_clone(),
+            payload_digest: payload_digest.to_string(),
+            response_json,
+            revision_after: next_rev,
+        };
+        candidate
+            .replay_records
+            .insert(idempotency_key.to_string(), rec.clone());
+
+        // Single authoritative write-ahead durable commit (`save_and_install_candidate_locked`).
+        self.save_and_install_candidate_locked(base_rev, candidate)?;
+        Ok((rec, false))
     }
 
     fn recover_pending_internal_locked(&mut self) -> Result<usize, KernelError> {
