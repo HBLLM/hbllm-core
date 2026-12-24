@@ -2,7 +2,7 @@
 //!
 //! Uses workspace-authorized `*_for_ws` publication and recovery APIs exclusively.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::path::Path;
 use std::process::ExitCode;
@@ -10,8 +10,7 @@ use std::process::ExitCode;
 use hbllm_hcir_graph::{FastEdge, FastNode};
 use hbllm_hcir_kernel::{
     DerivedWorkTicket, DurableIndexReceipt, DurablePublicationStore, DurableWorkspaceStore, Host,
-    KernelError, Partition, ProjectionKind, PublicationLedger, PublishOutcome, ReadView,
-    WorkspaceHandle,
+    KernelError, Partition, ProjectionKind, ReadView, WorkspaceHandle,
 };
 
 fn make_node(id: &str, node_type: &str, label: &str) -> FastNode {
@@ -84,38 +83,8 @@ fn main() -> ExitCode {
             assert_eq!(rollback_res, Err(KernelError::Conflict));
             assert_eq!(ws.read_view().canonical_hash().unwrap(), after_edge);
 
-            let local_key = Partition::from_legacy_delimited("local::default::owner")
-                .unwrap()
-                .canonical_id();
-            let mut pub_ledger = PublicationLedger::new();
-            let t2 = pub_ledger
-                .commit_document(
-                    &local_key,
-                    "doc1",
-                    "replacement",
-                    "v1",
-                    ProjectionKind::SearchIndex,
-                )
-                .unwrap();
-            let t3 = pub_ledger
-                .commit_document(
-                    &local_key,
-                    "doc1",
-                    "sunflower",
-                    "v1",
-                    ProjectionKind::SearchIndex,
-                )
-                .unwrap();
-            assert_eq!(
-                pub_ledger.publish_projection(&t3, "sunflower"),
-                PublishOutcome::Published
-            );
-            assert_eq!(
-                pub_ledger.publish_projection(&t2, "replacement"),
-                PublishOutcome::Superseded
-            );
-
-            let saved_hash = DurableWorkspaceStore::save(path, &host, &ws, &pub_ledger).unwrap();
+            let (saved_hash, _digest) =
+                DurableWorkspaceStore::save_owned(path, &host, &ws, None).unwrap();
             assert_eq!(saved_hash, after_edge);
             assert_eq!(read_node_count(&ws.read_view()).unwrap(), 2);
             println!("{saved_hash}");
@@ -129,24 +98,16 @@ fn main() -> ExitCode {
             let expected = args[3].as_str();
             let host = Host::new();
             let ws = open_ws(&host, "local::default::owner");
-            let (loaded_hash, ledger) = DurableWorkspaceStore::load_into(path, &host, &ws).unwrap();
+            let (loaded_hash, _digest, tx_rev) =
+                DurableWorkspaceStore::restore_owned(path, &host, &ws, None, &BTreeSet::new())
+                    .unwrap();
 
             if loaded_hash != expected {
                 eprintln!("hash mismatch: expected={expected} actual={loaded_hash}");
                 return ExitCode::from(1);
             }
-            let local_key = Partition::from_legacy_delimited("local::default::owner")
-                .unwrap()
-                .canonical_id();
-            let doc = ledger.get(&local_key, "doc1").unwrap();
-            assert_eq!(doc.live_payload.as_deref(), Some("sunflower"));
-            assert!(doc.pending.is_none());
-            assert_eq!(
-                ledger
-                    .get_visible_kind(&local_key, "doc1", &ProjectionKind::SearchIndex)
-                    .map(|v| v.payload.as_str()),
-                Some("sunflower")
-            );
+            assert!(tx_rev >= 3);
+            assert!(host.pending_tickets(&ws).unwrap().is_empty());
             assert_eq!(read_node_count(&ws.read_view()).unwrap(), 2);
             println!("OK {loaded_hash}");
             ExitCode::SUCCESS

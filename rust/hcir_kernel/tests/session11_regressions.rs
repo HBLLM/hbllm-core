@@ -1,10 +1,10 @@
 //! Regression tests for Session 11 requirements (save_initial/save_replace,
 //! legacy delimiter partition migration, and two-cycle extension preservation).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use hbllm_hcir_graph::FastNode;
-use hbllm_hcir_kernel::{DurableWorkspaceStore, Host, KernelError, Partition, PublicationLedger};
+use hbllm_hcir_kernel::{DurableWorkspaceStore, Host, KernelError, Partition};
 
 fn node(id: &str, label: &str) -> FastNode {
     let mut properties = HashMap::new();
@@ -53,66 +53,40 @@ fn save_initial_save_replace_and_two_cycle_extension_preservation() {
     let ws = host.open("t1", "w1", "alice").unwrap();
     ws.commit_port().upsert_node(node("n1", "v1")).unwrap();
 
-    let mut ext = BTreeMap::new();
-    ext.insert("future.v9".to_string(), "keep-across-cycles".to_string());
+    ws.commit_port()
+        .set_optional_extension("future.v9", "keep-across-cycles")
+        .unwrap();
 
-    // Initial save creates file; second save_initial must fail.
-    DurableWorkspaceStore::save_initial(
-        &snap,
-        &host,
-        &ws,
-        &PublicationLedger::new(),
-        ext.clone(),
-        BTreeSet::new(),
-    )
-    .unwrap();
+    // Initial save creates file; second save_owned without digest must fail.
+    DurableWorkspaceStore::save_owned(&snap, &host, &ws, None).unwrap();
     assert_eq!(
-        DurableWorkspaceStore::save_initial(
-            &snap,
-            &host,
-            &ws,
-            &PublicationLedger::new(),
-            ext.clone(),
-            BTreeSet::new(),
-        ),
+        DurableWorkspaceStore::save_owned(&snap, &host, &ws, None),
         Err(KernelError::StaleRevision)
     );
 
     // Cycle 1: load -> modify -> replace with matching digest.
     let d1 = DurableWorkspaceStore::peek_disk_digest(&snap).unwrap();
-    let l1 = DurableWorkspaceStore::load_snapshot_full(&snap, &host, &ws, None, &BTreeSet::new())
-        .unwrap();
+    DurableWorkspaceStore::restore_owned(&snap, &host, &ws, Some(2), &BTreeSet::new()).unwrap();
     ws.commit_port().upsert_node(node("n2", "v2")).unwrap();
     assert_eq!(
-        DurableWorkspaceStore::save_replace(
-            &snap,
-            &host,
-            &ws,
-            &l1.publication,
-            "wrong",
-            l1.optional_extensions.clone(),
-            l1.required_features.clone(),
-        ),
+        DurableWorkspaceStore::save_owned(&snap, &host, &ws, Some("wrong")),
         Err(KernelError::StaleRevision)
     );
-    DurableWorkspaceStore::save_replace(
-        &snap,
-        &host,
-        &ws,
-        &l1.publication,
-        &d1,
-        l1.optional_extensions,
-        l1.required_features,
-    )
-    .unwrap();
+    DurableWorkspaceStore::save_owned(&snap, &host, &ws, Some(&d1)).unwrap();
 
     // Cycle 2: fresh host reload -> verify extension & 2 nodes survive.
     let host2 = Host::new();
     host2.set_access("t1", "w1", "alice", true).unwrap();
     let ws2 = host2.open("t1", "w1", "alice").unwrap();
-    let l2 = DurableWorkspaceStore::load_snapshot_full(&snap, &host2, &ws2, None, &BTreeSet::new())
-        .unwrap();
-    assert_eq!(l2.optional_extensions, ext);
+    DurableWorkspaceStore::restore_owned(&snap, &host2, &ws2, None, &BTreeSet::new()).unwrap();
+    assert_eq!(
+        host2
+            .optional_extensions(&ws2)
+            .unwrap()
+            .get("future.v9")
+            .map(String::as_str),
+        Some("keep-across-cycles")
+    );
     assert_eq!(ws2.read_view().node_count().unwrap(), 2);
 
     let _ = std::fs::remove_dir_all(&dir);

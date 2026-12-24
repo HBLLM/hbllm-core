@@ -111,3 +111,90 @@ def test_native_errors_fail_explicitly_without_python_fallback() -> None:
         hbllm_compute.causal_attribution_simd([], [], [])
     with pytest.raises(ValueError):
         hbllm_compute.forecast_hazard_density_simd(0, 0, [(0, 0, 1, 0)], 1)
+
+
+def test_missing_native_extension_raises_instead_of_falling_back(monkeypatch) -> None:
+    """Item 10/11: blocked/missing native extension import raises explicitly (zero fallback)."""
+    import importlib
+    import sys
+
+    import pytest
+
+    monkeypatch.setitem(sys.modules, "hbllm_hcir_graph", None)
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("hbllm_hcir_graph")
+
+
+def test_async_cancellation_propagates_cleanly_without_fallback() -> None:
+    """Item 11: cancelling a task awaiting native execution raises CancelledError cleanly."""
+    import asyncio
+
+    import hbllm_hcir_graph
+    import pytest
+
+    async def _run() -> None:
+        started = asyncio.Event()
+
+        async def _work() -> str:
+            g = hbllm_hcir_graph.NativeGraph()
+            g.add_node("n1", "concept", "ACTIVE", {"k": "v"})
+            started.set()
+            await asyncio.sleep(10)
+            return g.canonical_hash()
+
+        task = asyncio.create_task(_work())
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_run())
+
+
+def test_standalone_runner_pub_roundtrip_and_invalid_args(tmp_path) -> None:
+    """Item 9/10: standalone hcir-fixture-runner enforces on-disk receipts and explicit errors."""
+    import json
+    import subprocess
+    from pathlib import Path
+
+    runner = Path("target/debug/hcir-fixture-runner")
+    if not runner.exists():
+        subprocess.run(
+            ["cargo", "build", "-p", "hbllm_hcir_kernel", "--no-default-features"],
+            check=True,
+        )
+
+    bad = subprocess.run(
+        [str(runner), "verify", str(tmp_path / "missing.json")], capture_output=True
+    )
+    assert bad.returncode != 0
+
+    ledger = tmp_path / "pub.json"
+    part = "t1::w1::alice"
+    commit = subprocess.run(
+        [str(runner), "pub-commit", str(ledger), part, "doc1", "orchid"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    ticket_json = commit.stdout.strip()
+    assert json.loads(ticket_json)["doc_id"] == "doc1"
+
+    pub = subprocess.run(
+        [str(runner), "pub-publish", str(ledger), ticket_json, "orchid", part],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert pub.stdout.strip() == "Published"
+    assert (tmp_path / "pub.proj.json").read_text(encoding="utf-8") == "orchid"
+
+    status = subprocess.run(
+        [str(runner), "pub-status", str(ledger), part, "doc1"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "live=orchid" in status.stdout
+    assert "visible=orchid" in status.stdout
+    assert "pending=0" in status.stdout

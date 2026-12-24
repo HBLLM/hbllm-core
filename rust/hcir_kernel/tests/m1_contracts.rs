@@ -312,9 +312,17 @@ fn standalone_fixture_runner_roundtrips_across_processes() {
     let host2 = Host::new();
     host2.set_access("local", "default", "owner", true).unwrap();
     let ws2 = host2.open("local", "default", "owner").unwrap();
-    let (loaded_hash, ledger2) = DurableWorkspaceStore::load_into(&snap, &host2, &ws2).unwrap();
+    let (loaded_hash, _disk_digest, tx_rev) = DurableWorkspaceStore::restore_owned(
+        &snap,
+        &host2,
+        &ws2,
+        None,
+        &std::collections::BTreeSet::new(),
+    )
+    .unwrap();
     assert_eq!(loaded_hash, saved_hash);
-    assert_eq!(ledger2.pending_count("5:local7:default5:owner"), 0);
+    assert!(tx_rev >= 3);
+    assert!(host2.pending_tickets(&ws2).unwrap().is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

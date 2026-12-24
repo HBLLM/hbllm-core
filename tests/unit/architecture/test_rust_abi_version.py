@@ -388,3 +388,35 @@ def test_all_other_native_crates_abi() -> None:
         2,
     )
     assert induced and induced[0][0] == "blim {slot_0}"
+
+
+def test_workspace_deployment_distinguishes_pure_rust_and_python_wheel_crates() -> None:
+    """Verify Cargo workspace has 11 pure-Rust crates and 10 Python wheel extension modules."""
+    import importlib
+    import tomllib
+    from pathlib import Path
+
+    cargo_toml = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+    members = cargo_toml["workspace"]["members"]
+    assert len(members) == 11, f"Expected 11 Cargo workspace members, got {members}"
+    assert "rust/hcir_kernel" in members
+
+    python_wheels = (
+        "hbllm_hcir_graph",
+        "hbllm_compute",
+        "hbllm_semantic_search",
+        "hbllm_simulation_engine",
+        "hbllm_concept_extract",
+        "hbllm_data_tools_rs",
+        "hbllm_knowledge_graph",
+        "hbllm_perception_rs",
+        "hbllm_structure_matcher",
+        "hbllm_tokenizer_rs",
+    )
+    assert len(python_wheels) == 10
+    for mod_name in python_wheels:
+        assert importlib.import_module(mod_name) is not None
+
+    # hcir_kernel is a pure-Rust library/binary crate with NO Python extension wheel.
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("hbllm_hcir_kernel")

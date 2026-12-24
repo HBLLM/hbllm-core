@@ -28,6 +28,11 @@ pub trait ProjectionTransformer: Send + Sync {
         ticket: &DerivedWorkTicket,
         payload: &str,
     ) -> Result<DurableIndexReceipt, KernelError>;
+
+    /// Remove derived representations for a tombstoned document durably.
+    fn remove_and_persist(&self, _doc_id: &str) -> Result<(), KernelError> {
+        Ok(())
+    }
 }
 
 /// Ordinary production workspace runtime performing automatic startup recovery,
@@ -150,6 +155,22 @@ impl WorkspaceRuntime {
         kinds: &[ProjectionKind],
     ) -> Result<u64, KernelError> {
         self.commit_and_publish(node, doc_id, new_content, transform_version, kinds)
+    }
+
+    /// Record a durable tombstone inside `HostState`, persist immediately so prior
+    /// visibility is durably invalidated even on crash, remove derived index entries
+    /// under the OS lock, and persist converged state.
+    pub fn tombstone_and_publish(&mut self, doc_id: &str) -> Result<u64, KernelError> {
+        let gen = self.ws.commit_port().tombstone_knowledge(doc_id)?;
+        self.persist()?;
+        {
+            let _lock = crate::store::acquire_os_lock(&self.snapshot_path)?;
+            for transformer in self.transformers.values() {
+                transformer.remove_and_persist(doc_id)?;
+            }
+        }
+        self.persist()?;
+        Ok(gen)
     }
 
     /// Persist a consistent workspace-owned snapshot (automatically preserving

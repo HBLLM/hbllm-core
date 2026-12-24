@@ -219,24 +219,6 @@ impl Host {
         check_grant(&st, &ws.partition, ws.epoch)
     }
 
-    /// Export a verified copy of the workspace's graph state (M02).
-    /// Rejects handles from another host, revoked/stale epochs, and missing partitions.
-    pub(crate) fn export_partition_checked(
-        &self,
-        ws: &WorkspaceHandle,
-    ) -> Result<(Partition, GraphState), KernelError> {
-        if ws.host_id != self.host_id {
-            return Err(KernelError::Denied);
-        }
-        let st = self.state.lock();
-        check_grant(&st, &ws.partition, ws.epoch)?;
-        let ps = st
-            .partitions
-            .get(&ws.partition)
-            .ok_or(KernelError::Denied)?;
-        Ok((ws.partition.clone(), ps.graph.clone()))
-    }
-
     /// Atomically capture graph, tx_revision, publication ledger, tombstones, pending work,
     /// and schema extensions from ONE `HostState` lock acquisition.
     pub(crate) fn capture_workspace_snapshot(
@@ -299,40 +281,6 @@ impl Host {
                 required_features: snap.required_features,
             },
         );
-        Ok(hash)
-    }
-
-    /// Import a verified graph state into the workspace's own partition (M02).
-    /// Rejects cross-host handles, revoked epochs, owner mismatch, and stale destinations.
-    pub(crate) fn import_partition_checked(
-        &self,
-        ws: &WorkspaceHandle,
-        owner: &Partition,
-        graph: GraphState,
-        expected_current_hash: Option<&str>,
-    ) -> Result<String, KernelError> {
-        if ws.host_id != self.host_id || owner != &ws.partition {
-            return Err(KernelError::Denied);
-        }
-        let mut st = self.state.lock();
-        check_grant(&st, &ws.partition, ws.epoch)?;
-        if let Some(exp) = expected_current_hash {
-            let current_hash = st
-                .partitions
-                .get(&ws.partition)
-                .map(|p| p.graph.canonical_hash())
-                .unwrap_or_else(|| GraphState::default().canonical_hash());
-            if current_hash != exp {
-                return Err(KernelError::StaleRevision);
-            }
-        }
-        let hash = graph.canonical_hash();
-        let ps = st.partitions.entry(ws.partition.clone()).or_default();
-        ps.graph = graph;
-        ps.tx_revision = ps
-            .tx_revision
-            .checked_add(1)
-            .ok_or(KernelError::Exhausted)?;
         Ok(hash)
     }
 

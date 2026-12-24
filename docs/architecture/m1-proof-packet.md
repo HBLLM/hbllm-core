@@ -1,6 +1,6 @@
 # V4 M0/M1 Rust Migration Proof Packet
 
-Branch: `feat/rust-hcir-migration` · Verified baseline commit: `c08b2625` (latest verified Session 16 updates layered on `3101c5d4`)  
+Branch: `feat/rust-hcir-migration` · Verified baseline commit: `c08b2625` (latest verified Session 17 M1 gap closure layered on `85fa0f23`)  
 Original frozen audit tables remain untouched under `HBLLM_Rust_Migration/audit/`.  
 Local writable progress copy with full `.tsv` ledgers and `proof/*.txt` files: `reports/migration-progress/`.
 
@@ -118,11 +118,28 @@ Local writable progress copy with full `.tsv` ledgers and `proof/*.txt` files: `
    - `cargo clippy -p hbllm_hcir_kernel --all-targets -- -D warnings`: **0 warnings**.
    - `cargo build -p hbllm_hcir_kernel --no-default-features`: **0 errors** (fresh `hcir-fixture-runner` built).
    - `HBLLM_DATABASE_URL="" .venv/bin/pytest tests/unit/architecture/test_rust_abi_version.py tests/unit/architecture/test_rust_native_equivalence.py -q`: **10/10 passed**.
-8. **Honest remaining limitations (M1 not yet declared closed):**
-   - `DurableWorkspaceStore::{save, save_initial, save_replace}` (taking external `&PublicationLedger`) and `DurableIndexReceipt::from_persisted_bytes` remain public solely for backward compatibility with earlier regression suites (`m1_contracts`, `m02_m06_regressions`, `items_1_to_8_regressions`, `session10_regressions`, `session11_regressions`, `g20_coordinated_publish`, `g20_native_search`).
-   - Python-side production runtime (`hbllm/serving/` + SQLite `SpanStore` + `HybridSpanIndex`) is not yet cut over to `WorkspaceRuntime` (no Python wheel for `hbllm_hcir_kernel`).
-   - Cancellation/missing-extension parity tests in `test_rust_native_equivalence.py` cover invalid native arguments raising `ValueError` and standalone binary hash parity, but do not yet simulate Python-level coroutine cancellation or deleted `.so` extension imports.
-   - `reports/migration-progress/` remains a local gitignored copy; frozen V4 ledgers under `HBLLM_Rust_Migration/audit/` remain untouched for **M2–M6**.
+8. **Session 16 residual items closed in Session 17 (see below).**
+
+## Session 17 M1 Gap Closure (from `85fa0f23`)
+1. **Removed all legacy detached-ledger snapshot APIs (`store.rs`, `authority.rs`, `lib.rs`):** Deleted `DurableWorkspaceStore::{save, save_initial, save_replace, load_into, load_into_with_cas, load_snapshot_full, write_snapshot_locked, save_if_disk_matches}`, `LoadedSnapshot`, and `Host::{export_partition_checked, import_partition_checked}` (`-309` LOC). The sole public snapshot API is now `DurableWorkspaceStore::{save_owned, restore_owned, peek_disk_digest}`.
+2. **Closed byte-only receipt hole (`publication.rs`):** `DurableIndexReceipt::verify_on_disk` now rejects `artifact_path == None` with `KernelError::Conflict`, and `DurableIndexReceipt::from_persisted_bytes` is gated behind `#[cfg(test)]` (verified by `publication::tests::byte_only_receipt_rejected_by_on_disk_and_persistent_verification`). Zero external crates or binaries can construct unbacked byte-only receipts.
+3. **Tombstone lifecycle in `WorkspaceRuntime` (`runtime.rs`, `production_lifecycle.rs`):** Added `ProjectionTransformer::remove_and_persist` and `WorkspaceRuntime::tombstone_and_publish` (commits tombstone atomically, persists before and after index deletion under OS lock). Extended the two-workspace lifecycle test to verify tombstone isolation (`ws1` `"lavender"` cleared across restart while `ws2` `"bamboo"` remains intact) and tampered post-receipt artifact rejection.
+4. **Migrated `hcir-fixture-runner` & all integration tests:** Replaced every remaining `save`/`load_into`/`from_persisted_bytes` call with `save_owned`/`restore_owned`/`from_persisted_file_for_adapter` across `bin/hcir-fixture-runner.rs`, `m1_contracts.rs`, `m02_m06_regressions.rs`, `items_1_to_8_regressions.rs`, `session10_regressions.rs`, `session11_regressions.rs`, `g20_native_search.rs`, `g20_coordinated_publish.rs`, and `production_lifecycle.rs`.
+5. **Deployment, cancellation & zero-fallback Python tests (`test_rust_abi_version.py`, `test_rust_native_equivalence.py`):** Added tests for:
+   - 11 pure-Rust Cargo workspace members vs 10 Python extension wheel modules (`hbllm_hcir_kernel` has no Python wheel).
+   - Blocked/missing native extension import raising `ModuleNotFoundError` with zero Python fallback.
+   - Async `asyncio.CancelledError` propagation leaving no fallback/partial mutation.
+   - Standalone `hcir-fixture-runner` `pub-commit` → `pub-publish` (on-disk receipt) → `pub-status` roundtrip and non-zero exit code on invalid args.
+6. **Milestone checker & verification results:**
+   - `reports/migration-progress/milestone.tsv` + `proof/M01.txt`–`proof/M10.txt` populated (local/gitignored); `migration-check.sh reports/migration-progress m1`: **`milestone mismatched: 0 unresolved: 0`**.
+   - `cargo tree --workspace --no-default-features -e normal,build | grep -i pyo3`: **`0` matches** across all 11 crates.
+   - `cargo test -p hbllm_hcir_kernel --no-default-features`: **38/38 passed** (1 unit test + 37 integration tests).
+   - `cargo clippy -p hbllm_hcir_kernel --all-targets -- -D warnings`: **0 warnings**.
+   - `cargo build -p hbllm_hcir_kernel --no-default-features`: **0 errors**.
+   - `HBLLM_DATABASE_URL="" .venv/bin/pytest tests/unit/architecture/test_rust_abi_version.py tests/unit/architecture/test_rust_native_equivalence.py -q`: **14/14 passed**.
+7. **Scope outside M1 pure-Rust kernel (remaining waves):**
+   - Python-side serving/SQLite cutover (`hbllm/serving/`, `SpanStore`, `HybridSpanIndex`) and frozen V4 ledgers (`inventory.tsv`, `test-port.tsv`, etc.) belong to **M2–M6**.
+   - `HBLLM_Rust_Migration/audit/` remains frozen and checksum-verified (`verify-files.sh` passed all files).
 
 ## Note on Remaining Waves
 - Original frozen ledgers (`inventory.tsv`, `test-port.tsv`, `entrypoint_matrix.tsv`, `capability_contract_matrix.tsv`, `state_authority_matrix.tsv`, `finding_register.tsv`, `architecture.tsv`, `workspace_ports.tsv`, `discovery.tsv`) remain open for **M2–M6** service/VM/language/plugin cutover and final Python retirement.

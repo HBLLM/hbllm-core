@@ -151,23 +151,26 @@ impl DurableIndexReceipt {
         Ok(())
     }
 
-    /// Re-verify that an artifact-backed receipt's on-disk file still exists and matches
-    /// the committed digest and length before ledger confirmation.
+    /// Re-verify that this receipt is backed by an actual on-disk artifact whose
+    /// current length and BLAKE3 digest still match before ledger confirmation.
+    /// Rejects unbacked byte-only receipts (`artifact_path == None`).
     pub fn verify_on_disk(&self) -> Result<(), KernelError> {
-        if let Some(ref path) = self.artifact_path {
-            let bytes = std::fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
-            if bytes.len() != self.persisted_bytes_len
-                || blake3::hash(&bytes).to_hex().as_str() != self.persisted_digest.as_str()
-            {
-                return Err(KernelError::Conflict);
-            }
+        let Some(ref path) = self.artifact_path else {
+            return Err(KernelError::Conflict);
+        };
+        let bytes = std::fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
+        if bytes.len() != self.persisted_bytes_len
+            || blake3::hash(&bytes).to_hex().as_str() != self.persisted_digest.as_str()
+        {
+            return Err(KernelError::Conflict);
         }
         Ok(())
     }
 
-    /// Construct an ephemeral/test receipt from raw bytes. Rejected by
-    /// `DurableIndexReceipt::verify_persistent` because it carries no on-disk artifact.
-    pub fn from_persisted_bytes(
+    /// Test-only constructor for ephemeral byte-only receipts. Never exposed in
+    /// production builds; rejected by both `verify_on_disk` and `verify_persistent`.
+    #[cfg(test)]
+    pub(crate) fn from_persisted_bytes(
         ticket: &DerivedWorkTicket,
         rendered_payload: &str,
         persisted_bytes: &[u8],
@@ -508,5 +511,33 @@ impl PublicationLedger {
     pub fn verify_all_belong_to(&self, allowed_partition_key: &str) -> bool {
         let prefix = format!("{}:{}:", allowed_partition_key.len(), allowed_partition_key);
         self.docs.keys().all(|k| k.starts_with(&prefix))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_only_receipt_rejected_by_on_disk_and_persistent_verification() {
+        let ticket = DerivedWorkTicket {
+            partition_key: "2:t12:w15:alice".to_string(),
+            doc_id: "doc1".to_string(),
+            incarnation: 1,
+            generation: 1,
+            input_digest: "abc".to_string(),
+            transform_version: "v1".to_string(),
+            projection_kind: ProjectionKind::SearchIndex,
+        };
+        assert_eq!(
+            DurableIndexReceipt::from_persisted_bytes(&ticket, "out", b""),
+            Err(KernelError::Conflict)
+        );
+        let fake = DurableIndexReceipt::from_persisted_bytes(&ticket, "out", b"arbitrary").unwrap();
+        assert_eq!(fake.verify_on_disk(), Err(KernelError::Conflict));
+        assert_eq!(
+            fake.verify_persistent("ephemeral-bytes/1.0", &ticket, "out"),
+            Err(KernelError::Conflict)
+        );
     }
 }

@@ -94,6 +94,18 @@ impl ProjectionTransformer for NativeSearchTransformer {
             &self.index_path,
         )
     }
+
+    fn remove_and_persist(&self, doc_id: &str) -> Result<(), KernelError> {
+        if !self.index_path.exists() {
+            return Ok(());
+        }
+        let mut idx = NativeHybridSpanIndex::load_from_snapshot(self.index_path.to_str().unwrap())
+            .map_err(|e| KernelError::Io(e.to_string()))?;
+        idx.remove_document(&self.tenant_id, doc_id);
+        idx.save_snapshot(self.index_path.to_str().unwrap())
+            .map_err(|e| KernelError::Io(e.to_string()))?;
+        Ok(())
+    }
 }
 
 fn node(id: &str, label: &str) -> FastNode {
@@ -280,7 +292,7 @@ fn full_production_lifecycle_two_isolated_workspaces_with_genuine_abort() {
     let host_final = Host::new();
     host_final.set_access("t1", "w1", "alice", true).unwrap();
     host_final.set_access("t2", "w1", "bob", true).unwrap();
-    let (rt1_final, rec1_final, ad1_final) =
+    let (mut rt1_final, rec1_final, ad1_final) =
         open_runtime(&host_final, "t1", "w1", "alice", &ws1_snap, &ws1_idx, None).unwrap();
     let (rt2_final, rec2_final, ad2_final) =
         open_runtime(&host_final, "t2", "w1", "bob", &ws2_snap, &ws2_idx, None).unwrap();
@@ -325,11 +337,44 @@ fn full_production_lifecycle_two_isolated_workspaces_with_genuine_abort() {
         Some("keep-across-all-restarts")
     );
 
-    // 6. Destructive restore onto populated workspace without expected_tx_revision rejected.
+    // 6. Tombstone/forget doc1 in ws1, persist, and restart -> ws1 cleared, ws2 intact.
+    rt1_final.tombstone_and_publish("doc1").unwrap();
+    let host_after_tombstone = Host::new();
+    host_after_tombstone
+        .set_access("t1", "w1", "alice", true)
+        .unwrap();
+    host_after_tombstone
+        .set_access("t2", "w1", "bob", true)
+        .unwrap();
+    let (rt1_tomb, rec1_tomb, ad1_tomb) = open_runtime(
+        &host_after_tombstone,
+        "t1",
+        "w1",
+        "alice",
+        &ws1_snap,
+        &ws1_idx,
+        None,
+    )
+    .unwrap();
+    let (_rt2_tomb, _rec2_tomb, ad2_tomb) = open_runtime(
+        &host_after_tombstone,
+        "t2",
+        "w1",
+        "bob",
+        &ws2_snap,
+        &ws2_idx,
+        None,
+    )
+    .unwrap();
+    assert_eq!(rec1_tomb, 0);
+    assert_eq!(ad1_tomb.query("lavender"), 0);
+    assert_eq!(ad2_tomb.query("bamboo"), 1);
+
+    // 7. Destructive restore onto populated workspace without expected_tx_revision rejected.
     let dest_err = DurableWorkspaceStore::restore_owned(
         &ws1_snap,
-        &host_final,
-        rt1_final.workspace(),
+        &host_after_tombstone,
+        rt1_tomb.workspace(),
         None,
         &BTreeSet::new(),
     );
@@ -380,14 +425,7 @@ fn unverifiable_byte_only_and_wrong_adapter_receipts_rejected() {
         projection_kind: ProjectionKind::SearchIndex,
     };
 
-    // Ephemeral byte-only receipt MUST be rejected by verify_persistent.
-    let fake = DurableIndexReceipt::from_persisted_bytes(&ticket, "out", b"arbitrary").unwrap();
-    assert_eq!(
-        fake.verify_persistent(SEARCH_ADAPTER_ID, &ticket, "out"),
-        Err(KernelError::Conflict)
-    );
-
-    // Wrong adapter_id MUST be rejected.
+    // Wrong adapter_id and altered on-disk file MUST be rejected.
     let good = DurableIndexReceipt::from_persisted_file_for_adapter(
         SEARCH_ADAPTER_ID,
         &ticket,
@@ -403,6 +441,14 @@ fn unverifiable_byte_only_and_wrong_adapter_receipts_rejected() {
         good.verify_persistent(SEARCH_ADAPTER_ID, &ticket, "out"),
         Ok(())
     );
+    assert_eq!(good.verify_on_disk(), Ok(()));
+
+    std::fs::write(&artifact, b"tampered-after-receipt").unwrap();
+    assert_eq!(
+        good.verify_persistent(SEARCH_ADAPTER_ID, &ticket, "out"),
+        Err(KernelError::Conflict)
+    );
+    assert_eq!(good.verify_on_disk(), Err(KernelError::Conflict));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

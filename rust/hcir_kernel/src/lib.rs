@@ -36,4 +36,4 @@ pub use publication::{
     PublishOutcome,
 };
 pub use runtime::{ProjectionTransformer, WorkspaceRuntime};
-pub use store::{DurablePublicationStore, DurableWorkspaceStore, LoadedSnapshot};
+pub use store::{DurablePublicationStore, DurableWorkspaceStore};

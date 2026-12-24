@@ -35,43 +35,46 @@ fn m02_snapshot_enforces_host_grant_integrity_and_owner() {
 
     // Missing partition must be rejected instead of silently exporting empty state.
     assert_eq!(
-        DurableWorkspaceStore::save(&snap, &host_a, &ws_a, &PublicationLedger::new()),
+        DurableWorkspaceStore::save_owned(&snap, &host_a, &ws_a, None),
         Err(KernelError::Denied)
     );
 
     ws_a.commit_port().upsert_node(node("n1", "orig")).unwrap();
-    let hash_a =
-        DurableWorkspaceStore::save(&snap, &host_a, &ws_a, &PublicationLedger::new()).unwrap();
+    let (hash_a, _digest_a) =
+        DurableWorkspaceStore::save_owned(&snap, &host_a, &ws_a, None).unwrap();
 
     // Cross-host handle rejected.
     let host_b = Host::new();
     host_b.set_access("t1", "w1", "alice", true).unwrap();
     let ws_b = host_b.open("t1", "w1", "alice").unwrap();
     assert_eq!(
-        DurableWorkspaceStore::save(&snap, &host_b, &ws_a, &PublicationLedger::new()),
+        DurableWorkspaceStore::save_owned(&snap, &host_b, &ws_a, None),
         Err(KernelError::Denied)
     );
 
     // Cross-tenant owner mismatch rejected.
     assert_eq!(
-        DurableWorkspaceStore::load_into(&snap, &host_a, &ws_t2),
+        DurableWorkspaceStore::restore_owned(&snap, &host_a, &ws_t2, None, &BTreeSet::new()),
         Err(KernelError::Denied)
     );
 
-    // Stale CAS destination rejected.
+    // Populated destination without matching expected_tx_revision rejected.
+    ws_b.commit_port()
+        .upsert_node(node("existing", "keep"))
+        .unwrap();
     assert_eq!(
-        DurableWorkspaceStore::load_into_with_cas(
-            &snap,
-            &host_b,
-            &ws_b,
-            Some("wrong_expected_hash"),
-            &BTreeSet::new()
-        ),
+        DurableWorkspaceStore::restore_owned(&snap, &host_b, &ws_b, Some(999), &BTreeSet::new()),
+        Err(KernelError::StaleRevision)
+    );
+    assert_eq!(
+        DurableWorkspaceStore::restore_owned(&snap, &host_b, &ws_b, None, &BTreeSet::new()),
         Err(KernelError::StaleRevision)
     );
 
-    // Valid restore succeeds.
-    let (loaded, _) = DurableWorkspaceStore::load_into(&snap, &host_b, &ws_b).unwrap();
+    // Valid restore succeeds with exact expected_tx_revision.
+    let (loaded, _d, _rev) =
+        DurableWorkspaceStore::restore_owned(&snap, &host_b, &ws_b, Some(1), &BTreeSet::new())
+            .unwrap();
     assert_eq!(loaded, hash_a);
 
     // Tampered snapshot rejected by payload_digest.
@@ -79,14 +82,14 @@ fn m02_snapshot_enforces_host_grant_integrity_and_owner() {
     let tampered = raw.replace("orig", "evil");
     std::fs::write(&snap, tampered).unwrap();
     assert_eq!(
-        DurableWorkspaceStore::load_into(&snap, &host_b, &ws_b),
+        DurableWorkspaceStore::restore_owned(&snap, &host_b, &ws_b, Some(1), &BTreeSet::new()),
         Err(KernelError::Conflict)
     );
 
     // Revoked handle rejected on save.
     host_a.revoke("t1", "w1", "alice").unwrap();
     assert_eq!(
-        DurableWorkspaceStore::save(&snap, &host_a, &ws_a, &PublicationLedger::new()),
+        DurableWorkspaceStore::save_owned(&snap, &host_a, &ws_a, None),
         Err(KernelError::Denied)
     );
 

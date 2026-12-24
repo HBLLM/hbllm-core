@@ -1,11 +1,11 @@
 //! Regression tests covering review items 1–8 from the 90e31b88 continuation checklist.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use hbllm_hcir_graph::FastNode;
 use hbllm_hcir_kernel::{
     DurableIndexReceipt, DurablePublicationStore, DurableWorkspaceStore, EvidenceId, Host,
-    KernelError, ProjectionKind, PublicationLedger, PublishOutcome, SupportEntry, SupportSnapshot,
+    KernelError, ProjectionKind, PublishOutcome, SupportEntry, SupportSnapshot,
 };
 
 fn node_with_props(id: &str, props: &[(&str, &str)]) -> FastNode {
@@ -37,7 +37,7 @@ fn item1_canonical_snapshot_bytes_are_deterministic_across_hashmap_orders() {
     ws1.commit_port()
         .upsert_node(node_with_props("n1", &[("z", "9"), ("a", "1"), ("m", "5")]))
         .unwrap();
-    DurableWorkspaceStore::save(&s1, &host1, &ws1, &PublicationLedger::new()).unwrap();
+    DurableWorkspaceStore::save_owned(&s1, &host1, &ws1, None).unwrap();
 
     // Independent host with identical partition & tx_revision=1, opposite HashMap insertion order.
     let host2 = Host::new();
@@ -46,7 +46,7 @@ fn item1_canonical_snapshot_bytes_are_deterministic_across_hashmap_orders() {
     ws2.commit_port()
         .upsert_node(node_with_props("n1", &[("m", "5"), ("z", "9"), ("a", "1")]))
         .unwrap();
-    DurableWorkspaceStore::save(&s2, &host2, &ws2, &PublicationLedger::new()).unwrap();
+    DurableWorkspaceStore::save_owned(&s2, &host2, &ws2, None).unwrap();
 
     let b1 = std::fs::read(&s1).unwrap();
     let b2 = std::fs::read(&s2).unwrap();
@@ -84,6 +84,18 @@ fn item2_and_6_workspace_bound_persistent_multi_projection_scheduling() {
     assert_eq!(tickets.len(), 2);
     assert_eq!(tickets[0].generation, tickets[1].generation);
 
+    let artifact_path = dir.join("artifact.out");
+    let write_receipt = |t: &hbllm_hcir_kernel::DerivedWorkTicket, payload: &str| {
+        std::fs::write(&artifact_path, payload.as_bytes())
+            .map_err(|e| KernelError::Io(e.to_string()))?;
+        DurableIndexReceipt::from_persisted_file_for_adapter(
+            "test-adapter/1.0",
+            t,
+            payload,
+            &artifact_path,
+        )
+    };
+
     // Cross-workspace publish rejected.
     assert_eq!(
         DurablePublicationStore::execute_coordinated_publish_for_ws(
@@ -92,7 +104,7 @@ fn item2_and_6_workspace_bound_persistent_multi_projection_scheduling() {
             &bob,
             &tickets[0],
             "spoofed",
-            |t| DurableIndexReceipt::from_persisted_bytes(t, "spoofed", b"spoofed")
+            |t| write_receipt(t, "spoofed")
         ),
         Err(KernelError::Denied)
     );
@@ -105,7 +117,7 @@ fn item2_and_6_workspace_bound_persistent_multi_projection_scheduling() {
             &alice,
             &tickets[0],
             "search-ok",
-            |t| DurableIndexReceipt::from_persisted_bytes(t, "search-ok", b"search-ok")
+            |t| write_receipt(t, "search-ok")
         ),
         Ok(PublishOutcome::Published)
     );
@@ -116,7 +128,7 @@ fn item2_and_6_workspace_bound_persistent_multi_projection_scheduling() {
             &alice,
             &tickets[1],
             "graph-ok",
-            |t| DurableIndexReceipt::from_persisted_bytes(t, "graph-ok", b"graph-ok")
+            |t| write_receipt(t, "graph-ok")
         ),
         Ok(PublishOutcome::Published)
     );
@@ -131,7 +143,7 @@ fn item2_and_6_workspace_bound_persistent_multi_projection_scheduling() {
             &alice,
             &bad_transform,
             "search-ok",
-            |t| DurableIndexReceipt::from_persisted_bytes(t, "search-ok", b"search-ok")
+            |t| write_receipt(t, "search-ok")
         ),
         Ok(PublishOutcome::Superseded)
     );
@@ -206,26 +218,23 @@ fn item8_optional_extensions_round_trip_losslessly_through_snapshot() {
         .upsert_node(node_with_props("n1", &[("k", "v")]))
         .unwrap();
 
-    let mut opt = BTreeMap::new();
-    opt.insert(
-        "future.meta".to_string(),
-        "preserve-exact-value".to_string(),
-    );
-    let req = BTreeSet::new();
-    DurableWorkspaceStore::save_initial(
-        &snap_path,
-        &host,
-        &ws,
-        &PublicationLedger::new(),
-        opt.clone(),
-        req,
-    )
-    .unwrap();
+    ws.commit_port()
+        .set_optional_extension("future.meta", "preserve-exact-value")
+        .unwrap();
+    DurableWorkspaceStore::save_owned(&snap_path, &host, &ws, None).unwrap();
 
-    let loaded =
-        DurableWorkspaceStore::load_snapshot_full(&snap_path, &host, &ws, None, &BTreeSet::new())
-            .unwrap();
-    assert_eq!(loaded.optional_extensions, opt);
+    let host2 = Host::new();
+    host2.set_access("t1", "w1", "alice", true).unwrap();
+    let ws2 = host2.open("t1", "w1", "alice").unwrap();
+    DurableWorkspaceStore::restore_owned(&snap_path, &host2, &ws2, None, &BTreeSet::new()).unwrap();
+    assert_eq!(
+        host2
+            .optional_extensions(&ws2)
+            .unwrap()
+            .get("future.meta")
+            .map(String::as_str),
+        Some("preserve-exact-value")
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

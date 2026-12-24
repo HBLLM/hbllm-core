@@ -53,6 +53,7 @@ fn g20_pause_after_approval_never_writes_stale_index() {
     let ws_a_thr = Arc::clone(&ws_a);
     let lp_a = ledger_path.clone();
     let called_a = Arc::clone(&stale_write_called);
+    let ip_a = index_path.clone();
     let worker_a = thread::spawn(move || {
         // Phase 1: Worker A obtains approval. Ticket must STILL remain pending.
         let approval = DurablePublicationStore::begin_publish_for_ws(
@@ -85,7 +86,12 @@ fn g20_pause_after_approval_never_writes_stale_index() {
             "replacement",
             |t| {
                 called_a.store(true, Ordering::SeqCst);
-                DurableIndexReceipt::from_persisted_bytes(t, "replacement", b"replacement")
+                DurableIndexReceipt::from_persisted_file_for_adapter(
+                    "native_hybrid_span_index/1.0",
+                    t,
+                    "replacement",
+                    &ip_a,
+                )
             },
         )
         .unwrap()
@@ -126,8 +132,12 @@ fn g20_pause_after_approval_never_writes_stale_index() {
             );
             idx.save_snapshot(ip_b.to_str().unwrap())
                 .map_err(|e| KernelError::Io(e.to_string()))?;
-            let bytes = std::fs::read(&ip_b).map_err(|e| KernelError::Io(e.to_string()))?;
-            DurableIndexReceipt::from_persisted_bytes(t, "sunflower", &bytes)
+            DurableIndexReceipt::from_persisted_file_for_adapter(
+                "native_hybrid_span_index/1.0",
+                t,
+                "sunflower",
+                &ip_b,
+            )
         },
     )
     .unwrap();
@@ -239,8 +249,12 @@ fn g20_failure_before_index_persist_retains_pending_for_recovery() {
             );
             idx.save_snapshot(index_path.to_str().unwrap())
                 .map_err(|e| KernelError::Io(e.to_string()))?;
-            let bytes = std::fs::read(&index_path).map_err(|e| KernelError::Io(e.to_string()))?;
-            DurableIndexReceipt::from_persisted_bytes(t, "durable-item", &bytes)
+            DurableIndexReceipt::from_persisted_file_for_adapter(
+                "native_hybrid_span_index/1.0",
+                t,
+                "durable-item",
+                &index_path,
+            )
         },
     )
     .unwrap();
@@ -350,8 +364,12 @@ fn g20_crash_after_index_persist_before_ledger_confirm_recovers_idempotently() {
             );
             idx.save_snapshot(index_path.to_str().unwrap())
                 .map_err(|e| KernelError::Io(e.to_string()))?;
-            let bytes = std::fs::read(&index_path).map_err(|e| KernelError::Io(e.to_string()))?;
-            DurableIndexReceipt::from_persisted_bytes(t, "crash-item", &bytes)
+            DurableIndexReceipt::from_persisted_file_for_adapter(
+                "native_hybrid_span_index/1.0",
+                t,
+                "crash-item",
+                &index_path,
+            )
         },
     )
     .unwrap();

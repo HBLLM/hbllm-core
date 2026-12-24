@@ -46,6 +46,7 @@ fn g20_real_native_search_overlapping_workers_and_two_restarts() {
     let ws_a_thr = Arc::clone(&ws_a);
     let idx_a = Arc::clone(&index);
     let lp_a = ledger_path.clone();
+    let ip_a = index_path.clone();
     let worker_a = thread::spawn(move || {
         // Worker A has read r2 bytes and waits while Worker B commits & publishes r3.
         b1_a.wait();
@@ -68,7 +69,14 @@ fn g20_real_native_search_overlapping_workers_and_two_restarts() {
                     vec![],
                     None,
                 );
-                DurableIndexReceipt::from_persisted_bytes(t, "replacement", b"replacement")
+                idx.save_snapshot(ip_a.to_str().unwrap())
+                    .map_err(|e| hbllm_hcir_kernel::KernelError::Io(e.to_string()))?;
+                DurableIndexReceipt::from_persisted_file_for_adapter(
+                    "native_hybrid_span_index/1.0",
+                    t,
+                    "replacement",
+                    &ip_a,
+                )
             },
         )
         .unwrap()
@@ -109,9 +117,12 @@ fn g20_real_native_search_overlapping_workers_and_two_restarts() {
             );
             idx.save_snapshot(ip_b.to_str().unwrap())
                 .map_err(|e| hbllm_hcir_kernel::KernelError::Io(e.to_string()))?;
-            let bytes = std::fs::read(&ip_b)
-                .map_err(|e| hbllm_hcir_kernel::KernelError::Io(e.to_string()))?;
-            DurableIndexReceipt::from_persisted_bytes(t, "sunflower", &bytes)
+            DurableIndexReceipt::from_persisted_file_for_adapter(
+                "native_hybrid_span_index/1.0",
+                t,
+                "sunflower",
+                &ip_b,
+            )
         },
     )
     .unwrap();

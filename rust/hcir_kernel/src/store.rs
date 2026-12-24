@@ -120,15 +120,6 @@ struct PersistedSnapshot {
     payload_digest: String,
 }
 
-/// Result of loading a full workspace snapshot including preserved optional extensions (item 8).
-#[derive(Clone, Debug)]
-pub struct LoadedSnapshot {
-    pub graph_hash: String,
-    pub publication: PublicationLedger,
-    pub optional_extensions: BTreeMap<String, String>,
-    pub required_features: BTreeSet<String>,
-}
-
 fn digest_body(body: &SnapshotBody) -> Result<String, KernelError> {
     let bytes = serde_json::to_vec(body).map_err(|e| KernelError::Codec(e.to_string()))?;
     Ok(blake3::hash(&bytes).to_hex().to_string())
@@ -195,71 +186,6 @@ fn write_file_atomic_synced(path: &Path, bytes: &[u8]) -> Result<(), KernelError
 pub struct DurableWorkspaceStore;
 
 impl DurableWorkspaceStore {
-    /// Save a new workspace snapshot. Rejects overwriting an existing file — callers
-    /// replacing an existing snapshot must use `save_replace` with `expected_disk_digest`.
-    pub fn save(
-        path: &Path,
-        host: &Host,
-        ws: &WorkspaceHandle,
-        publication: &PublicationLedger,
-    ) -> Result<String, KernelError> {
-        Self::save_initial(
-            path,
-            host,
-            ws,
-            publication,
-            BTreeMap::new(),
-            BTreeSet::new(),
-        )
-    }
-
-    /// Create a new snapshot file; fails with `StaleRevision` if the target already exists.
-    pub fn save_initial(
-        path: &Path,
-        host: &Host,
-        ws: &WorkspaceHandle,
-        publication: &PublicationLedger,
-        optional_extensions: BTreeMap<String, String>,
-        required_features: BTreeSet<String>,
-    ) -> Result<String, KernelError> {
-        let _lock = acquire_os_lock(path)?;
-        host.check_handle_live(ws)?;
-        if path.exists() {
-            return Err(KernelError::StaleRevision);
-        }
-        Self::write_snapshot_locked(
-            path,
-            host,
-            ws,
-            publication,
-            optional_extensions,
-            required_features,
-        )
-    }
-
-    /// Replace an existing snapshot only if its on-disk `payload_digest` matches
-    /// `expected_disk_digest` (mandatory revision validation).
-    #[allow(clippy::too_many_arguments)]
-    pub fn save_replace(
-        path: &Path,
-        host: &Host,
-        ws: &WorkspaceHandle,
-        publication: &PublicationLedger,
-        expected_disk_digest: &str,
-        optional_extensions: BTreeMap<String, String>,
-        required_features: BTreeSet<String>,
-    ) -> Result<String, KernelError> {
-        Self::save_if_disk_matches(
-            path,
-            host,
-            ws,
-            publication,
-            Some(expected_disk_digest),
-            optional_extensions,
-            required_features,
-        )
-    }
-
     /// Workspace-owned consistent snapshot save (items 1, 2, 9, 10).
     /// Captures graph, `tx_revision`, publication ledger, pending work, tombstones,
     /// and unknown schema extensions atomically from ONE `HostState` lock acquisition.
@@ -405,97 +331,6 @@ impl DurableWorkspaceStore {
         Ok((graph_hash, snap.payload_digest, tx_rev))
     }
 
-    fn write_snapshot_locked(
-        path: &Path,
-        host: &Host,
-        ws: &WorkspaceHandle,
-        publication: &PublicationLedger,
-        optional_extensions: BTreeMap<String, String>,
-        required_features: BTreeSet<String>,
-    ) -> Result<String, KernelError> {
-        let (owner_partition, graph) = host.export_partition_checked(ws)?;
-
-        if !publication.verify_all_belong_to(&ws.partition_key()) {
-            return Err(KernelError::Denied);
-        }
-
-        let graph_canonical_hash = graph.canonical_hash();
-        let mut nodes: Vec<CanonicalNode> = graph
-            .nodes
-            .keys()
-            .filter_map(|k| graph.nodes.get(k).cloned().map(CanonicalNode::from))
-            .collect();
-        nodes.sort_by(|a, b| a.id.cmp(&b.id));
-
-        let mut edges: Vec<CanonicalEdge> = graph
-            .edges
-            .keys()
-            .filter_map(|k| graph.edges.get(k).cloned().map(CanonicalEdge::from))
-            .collect();
-        edges.sort_by(|a, b| a.id.cmp(&b.id));
-
-        let body = SnapshotBody {
-            schema_version: SCHEMA_VERSION.to_string(),
-            codec_version: CODEC_VERSION.to_string(),
-            storage_version: STORAGE_VERSION.to_string(),
-            capability_abi_version: CAPABILITY_ABI_VERSION.to_string(),
-            owner_partition,
-            tx_revision: host.tx_revision(ws)?,
-            graph_canonical_hash: graph_canonical_hash.clone(),
-            optional_extensions,
-            required_features,
-            graph: PersistedGraph { nodes, edges },
-            publication: publication.clone(),
-        };
-        let payload_digest = digest_body(&body)?;
-        let snap = PersistedSnapshot {
-            body,
-            payload_digest,
-        };
-        let bytes =
-            serde_json::to_vec_pretty(&snap).map_err(|e| KernelError::Codec(e.to_string()))?;
-        let tmp_path = write_staged_synced(path, &bytes)?;
-
-        if let Err(err) = host.check_handle_live(ws) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        fs::rename(&tmp_path, path).map_err(|e| KernelError::Io(e.to_string()))?;
-        sync_parent_dir(path)?;
-        Ok(graph_canonical_hash)
-    }
-
-    /// Restrict optional-CAS `save_if_disk_matches` to crate-internal helpers.
-    /// Public callers must use `save_replace` with a mandatory `expected_disk_digest`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn save_if_disk_matches(
-        path: &Path,
-        host: &Host,
-        ws: &WorkspaceHandle,
-        publication: &PublicationLedger,
-        expected_disk_digest: Option<&str>,
-        optional_extensions: BTreeMap<String, String>,
-        required_features: BTreeSet<String>,
-    ) -> Result<String, KernelError> {
-        let _lock = acquire_os_lock(path)?;
-        if let Some(expected_digest) = expected_disk_digest {
-            let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
-            let current: PersistedSnapshot =
-                serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
-            if current.payload_digest != expected_digest {
-                return Err(KernelError::StaleRevision);
-            }
-        }
-        Self::write_snapshot_locked(
-            path,
-            host,
-            ws,
-            publication,
-            optional_extensions,
-            required_features,
-        )
-    }
-
     /// Return the current on-disk `payload_digest` without modifying state (for CAS saves).
     pub fn peek_disk_digest(path: &Path) -> Result<String, KernelError> {
         let _lock = acquire_os_lock(path)?;
@@ -503,91 +338,6 @@ impl DurableWorkspaceStore {
         let snap: PersistedSnapshot =
             serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
         Ok(snap.payload_digest)
-    }
-
-    pub fn load_into(
-        path: &Path,
-        host: &Host,
-        ws: &WorkspaceHandle,
-    ) -> Result<(String, PublicationLedger), KernelError> {
-        let loaded = Self::load_snapshot_full(path, host, ws, None, &BTreeSet::new())?;
-        Ok((loaded.graph_hash, loaded.publication))
-    }
-
-    pub fn load_into_with_cas(
-        path: &Path,
-        host: &Host,
-        ws: &WorkspaceHandle,
-        expected_current_hash: Option<&str>,
-        supported_features: &BTreeSet<String>,
-    ) -> Result<(String, PublicationLedger), KernelError> {
-        let loaded =
-            Self::load_snapshot_full(path, host, ws, expected_current_hash, supported_features)?;
-        Ok((loaded.graph_hash, loaded.publication))
-    }
-
-    /// Item 8: Load snapshot preserving `optional_extensions` and `required_features`.
-    pub fn load_snapshot_full(
-        path: &Path,
-        host: &Host,
-        ws: &WorkspaceHandle,
-        expected_current_hash: Option<&str>,
-        supported_features: &BTreeSet<String>,
-    ) -> Result<LoadedSnapshot, KernelError> {
-        let _lock = acquire_os_lock(path)?;
-        let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
-        let snap: PersistedSnapshot =
-            serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
-
-        let computed = digest_body(&snap.body)?;
-        if computed != snap.payload_digest {
-            return Err(KernelError::Conflict);
-        }
-
-        let env = Envelope {
-            schema_version: snap.body.schema_version,
-            codec_version: snap.body.codec_version,
-            storage_version: snap.body.storage_version,
-            capability_abi_version: snap.body.capability_abi_version,
-            payload_json: String::new(),
-            optional_extensions: snap.body.optional_extensions.clone(),
-            required_features: snap.body.required_features.clone(),
-        };
-        env.validate(supported_features)?;
-
-        let mut graph = GraphState::new();
-        for node in snap.body.graph.nodes {
-            graph = graph.with_node_added(FastNode::from(node));
-        }
-        for edge in snap.body.graph.edges {
-            graph = graph.with_edge_added(FastEdge::from(edge));
-        }
-
-        // Item 2: Verify graph hash matches the committed snapshot binding and
-        // every publication record belongs to the authorized workspace.
-        if graph.canonical_hash() != snap.body.graph_canonical_hash {
-            return Err(KernelError::Conflict);
-        }
-        if !snap
-            .body
-            .publication
-            .verify_all_belong_to(&ws.partition_key())
-        {
-            return Err(KernelError::Denied);
-        }
-
-        let graph_hash = host.import_partition_checked(
-            ws,
-            &snap.body.owner_partition,
-            graph,
-            expected_current_hash,
-        )?;
-        Ok(LoadedSnapshot {
-            graph_hash,
-            publication: snap.body.publication,
-            optional_extensions: snap.body.optional_extensions,
-            required_features: snap.body.required_features,
-        })
     }
 }
 
