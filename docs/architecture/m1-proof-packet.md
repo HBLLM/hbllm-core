@@ -1,6 +1,36 @@
 # V4 M0/M1 Rust Migration Proof Packet
 
-Branch: `feat/rust-hcir-migration` · Verified baseline commit: `c08b2625` (latest verified Session 18 correctness hardening layered on `ee006fda`)  
+> **Current Summary (Session 19 — layered on `471a714b6b97dded3ef27a9d22d13a29497c7395`):**
+> - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64`
+> - **Decision:** **READY FOR M1 REVIEW** (pure-Rust kernel, standalone runner, and strict Python wrapper boundary; **M2–M6** not started)
+> - **Verified Totals:** `cargo test --workspace --no-default-features`: **100% passed across all 11 crates** (including **48/48** `hbllm_hcir_kernel`); `--features failpoints --test session19_matrix`: **7/7 passed** (includes `f1_failpoints_before_rename_and_after_rename_before_dir_sync`); `cargo clippy` (default & `failpoints`): **0 warnings**; `test_rust_abi_version.py` + `test_rust_native_equivalence.py`: **15/15 passed**; `test_hybrid_span_index_disk.py` + `test_cu_integrated_runtime_acceptance.py`: **51/51 passed**; `migration-check.sh reports/migration-progress m1`: **`0 mismatched, 0 unresolved`**.
+>
+> | ID | Category | Implementation | Test / Proof | Result |
+> | :--- | :--- | :--- | :--- | :--- |
+> | `D1` | Deletion auth & replay | `publication.rs::check_deletion_ticket` (`gen_matches` before `completed_deletions`), `authority.rs::begin_deletion_checked`, `runtime.rs::execute_registered_deletion_locked` | `d1_d2_deletion_auth_blocks_replayed_foreign_revoked_and_publish_as_delete` | PASS (`0` calls on rejected) |
+> | `D2` | Tenant/workspace/grant isolation | `authority.rs::{Host, check_grant, begin_deletion_checked}` | `d1_d2_*`, `g13_g14_g15_g16_workspace_authority_and_revocation` | PASS |
+> | `D3` | Durable obligations, missing adapter | `publication.rs::commit_tombstone_derived`, `runtime.rs::recover_pending_internal_locked` | `d3_publish_ab_restart_with_a_only_delete_restore_b_restart_twice` | PASS (`rec3=1, rec4=0`) |
+> | `D4` | Reduced target & version switch | `publication.rs::commit_document_with_targets` (`stale_to_delete`) | `d4_correct_with_reduced_targets_and_version_switch_accounts_for_every_old_copy` | PASS |
+> | `D5` | Repeat tombstone & blocked recreate | `publication.rs::{commit_document_with_targets, commit_tombstone_derived}` | `d5_d6_*`, `g20_multiprocess_stale_worker_cannot_overwrite_newer_generation` | PASS |
+> | `D6` | Verified deletion receipt & partial failure | `publication.rs::DurableDeletionReceipt::from_verified_absence`, `runtime.rs::tombstone_and_publish` | `d5_d6_blocked_recreation_repeat_tombstone_fake_success_and_partial_failure` | PASS |
+> | `D7` | Abort before delete / after index persist | `runtime.rs::open_or_init`, `store.rs::acquire_os_lock` | `genuine_abort_between_tombstone_persist_and_index_delete_auto_recovers`, `g20_genuine_abort_inside_native_search_publish_auto_recovers` | PASS |
+> | `D8` | Concurrent stale / revoke / ordering | `store.rs::acquire_os_lock`, `authority.rs::check_grant`, `runtime.rs::verify_disk_revision_locked` | `independent_runtimes_share_disk_stale_writer_cannot_touch_derived_index`, `d1_d2_*` | PASS (sequentialized revoke + cross-host disk lock) |
+> | `F1` | Pre-rename vs post-rename dir-sync failure | `store.rs::{save_owned_locked, write_staged_synced, PersistFailpoint}`, `KernelError::UncertainCommit`, `runtime.rs::fenced` | `f1_failpoints_before_rename_and_after_rename_before_dir_sync` (`--features failpoints`), `failed_persistence_rolls_back_live_state_for_disk_permission_and_exhaustion` | PASS |
+> | `F2` | Same-host CAS rollback & stale process | `authority.rs::restore_rollback_checkpoint_if_revision`, `store.rs::save_owned_locked` | `independent_runtimes_share_disk_*`, `g20_multiprocess_*` | PASS |
+> | `F3` | Corrupt, truncated, incompatible, legacy | `store.rs::restore_owned_locked`, `publication.rs::migrate_legacy_entries` | `f3_corrupt_truncated_incompatible_and_legacy_snapshot_handling` | PASS |
+> | `G1` | Node ownership & independent facts | `authority.rs::{PartitionState::node_owners, STANDALONE_NODE_OWNER}` | `g1_doc_owned_node_removed_while_shared_and_standalone_facts_survive` | PASS |
+> | `E1` | End-to-end two-workspace lifecycle | `runtime.rs::WorkspaceRuntime` | `complete_integrated_lifecycle_concurrent_correction_deletion_and_two_aborts`, `full_production_lifecycle_two_isolated_workspaces_with_genuine_abort` | PASS |
+> | `Py` | Strict Python boundary & true blocked cancellation | `hbllm/native/registry.py`, `hbllm/hcir/stores/hybrid_span_index.py` (`from_sqlite_to_native(..., require_native=True)`) | `test_app_level_registry_and_hybrid_index_zero_fallback` (`threading.Event` signaled inside active blocked worker thread, `PythonHybridSpanIndex.__init__` forbidden) | PASS (`15/15`) |
+>
+> **Known Residual Risks / Out-of-Scope Items:**
+> 1. `.github/workflows/ci.yml` `test` job loops `for crate in rust/*/; do maturin build ...` and should skip pure-Rust `rust/hcir_kernel` (no Python wheel).
+> 2. Legacy pre-Session-19 snapshots lacking `node_owners` intentionally fail closed on raw `restore_owned` (integrity field-set change); `PublicationLedger::migrate_legacy_entries()` handles lossless in-memory ledger migration during an explicit upgrade.
+> 3. Python-side serving/SQLite cutover (`hbllm/serving/`, `SpanStore`, `HybridSpanIndex`) and frozen V4 ledgers remain in **M2–M6**.
+> 4. Power-loss `fsync` guarantees depend on underlying OS/filesystem (tested on macOS APFS `Darwin 24.6.0 x86_64`); Linux CI run recommended before merge.
+
+---
+
+Branch: `feat/rust-hcir-migration` · Verified baseline commit: `c08b2625` (latest verified Session 19 layered on `471a714b`)
 Original frozen audit tables remain untouched under `HBLLM_Rust_Migration/audit/`.  
 Local writable progress copy with full `.tsv` ledgers and `proof/*.txt` files: `reports/migration-progress/`.
 

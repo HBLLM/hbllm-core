@@ -16,6 +16,40 @@ use crate::publication::{
     DerivedWorkTicket, DurableIndexReceipt, ProjectionKind, PublicationLedger, PublishOutcome,
 };
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(feature = "failpoints")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PersistFailpoint {
+    BeforeRename,
+    AfterRenameBeforeDirSync,
+}
+
+#[cfg(feature = "failpoints")]
+thread_local! {
+    static NEXT_PERSIST_FAILPOINT: std::cell::Cell<Option<PersistFailpoint>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "failpoints")]
+pub fn arm_persist_failpoint(fp: Option<PersistFailpoint>) {
+    NEXT_PERSIST_FAILPOINT.with(|c| c.set(fp));
+}
+
+#[cfg(feature = "failpoints")]
+fn take_persist_failpoint(expected: PersistFailpoint) -> bool {
+    NEXT_PERSIST_FAILPOINT.with(|c| {
+        if c.get() == Some(expected) {
+            c.set(None);
+            true
+        } else {
+            false
+        }
+    })
+}
+
 /// Item 1: Canonical node representation using `BTreeMap` for deterministic serialization.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CanonicalNode {
@@ -110,6 +144,9 @@ struct SnapshotBody {
     graph_canonical_hash: String,
     optional_extensions: BTreeMap<String, String>,
     required_features: BTreeSet<String>,
+    /// Tracks document ownership of each graph node ID (G1).
+    #[serde(default)]
+    node_owners: BTreeMap<String, BTreeSet<String>>,
     graph: PersistedGraph,
     publication: PublicationLedger,
 }
@@ -145,12 +182,14 @@ fn write_staged_synced(path: &Path, bytes: &[u8]) -> Result<std::path::PathBuf, 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| KernelError::Io(e.to_string()))?;
     }
-    let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
+    let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_extension(format!("tmp.{}.{}", std::process::id(), seq));
     let mut file = File::create(&tmp_path).map_err(|e| KernelError::Io(e.to_string()))?;
-    file.write_all(bytes)
-        .map_err(|e| KernelError::Io(e.to_string()))?;
-    file.sync_all()
-        .map_err(|e| KernelError::Io(e.to_string()))?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(KernelError::Io(err.to_string()));
+    }
     drop(file);
     Ok(tmp_path)
 }
@@ -269,6 +308,7 @@ impl DurableWorkspaceStore {
             graph_canonical_hash: graph_canonical_hash.clone(),
             optional_extensions: capture.optional_extensions,
             required_features: capture.required_features,
+            node_owners: capture.node_owners,
             graph: PersistedGraph { nodes, edges },
             publication: capture.publication,
         };
@@ -290,8 +330,28 @@ impl DurableWorkspaceStore {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
-        fs::rename(&tmp_path, path).map_err(|e| KernelError::Io(e.to_string()))?;
-        sync_parent_dir(path)?;
+        #[cfg(feature = "failpoints")]
+        if take_persist_failpoint(PersistFailpoint::BeforeRename) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(KernelError::Io("injected failure before rename".into()));
+        }
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(KernelError::Io(err.to_string()));
+        }
+        // Rename ALREADY succeeded! Any directory-sync failure below means the new
+        // snapshot is on disk with uncertain power-loss durability.
+        #[cfg(feature = "failpoints")]
+        if take_persist_failpoint(PersistFailpoint::AfterRenameBeforeDirSync) {
+            return Err(KernelError::UncertainCommit(
+                "injected dir sync failure after rename".into(),
+            ));
+        }
+        if let Err(err) = sync_parent_dir(path) {
+            return Err(KernelError::UncertainCommit(format!(
+                "parent directory sync failed after rename: {err}"
+            )));
+        }
         Ok((graph_canonical_hash, payload_digest))
     }
 
@@ -305,9 +365,20 @@ impl DurableWorkspaceStore {
         supported_features: &BTreeSet<String>,
     ) -> Result<(String, String, u64), KernelError> {
         let _lock = acquire_os_lock(path)?;
+        Self::restore_owned_locked(path, host, ws, expected_tx_revision, supported_features)
+    }
+
+    /// Same as `restore_owned`, for callers already holding `acquire_os_lock(path)`.
+    pub(crate) fn restore_owned_locked(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        expected_tx_revision: Option<u64>,
+        supported_features: &BTreeSet<String>,
+    ) -> Result<(String, String, u64), KernelError> {
         host.check_handle_live(ws)?;
         let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
-        let snap: PersistedSnapshot =
+        let mut snap: PersistedSnapshot =
             serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
 
         let computed = digest_body(&snap.body)?;
@@ -345,6 +416,10 @@ impl DurableWorkspaceStore {
             return Err(KernelError::Denied);
         }
 
+        // Migrate pre-Session-19 pending_by_kind/visible_by_kind/pending_deletions_by_kind
+        // losslessly into Session 19's `pending_obligations` and `materialized_targets`.
+        snap.body.publication.migrate_legacy_entries();
+
         let tx_rev = snap.body.tx_revision;
         let graph_hash = host.restore_workspace_snapshot(
             ws,
@@ -355,6 +430,7 @@ impl DurableWorkspaceStore {
                 publication: snap.body.publication,
                 optional_extensions: snap.body.optional_extensions,
                 required_features: snap.body.required_features,
+                node_owners: snap.body.node_owners,
             },
             expected_tx_revision,
         )?;
@@ -569,6 +645,55 @@ impl DurablePublicationStore {
         host.check_handle_live(ws)?;
         let ledger = Self::load(path)?;
         Ok(ledger.pending_tickets_for(&ws.partition_key()))
+    }
+
+    /// Workspace-bound query listing pending deletion tickets owned by `ws`.
+    pub fn pending_deletion_tickets_for_ws(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+    ) -> Result<Vec<DerivedWorkTicket>, KernelError> {
+        let _lock = acquire_os_lock(path)?;
+        host.check_handle_live(ws)?;
+        let ledger = Self::load(path)?;
+        Ok(ledger.pending_deletion_tickets_for(&ws.partition_key()))
+    }
+
+    /// Two-phase coordinated deletion under the OS lock: approves deletion ticket
+    /// BEFORE invoking `remove_index`, verifies `DurableDeletionReceipt` proving
+    /// durable absence, re-checks handle authority, and persists confirmation.
+    pub fn execute_coordinated_delete_for_ws<F>(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        ticket: &DerivedWorkTicket,
+        adapter_id: &str,
+        target_id: &str,
+        remove_index: F,
+    ) -> Result<PublishOutcome, KernelError>
+    where
+        F: FnOnce(
+            &DerivedWorkTicket,
+        ) -> Result<crate::publication::DurableDeletionReceipt, KernelError>,
+    {
+        let _lock = acquire_os_lock(path)?;
+        host.check_handle_live(ws)?;
+        if ticket.partition_key != ws.partition_key() {
+            return Err(KernelError::Denied);
+        }
+        let mut ledger = Self::load(path)?;
+        let approval = ledger.begin_deletion(ticket);
+        if approval != PublishOutcome::Published {
+            return Ok(approval);
+        }
+        let receipt = remove_index(ticket)?;
+        receipt.verify_persistent(adapter_id, target_id, ticket)?;
+        host.check_handle_live(ws)?;
+        let outcome = ledger.confirm_deletion(ticket);
+        if outcome == PublishOutcome::Published {
+            Self::write_atomic(path, &ledger)?;
+        }
+        Ok(outcome)
     }
 
     /// Item 4: Workspace-bound visible projection read.

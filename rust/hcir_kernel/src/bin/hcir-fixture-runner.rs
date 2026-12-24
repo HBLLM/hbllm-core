@@ -224,6 +224,49 @@ fn main() -> ExitCode {
             println!("{gen}");
             ExitCode::SUCCESS
         }
+        "pub-clean-deletes" => {
+            if args.len() < 4 {
+                eprintln!("pub-clean-deletes requires <ledger_path> <partition>");
+                return ExitCode::from(2);
+            }
+            let host = Host::new();
+            let ws = open_ws(&host, &args[3]);
+            let artifact_path = path.with_extension("proj.json");
+            let pending =
+                DurablePublicationStore::pending_deletion_tickets_for_ws(path, &host, &ws).unwrap();
+            let mut cleaned = 0usize;
+            for ticket in pending {
+                let target_id = artifact_path.to_string_lossy().to_string();
+                let out = DurablePublicationStore::execute_coordinated_delete_for_ws(
+                    path,
+                    &host,
+                    &ws,
+                    &ticket,
+                    "fixture-runner/1.0",
+                    &target_id,
+                    |t| {
+                        if artifact_path.exists() {
+                            std::fs::remove_file(&artifact_path)
+                                .map_err(|e| KernelError::Io(e.to_string()))?;
+                        }
+                        let absent = !artifact_path.exists();
+                        hbllm_hcir_kernel::DurableDeletionReceipt::from_verified_absence(
+                            "fixture-runner/1.0",
+                            &target_id,
+                            t,
+                            Some(&artifact_path),
+                            absent,
+                        )
+                    },
+                )
+                .unwrap();
+                if out == hbllm_hcir_kernel::PublishOutcome::Published {
+                    cleaned += 1;
+                }
+            }
+            println!("{cleaned}");
+            ExitCode::SUCCESS
+        }
         "pub-lock-hold" => {
             if args.len() < 4 {
                 eprintln!("pub-lock-hold requires <ledger_path> <ready_file>");

@@ -245,32 +245,71 @@ def test_app_level_registry_and_hybrid_index_zero_fallback(monkeypatch, tmp_path
         h.doc_id for h in py_idx.query(tenant_id="t1", query_text="orchid", top_k=5)
     ]
 
-    # Async cancellation leaves existing snapshot intact and raises CancelledError cleanly.
+    # Async cancellation: signal INSIDE the active blocked worker thread BEFORE completion,
+    # cancel the awaiting task while blocked, verify event loop stays responsive, release
+    # the worker in `finally`, wait for actual exit, and verify fresh query + snapshot reload.
+    import threading
+
     native_idx.save_native_snapshot(snap)
     before_bytes = snap.read_bytes()
+    entered_worker = threading.Event()
+    release_worker = threading.Event()
+    worker_finished = threading.Event()
+    orig_query = native_idx.query
+
+    def _blocked_query(**kwargs):
+        entered_worker.set()
+        assert release_worker.wait(timeout=5.0), "worker release timed out"
+        try:
+            return orig_query(**kwargs)
+        finally:
+            worker_finished.set()
 
     async def _cancel_search() -> None:
-        started = asyncio.Event()
-
-        async def _work() -> list[str]:
-            hits = await asyncio.to_thread(
-                native_idx.query, tenant_id="t1", query_text="orchid", top_k=5
-            )
-            started.set()
-            await asyncio.sleep(10)
-            return [h.doc_id for h in hits]
-
-        task = asyncio.create_task(_work())
-        await started.wait()
+        task = asyncio.create_task(
+            asyncio.to_thread(_blocked_query, tenant_id="t1", query_text="orchid", top_k=5)
+        )
+        # Wait on executor-independent poll until the active thread is genuinely blocked.
+        for _ in range(500):
+            if entered_worker.is_set():
+                break
+            await asyncio.sleep(0.005)
+        assert entered_worker.is_set(), "worker never entered blocked section"
+        assert not worker_finished.is_set(), "worker must still be active when cancelling"
         task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            release_worker.set()
 
     asyncio.run(_cancel_search())
+    assert worker_finished.wait(timeout=5.0), "blocked native worker did not exit cleanly"
     assert snap.read_bytes() == before_bytes
+    reloaded_idx = hsi_mod.HybridSpanIndex(use_native=True, require_native=True, snapshot_path=snap)
+    assert [h.doc_id for h in reloaded_idx.query(tenant_id="t1", query_text="orchid", top_k=5)] == [
+        "d1"
+    ]
+
+    # Instrument Python fallback constructor to explode if ever invoked.
+    def _forbid_py_fallback(*_args, **_kwargs):
+        raise AssertionError("PythonHybridSpanIndex fallback must NOT be invoked")
 
     monkeypatch.setattr(hsi_mod, "_RustHybridSpanIndex", None)
+    monkeypatch.setattr(hsi_mod.PythonHybridSpanIndex, "__init__", _forbid_py_fallback)
     with pytest.raises(RuntimeError, match="silent Python fallback is disabled"):
+        hsi_mod.HybridSpanIndex(use_native=True, require_native=True)
+    with pytest.raises(RuntimeError, match="silent Python fallback is disabled"):
+        hsi_mod.HybridSpanIndex.from_sqlite_to_native(
+            tmp_path / "span_index.db", require_native=True
+        )
+
+    # Init failure propagates explicitly without invoking Python fallback.
+    def _boom_init():
+        raise OSError("simulated native init failure")
+
+    monkeypatch.setattr(hsi_mod, "_RustHybridSpanIndex", _boom_init)
+    with pytest.raises(OSError, match="simulated native init failure"):
         hsi_mod.HybridSpanIndex(use_native=True, require_native=True)
 
     # 3. Geodesic application path parity: native vs pure-Python agree identically.

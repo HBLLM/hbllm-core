@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use hbllm_hcir_graph::FastNode;
 use hbllm_hcir_kernel::{
-    DerivedWorkTicket, DurableIndexReceipt, Host, KernelError, ProjectionKind,
-    ProjectionTransformer, WorkspaceRuntime,
+    DerivedWorkTicket, DurableDeletionReceipt, DurableIndexReceipt, Host, KernelError,
+    ProjectionKind, ProjectionTransformer, WorkspaceRuntime,
 };
 use hbllm_semantic_search::NativeHybridSpanIndex;
 
@@ -74,6 +74,10 @@ impl ProjectionTransformer for CountingSearchTransformer {
         TRANSFORM_VER
     }
 
+    fn target_id(&self) -> String {
+        self.index_path.to_string_lossy().to_string()
+    }
+
     fn apply_and_persist(
         &self,
         ticket: &DerivedWorkTicket,
@@ -104,30 +108,51 @@ impl ProjectionTransformer for CountingSearchTransformer {
             std::process::abort();
         }
 
-        DurableIndexReceipt::from_persisted_file_for_adapter(
+        DurableIndexReceipt::from_persisted_target_file(
             self.adapter_id(),
+            self.target_id(),
             ticket,
             payload,
             &self.index_path,
         )
     }
 
-    fn remove_and_persist(&self, ticket: &DerivedWorkTicket) -> Result<(), KernelError> {
+    fn remove_and_persist(
+        &self,
+        ticket: &DerivedWorkTicket,
+    ) -> Result<DurableDeletionReceipt, KernelError> {
         self.remove_calls.fetch_add(1, Ordering::SeqCst);
         if self.abort_on_delete_doc.as_deref() == Some(ticket.doc_id.as_str()) {
             // Genuine forced OS termination AFTER durable tombstone persistence
             // and BEFORE deleting the derived index document.
             std::process::abort();
         }
-        if !self.index_path.exists() {
-            return Ok(());
+        if self.index_path.exists() {
+            let mut idx =
+                NativeHybridSpanIndex::load_from_snapshot(self.index_path.to_str().unwrap())
+                    .map_err(|e| KernelError::Io(e.to_string()))?;
+            idx.remove_document(&self.tenant_id, &ticket.doc_id);
+            idx.save_snapshot(self.index_path.to_str().unwrap())
+                .map_err(|e| KernelError::Io(e.to_string()))?;
+            let mut verify =
+                NativeHybridSpanIndex::load_from_snapshot(self.index_path.to_str().unwrap())
+                    .map_err(|e| KernelError::Io(e.to_string()))?;
+            let absent = verify.remove_document(&self.tenant_id, &ticket.doc_id) == 0;
+            return DurableDeletionReceipt::from_verified_absence(
+                self.adapter_id(),
+                self.target_id(),
+                ticket,
+                Some(&self.index_path),
+                absent,
+            );
         }
-        let mut idx = NativeHybridSpanIndex::load_from_snapshot(self.index_path.to_str().unwrap())
-            .map_err(|e| KernelError::Io(e.to_string()))?;
-        idx.remove_document(&self.tenant_id, &ticket.doc_id);
-        idx.save_snapshot(self.index_path.to_str().unwrap())
-            .map_err(|e| KernelError::Io(e.to_string()))?;
-        Ok(())
+        DurableDeletionReceipt::from_verified_absence(
+            self.adapter_id(),
+            self.target_id(),
+            ticket,
+            Some(&self.index_path),
+            true,
+        )
     }
 }
 
@@ -389,16 +414,38 @@ fn failed_persistence_rolls_back_live_state_for_disk_permission_and_exhaustion()
     assert!(rt.optional_extensions().unwrap().is_empty());
     rt.set_max_snapshot_bytes(None);
 
-    // (b) Disk failure: parent path is a regular file -> Io error & full rollback.
+    // (b) Disk failure: parent path is a regular file -> open_or_init fails closed.
     let blocker = dir.join("not_a_dir");
     std::fs::write(&blocker, b"file").unwrap();
+    let bad_host = Host::new();
+    bad_host.set_access("t1", "w1", "alice", true).unwrap();
+    let bad_ad = Arc::new(CountingSearchTransformer::new("t1", dir.join("bad.hbhs")));
+    assert!(matches!(
+        WorkspaceRuntime::open_or_init(
+            bad_host,
+            "t1",
+            "w1",
+            "alice",
+            blocker.join("ws.snap"),
+            vec![bad_ad.clone()],
+            &BTreeSet::new(),
+        ),
+        Err(KernelError::Io(_))
+    ));
+    assert_eq!(bad_ad.apply_calls.load(Ordering::SeqCst), 0);
+
+    // Also test disk failure on an already-open runtime whose snapshot path becomes a directory.
+    let bad_dir = dir.join("bad_open");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    let bad_snap = bad_dir.join("ws.snap");
     let (mut rt_bad, _, ad_bad) = open_rt(
         "t1",
         "w1",
         "alice",
-        &blocker.join("ws.snap"),
-        Arc::new(CountingSearchTransformer::new("t1", dir.join("bad.hbhs"))),
+        &bad_snap,
+        Arc::new(CountingSearchTransformer::new("t1", dir.join("bad2.hbhs"))),
     );
+    std::fs::create_dir_all(&bad_snap).unwrap();
     assert!(matches!(
         rt_bad.commit_and_publish(
             node("n1", "nope"),

@@ -1420,11 +1420,20 @@ class HybridSpanIndex:
         *,
         snapshot_path: Path | str | None = None,
         dense_encoder: DenseVectorIndex | None = None,
+        require_native: bool = False,
     ) -> HybridSpanIndex:
-        """Load SQLite disk index into Rust NativeHybridSpanIndex with ``.hbhs`` snapshot cache."""
+        """Load SQLite disk index into Rust NativeHybridSpanIndex with ``.hbhs`` snapshot cache.
+
+        When ``require_native=True``, raises ``RuntimeError`` instead of silently
+        falling back to ``PythonHybridSpanIndex``.
+        """
         db_p = Path(disk_index_path)
         snap_p = Path(snapshot_path) if snapshot_path is not None else db_p.with_suffix(".hbhs")
-        idx = cls(use_native=True, dense_encoder=dense_encoder)
+        idx = cls(
+            use_native=True,
+            require_native=require_native,
+            dense_encoder=dense_encoder,
+        )
         if not idx.is_native:
             return cls(disk_index_path=db_p, dense_encoder=dense_encoder)
         if snap_p.is_file() and (

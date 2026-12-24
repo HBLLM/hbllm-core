@@ -103,12 +103,20 @@ fn g20_stale_worker_delete_recreate_and_duplicate_receipt() {
     );
     assert_eq!(ledger.pending_count("p1"), 0);
 
-    // Tombstone + recreation increments incarnation and never reuses old ticket.
+    // Tombstone derives deletion obligations; recreation is blocked until cleanup confirms.
     let _tomb_gen = ledger.commit_tombstone("p1", "doc").unwrap();
     assert_eq!(
         ledger.publish_projection(&t3, "sunflower"),
         PublishOutcome::Superseded
     );
+    assert_eq!(
+        ledger.commit_document("p1", "doc", "recreated", "v1", ProjectionKind::SearchIndex),
+        Err(KernelError::Conflict)
+    );
+    for dt in ledger.pending_deletion_tickets_for("p1") {
+        assert_eq!(ledger.begin_deletion(&dt), PublishOutcome::Published);
+        assert_eq!(ledger.confirm_deletion(&dt), PublishOutcome::Published);
+    }
     let t_new = ledger
         .commit_document("p1", "doc", "recreated", "v1", ProjectionKind::SearchIndex)
         .unwrap();

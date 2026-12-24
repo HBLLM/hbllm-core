@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use hbllm_hcir_graph::FastNode;
 use hbllm_hcir_kernel::{
-    DerivedWorkTicket, DurableIndexReceipt, DurableWorkspaceStore, Host, KernelError,
-    ProjectionKind, ProjectionTransformer, WorkspaceRuntime,
+    DerivedWorkTicket, DurableDeletionReceipt, DurableIndexReceipt, DurableWorkspaceStore, Host,
+    KernelError, ProjectionKind, ProjectionTransformer, TicketOperation, WorkspaceRuntime,
 };
 use hbllm_semantic_search::NativeHybridSpanIndex;
 
@@ -56,6 +56,10 @@ impl ProjectionTransformer for NativeSearchTransformer {
         SEARCH_TRANSFORM_VERSION
     }
 
+    fn target_id(&self) -> String {
+        self.index_path.to_string_lossy().to_string()
+    }
+
     fn apply_and_persist(
         &self,
         ticket: &DerivedWorkTicket,
@@ -87,24 +91,45 @@ impl ProjectionTransformer for NativeSearchTransformer {
             std::process::abort();
         }
 
-        DurableIndexReceipt::from_persisted_file_for_adapter(
+        DurableIndexReceipt::from_persisted_target_file(
             self.adapter_id(),
+            self.target_id(),
             ticket,
             payload,
             &self.index_path,
         )
     }
 
-    fn remove_and_persist(&self, ticket: &DerivedWorkTicket) -> Result<(), KernelError> {
-        if !self.index_path.exists() {
-            return Ok(());
+    fn remove_and_persist(
+        &self,
+        ticket: &DerivedWorkTicket,
+    ) -> Result<DurableDeletionReceipt, KernelError> {
+        if self.index_path.exists() {
+            let mut idx =
+                NativeHybridSpanIndex::load_from_snapshot(self.index_path.to_str().unwrap())
+                    .map_err(|e| KernelError::Io(e.to_string()))?;
+            idx.remove_document(&self.tenant_id, &ticket.doc_id);
+            idx.save_snapshot(self.index_path.to_str().unwrap())
+                .map_err(|e| KernelError::Io(e.to_string()))?;
+            let mut verify =
+                NativeHybridSpanIndex::load_from_snapshot(self.index_path.to_str().unwrap())
+                    .map_err(|e| KernelError::Io(e.to_string()))?;
+            let absent = verify.remove_document(&self.tenant_id, &ticket.doc_id) == 0;
+            return DurableDeletionReceipt::from_verified_absence(
+                self.adapter_id(),
+                self.target_id(),
+                ticket,
+                Some(&self.index_path),
+                absent,
+            );
         }
-        let mut idx = NativeHybridSpanIndex::load_from_snapshot(self.index_path.to_str().unwrap())
-            .map_err(|e| KernelError::Io(e.to_string()))?;
-        idx.remove_document(&self.tenant_id, &ticket.doc_id);
-        idx.save_snapshot(self.index_path.to_str().unwrap())
-            .map_err(|e| KernelError::Io(e.to_string()))?;
-        Ok(())
+        DurableDeletionReceipt::from_verified_absence(
+            self.adapter_id(),
+            self.target_id(),
+            ticket,
+            Some(&self.index_path),
+            true,
+        )
     }
 }
 
@@ -423,6 +448,9 @@ fn unverifiable_byte_only_and_wrong_adapter_receipts_rejected() {
         input_digest: "abc".to_string(),
         transform_version: "v1".to_string(),
         projection_kind: ProjectionKind::SearchIndex,
+        operation: TicketOperation::Publish,
+        adapter_id: SEARCH_ADAPTER_ID.to_string(),
+        target_id: artifact.to_string_lossy().to_string(),
     };
 
     // Wrong adapter_id and altered on-disk file MUST be rejected.

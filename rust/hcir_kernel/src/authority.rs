@@ -15,7 +15,9 @@ use hbllm_hcir_graph::{FastEdge, FastNode, GraphState};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::publication::{DerivedWorkTicket, ProjectionKind, PublicationLedger, PublishOutcome};
+use crate::publication::{
+    DerivedWorkTicket, ProjectionKind, PublicationLedger, PublishOutcome, TicketOperation,
+};
 
 static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -91,6 +93,9 @@ pub enum KernelError {
     Exhausted,
     Io(String),
     Codec(String),
+    /// Post-rename directory sync failed or commit durability is uncertain.
+    /// Callers MUST NOT blindly roll back in-memory state; fence until safe reopen.
+    UncertainCommit(String),
 }
 
 impl std::fmt::Display for KernelError {
@@ -105,6 +110,8 @@ impl std::error::Error for KernelError {}
 /// Graph, transaction position, publication ledger (generations, pending work,
 /// visible projections, tombstones), and schema extensions always move together
 /// under ONE transaction boundary.
+pub(crate) const STANDALONE_NODE_OWNER: &str = "__standalone__";
+
 #[derive(Clone, Default)]
 pub(crate) struct PartitionState {
     pub(crate) graph: GraphState,
@@ -112,6 +119,8 @@ pub(crate) struct PartitionState {
     pub(crate) publication: PublicationLedger,
     pub(crate) optional_extensions: BTreeMap<String, String>,
     pub(crate) required_features: BTreeSet<String>,
+    /// Tracks which documents (or `__standalone__`) own each node ID (G1).
+    pub(crate) node_owners: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Consistent snapshot captured from a single `HostState` lock acquisition.
@@ -123,6 +132,7 @@ pub(crate) struct WorkspaceSnapshotCapture {
     pub(crate) publication: PublicationLedger,
     pub(crate) optional_extensions: BTreeMap<String, String>,
     pub(crate) required_features: BTreeSet<String>,
+    pub(crate) node_owners: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Default)]
@@ -241,6 +251,7 @@ impl Host {
             publication: ps.publication.clone(),
             optional_extensions: ps.optional_extensions.clone(),
             required_features: ps.required_features.clone(),
+            node_owners: ps.node_owners.clone(),
         })
     }
 
@@ -279,6 +290,7 @@ impl Host {
                 publication: snap.publication,
                 optional_extensions: snap.optional_extensions,
                 required_features: snap.required_features,
+                node_owners: snap.node_owners,
             },
         );
         Ok(hash)
@@ -340,7 +352,10 @@ impl Host {
         ticket: &DerivedWorkTicket,
         rendered_payload: &str,
     ) -> Result<PublishOutcome, KernelError> {
-        if ws.host_id != self.host_id || ticket.partition_key != ws.partition.canonical_id() {
+        if ws.host_id != self.host_id
+            || ticket.partition_key != ws.partition.canonical_id()
+            || ticket.operation != TicketOperation::Publish
+        {
             return Err(KernelError::Denied);
         }
         let st = self.state.lock();
@@ -358,7 +373,10 @@ impl Host {
         ticket: &DerivedWorkTicket,
         rendered_payload: &str,
     ) -> Result<PublishOutcome, KernelError> {
-        if ws.host_id != self.host_id || ticket.partition_key != ws.partition.canonical_id() {
+        if ws.host_id != self.host_id
+            || ticket.partition_key != ws.partition.canonical_id()
+            || ticket.operation != TicketOperation::Publish
+        {
             return Err(KernelError::Denied);
         }
         let mut st = self.state.lock();
@@ -389,17 +407,25 @@ impl Host {
         Ok(st.partitions.get(&ws.partition).cloned())
     }
 
-    /// Restore a rollback checkpoint so failed snapshot persistence leaves zero
-    /// rejected mutations visible through live workspace handles.
-    pub(crate) fn restore_rollback_checkpoint(
+    /// Restore a rollback checkpoint ONLY if no other handle advanced `tx_revision`
+    /// beyond `expected_mutation_rev`. Prevents clobbering another handle's write.
+    pub(crate) fn restore_rollback_checkpoint_if_revision(
         &self,
         ws: &WorkspaceHandle,
         checkpoint: Option<PartitionState>,
+        expected_mutation_rev: u64,
     ) -> Result<(), KernelError> {
         if ws.host_id != self.host_id {
             return Err(KernelError::Denied);
         }
         let mut st = self.state.lock();
+        let current_rev = st
+            .partitions
+            .get(&ws.partition)
+            .map_or(0, |p| p.tx_revision);
+        if current_rev != expected_mutation_rev {
+            return Err(KernelError::Conflict);
+        }
         match checkpoint {
             Some(prev) => {
                 st.partitions.insert(ws.partition.clone(), prev);
@@ -427,13 +453,37 @@ impl Host {
         }))
     }
 
+    /// Non-mutating deletion approval check (phase 1) using the exact same ticket
+    /// predicate as `confirm_deletion_checked`.
+    pub(crate) fn begin_deletion_checked(
+        &self,
+        ws: &WorkspaceHandle,
+        ticket: &DerivedWorkTicket,
+    ) -> Result<PublishOutcome, KernelError> {
+        if ws.host_id != self.host_id
+            || ticket.partition_key != ws.partition.canonical_id()
+            || ticket.operation != TicketOperation::Delete
+        {
+            return Err(KernelError::Denied);
+        }
+        let st = self.state.lock();
+        check_grant(&st, &ws.partition, ws.epoch)?;
+        let Some(ps) = st.partitions.get(&ws.partition) else {
+            return Ok(PublishOutcome::Superseded);
+        };
+        Ok(ps.publication.begin_deletion(ticket))
+    }
+
     /// Confirm durable deletion of a pending tombstone ticket (bumps `tx_revision`).
     pub(crate) fn confirm_deletion_checked(
         &self,
         ws: &WorkspaceHandle,
         ticket: &DerivedWorkTicket,
     ) -> Result<PublishOutcome, KernelError> {
-        if ws.host_id != self.host_id || ticket.partition_key != ws.partition.canonical_id() {
+        if ws.host_id != self.host_id
+            || ticket.partition_key != ws.partition.canonical_id()
+            || ticket.operation != TicketOperation::Delete
+        {
             return Err(KernelError::Denied);
         }
         let mut st = self.state.lock();
@@ -593,9 +643,14 @@ impl CommitPort {
         let mut st = self.state.lock();
         check_grant(&st, &self.partition, self.epoch)?;
         let ps = st.partitions.entry(self.partition.clone()).or_default();
+        let node_id = node.id.clone();
         let next = ps.graph.with_node_added(node);
         let hash = next.canonical_hash();
         ps.graph = next;
+        ps.node_owners
+            .entry(node_id)
+            .or_default()
+            .insert(STANDALONE_NODE_OWNER.to_string());
         ps.tx_revision = ps
             .tx_revision
             .checked_add(1)
@@ -617,43 +672,16 @@ impl CommitPort {
         Ok(hash)
     }
 
-    /// Atomic knowledge transaction: commits graph node, bumps `tx_revision`, records
-    /// document content, invalidates prior visibility, and schedules all requested
-    /// derived projection tickets inside ONE `HostState` lock acquisition.
-    pub fn commit_knowledge(
+    /// Atomic knowledge transaction with explicit physical targets
+    /// `(kind, adapter_id, target_id, transform_version)`.
+    /// Tracks document ownership of `node.id` so tombstoning hides document-owned
+    /// nodes while preserving shared or independently supported facts (G1).
+    pub fn commit_knowledge_with_targets(
         &self,
         node: FastNode,
         doc_id: &str,
         content: &str,
-        transform_version: &str,
-        projection_kinds: &[ProjectionKind],
-    ) -> Result<(u64, Vec<DerivedWorkTicket>), KernelError> {
-        let mut st = self.state.lock();
-        check_grant(&st, &self.partition, self.epoch)?;
-        let pkey = self.partition.canonical_id();
-        let ps = st.partitions.entry(self.partition.clone()).or_default();
-        let next_rev = ps
-            .tx_revision
-            .checked_add(1)
-            .ok_or(KernelError::Exhausted)?;
-        let tickets = ps.publication.commit_document_with_projections(
-            pkey,
-            doc_id,
-            content,
-            transform_version,
-            projection_kinds,
-        )?;
-        ps.graph = ps.graph.with_node_added(node);
-        ps.tx_revision = next_rev;
-        Ok((next_rev, tickets))
-    }
-
-    /// Record a durable tombstone and pending deletion tickets for every affected projection
-    /// atomically inside ONE `HostState` lock acquisition.
-    pub fn tombstone_knowledge_with_projections(
-        &self,
-        doc_id: &str,
-        targets: &[(ProjectionKind, String)],
+        targets: &[(ProjectionKind, String, String, String)],
     ) -> Result<(u64, Vec<DerivedWorkTicket>), KernelError> {
         let mut st = self.state.lock();
         check_grant(&st, &self.partition, self.epoch)?;
@@ -665,23 +693,86 @@ impl CommitPort {
             .ok_or(KernelError::Exhausted)?;
         let tickets = ps
             .publication
-            .commit_tombstone_with_projections(&pkey, doc_id, targets)?;
+            .commit_document_with_targets(pkey, doc_id, content, targets)?;
+        let node_id = node.id.clone();
+        ps.graph = ps.graph.with_node_added(node);
+        ps.node_owners
+            .entry(node_id)
+            .or_default()
+            .insert(doc_id.to_string());
         ps.tx_revision = next_rev;
         Ok((next_rev, tickets))
     }
 
-    /// Record a durable tombstone atomically in the workspace-owned publication ledger.
-    pub fn tombstone_knowledge(&self, doc_id: &str) -> Result<u64, KernelError> {
+    /// Atomic knowledge transaction: commits graph node, bumps `tx_revision`, records
+    /// document content, invalidates prior visibility, and schedules all requested
+    /// derived projection tickets inside ONE `HostState` lock acquisition.
+    pub fn commit_knowledge(
+        &self,
+        node: FastNode,
+        doc_id: &str,
+        content: &str,
+        transform_version: &str,
+        projection_kinds: &[ProjectionKind],
+    ) -> Result<(u64, Vec<DerivedWorkTicket>), KernelError> {
+        let targets: Vec<(ProjectionKind, String, String, String)> = projection_kinds
+            .iter()
+            .map(|k| {
+                (
+                    k.clone(),
+                    String::new(),
+                    String::new(),
+                    transform_version.to_string(),
+                )
+            })
+            .collect();
+        self.commit_knowledge_with_targets(node, doc_id, content, &targets)
+    }
+
+    /// Derive durable tombstone cleanup obligations strictly from stored state and
+    /// remove `doc_id` from node ownership — removing a node from `graph` ONLY when
+    /// no other document or independent `__standalone__` assertion still supports it.
+    pub fn tombstone_knowledge_derived(
+        &self,
+        doc_id: &str,
+    ) -> Result<(u64, Vec<DerivedWorkTicket>), KernelError> {
         let mut st = self.state.lock();
         check_grant(&st, &self.partition, self.epoch)?;
         let pkey = self.partition.canonical_id();
         let ps = st.partitions.entry(self.partition.clone()).or_default();
-        let gen = ps.publication.commit_tombstone(&pkey, doc_id)?;
-        ps.tx_revision = ps
+        let next_rev = ps
             .tx_revision
             .checked_add(1)
             .ok_or(KernelError::Exhausted)?;
-        Ok(gen)
+        let (_gen, tickets) = ps.publication.commit_tombstone_derived(&pkey, doc_id)?;
+
+        let mut nodes_to_remove = Vec::new();
+        for (node_id, owners) in &mut ps.node_owners {
+            if owners.remove(doc_id) && owners.is_empty() {
+                nodes_to_remove.push(node_id.clone());
+            }
+        }
+        for nid in nodes_to_remove {
+            ps.node_owners.remove(&nid);
+            ps.graph = ps.graph.with_node_removed(&nid);
+        }
+        ps.tx_revision = next_rev;
+        Ok((next_rev, tickets))
+    }
+
+    /// Record a durable tombstone and pending deletion tickets derived from durable state.
+    pub fn tombstone_knowledge_with_projections(
+        &self,
+        doc_id: &str,
+        _targets: &[(ProjectionKind, String)],
+    ) -> Result<(u64, Vec<DerivedWorkTicket>), KernelError> {
+        self.tombstone_knowledge_derived(doc_id)
+    }
+
+    /// Record a durable tombstone atomically in the workspace-owned publication ledger.
+    pub fn tombstone_knowledge(&self, doc_id: &str) -> Result<u64, KernelError> {
+        let (rev, _tickets) = self.tombstone_knowledge_derived(doc_id)?;
+        Ok(rev)
     }
 
     /// Attach or update an unknown optional schema extension preserved across all

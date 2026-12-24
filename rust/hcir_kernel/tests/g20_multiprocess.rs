@@ -85,13 +85,35 @@ fn g20_multiprocess_stale_worker_cannot_overwrite_newer_generation() {
         assert_eq!(status, "live=sunflower visible=sunflower pending=0");
     }
 
-    // Tombstone + recreation never reuses old ticket r3 across processes.
+    // Tombstone + blocked recreation while cleanup owed -> clean -> recreation succeeds.
     let _tomb = run(&[
         "pub-tombstone",
         ledger.to_str().unwrap(),
         "t1::w1::alice",
         "doc1",
     ]);
+    let blocked = Command::new(bin)
+        .args([
+            "pub-commit",
+            ledger.to_str().unwrap(),
+            "t1::w1::alice",
+            "doc1",
+            "recreated",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !blocked.status.success(),
+        "recreation must be blocked while deletion cleanup is pending"
+    );
+    assert_eq!(
+        run(&[
+            "pub-clean-deletes",
+            ledger.to_str().unwrap(),
+            "t1::w1::alice",
+        ]),
+        "1"
+    );
     let t4_json = run(&[
         "pub-commit",
         ledger.to_str().unwrap(),
