@@ -50,9 +50,30 @@ pub enum PersistPausePoint {
     AfterPrepareBeforeRename,
     AfterRenameBeforeHostInstall,
     AfterRecoveryCompletedBeforeRemove,
+    AfterAbortCompletedBeforeRemove,
     AfterPrepareBeforeReconcileCleanup,
     AfterApprovalBeforeRemoval,
     AfterRemovalBeforeConfirmation,
+}
+
+#[cfg(feature = "failpoints")]
+pub type OsLockContentionHook = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+
+#[cfg(feature = "failpoints")]
+static OS_LOCK_CONTENTION_HOOK: parking_lot::Mutex<Option<OsLockContentionHook>> =
+    parking_lot::Mutex::new(None);
+
+#[cfg(feature = "failpoints")]
+pub fn set_os_lock_contention_hook(hook: Option<OsLockContentionHook>) {
+    *OS_LOCK_CONTENTION_HOOK.lock() = hook;
+}
+
+#[cfg(feature = "failpoints")]
+fn fire_os_lock_contention_hook(lock_path: &Path) {
+    let hook = OS_LOCK_CONTENTION_HOOK.lock().clone();
+    if let Some(cb) = hook {
+        cb(lock_path);
+    }
 }
 
 /// Centralized transaction phase classification (`M1-23-01`).
@@ -377,7 +398,21 @@ pub(crate) fn acquire_snapshot_os_lock(snapshot_path: &Path) -> Result<File, Ker
         .truncate(false)
         .open(&paths.lock_path)
         .map_err(|e| KernelError::Io(e.to_string()))?;
-    file.lock().map_err(|e| KernelError::Io(e.to_string()))?;
+    #[cfg(feature = "failpoints")]
+    {
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                fire_os_lock_contention_hook(&paths.lock_path);
+                file.lock().map_err(|e| KernelError::Io(e.to_string()))?;
+            }
+            Err(e) => return Err(KernelError::Io(e.to_string())),
+        }
+    }
+    #[cfg(not(feature = "failpoints"))]
+    {
+        file.lock().map_err(|e| KernelError::Io(e.to_string()))?;
+    }
     Ok(file)
 }
 
@@ -479,6 +514,8 @@ struct RecoveryRecord {
     is_initial_create: bool,
     #[serde(default)]
     staged_file_name: Option<String>,
+    #[serde(default)]
+    completed_outcome: Option<String>,
     previous_revision: Option<u64>,
     previous_digest: Option<String>,
     candidate_revision: u64,
@@ -909,6 +946,7 @@ pub(crate) fn mark_recovery_uncertain(
         phase: RecoveryPhase::Uncertain,
         is_initial_create: is_init,
         staged_file_name: staged,
+        completed_outcome: None,
         previous_revision: prev_rev,
         previous_digest: ctx.last_verified_digest.clone(),
         candidate_revision: ctx.candidate_revision,
@@ -1275,6 +1313,7 @@ impl DurableWorkspaceStore {
             phase: RecoveryPhase::Prepared,
             is_initial_create: expected_disk_digest.is_none(),
             staged_file_name,
+            completed_outcome: None,
             previous_revision,
             previous_digest: expected_disk_digest.map(str::to_string),
             candidate_revision: candidate_state.tx_revision,
@@ -1604,6 +1643,7 @@ impl DurableWorkspaceStore {
                 sync_parent_dir(path)?;
                 let mut done = rec.clone();
                 done.phase = RecoveryPhase::Completed;
+                done.completed_outcome = Some("reconciled_authoritative".to_string());
                 write_recovery_record(&paths, &done, false)?;
                 #[cfg(feature = "failpoints")]
                 fire_pause_hook(PersistPausePoint::AfterPrepareBeforeReconcileCleanup);
@@ -1700,8 +1740,42 @@ impl DurableWorkspaceStore {
         // metadata so unauthorized or replayed capabilities ALWAYS receive `Denied`.
         host.validate_recovery_capability(cap, ws, expected_op, path, None)?;
         let paths = derive_snapshot_meta_paths(path)?;
-        let LoadedRecovery::Current(rec) = read_recovery_record_checked(path, &paths)? else {
-            return Err(KernelError::Conflict);
+        let rec = match read_recovery_record_checked(path, &paths)? {
+            LoadedRecovery::Current(r) => r,
+            LoadedRecovery::None if choice == PreparedRecoveryChoice::AbortToPreviousState => {
+                // Allow retry ONLY when this fenced Host already durably wrote
+                // `Completed("aborted_*")` and only the post-unlink `sync_parent_dir`
+                // failed (`M1-25-02`). External deletion of an unresolved record
+                // still fails closed with `Err(Conflict)`.
+                let Some(pf) = host.pending_finalized_recovery(ws) else {
+                    return Err(KernelError::Conflict);
+                };
+                let Some(ctx) = host.recovery_context(ws)? else {
+                    return Err(KernelError::Conflict);
+                };
+                if pf.storage_key != paths.storage_key
+                    || ctx.storage_identity != StorageIdentity::from_path(path)
+                {
+                    return Err(KernelError::Conflict);
+                }
+                RecoveryRecord {
+                    version: RECOVERY_RECORD_VERSION,
+                    operation_id: pf.operation_id,
+                    partition: ctx.partition,
+                    storage_key: pf.storage_key,
+                    operation: "save_candidate".to_string(),
+                    phase: RecoveryPhase::Completed,
+                    is_initial_create: pf.is_initial_create,
+                    staged_file_name: None,
+                    completed_outcome: Some(pf.outcome),
+                    previous_revision: pf.previous_revision,
+                    previous_digest: pf.previous_digest,
+                    candidate_revision: ctx.candidate_revision,
+                    candidate_digest: ctx.candidate_digest,
+                    base_revision: ctx.base_revision,
+                }
+            }
+            _ => return Err(KernelError::Conflict),
         };
         if rec.partition != ws.partition_clone() {
             return Err(KernelError::Denied);
@@ -1717,6 +1791,15 @@ impl DurableWorkspaceStore {
 
         match choice {
             PreparedRecoveryChoice::CommitStagedCandidate => {
+                // Reject Completed records from incompatible outcomes (`M1-25-01`).
+                if rec.phase == RecoveryPhase::Completed
+                    && rec
+                        .completed_outcome
+                        .as_deref()
+                        .is_some_and(|o| o != "committed_staged_candidate")
+                {
+                    return Err(KernelError::Conflict);
+                }
                 // Read current disk snapshot strictly, validating M1-24-01 preconditions!
                 enum DiskState {
                     Missing,
@@ -1819,6 +1902,7 @@ impl DurableWorkspaceStore {
                 sync_parent_dir(path)?;
                 let mut done = rec.clone();
                 done.phase = RecoveryPhase::Completed;
+                done.completed_outcome = Some("committed_staged_candidate".to_string());
                 write_recovery_record(&paths, &done, false)?;
                 #[cfg(feature = "failpoints")]
                 fire_pause_hook(PersistPausePoint::AfterPrepareBeforeReconcileCleanup);
@@ -1844,10 +1928,16 @@ impl DurableWorkspaceStore {
                 Ok((Some(hash), Some(digest), tx_rev, receipt))
             }
             PreparedRecoveryChoice::AbortToPreviousState => {
-                if rec.phase != RecoveryPhase::Prepared {
-                    return Err(KernelError::Conflict);
-                }
                 if rec.is_initial_create {
+                    if rec.phase == RecoveryPhase::Completed
+                        && rec.completed_outcome.as_deref() != Some("aborted_initial_create")
+                    {
+                        return Err(KernelError::Conflict);
+                    }
+                    if rec.phase != RecoveryPhase::Prepared && rec.phase != RecoveryPhase::Completed
+                    {
+                        return Err(KernelError::Conflict);
+                    }
                     if expected_disk_digest.is_some() {
                         return Err(KernelError::StaleRevision);
                     }
@@ -1856,14 +1946,35 @@ impl DurableWorkspaceStore {
                         Ok(_) => return Err(KernelError::Conflict),
                         Err(e) => return Err(KernelError::Io(e.to_string())),
                     }
-                    // Prevalidate host eligibility BEFORE removing recovery evidence!
-                    host.install_aborted_initial_create(ws)?;
-                    let mut done = rec.clone();
-                    done.phase = RecoveryPhase::Completed;
-                    write_recovery_record(&paths, &done, false)?;
+                    // Step 1: Strictly NON-MUTATING prevalidation (`M1-25-01`).
+                    // Live partition and fence remain untouched until durable metadata completes!
+                    host.validate_aborted_initial_create(ws)?;
+                    // Step 2: Durably record unambiguous Completed("aborted_initial_create").
+                    if rec.phase != RecoveryPhase::Completed {
+                        let mut done = rec.clone();
+                        done.phase = RecoveryPhase::Completed;
+                        done.completed_outcome = Some("aborted_initial_create".to_string());
+                        write_recovery_record(&paths, &done, false)?;
+                    }
+                    host.set_pending_finalized_recovery(
+                        ws,
+                        crate::authority::PendingFinalizedRecovery {
+                            operation_id: rec.operation_id.clone(),
+                            is_initial_create: true,
+                            outcome: "aborted_initial_create".to_string(),
+                            previous_revision: None,
+                            previous_digest: None,
+                            storage_key: paths.storage_key.clone(),
+                        },
+                    );
+                    #[cfg(feature = "failpoints")]
+                    fire_pause_hook(PersistPausePoint::AfterAbortCompletedBeforeRemove);
+                    // Step 3: Remove recovery record + sync dir BEFORE clearing live fence!
                     remove_recovery_file_checked(&paths.recovery_path)?;
                     let _ = cleanup_obsolete_staging_locked(&paths, None);
+                    // Step 4: Consume capability and apply live state transition (cannot fail).
                     host.consume_recovery_capability(cap)?;
+                    host.install_aborted_initial_create(ws)?;
                     let receipt = RecoveryReceipt {
                         operation_id: rec.operation_id,
                         op: RecoveryOp::AbortPrevious,
@@ -1874,6 +1985,15 @@ impl DurableWorkspaceStore {
                     };
                     Ok((None, None, 0, receipt))
                 } else {
+                    if rec.phase == RecoveryPhase::Completed
+                        && rec.completed_outcome.as_deref() != Some("aborted_to_previous_state")
+                    {
+                        return Err(KernelError::Conflict);
+                    }
+                    if rec.phase != RecoveryPhase::Prepared && rec.phase != RecoveryPhase::Completed
+                    {
+                        return Err(KernelError::Conflict);
+                    }
                     let expected = expected_disk_digest.ok_or(KernelError::StaleRevision)?;
                     if rec.previous_digest.as_deref() != Some(expected) {
                         return Err(KernelError::Conflict);
@@ -1889,6 +2009,7 @@ impl DurableWorkspaceStore {
                             return Err(KernelError::Conflict);
                         }
                     }
+                    let source_identity = StorageIdentity::from_path(path);
                     let tx_rev = v.snap.body.tx_revision;
                     let digest = v.snap.payload_digest;
                     let exp_rev = host.recovery_context(ws)?.map(|c| c.base_revision);
@@ -1902,13 +2023,40 @@ impl DurableWorkspaceStore {
                         node_owners: v.snap.body.node_owners,
                         node_contributions: v.node_contributions,
                     };
-                    let mut done = rec.clone();
-                    done.phase = RecoveryPhase::Completed;
-                    write_recovery_record(&paths, &done, false)?;
+                    // Step 1: Strictly NON-MUTATING prevalidation (`M1-25-02`).
+                    // Rejects populated secondary hosts BEFORE removing recovery evidence!
+                    host.validate_aborted_previous_state(ws, &capture, exp_rev, &source_identity)?;
+                    // Step 2: Durably record unambiguous Completed("aborted_to_previous_state").
+                    if rec.phase != RecoveryPhase::Completed {
+                        let mut done = rec.clone();
+                        done.phase = RecoveryPhase::Completed;
+                        done.completed_outcome = Some("aborted_to_previous_state".to_string());
+                        write_recovery_record(&paths, &done, false)?;
+                    }
+                    host.set_pending_finalized_recovery(
+                        ws,
+                        crate::authority::PendingFinalizedRecovery {
+                            operation_id: rec.operation_id.clone(),
+                            is_initial_create: false,
+                            outcome: "aborted_to_previous_state".to_string(),
+                            previous_revision: rec.previous_revision,
+                            previous_digest: rec.previous_digest.clone(),
+                            storage_key: paths.storage_key.clone(),
+                        },
+                    );
+                    #[cfg(feature = "failpoints")]
+                    fire_pause_hook(PersistPausePoint::AfterAbortCompletedBeforeRemove);
+                    // Step 3: Remove recovery record + sync dir BEFORE clearing live fence!
                     remove_recovery_file_checked(&paths.recovery_path)?;
                     let _ = cleanup_obsolete_staging_locked(&paths, None);
+                    // Step 4: Consume capability and install previous state.
                     host.consume_recovery_capability(cap)?;
-                    let hash = host.install_aborted_previous_state(ws, capture, exp_rev)?;
+                    let hash = host.install_aborted_previous_state(
+                        ws,
+                        capture,
+                        exp_rev,
+                        &source_identity,
+                    )?;
                     let receipt = RecoveryReceipt {
                         operation_id: rec.operation_id,
                         op: RecoveryOp::AbortPrevious,

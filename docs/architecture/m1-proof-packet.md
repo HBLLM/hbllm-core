@@ -1,6 +1,48 @@
 # V4 M0/M1 Rust Migration Proof Packet
 
-> **Current Summary (Session 25 — Recovery Authority, Preconditions & Deterministic Verification, layered on `dd27469d598f4da0208d4c12e3acf954348dd972`):**
+> **Current Summary (Session 26 — Atomic Recovery Abortion, Monotonic `admin_epoch` & Genuine OS-Lock Contention, layered on `d0bb62a0485d36d85116d762770eb65afe0086da`):**
+> - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
+> - **Decision:** **READY FOR M1 REVIEW** (stopping before **M2**; no self-approval, merge, or deploy)
+> - **Verified Totals (Local):**
+>   - `cargo fmt --all -- --check` & `git diff --check`: clean
+>   - `cargo clippy -p hbllm_hcir_kernel --no-default-features --all-targets -- -D warnings` (default & `--features failpoints`): **0 warnings**
+>   - `cargo test --workspace --no-default-features`: **207 tests + 2 doc-tests = 209/209 passed** (`hbllm_hcir_kernel`: **57/57**; all 57 baseline preserved)
+>   - `cargo test -p hbllm_hcir_kernel --no-default-features --features failpoints`: **83/83 passed** (all 79 baseline preserved + **4/4** `session26_recovery_atomicity.rs` covering `R26-01`–`R26-12`)
+>   - `cargo test -p hbllm_semantic_search --no-default-features --features test-hooks`: **17/17 passed**
+>   - `cargo build -p hbllm_hcir_kernel --no-default-features` & PyO3 tree check: **pass / 0 PyO3 matches**
+>   - Python suites (`test_rust_abi_version.py`, `test_rust_native_equivalence.py`, `test_hybrid_span_index_disk.py`, `test_cu_integrated_runtime_acceptance.py`): **66/66 passed** (no Python or PyO3 crate touched)
+>   - Outside-repo wheel smoke test (`cd /tmp`): **11/11 installed native modules imported OK**
+>
+> **Session 26 Baseline Defects Reproduced on `d0bb62a0` & Fixed (`M1-25-01`–`M1-25-04`):**
+> 1. **`M1-25-01` (Atomic initial-create abortion, `authority.rs`, `store.rs`):** Previously `recover_abandoned_prepared_authorized` called mutating `install_aborted_initial_create` (dropping live partition & fence) *before* writing `Completed` and removing `recovery.json`. Added strictly non-mutating `Host::validate_aborted_initial_create` (checks host, grant, `admin`, empty graph/edges/extensions/pending, fence `base_revision == 0 && last_verified_digest.is_none()`), added `RecoveryRecord::completed_outcome` (`"committed_staged_candidate"`, `"aborted_initial_create"`, `"aborted_to_previous_state"`, `"reconciled_authoritative"`), and ordered execution as: (1) non-mutating validate → (2) write `Completed("aborted_initial_create")` + sync → (3) `remove_recovery_file_checked` + dir-sync → (4) `consume_recovery_capability` + `install_aborted_initial_create`.
+> 2. **`M1-25-02` (Previous-state abortion prevalidation & post-unlink retry, `authority.rs`, `store.rs`):** Added strictly non-mutating `Host::validate_aborted_previous_state` rejecting populated secondary hosts without matching recovery context *before* removing evidence. During Session 26 verification, `r26_04_05_06_07` caught a real retry defect: after `RecoveryRemoveDirSyncFail` unlinked `recovery.json` and failed `sync_parent_dir`, retrying `AbortToPreviousState` saw `LoadedRecovery::None` and returned `Err(Conflict)`. Added `PendingFinalizedRecovery` on `HostState` (set immediately after durable `Completed("aborted_*")` write, cleared whenever `fenced_partitions` clears or on new fence install) so retry re-runs `sync_parent_dir` and completes cleanly while external deletion of `recovery.json` still fails closed with `Err(Conflict)`.
+> 3. **`M1-25-03` (Monotonic `admin_epoch` & capability lifecycle, `authority.rs`):** Replaced `recovery_admins: BTreeSet<Partition>` with `recovery_admins: BTreeMap<Partition, (u64, bool)>` (checked monotonic increment on every `set_recovery_admin`, `set_access(..., false)`, and `revoke`). Bound `RecoveryCapability` to exact `admin_epoch` so revoking and regranting admin **never** revives prior capabilities. Added `Host::recovery_admin_epoch` and `RecoveryCapability::admin_epoch`.
+> 4. **`M1-25-04` (Genuine OS-lock contention proof, `store.rs`, `session26_recovery_atomicity.rs`):** Added `#[cfg(feature = "failpoints")]` `set_os_lock_contention_hook` inside `acquire_snapshot_os_lock` that calls `file.try_lock()` and fires **only** on `Err(std::fs::TryLockError::WouldBlock)` before blocking `file.lock()` (zero `unsafe`, zero sleeps). Added `PersistPausePoint::AfterAbortCompletedBeforeRemove` for deterministic `SIGABRT` crash testing inside abortion finalization.
+>
+> **Recovery Abortion State Transition Matrix:**
+>
+> | State (`phase`, `completed_outcome`) | Authority | Precondition | Durable Transition | Live Transition | Failure / Retry |
+> | :--- | :--- | :--- | :--- | :--- | :--- |
+> | `Prepared`, `None` (`is_initial_create: true`) | `RecoveryOp::AbortPrevious` + live `admin_epoch` | Snapshot absent, `expected_disk_digest: None`, `validate_aborted_initial_create` passes | Write `Completed("aborted_initial_create")` → unlink → `sync_parent_dir` | Consume `cap` + remove empty partition & fence **after** Step 3 | Fence & `cap` preserved; retry finishes unlink/dir-sync |
+> | `Prepared`, `None` (`is_initial_create: false`) | `RecoveryOp::AbortPrevious` + live `admin_epoch` | Disk == `previous_digest`, `validate_aborted_previous_state` passes (rejects populated secondary host) | Write `Completed("aborted_to_previous_state")` → unlink → `sync_parent_dir` | Consume `cap` + install previous state & clear fence **after** Step 3 | Fence & `cap` preserved; retry finishes unlink/dir-sync |
+> | `Completed`, `"aborted_initial_create"` | `RecoveryOp::AbortPrevious` | Rejects `CommitStagedCandidate` (`Conflict`) | Unlink + `sync_parent_dir` (idempotent) | Consume `cap` + clear fence | Retry idempotent via `recovery.json` or `PendingFinalizedRecovery` |
+> | `Completed`, `"aborted_to_previous_state"` | `RecoveryOp::AbortPrevious` | Rejects `CommitStagedCandidate` (`Conflict`) | Unlink + `sync_parent_dir` (idempotent) | Consume `cap` + install previous state & clear fence | Retry idempotent via `recovery.json` or `PendingFinalizedRecovery` |
+> | `Completed`, `"committed_staged_candidate"` | `RecoveryOp::CommitStaged` | Rejects `AbortToPreviousState` (`Conflict`) | Unlink + `sync_parent_dir` (idempotent) | Consume `cap` + restore candidate & clear fence | Retry idempotent |
+>
+> **Session 26 Regression Suite (`session26_recovery_atomicity.rs` — `4/4`, covering `R26-01`–`R26-12`):**
+> - `r26_01_02_03_atomic_initial_create_abortion` (**`R26-01`–`R26-03`**): `RecoveryRemoveFail` keeps fence active on retained & peer handles and keeps `cap` unconsumed; persists `completed_outcome: "aborted_initial_create"`; rejects `CommitStagedCandidate` (`Conflict`); genuine Unix `SIGABRT` (`6`) + `MARKER:ABORT_INIT_COMPLETED` crash; retry with unconsumed `cap` succeeds (`rev=0`, receipt `"aborted_initial_create"`, fence & record cleared); subsequent creation writes `n_ok`.
+> - `r26_04_05_06_07_previous_state_abortion_and_retry` (**`R26-04`–`R26-07`**): Populated secondary host rejected (`Conflict`) preserving both `indep` and original `recovery.json` bytes; `RecoveryRemoveDirSyncFail` (post-unlink!) keeps fence active and `cap` unconsumed; retry via `PendingFinalizedRecovery` re-runs `sync_parent_dir`, restores `n1`, clears fence & record; two clean restarts do zero work (`rec=0, apply_calls=0`).
+> - `r26_08_09_10_admin_epoch_and_concurrent_capability_use` (**`R26-08`–`R26-10`**): Revoke + regrant advances `admin_epoch` (`ep3 > ep1`) permanently denying `old_cap`; fresh capability succeeds; two-thread race on one single-use capability yields exactly `1` `Ok` / `1` `Denied`; capability bound to `op-A` denied on mismatch (`Denied`).
+> - `r26_11_12_genuine_os_lock_contention_and_clean_lifecycle` (**`R26-11`–`R26-12`**): Genuine `TryLockError::WouldBlock` proven across two OS processes via `p2_would_block.marker` (zero sleeps); `p2.try_wait().is_none()` before releasing `p1`; `rec1 + rec2 == 1`; two clean restarts do zero work (`apply_calls=0`, `control=1`, `lock-proof=1`).
+>
+> **Remaining External / Platform Notes:**
+> - On Unix (`macOS APFS`, `Linux`), `sync_parent_dir` calls `File::sync_all()`; non-Unix is a no-op (no equivalent power-loss guarantee claimed there). Local verification covers simulated I/O failpoints and genuine `SIGABRT` crashes (not physical power loss).
+> - Simultaneous total loss of both snapshot and `.hcir_meta/` evidence cannot be distinguished from a clean workspace.
+> - Remote Linux CI run pending push (`.github/workflows/ci.yml` runs `cargo test --workspace --no-default-features` and `cargo test -p hbllm_hcir_kernel --no-default-features --features failpoints`, collecting `session26_recovery_atomicity.rs` automatically). **M2–M6** not started.
+>
+> ---
+>
+> **Prior Session 25 Summary (Recovery Authority, Preconditions & Deterministic Verification, layered on `dd27469d598f4da0208d4c12e3acf954348dd972`):**
 > - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
 > - **Decision:** **READY FOR M1 REVIEW** (stopping before **M2**; no self-approval, merge, or deploy)
 > - **Verified Totals (Local):**
