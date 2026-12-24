@@ -662,7 +662,7 @@ hbllm/hcir/stores/__init__.py,7b4c99d75214b080cabc4dbfd57b56a04cbb6e7c,prod_core
 hbllm/hcir/stores/claim_store.py,45a1297bcde7ee6c07b6125f2d8b637d49956a85,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/hcir/stores/effect_operation_ledger.py,60d80e9d93713cabd0f6033e717863acc08fa498,code,hcir_stores,true,durable_effect_ledger,delta_review_ce710782,REVIEWED,MM-022;CU-R07,tests/integration/drivers/test_grounded_device_manager.py,Added in dc1f77d4/ce710782 re-audit closure
 hbllm/hcir/stores/evidence_audit_store.py,55e3f5017ae15b2a442eb4c493ea4232f292b9e2,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
-hbllm/hcir/stores/hybrid_span_index.py,1560e36e90d2e027fc84e77ad1446c8ecc608238,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
+hbllm/hcir/stores/hybrid_span_index.py,403c34c3132b69c6340b1678306606cf4cf402e3,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/hcir/stores/json_graph_store.py,950437a7299850368cd5cad6f195fa259272bda6,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/hcir/stores/learner_inbox_store.py,8f7fed1629bdd0b91f0df96ebd5133cc57f43d48,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/hcir/stores/ontology_store.py,08d956bef799e7cc241b927fa4c0c8c9e784f454,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,AGKI-R19;AGKI-R20A;AGKI-R20B,,
@@ -1370,7 +1370,7 @@ reports/audit/CU_ARCHITECTURE.md,2e296f5cfe2b3b05fe71de864092083e10e7f786,audit_
 reports/audit/CU_CAPABILITY_CONTRACT_MATRIX.csv,bd9f373fbb4bf686165354f983c8dd8269e12a31,audit_report,audit,true,audit artifact,authored_in_C0,REVIEWED,,,
 reports/audit/CU_ENTRYPOINT_MATRIX.csv,b7bb2c85a5114cea5a96886c28eb41d3f9e707ef,audit_report,audit,true,audit artifact,authored_in_C0,REVIEWED,,,
 reports/audit/CU_FILE_COVERAGE_LEDGER.csv,SELF,audit_report,audit,true,audit artifact,authored_in_C0,REVIEWED,,,
-reports/audit/CU_FINDING_REGISTER.csv,d802a3460bf31e2fb212c75c3e19ab6fda4bcd04,audit_report,audit,true,audit artifact,modified_and_verified_in_C5,VERIFIED,,,
+reports/audit/CU_FINDING_REGISTER.csv,443da641cf3eeb667ecc57300fdc769d1d58d844,audit_report,audit,true,audit artifact,modified_and_verified_in_C5,VERIFIED,,,
 reports/audit/CU_INTEGRATED_EVALUATION.json,816aad3d0a602b203d311de3b83d7e3639a31a1f,audit,cu_c9,true,C9 release deliverable,release_verification,VERIFIED,,,
 reports/audit/CU_MIGRATION_AND_COMPATIBILITY.md,16acfc69ccd5e2222d04f3908997b6cbcca37449,audit,cu_c9,true,C9 release deliverable,release_verification,VERIFIED,,,
 reports/audit/CU_RELEASE_REPORT.md,15e8b65d1fa4d2416158a74ee3825ecdf9471187,audit,cu_c9,true,C9 release deliverable,release_verification,VERIFIED,,,
@@ -1623,7 +1623,7 @@ tests/unit/architecture/test_cu_c5_chat_io_artifacts.py,9a33d3f5ab43647f1d9652c3
 tests/unit/architecture/test_cu_c6_c7_c8_lifecycle.py,727b08ab5f1479da3dbc924f0b854fd9d0b2a96e,test,cu_c6_c8,true,added in C6-C8,implementation_and_test,VERIFIED,,tests/unit/architecture/test_cu_c6_c7_c8_lifecycle.py,
 tests/unit/architecture/test_cu_e01_e41_acceptance.py,d835c44d7a592ed022a64372b8dcf3a47251e8c9,test,cu_c6_c8,true,added in C6-C8,implementation_and_test,VERIFIED,,tests/unit/architecture/test_cu_e01_e41_acceptance.py,
 tests/unit/architecture/test_cu_followup_residuals.py,763b23a73117868cbff92a899e602e7a88d6bb4b,test,qa,true,Follow-up re-audit residual closure,line_review_and_test,REVIEWED,CU-R02;CU-R03;CU-R04;CU-R05;CU-R06;CU-R07;CU-R08;CU-R09;CU-R10;CU-R11;CU-R12,tests/unit/architecture/test_cu_followup_residuals.py,Added in follow-up re-audit closure
-tests/unit/architecture/test_cu_integrated_runtime_acceptance.py,cb7387e3447a6574cb905e108140f0a6e247f8b3,test,architecture,true,Added during 148630be/5320dd44 re-audit closure,authored_and_executed,VERIFIED,CU-R02..CU-R12;MM-006..MM-047,tests/unit/architecture/test_cu_integrated_runtime_acceptance.py,Synced at 5320dd44
+tests/unit/architecture/test_cu_integrated_runtime_acceptance.py,f8d529f4207a953ba0e6de937758a3e66bcee841,test,architecture,true,Added during 148630be/5320dd44 re-audit closure,authored_and_executed,VERIFIED,CU-R02..CU-R12;MM-006..MM-047,tests/unit/architecture/test_cu_integrated_runtime_acceptance.py,Synced at 5320dd44
 tests/unit/architecture/test_cu_q2_evidence_effects.py,85328354e17495aa2073bda718474c956e0dc02e,test,cu_q2,true,added in Q2,implementation_and_test,VERIFIED,CU-R05;CU-R08;CU-R09;CU-R10;MM-011;MM-014;MM-023;MM-040,tests/unit/architecture/test_cu_q2_evidence_effects.py,
 tests/unit/architecture/test_cu_q3_output_and_perception.py,b338dc21b963130390f3e605e87997cb893beb06,test,qa,true,Q3-Q4 re-audit closure,line_review_and_test,REVIEWED,CU-R12;CU-025;MM-027;MM-018;MM-046,tests/unit/architecture/test_cu_q3_output_and_perception.py,Added in Q3-Q4 re-audit closure
 tests/unit/architecture/test_cu_reaudit_probes.py,53e22f8a42697ae9b26eb518a2014d1d50aac535,test,cu_q0_q1,true,added in Q0-Q1,implementation_and_test,VERIFIED,CU-R02..CU-R11,tests/unit/architecture/test_cu_reaudit_probes.py,
