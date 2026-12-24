@@ -13,7 +13,7 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
 use hbllm_hcir_kernel::{
-    DurablePublicationStore, Host, KernelError, ProjectionKind, PublishOutcome,
+    DurableIndexReceipt, DurablePublicationStore, Host, KernelError, ProjectionKind, PublishOutcome,
 };
 use hbllm_semantic_search::NativeHybridSpanIndex;
 
@@ -83,9 +83,9 @@ fn g20_pause_after_approval_never_writes_stale_index() {
             &ws_a_thr,
             &t_r2,
             "replacement",
-            |_t| {
+            |t| {
                 called_a.store(true, Ordering::SeqCst);
-                Ok(())
+                DurableIndexReceipt::from_persisted_bytes(t, "replacement", b"replacement")
             },
         )
         .unwrap()
@@ -111,7 +111,7 @@ fn g20_pause_after_approval_never_writes_stale_index() {
         &ws_b,
         &t_r3,
         "sunflower",
-        |_t| {
+        |t| {
             let mut idx = idx_b.lock().unwrap();
             idx.remove_document("t1", "doc1");
             idx.upsert_span(
@@ -125,8 +125,9 @@ fn g20_pause_after_approval_never_writes_stale_index() {
                 None,
             );
             idx.save_snapshot(ip_b.to_str().unwrap())
-                .map(|_| ())
-                .map_err(|e| KernelError::Io(e.to_string()))
+                .map_err(|e| KernelError::Io(e.to_string()))?;
+            let bytes = std::fs::read(&ip_b).map_err(|e| KernelError::Io(e.to_string()))?;
+            DurableIndexReceipt::from_persisted_bytes(t, "sunflower", &bytes)
         },
     )
     .unwrap();
@@ -224,7 +225,7 @@ fn g20_failure_before_index_persist_retains_pending_for_recovery() {
         &ws,
         &pending[0],
         "durable-item",
-        |_t| {
+        |t| {
             let mut idx = NativeHybridSpanIndex::new();
             idx.upsert_span(
                 "t1".into(),
@@ -237,8 +238,9 @@ fn g20_failure_before_index_persist_retains_pending_for_recovery() {
                 None,
             );
             idx.save_snapshot(index_path.to_str().unwrap())
-                .map(|_| ())
-                .map_err(|e| KernelError::Io(e.to_string()))
+                .map_err(|e| KernelError::Io(e.to_string()))?;
+            let bytes = std::fs::read(&index_path).map_err(|e| KernelError::Io(e.to_string()))?;
+            DurableIndexReceipt::from_persisted_bytes(t, "durable-item", &bytes)
         },
     )
     .unwrap();
@@ -334,7 +336,7 @@ fn g20_crash_after_index_persist_before_ledger_confirm_recovers_idempotently() {
         &ws,
         &pending[0],
         "crash-item",
-        |_t| {
+        |t| {
             let mut idx = NativeHybridSpanIndex::new();
             idx.upsert_span(
                 "t1".into(),
@@ -347,8 +349,9 @@ fn g20_crash_after_index_persist_before_ledger_confirm_recovers_idempotently() {
                 None,
             );
             idx.save_snapshot(index_path.to_str().unwrap())
-                .map(|_| ())
-                .map_err(|e| KernelError::Io(e.to_string()))
+                .map_err(|e| KernelError::Io(e.to_string()))?;
+            let bytes = std::fs::read(&index_path).map_err(|e| KernelError::Io(e.to_string()))?;
+            DurableIndexReceipt::from_persisted_bytes(t, "crash-item", &bytes)
         },
     )
     .unwrap();
@@ -382,6 +385,87 @@ fn g20_crash_after_index_persist_before_ledger_confirm_recovers_idempotently() {
                 .is_empty()
         );
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn g20_genuine_abort_after_index_persist_auto_recovers_in_fresh_process() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("hbllm_g20_real_abort_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ledger = dir.join("pub.json");
+    let artifact = dir.join("proj.out");
+    let bin = env!("CARGO_BIN_EXE_hcir-fixture-runner");
+
+    // 1. Spawn child that commits, persists artifact bytes, and calls std::process::abort().
+    let crash_out = Command::new(bin)
+        .args([
+            "pub-crash-after-index",
+            ledger.to_str().unwrap(),
+            artifact.to_str().unwrap(),
+            "t1::w1::alice",
+            "doc-abort",
+            "survives-abort",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !crash_out.status.success(),
+        "expected abnormal termination via abort()"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&artifact).unwrap(),
+        "survives-abort"
+    );
+
+    // 2. Fresh process auto-recovers pending work WITHOUT manual ticket resubmission.
+    let rec1 = Command::new(bin)
+        .args([
+            "pub-recover",
+            ledger.to_str().unwrap(),
+            artifact.to_str().unwrap(),
+            "t1::w1::alice",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rec1.status.success(),
+        "pub-recover failed: {}",
+        String::from_utf8_lossy(&rec1.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&rec1.stdout).trim(), "1");
+
+    // 3. Second fresh recovery run is idempotent (0 newly recovered).
+    let rec2 = Command::new(bin)
+        .args([
+            "pub-recover",
+            ledger.to_str().unwrap(),
+            artifact.to_str().unwrap(),
+            "t1::w1::alice",
+        ])
+        .output()
+        .unwrap();
+    assert!(rec2.status.success());
+    assert_eq!(String::from_utf8_lossy(&rec2.stdout).trim(), "0");
+
+    // 4. Fresh status check confirms live, visible, and zero pending.
+    let status = Command::new(bin)
+        .args([
+            "pub-status",
+            ledger.to_str().unwrap(),
+            "t1::w1::alice",
+            "doc-abort",
+        ])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&status.stdout).trim(),
+        "live=survives-abort visible=survives-abort pending=0"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

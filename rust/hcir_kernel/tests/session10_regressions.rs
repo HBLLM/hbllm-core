@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use hbllm_hcir_graph::FastNode;
 use hbllm_hcir_kernel::{
-    DurablePublicationStore, DurableWorkspaceStore, Host, KernelError, ProjectionKind,
-    PublicationLedger, PublishOutcome,
+    DurableIndexReceipt, DurablePublicationStore, DurableWorkspaceStore, Host, KernelError,
+    ProjectionKind, PublicationLedger, PublishOutcome,
 };
 
 fn node(id: &str, label: &str) -> FastNode {
@@ -61,7 +61,7 @@ fn item1_injective_partition_identity_avoids_delimiter_collision() {
             &ws1,
             &t2[0],
             "stolen",
-            |_t| Ok(())
+            |t| DurableIndexReceipt::from_persisted_bytes(t, "stolen", b"stolen")
         ),
         Err(KernelError::Denied)
     );
@@ -142,7 +142,7 @@ fn item4_workspace_scoped_read_publish_tombstone_and_recovery() {
             &alice,
             &tickets[0],
             "rendered",
-            |_t| Ok(())
+            |t| DurableIndexReceipt::from_persisted_bytes(t, "rendered", b"rendered")
         ),
         Ok(PublishOutcome::Published)
     );
@@ -187,7 +187,7 @@ fn item5_6_7_extensions_roundtrip_cas_save_and_orphan_tmp_ignored() {
 
     let mut ext = BTreeMap::new();
     ext.insert("future.ext".to_string(), "opaque-42".to_string());
-    DurableWorkspaceStore::save_with_extensions(
+    DurableWorkspaceStore::save_initial(
         &snap,
         &host,
         &ws,
@@ -207,12 +207,12 @@ fn item5_6_7_extensions_roundtrip_cas_save_and_orphan_tmp_ignored() {
     ws.commit_port().upsert_node(node("n2", "v2")).unwrap();
 
     assert_eq!(
-        DurableWorkspaceStore::save_if_disk_matches(
+        DurableWorkspaceStore::save_replace(
             &snap,
             &host,
             &ws,
             &loaded.publication,
-            Some("stale-digest"),
+            "stale-digest",
             loaded.optional_extensions.clone(),
             loaded.required_features.clone(),
         ),
@@ -220,12 +220,12 @@ fn item5_6_7_extensions_roundtrip_cas_save_and_orphan_tmp_ignored() {
     );
 
     // Save with matching CAS digest succeeds and preserves optional extensions.
-    DurableWorkspaceStore::save_if_disk_matches(
+    DurableWorkspaceStore::save_replace(
         &snap,
         &host,
         &ws,
         &loaded.publication,
-        Some(&digest1),
+        &digest1,
         loaded.optional_extensions,
         loaded.required_features,
     )

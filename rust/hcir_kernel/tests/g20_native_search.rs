@@ -5,7 +5,9 @@
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
-use hbllm_hcir_kernel::{DurablePublicationStore, Host, ProjectionKind, PublishOutcome};
+use hbllm_hcir_kernel::{
+    DurableIndexReceipt, DurablePublicationStore, Host, ProjectionKind, PublishOutcome,
+};
 use hbllm_semantic_search::NativeHybridSpanIndex;
 
 #[test]
@@ -54,7 +56,7 @@ fn g20_real_native_search_overlapping_workers_and_two_restarts() {
             &ws_a_thr,
             &t_r2,
             "replacement",
-            |_t| {
+            |t| {
                 let mut idx = idx_a.lock().unwrap();
                 idx.upsert_span(
                     "t1".into(),
@@ -66,7 +68,7 @@ fn g20_real_native_search_overlapping_workers_and_two_restarts() {
                     vec![],
                     None,
                 );
-                Ok(())
+                DurableIndexReceipt::from_persisted_bytes(t, "replacement", b"replacement")
             },
         )
         .unwrap()
@@ -92,7 +94,7 @@ fn g20_real_native_search_overlapping_workers_and_two_restarts() {
         &ws_b,
         &t_r3,
         "sunflower",
-        |_t| {
+        |t| {
             let mut idx = idx_b.lock().unwrap();
             idx.remove_document("t1", "doc1");
             idx.upsert_span(
@@ -106,8 +108,10 @@ fn g20_real_native_search_overlapping_workers_and_two_restarts() {
                 None,
             );
             idx.save_snapshot(ip_b.to_str().unwrap())
-                .map(|_| ())
-                .map_err(|e| hbllm_hcir_kernel::KernelError::Io(e.to_string()))
+                .map_err(|e| hbllm_hcir_kernel::KernelError::Io(e.to_string()))?;
+            let bytes = std::fs::read(&ip_b)
+                .map_err(|e| hbllm_hcir_kernel::KernelError::Io(e.to_string()))?;
+            DurableIndexReceipt::from_persisted_bytes(t, "sunflower", &bytes)
         },
     )
     .unwrap();

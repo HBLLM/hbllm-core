@@ -31,6 +31,7 @@ pub use ontology::{
     SCHEMA_VERSION, STORAGE_VERSION,
 };
 pub use publication::{
-    DerivedWorkTicket, DocumentState, ProjectionKind, PublicationLedger, PublishOutcome,
+    DerivedWorkTicket, DocumentState, DurableIndexReceipt, ProjectionKind, PublicationLedger,
+    PublishOutcome,
 };
 pub use store::{DurablePublicationStore, DurableWorkspaceStore, LoadedSnapshot};

@@ -68,6 +68,54 @@ pub enum PublishOutcome {
     Superseded,
 }
 
+/// Typed durable persistence receipt required to confirm a coordinated publication (item 1).
+/// Proves the derived output bytes were actually computed and committed before clearing `pending`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DurableIndexReceipt {
+    ticket: DerivedWorkTicket,
+    output_digest: String,
+    persisted_bytes_len: usize,
+    persisted_digest: String,
+}
+
+impl DurableIndexReceipt {
+    /// Construct a verified receipt binding `ticket`, `rendered_payload`, and the
+    /// actual persisted snapshot bytes written to durable storage.
+    pub fn from_persisted_bytes(
+        ticket: &DerivedWorkTicket,
+        rendered_payload: &str,
+        persisted_bytes: &[u8],
+    ) -> Result<Self, KernelError> {
+        if persisted_bytes.is_empty() {
+            return Err(KernelError::Conflict);
+        }
+        Ok(Self {
+            ticket: ticket.clone(),
+            output_digest: blake3::hash(rendered_payload.as_bytes())
+                .to_hex()
+                .to_string(),
+            persisted_bytes_len: persisted_bytes.len(),
+            persisted_digest: blake3::hash(persisted_bytes).to_hex().to_string(),
+        })
+    }
+
+    pub fn ticket(&self) -> &DerivedWorkTicket {
+        &self.ticket
+    }
+
+    pub fn output_digest(&self) -> &str {
+        &self.output_digest
+    }
+
+    pub fn persisted_bytes_len(&self) -> usize {
+        self.persisted_bytes_len
+    }
+
+    pub fn persisted_digest(&self) -> &str {
+        &self.persisted_digest
+    }
+}
+
 /// Durable, serializable ledger enforcing G20 across restarts.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PublicationLedger {

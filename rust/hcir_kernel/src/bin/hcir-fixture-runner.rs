@@ -9,8 +9,9 @@ use std::process::ExitCode;
 
 use hbllm_hcir_graph::{FastEdge, FastNode};
 use hbllm_hcir_kernel::{
-    DerivedWorkTicket, DurablePublicationStore, DurableWorkspaceStore, Host, KernelError,
-    Partition, ProjectionKind, PublicationLedger, PublishOutcome, ReadView, WorkspaceHandle,
+    DerivedWorkTicket, DurableIndexReceipt, DurablePublicationStore, DurableWorkspaceStore, Host,
+    KernelError, Partition, ProjectionKind, PublicationLedger, PublishOutcome, ReadView,
+    WorkspaceHandle,
 };
 
 fn make_node(id: &str, node_type: &str, label: &str) -> FastNode {
@@ -180,16 +181,64 @@ fn main() -> ExitCode {
             // Recover target partition from CLI arg if provided, otherwise default test partition.
             let part_spec = args.get(5).map(String::as_str).unwrap_or("t1::w1::alice");
             let ws = open_ws(&host, part_spec);
+            let artifact_path = path.with_extension("proj.json");
             let outcome = DurablePublicationStore::execute_coordinated_publish_for_ws(
                 path,
                 &host,
                 &ws,
                 &ticket,
                 &args[4],
-                |_t| Ok(()),
+                |t| {
+                    let bytes = args[4].as_bytes();
+                    std::fs::write(&artifact_path, bytes)
+                        .map_err(|e| KernelError::Io(e.to_string()))?;
+                    DurableIndexReceipt::from_persisted_bytes(t, &args[4], bytes)
+                },
             )
             .unwrap();
             println!("{outcome:?}");
+            ExitCode::SUCCESS
+        }
+        "pub-crash-after-index" => {
+            if args.len() < 7 {
+                eprintln!(
+                    "pub-crash-after-index requires <ledger_path> <artifact_path> <partition> <doc_id> <payload>"
+                );
+                return ExitCode::from(2);
+            }
+            let artifact_path = Path::new(&args[3]);
+            let host = Host::new();
+            let ws = open_ws(&host, &args[4]);
+            let _ticket = DurablePublicationStore::commit_document_for_ws(
+                path,
+                &host,
+                &ws,
+                &args[5],
+                &args[6],
+                "v1",
+                ProjectionKind::SearchIndex,
+            )
+            .unwrap();
+            std::fs::write(artifact_path, args[6].as_bytes()).unwrap();
+            std::process::abort();
+        }
+        "pub-recover" => {
+            if args.len() < 5 {
+                eprintln!("pub-recover requires <ledger_path> <artifact_path> <partition>");
+                return ExitCode::from(2);
+            }
+            let artifact_path = Path::new(&args[3]);
+            let host = Host::new();
+            let ws = open_ws(&host, &args[4]);
+            let recovered =
+                DurablePublicationStore::recover_pending_for_ws(path, &host, &ws, |t, payload| {
+                    let bytes = payload.as_bytes();
+                    std::fs::write(artifact_path, bytes)
+                        .map_err(|e| KernelError::Io(e.to_string()))?;
+                    DurableIndexReceipt::from_persisted_bytes(t, payload, bytes)
+                })
+                .unwrap();
+            println!("{recovered}");
             ExitCode::SUCCESS
         }
         "pub-tombstone" => {

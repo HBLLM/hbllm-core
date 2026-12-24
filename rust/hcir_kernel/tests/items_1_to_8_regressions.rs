@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use hbllm_hcir_graph::FastNode;
 use hbllm_hcir_kernel::{
-    DurablePublicationStore, DurableWorkspaceStore, EvidenceId, Host, KernelError, ProjectionKind,
-    PublicationLedger, PublishOutcome, SupportEntry, SupportSnapshot,
+    DurableIndexReceipt, DurablePublicationStore, DurableWorkspaceStore, EvidenceId, Host,
+    KernelError, ProjectionKind, PublicationLedger, PublishOutcome, SupportEntry, SupportSnapshot,
 };
 
 fn node_with_props(id: &str, props: &[(&str, &str)]) -> FastNode {
@@ -91,7 +91,7 @@ fn item2_and_6_workspace_bound_persistent_multi_projection_scheduling() {
             &bob,
             &tickets[0],
             "spoofed",
-            |_t| Ok(())
+            |t| DurableIndexReceipt::from_persisted_bytes(t, "spoofed", b"spoofed")
         ),
         Err(KernelError::Denied)
     );
@@ -104,7 +104,7 @@ fn item2_and_6_workspace_bound_persistent_multi_projection_scheduling() {
             &alice,
             &tickets[0],
             "search-ok",
-            |_t| Ok(())
+            |t| DurableIndexReceipt::from_persisted_bytes(t, "search-ok", b"search-ok")
         ),
         Ok(PublishOutcome::Published)
     );
@@ -115,7 +115,7 @@ fn item2_and_6_workspace_bound_persistent_multi_projection_scheduling() {
             &alice,
             &tickets[1],
             "graph-ok",
-            |_t| Ok(())
+            |t| DurableIndexReceipt::from_persisted_bytes(t, "graph-ok", b"graph-ok")
         ),
         Ok(PublishOutcome::Published)
     );
@@ -130,7 +130,7 @@ fn item2_and_6_workspace_bound_persistent_multi_projection_scheduling() {
             &alice,
             &bad_transform,
             "search-ok",
-            |_t| Ok(())
+            |t| DurableIndexReceipt::from_persisted_bytes(t, "search-ok", b"search-ok")
         ),
         Ok(PublishOutcome::Superseded)
     );
@@ -211,7 +211,7 @@ fn item8_optional_extensions_round_trip_losslessly_through_snapshot() {
         "preserve-exact-value".to_string(),
     );
     let req = BTreeSet::new();
-    DurableWorkspaceStore::save_with_extensions(
+    DurableWorkspaceStore::save_initial(
         &snap_path,
         &host,
         &ws,

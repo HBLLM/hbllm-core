@@ -12,7 +12,9 @@ use crate::authority::{Host, KernelError, Partition, WorkspaceHandle};
 use crate::ontology::{
     Envelope, CAPABILITY_ABI_VERSION, CODEC_VERSION, SCHEMA_VERSION, STORAGE_VERSION,
 };
-use crate::publication::{DerivedWorkTicket, ProjectionKind, PublicationLedger, PublishOutcome};
+use crate::publication::{
+    DerivedWorkTicket, DurableIndexReceipt, ProjectionKind, PublicationLedger, PublishOutcome,
+};
 
 /// Item 1: Canonical node representation using `BTreeMap` for deterministic serialization.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -208,25 +210,6 @@ impl DurableWorkspaceStore {
         )
     }
 
-    pub fn save_with_extensions(
-        path: &Path,
-        host: &Host,
-        ws: &WorkspaceHandle,
-        publication: &PublicationLedger,
-        optional_extensions: BTreeMap<String, String>,
-        required_features: BTreeSet<String>,
-    ) -> Result<String, KernelError> {
-        Self::save_if_disk_matches(
-            path,
-            host,
-            ws,
-            publication,
-            None,
-            optional_extensions,
-            required_features,
-        )
-    }
-
     /// Create a new snapshot file; fails with `StaleRevision` if the target already exists.
     pub fn save_initial(
         path: &Path,
@@ -333,10 +316,10 @@ impl DurableWorkspaceStore {
         Ok(graph_canonical_hash)
     }
 
-    /// Item 6: Save snapshot only if current on-disk `payload_digest` matches
-    /// `expected_disk_digest` (when provided). Prevents silent concurrent clobber.
+    /// Restrict optional-CAS `save_if_disk_matches` to crate-internal helpers.
+    /// Public callers must use `save_replace` with a mandatory `expected_disk_digest`.
     #[allow(clippy::too_many_arguments)]
-    pub fn save_if_disk_matches(
+    pub(crate) fn save_if_disk_matches(
         path: &Path,
         host: &Host,
         ws: &WorkspaceHandle,
@@ -525,10 +508,12 @@ impl DurablePublicationStore {
     }
 
     /// Two-phase coordinated publication: holds the OS lock across approval check,
-    /// derived index mutation closure (`write_index`), and durable ledger confirmation.
+    /// derived index write closure (`write_index`), receipt verification, auth recheck,
+    /// and durable ledger confirmation.
+    /// - `write_index` must return a verified `DurableIndexReceipt` matching `ticket`
+    ///   and `rendered_payload`.
     /// - If `ticket` is superseded before entering the lock, `write_index` is NEVER called.
-    /// - If `write_index` returns `Err` (or the process crashes), `pending` stays durable
-    ///   so recovery automatically replays the ticket.
+    /// - If `write_index` fails (or process crashes), `pending` stays durable for recovery.
     pub fn execute_coordinated_publish_for_ws<F>(
         path: &Path,
         host: &Host,
@@ -538,7 +523,7 @@ impl DurablePublicationStore {
         write_index: F,
     ) -> Result<PublishOutcome, KernelError>
     where
-        F: FnOnce(&DerivedWorkTicket) -> Result<(), KernelError>,
+        F: FnOnce(&DerivedWorkTicket) -> Result<DurableIndexReceipt, KernelError>,
     {
         let _lock = acquire_os_lock(path)?;
         host.check_handle_live(ws)?;
@@ -551,17 +536,57 @@ impl DurablePublicationStore {
             return Ok(approval);
         }
 
-        // Apply derived index write + durable snapshot WHILE holding the lock and
-        // BEFORE clearing `pending`. Any error leaves `pending` intact for recovery.
-        write_index(ticket)?;
+        let receipt = write_index(ticket)?;
+        let expected_out = blake3::hash(rendered_payload.as_bytes())
+            .to_hex()
+            .to_string();
+        if receipt.ticket() != ticket || receipt.output_digest() != expected_out {
+            return Err(KernelError::Conflict);
+        }
 
-        // Re-check authorization immediately before confirming durable publication.
         host.check_handle_live(ws)?;
         let final_outcome = ledger.publish_projection(ticket, rendered_payload);
         if final_outcome == PublishOutcome::Published {
             Self::write_atomic(path, &ledger)?;
         }
         Ok(final_outcome)
+    }
+
+    /// Item 9: Automatic startup pending-work recovery for `ws` without manual ticket
+    /// resubmission. Replays all retained pending tickets via coordinated publication
+    /// and returns the count of newly published tickets (`0` when already converged).
+    pub fn recover_pending_for_ws<F>(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        mut persist_one: F,
+    ) -> Result<usize, KernelError>
+    where
+        F: FnMut(&DerivedWorkTicket, &str) -> Result<DurableIndexReceipt, KernelError>,
+    {
+        let pending = Self::pending_tickets_for_ws(path, host, ws)?;
+        let mut recovered = 0usize;
+        for ticket in pending {
+            let live_payload = {
+                let _lock = acquire_os_lock(path)?;
+                host.check_handle_live(ws)?;
+                let ledger = Self::load(path)?;
+                ledger
+                    .get(&ticket.partition_key, &ticket.doc_id)
+                    .and_then(|d| d.live_payload.clone())
+            };
+            let Some(payload) = live_payload else {
+                continue;
+            };
+            let out =
+                Self::execute_coordinated_publish_for_ws(path, host, ws, &ticket, &payload, |t| {
+                    persist_one(t, &payload)
+                })?;
+            if out == PublishOutcome::Published {
+                recovered += 1;
+            }
+        }
+        Ok(recovered)
     }
 
     /// Item 2: Legacy direct ledger publish restricted to crate-internal tests/adapters.

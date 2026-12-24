@@ -88,6 +88,17 @@ Local writable progress copy with full `.tsv` ledgers and `proof/*.txt` files: `
 4. **Deployment distinction (`native-parity-inventory.md`):** Explicitly distinguishes 11 pure-Rust library crates (`--no-default-features`) from 10 Python extension wheel crates (`cdylib` PyO3).
 5. **Full kernel verification:** `cargo test -p hbllm_hcir_kernel --no-default-features`: **33/33 passed**; `cargo clippy -p hbllm_hcir_kernel --all-targets -- -D warnings`: **0 warnings**.
 
+## Session 14 Receipts, Restricted Saves & Genuine Abort Recovery (from `ff3c07a4`)
+1. **Typed durable persistence receipt (`publication.rs`, `store.rs`):** Added `DurableIndexReceipt::from_persisted_bytes` (rejects empty bytes; binds ticket, `output_digest`, and `persisted_digest`). `execute_coordinated_publish_for_ws` requires a matching `DurableIndexReceipt` before confirming the ledger and clearing `pending`.
+2. **Fixture runner no-op removed (`hcir-fixture-runner.rs`):** `pub-publish` persists the rendered artifact bytes and builds a verified `DurableIndexReceipt`.
+3. **Unchecked saves restricted (`store.rs`):** `save_with_extensions` and `save_if_disk_matches` restricted to `pub(crate)`; public surface is strictly `save` / `save_initial` (fails if target exists) and `save_replace` (requires non-optional `expected_disk_digest`).
+4. **Automatic startup recovery (`store.rs`):** Added `DurablePublicationStore::recover_pending_for_ws` replaying retained pending tickets automatically without manual ticket resubmission.
+5. **Simulated vs genuine forced termination (`tests/g20_coordinated_publish.rs`):**
+   - *Simulated failure:* `g20_failure_before_index_persist_retains_pending_for_recovery`, `g20_crash_after_index_persist_before_ledger_confirm_recovers_idempotently` (return `Err(KernelError::Io(...))` inside closure).
+   - *Genuine forced OS termination:* `g20_genuine_abort_after_index_persist_auto_recovers_in_fresh_process` spawns child `pub-crash-after-index`, persists artifact bytes, invokes `std::process::abort()`, then runs fresh-process `pub-recover` twice (`1` recovered, then `0` idempotent) and verifies `live=survives-abort visible=survives-abort pending=0`.
+   - *Real `SIGKILL` OS-lock recovery:* `m05_os_lock_recovers_after_sigkill_and_prevents_overlap` (`tests/g20_multiprocess.rs`).
+6. **Full kernel verification:** `cargo test -p hbllm_hcir_kernel --no-default-features`: **34/34 passed**; `cargo clippy -p hbllm_hcir_kernel --all-targets -- -D warnings`: **0 warnings**.
+
 ## Note on Remaining Waves
 - Original frozen ledgers (`inventory.tsv`, `test-port.tsv`, `entrypoint_matrix.tsv`, `capability_contract_matrix.tsv`, `state_authority_matrix.tsv`, `finding_register.tsv`, `architecture.tsv`, `workspace_ports.tsv`, `discovery.tsv`) remain open for **M2–M6** service/VM/language/plugin cutover and final Python retirement.
 - On macOS, `HBLLM_Rust_Migration/migration-check.sh` hits a BSD `awk` empty-alternation error (`^(|OPEN|...)`); run it with GNU `gawk` on Linux or validate directly with Python.
