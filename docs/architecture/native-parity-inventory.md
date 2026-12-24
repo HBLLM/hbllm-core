@@ -15,7 +15,7 @@
 | `knowledge_graph` | `quantity_alu`, `NativeCrossSpanGraph`, `lib.rs` fns | `mod python` | ✅ **FULL** | None |
 | `simulation_engine` | `adversarial_search`, `counterfactual_search`, `entity_set_search`, `geometry`, `graph_search`, `rollout` | `python.rs` | ✅ **FULL** | None |
 | `semantic_search` | `hybrid_index`, `snapshot_io`, `span_ops`, `cosine_similarity_batch`, `content_hash`, `TfIdfEncoderCore` | `PyNativeHybridSpanIndex`, `TfIdfEncoder`, `native_*` | ✅ **FULL** | None |
-| `compute_kernel` | `kernels` (all 11 standalone SNN/spatial/causal/planning kernels) | `python.rs` (`UniversalEngine` + thin wrappers) | ⚠️ **PARTIAL** | `UniversalEngine` (4-bit dequant/GEMV & fused methods) still inside `python.rs` — next extraction target |
+| `compute_kernel` | `engine` (`UniversalEngineCore`), `kernels` (all 11 standalone SNN/spatial/causal/planning kernels) | `python.rs` (thin conversion/validation/exception shims only) | ✅ **FULL** | None |
 | `perception` | `audio_primitives`, `change_detector`, `ffi`, `motion_primitives`, `preprocessing`, `primitives`, `sensory_primitives`, `speech_features`, `speech_synth`, `streaming_vad`, `visual_features` | `python.rs` | ✅ **FULL** *(ONNX wrapper stays in `python.rs` until M4)* | None for pure-Rust primitives |
 
 ## Priority Crate Function Parity (`compute_kernel` & `semantic_search`)
@@ -47,4 +47,4 @@
 | `snn_continuous_encode_simd` | `kernels::snn_continuous_encode_core` | `kernels::tests::snn_patch_and_continuous_encoders_work_without_python` |
 | `snn_eligibility_step_simd` | `kernels::snn_eligibility_step_core` | `kernels::tests::snn_eligibility_and_wta_work_without_python` |
 | `snn_sparse_wta_topk` | `kernels::snn_sparse_wta_topk_core` | `kernels::tests::snn_eligibility_and_wta_work_without_python` |
-| `UniversalEngine` | *(pending extraction from `python.rs`)* | *(pending)* |
+| `UniversalEngine` | `engine::UniversalEngineCore` (`dequantize_4bit`, `gemv_4bit`) | `engine::tests::dequantize_and_gemv_match_scalar_reference`, `engine::tests::validates_group_size_and_shape_mismatches` |
