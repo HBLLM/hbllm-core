@@ -1,0 +1,30 @@
+//! Pure-Rust M1 scoped workspace kernel for HBLLM.
+//!
+//! Zero PyO3, zero Python, zero `unsafe`. Builds directly on `hbllm_hcir_graph`
+//! to enforce:
+//! - **G13–G16**: Scoped workspace authority, compile-time read/write split,
+//!   identical-local-ID isolation, and permanent revocation across regrants.
+//! - **G20**: Generation-checked derived-state publication & durable pending work.
+//! - **G21–G24**: Language-neutral identity/epistemic kinds, R20A revision
+//!   rejection, truth maintenance with cycle protection, versioned envelopes,
+//!   and deterministic replay receipts.
+
+#![forbid(unsafe_code)]
+
+pub mod authority;
+pub mod ontology;
+pub mod publication;
+pub mod store;
+
+pub use authority::{
+    CommitPort, GrantEpoch, Host, KernelError, Partition, ReadView, WorkspaceHandle,
+};
+pub use ontology::{
+    ClaimKind, Envelope, EvidenceId, RelationId, ReplayReceipt, RoleId, SupportEntry,
+    SupportSnapshot, SymbolId, TruthMaintenance, CAPABILITY_ABI_VERSION, CODEC_VERSION,
+    SCHEMA_VERSION, STORAGE_VERSION,
+};
+pub use publication::{
+    DerivedWorkTicket, DocumentState, ProjectionKind, PublicationLedger, PublishOutcome,
+};
+pub use store::DurableWorkspaceStore;
