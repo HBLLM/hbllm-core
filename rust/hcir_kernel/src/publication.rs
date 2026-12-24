@@ -204,6 +204,50 @@ impl PublicationLedger {
         Ok(next_gen)
     }
 
+    /// Phase 1 of two-phase coordinated publication: validate that `ticket` is still
+    /// live and authorized to write to the derived index, **without** clearing `pending`
+    /// or exposing `visible` yet. If the worker crashes before `confirm_publish`,
+    /// the ticket remains pending for automatic recovery.
+    pub fn begin_publish(
+        &self,
+        ticket: &DerivedWorkTicket,
+        rendered_payload: &str,
+    ) -> PublishOutcome {
+        let key = doc_key(&ticket.partition_key, &ticket.doc_id);
+        let Some(entry) = self.docs.get(&key) else {
+            return PublishOutcome::Superseded;
+        };
+        let output_digest = blake3::hash(rendered_payload.as_bytes())
+            .to_hex()
+            .to_string();
+
+        if let Some(vis) = entry.visible_by_kind.get(&ticket.projection_kind) {
+            if vis.generation == ticket.generation
+                && vis.incarnation == ticket.incarnation
+                && vis.input_digest == ticket.input_digest
+                && vis.transform_version == ticket.transform_version
+                && !entry.pending_by_kind.contains_key(&ticket.projection_kind)
+            {
+                return if vis.output_digest == output_digest {
+                    PublishOutcome::DuplicateReceipt
+                } else {
+                    PublishOutcome::Conflict
+                };
+            }
+        }
+
+        let matches_live = entry.generation == ticket.generation
+            && entry.incarnation == ticket.incarnation
+            && entry.live_digest.as_deref() == Some(ticket.input_digest.as_str())
+            && entry.pending_by_kind.get(&ticket.projection_kind) == Some(ticket);
+
+        if matches_live {
+            PublishOutcome::Published
+        } else {
+            PublishOutcome::Superseded
+        }
+    }
+
     /// Attempt to publish a candidate projection bound to `ticket`.
     /// Rejects stale/superseded/tombstoned tickets without mutating visible state.
     pub fn publish_projection(

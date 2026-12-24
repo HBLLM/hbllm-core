@@ -503,6 +503,64 @@ impl DurablePublicationStore {
         Ok(tickets)
     }
 
+    /// Phase 1: Validate `ticket` is approved to start writing to the derived index
+    /// while **retaining** it in `pending` until durable confirmation.
+    pub fn begin_publish_for_ws(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        ticket: &DerivedWorkTicket,
+        rendered_payload: &str,
+    ) -> Result<PublishOutcome, KernelError> {
+        let _lock = acquire_os_lock(path)?;
+        host.check_handle_live(ws)?;
+        if ticket.partition_key != ws.partition_key() {
+            return Err(KernelError::Denied);
+        }
+        let ledger = Self::load(path)?;
+        Ok(ledger.begin_publish(ticket, rendered_payload))
+    }
+
+    /// Two-phase coordinated publication: holds the OS lock across approval check,
+    /// derived index mutation closure (`write_index`), and durable ledger confirmation.
+    /// - If `ticket` is superseded before entering the lock, `write_index` is NEVER called.
+    /// - If `write_index` returns `Err` (or the process crashes), `pending` stays durable
+    ///   so recovery automatically replays the ticket.
+    pub fn execute_coordinated_publish_for_ws<F>(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        ticket: &DerivedWorkTicket,
+        rendered_payload: &str,
+        write_index: F,
+    ) -> Result<PublishOutcome, KernelError>
+    where
+        F: FnOnce(&DerivedWorkTicket) -> Result<(), KernelError>,
+    {
+        let _lock = acquire_os_lock(path)?;
+        host.check_handle_live(ws)?;
+        if ticket.partition_key != ws.partition_key() {
+            return Err(KernelError::Denied);
+        }
+        let mut ledger = Self::load(path)?;
+        let approval = ledger.begin_publish(ticket, rendered_payload);
+        if approval != PublishOutcome::Published {
+            return Ok(approval);
+        }
+
+        // Apply derived index write + durable snapshot WHILE holding the lock and
+        // BEFORE clearing `pending`. Any error leaves `pending` intact for recovery.
+        write_index(ticket)?;
+
+        // Re-check authorization immediately before confirming durable publication.
+        host.check_handle_live(ws)?;
+        let final_outcome = ledger.publish_projection(ticket, rendered_payload);
+        if final_outcome == PublishOutcome::Published {
+            Self::write_atomic(path, &ledger)?;
+        }
+        Ok(final_outcome)
+    }
+
     /// Item 2: Workspace-bound publication verifying grant epoch and partition ownership.
     pub fn publish_for_ws(
         path: &Path,

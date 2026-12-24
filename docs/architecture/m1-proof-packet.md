@@ -74,6 +74,13 @@ Local writable progress copy with full `.tsv` ledgers and `proof/*.txt` files: `
 
 **Status:** Ready for **independent M1 re-audit**.
 
+## Session 12 Coordinated Two-Phase G20 Publication (from `a01b0507`)
+1. **Two-phase coordinated publication (`publication.rs`, `store.rs`):** Added `PublicationLedger::begin_publish`, `DurablePublicationStore::begin_publish_for_ws`, and `DurablePublicationStore::execute_coordinated_publish_for_ws`. Holds the OS-managed lock across approval check, derived index write closure, authorization re-check, and durable confirmation so stale workers can never write the index after a newer generation commits, and failures/crashes before confirmation leave `pending` durable for automatic recovery.
+2. **Pause-after-approval & crash-recovery regression tests (`tests/g20_coordinated_publish.rs`):**
+   - `g20_pause_after_approval_never_writes_stale_index`: Worker A pauses *after* `begin_publish_for_ws` approval; Worker B commits, publishes, and persists `r3` ("sunflower") to `NativeHybridSpanIndex`; resuming A returns `Superseded` with `stale_write_called == false`; two snapshot reloads verify `0` `replacement` hits, `1` `sunflower` hit, `0` pending.
+   - `g20_failure_before_index_persist_retains_pending_for_recovery`: Simulated IO failure inside `write_index` leaves `pending == 1` and `visible == None`; recovery replays the retained pending ticket, persists the snapshot, and verifies `pending == 0` and `1` hit on reload.
+3. **Note on scope:** Production Python SQLite+`HybridSpanIndex` integration remains verified via `test_cu_integrated_runtime_acceptance.py` (`47/47`). Full **M2–M6** waves (`.hcir` parser/writer, VM/kernel turn, domain/service/plugin cutover, Python retirement) remain open.
+
 ## Note on Remaining Waves
 - Original frozen ledgers (`inventory.tsv`, `test-port.tsv`, `entrypoint_matrix.tsv`, `capability_contract_matrix.tsv`, `state_authority_matrix.tsv`, `finding_register.tsv`, `architecture.tsv`, `workspace_ports.tsv`, `discovery.tsv`) remain open for **M2–M6** service/VM/language/plugin cutover and final Python retirement.
 - On macOS, `HBLLM_Rust_Migration/migration-check.sh` hits a BSD `awk` empty-alternation error (`^(|OPEN|...)`); run it with GNU `gawk` on Linux or validate directly with Python.
