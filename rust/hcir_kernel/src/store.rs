@@ -9,8 +9,8 @@ use hbllm_hcir_graph::{FastEdge, FastNode, GraphState};
 use serde::{Deserialize, Serialize};
 
 use crate::authority::{
-    Host, KernelError, NodeContribution, NodeOwner, Partition, PartitionState, WorkspaceHandle,
-    WorkspaceSnapshotCapture,
+    Host, KernelError, NodeContribution, NodeOwner, Partition, PartitionState, RecoveryContext,
+    StorageIdentity, WorkspaceHandle, WorkspaceSnapshotCapture,
 };
 use crate::ontology::{
     Envelope, CAPABILITY_ABI_VERSION, CODEC_VERSION, SCHEMA_VERSION, STORAGE_VERSION,
@@ -28,6 +28,7 @@ static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
 pub enum PersistFailpoint {
     BeforeRename,
     AfterRenameBeforeDirSync,
+    AfterRenameBeforeInstall,
     FinalSaveFail,
 }
 
@@ -67,6 +68,11 @@ pub(crate) fn fire_pause_hook(point: PersistPausePoint) {
     if let Some(cb) = hook {
         cb(point);
     }
+}
+
+#[cfg(feature = "failpoints")]
+pub(crate) fn take_post_write_install_fail() -> bool {
+    take_persist_failpoint(PersistFailpoint::AfterRenameBeforeInstall)
 }
 
 #[cfg(feature = "failpoints")]
@@ -255,21 +261,103 @@ fn write_file_atomic_synced(path: &Path, bytes: &[u8]) -> Result<(), KernelError
     Ok(())
 }
 
+struct ValidatedSnapshot {
+    snap: PersistedSnapshot,
+    graph: GraphState,
+    graph_hash: String,
+    node_contributions: BTreeMap<String, BTreeMap<NodeOwner, NodeContribution>>,
+}
+
+/// Shared integrity, schema, ownership, and graph-hash validator used by
+/// `write_capture_locked`, `peek_disk_digest_locked`, and `restore_owned_locked` (`M1-21-01`).
+fn validate_snapshot_bytes(
+    bytes: &[u8],
+    expected_partition: &Partition,
+    supported_features: &BTreeSet<String>,
+) -> Result<ValidatedSnapshot, KernelError> {
+    let mut snap: PersistedSnapshot =
+        serde_json::from_slice(bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
+
+    // Check ownership BEFORE digest/schema/graph checks so foreign tenants
+    // cannot probe integrity or schema details of another workspace's file.
+    if snap.body.owner_partition != *expected_partition {
+        return Err(KernelError::Denied);
+    }
+
+    let computed = digest_body(&snap.body)?;
+    if computed != snap.payload_digest {
+        return Err(KernelError::Conflict);
+    }
+
+    let env = Envelope {
+        schema_version: snap.body.schema_version.clone(),
+        codec_version: snap.body.codec_version.clone(),
+        storage_version: snap.body.storage_version.clone(),
+        capability_abi_version: snap.body.capability_abi_version.clone(),
+        payload_json: String::new(),
+        optional_extensions: snap.body.optional_extensions.clone(),
+        required_features: snap.body.required_features.clone(),
+    };
+    env.validate(supported_features)?;
+
+    let mut graph = GraphState::new();
+    for node in &snap.body.graph.nodes {
+        graph = graph.with_node_added(FastNode::from(node.clone()));
+    }
+    for edge in &snap.body.graph.edges {
+        graph = graph.with_edge_added(FastEdge::from(edge.clone()));
+    }
+
+    let graph_hash = graph.canonical_hash();
+    if graph_hash != snap.body.graph_canonical_hash {
+        return Err(KernelError::Conflict);
+    }
+    if !snap
+        .body
+        .publication
+        .verify_all_belong_to(&expected_partition.canonical_id())
+    {
+        return Err(KernelError::Denied);
+    }
+
+    // Migrate pre-Session-19 pending_by_kind/visible_by_kind/pending_deletions_by_kind
+    // losslessly into Session 19's `pending_obligations` and `materialized_targets`.
+    snap.body.publication.migrate_legacy_entries();
+
+    let node_contributions: BTreeMap<String, BTreeMap<NodeOwner, NodeContribution>> = snap
+        .body
+        .node_contributions
+        .iter()
+        .map(|(nid, vec)| (nid.clone(), vec.iter().cloned().collect()))
+        .collect();
+
+    Ok(ValidatedSnapshot {
+        snap,
+        graph,
+        graph_hash,
+        node_contributions,
+    })
+}
+
 /// Atomic, integrity-checked, OS-locked, authority-scoped persistence helper (items 1, 4, 5, 8).
 pub struct DurableWorkspaceStore;
 
 impl DurableWorkspaceStore {
-    /// Read the on-disk snapshot `payload_digest` while the caller already holds `acquire_os_lock`.
-    /// Returns `Ok(None)` only on `NotFound`; propagates all other I/O and codec errors.
-    pub(crate) fn peek_disk_digest_locked(path: &Path) -> Result<Option<String>, KernelError> {
+    /// Read and validate the on-disk snapshot `payload_digest` while holding `acquire_os_lock`.
+    /// Returns `Ok(None)` only on `NotFound`; propagates ownership, integrity, schema, I/O,
+    /// and codec errors (`M1-21-01`).
+    pub(crate) fn peek_disk_digest_locked(
+        path: &Path,
+        expected_partition: &Partition,
+        supported_features: &BTreeSet<String>,
+    ) -> Result<Option<String>, KernelError> {
         let bytes = match fs::read(path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(KernelError::Io(e.to_string())),
         };
-        let snap: PersistedSnapshot =
-            serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
-        Ok(Some(snap.payload_digest))
+        let validated = validate_snapshot_bytes(&bytes, expected_partition, supported_features)?;
+        Ok(Some(validated.snap.payload_digest))
     }
 
     /// Workspace-owned consistent snapshot save (items 1, 2, 9, 10).
@@ -299,10 +387,12 @@ impl DurableWorkspaceStore {
     ) -> Result<(String, String), KernelError> {
         host.check_handle_live(ws)?;
         let capture = host.capture_workspace_snapshot(ws)?;
+        let base_rev = capture.tx_revision;
         Self::write_capture_locked(
             path,
             host,
             ws,
+            base_rev,
             capture,
             expected_disk_digest,
             max_snapshot_bytes,
@@ -315,6 +405,7 @@ impl DurableWorkspaceStore {
         path: &Path,
         host: &Host,
         ws: &WorkspaceHandle,
+        base_rev: u64,
         candidate: &PartitionState,
         expected_disk_digest: Option<&str>,
         max_snapshot_bytes: Option<usize>,
@@ -334,6 +425,7 @@ impl DurableWorkspaceStore {
             path,
             host,
             ws,
+            base_rev,
             capture,
             expected_disk_digest,
             max_snapshot_bytes,
@@ -344,20 +436,33 @@ impl DurableWorkspaceStore {
         path: &Path,
         host: &Host,
         ws: &WorkspaceHandle,
+        base_rev: u64,
         capture: WorkspaceSnapshotCapture,
         expected_disk_digest: Option<&str>,
         max_snapshot_bytes: Option<usize>,
     ) -> Result<(String, String), KernelError> {
-        if path.exists() {
-            let expected = expected_disk_digest.ok_or(KernelError::StaleRevision)?;
-            let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
-            let current: PersistedSnapshot =
-                serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
-            if current.payload_digest != expected {
-                return Err(KernelError::StaleRevision);
+        if capture.owner_partition != ws.partition_clone() {
+            return Err(KernelError::Denied);
+        }
+        // Distinguish NotFound from permission/metadata/corruption errors (`M1-21-01`).
+        match fs::read(path) {
+            Ok(bytes) => {
+                let expected = expected_disk_digest.ok_or(KernelError::StaleRevision)?;
+                let existing = validate_snapshot_bytes(
+                    &bytes,
+                    &ws.partition_clone(),
+                    &capture.required_features,
+                )?;
+                if existing.snap.payload_digest != expected {
+                    return Err(KernelError::StaleRevision);
+                }
             }
-        } else if expected_disk_digest.is_some() {
-            return Err(KernelError::StaleRevision);
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if expected_disk_digest.is_some() {
+                    return Err(KernelError::StaleRevision);
+                }
+            }
+            Err(e) => return Err(KernelError::Io(e.to_string())),
         }
         if !capture
             .publication
@@ -366,6 +471,15 @@ impl DurableWorkspaceStore {
             return Err(KernelError::Denied);
         }
 
+        let candidate_state = PartitionState {
+            graph: capture.graph.clone(),
+            tx_revision: capture.tx_revision,
+            publication: capture.publication.clone(),
+            optional_extensions: capture.optional_extensions.clone(),
+            required_features: capture.required_features.clone(),
+            node_owners: capture.node_owners.clone(),
+            node_contributions: capture.node_contributions.clone(),
+        };
         let graph_canonical_hash = capture.graph.canonical_hash();
         let mut nodes: Vec<CanonicalNode> = capture
             .graph
@@ -439,14 +553,26 @@ impl DurableWorkspaceStore {
             return Err(KernelError::Io(err.to_string()));
         }
         // Rename ALREADY succeeded! Any directory-sync failure below means the new
-        // snapshot is on disk with uncertain power-loss durability.
+        // snapshot is on disk with uncertain power-loss durability: fence the shared
+        // partition directly at this common boundary with trusted RecoveryContext (`M1-21-02`).
+        let mk_ctx = || RecoveryContext {
+            partition: ws.partition_clone(),
+            storage_identity: StorageIdentity::from_path(path),
+            last_verified_digest: expected_disk_digest.map(str::to_string),
+            candidate_revision: candidate_state.tx_revision,
+            candidate_digest: payload_digest.clone(),
+            base_revision: base_rev,
+            candidate_state: candidate_state.clone(),
+        };
         #[cfg(feature = "failpoints")]
         if take_persist_failpoint(PersistFailpoint::AfterRenameBeforeDirSync) {
+            host.fence_partition_with_context(ws, mk_ctx());
             return Err(KernelError::UncertainCommit(
                 "injected dir sync failure after rename".into(),
             ));
         }
         if let Err(err) = sync_parent_dir(path) {
+            host.fence_partition_with_context(ws, mk_ctx());
             return Err(KernelError::UncertainCommit(format!(
                 "parent directory sync failed after rename: {err}"
             )));
@@ -481,71 +607,29 @@ impl DurableWorkspaceStore {
     ) -> Result<(String, String, u64), KernelError> {
         host.check_handle_authorized(ws)?;
         let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
-        let mut snap: PersistedSnapshot =
-            serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
-
-        let computed = digest_body(&snap.body)?;
-        if computed != snap.payload_digest {
-            return Err(KernelError::Conflict);
-        }
-
-        let env = Envelope {
-            schema_version: snap.body.schema_version,
-            codec_version: snap.body.codec_version,
-            storage_version: snap.body.storage_version,
-            capability_abi_version: snap.body.capability_abi_version,
-            payload_json: String::new(),
-            optional_extensions: snap.body.optional_extensions.clone(),
-            required_features: snap.body.required_features.clone(),
-        };
-        env.validate(supported_features)?;
-
-        let mut graph = GraphState::new();
-        for node in snap.body.graph.nodes {
-            graph = graph.with_node_added(FastNode::from(node));
-        }
-        for edge in snap.body.graph.edges {
-            graph = graph.with_edge_added(FastEdge::from(edge));
-        }
-
-        if graph.canonical_hash() != snap.body.graph_canonical_hash {
-            return Err(KernelError::Conflict);
-        }
-        if !snap
-            .body
-            .publication
-            .verify_all_belong_to(&ws.partition_key())
-        {
-            return Err(KernelError::Denied);
-        }
-
-        // Migrate pre-Session-19 pending_by_kind/visible_by_kind/pending_deletions_by_kind
-        // losslessly into Session 19's `pending_obligations` and `materialized_targets`.
-        snap.body.publication.migrate_legacy_entries();
-
-        let node_contributions: BTreeMap<String, BTreeMap<NodeOwner, NodeContribution>> = snap
-            .body
-            .node_contributions
-            .into_iter()
-            .map(|(nid, vec)| (nid, vec.into_iter().collect()))
-            .collect();
-
-        let tx_rev = snap.body.tx_revision;
+        let validated = validate_snapshot_bytes(&bytes, &ws.partition_clone(), supported_features)?;
+        let source_identity = StorageIdentity::from_path(path);
+        let tx_rev = validated.snap.body.tx_revision;
+        let payload_digest = validated.snap.payload_digest;
+        let expected_graph_hash = validated.graph_hash;
         let graph_hash = host.restore_workspace_snapshot(
             ws,
             WorkspaceSnapshotCapture {
-                owner_partition: snap.body.owner_partition,
-                graph,
+                owner_partition: validated.snap.body.owner_partition,
+                graph: validated.graph,
                 tx_revision: tx_rev,
-                publication: snap.body.publication,
-                optional_extensions: snap.body.optional_extensions,
-                required_features: snap.body.required_features,
-                node_owners: snap.body.node_owners,
-                node_contributions,
+                publication: validated.snap.body.publication,
+                optional_extensions: validated.snap.body.optional_extensions,
+                required_features: validated.snap.body.required_features,
+                node_owners: validated.snap.body.node_owners,
+                node_contributions: validated.node_contributions,
             },
             expected_tx_revision,
+            &source_identity,
+            &payload_digest,
         )?;
-        Ok((graph_hash, snap.payload_digest, tx_rev))
+        debug_assert_eq!(graph_hash, expected_graph_hash);
+        Ok((graph_hash, payload_digest, tx_rev))
     }
 
     /// Return the current on-disk `payload_digest` without modifying state (for CAS saves).

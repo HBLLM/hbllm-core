@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use hbllm_hcir_graph::FastNode;
 
-use crate::authority::{Host, KernelError, WorkspaceHandle};
+use crate::authority::{Host, KernelError, RecoveryContext, StorageIdentity, WorkspaceHandle};
 use crate::publication::{
     DerivedWorkTicket, DurableDeletionReceipt, DurableIndexReceipt, ProjectionKind, PublishOutcome,
     TicketOperation,
@@ -81,6 +81,7 @@ pub struct WorkspaceRuntime {
     last_disk_digest: Option<String>,
     max_snapshot_bytes: Option<usize>,
     fenced: bool,
+    supported_features: BTreeSet<String>,
     transformers: BTreeMap<TransformerKey, Arc<dyn ProjectionTransformer>>,
     verifiers: BTreeMap<(String, String), Arc<dyn AbsenceVerifier>>,
 }
@@ -132,17 +133,20 @@ impl WorkspaceRuntime {
         let tx_lock = host.partition_tx_lock(&ws)?;
         let _tx_guard = tx_lock.lock();
 
-        let last_disk_digest = if snapshot_path.exists() {
-            let (_hash, digest, _rev) = DurableWorkspaceStore::restore_owned_locked(
-                &snapshot_path,
-                &host,
-                &ws,
-                None,
-                supported_features,
-            )?;
-            Some(digest)
-        } else {
-            None
+        // Distinguish missing file from permission/metadata errors (`M1-21-01`).
+        let last_disk_digest = match std::fs::metadata(&snapshot_path) {
+            Ok(_) => {
+                let (_hash, digest, _rev) = DurableWorkspaceStore::restore_owned_locked(
+                    &snapshot_path,
+                    &host,
+                    &ws,
+                    None,
+                    supported_features,
+                )?;
+                Some(digest)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(KernelError::Io(e.to_string())),
         };
 
         let mut rt = Self {
@@ -152,6 +156,7 @@ impl WorkspaceRuntime {
             last_disk_digest,
             max_snapshot_bytes: None,
             fenced: false,
+            supported_features: supported_features.clone(),
             transformers: registry,
             verifiers,
         };
@@ -251,19 +256,29 @@ impl WorkspaceRuntime {
             &self.snapshot_path,
             &self.host,
             &self.ws,
+            base_rev,
             &candidate,
             self.last_disk_digest.as_deref(),
             self.max_snapshot_bytes,
         ) {
             Ok((_hash, next_digest)) => {
-                if let Err(err) = self
-                    .host
-                    .commit_candidate_if_revision(&self.ws, base_rev, candidate)
-                {
-                    if matches!(err, KernelError::UncertainCommit(_)) {
-                        self.fenced = true;
-                        self.host.fence_partition(&self.ws);
-                    }
+                let ctx = RecoveryContext {
+                    partition: self.ws.partition_clone(),
+                    storage_identity: StorageIdentity::from_path(&self.snapshot_path),
+                    last_verified_digest: self.last_disk_digest.clone(),
+                    candidate_revision: candidate.tx_revision,
+                    candidate_digest: next_digest.clone(),
+                    base_revision: base_rev,
+                    candidate_state: candidate.clone(),
+                };
+                if let Err(err) = self.host.commit_candidate_if_revision(
+                    &self.ws,
+                    base_rev,
+                    candidate,
+                    ctx.clone(),
+                ) {
+                    self.fenced = true;
+                    self.host.fence_partition_with_context(&self.ws, ctx);
                     return Err(err);
                 }
                 self.last_disk_digest = Some(next_digest);
@@ -271,7 +286,6 @@ impl WorkspaceRuntime {
             }
             Err(err @ KernelError::UncertainCommit(_)) => {
                 self.fenced = true;
-                self.host.fence_partition(&self.ws);
                 Err(err)
             }
             Err(err) => Err(err),
@@ -396,7 +410,6 @@ impl WorkspaceRuntime {
         .inspect_err(|err| {
             if matches!(err, KernelError::UncertainCommit(_)) {
                 self.fenced = true;
-                self.host.fence_partition(&self.ws);
             }
         })?;
         self.last_disk_digest = Some(digest.clone());
@@ -483,7 +496,11 @@ impl WorkspaceRuntime {
     }
 
     fn verify_disk_revision_locked(&self) -> Result<(), KernelError> {
-        let on_disk = DurableWorkspaceStore::peek_disk_digest_locked(&self.snapshot_path)?;
+        let on_disk = DurableWorkspaceStore::peek_disk_digest_locked(
+            &self.snapshot_path,
+            &self.ws.partition_clone(),
+            &self.supported_features,
+        )?;
         if on_disk.as_deref() != self.last_disk_digest.as_deref() {
             return Err(KernelError::StaleRevision);
         }

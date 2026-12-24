@@ -1,6 +1,64 @@
 # V4 M0/M1 Rust Migration Proof Packet
 
-> **Current Summary (Session 21 — layered on `57a51103d805cd76af5e697438d7a90a5a3ddea6`):**
+> **Current Summary (Session 22 — layered on `ab74fc1cf116f131945d9f594f1a0b8e9509650e`):**
+> - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
+> - **Decision:** **READY FOR M1 REVIEW** (stopping before **M2**; no self-approval, merge, or deploy)
+> - **Verified Totals (Local):**
+>   - `cargo fmt --all -- --check`: `FMT OK`
+>   - `cargo clippy -p hbllm_hcir_kernel --no-default-features --all-targets -- -D warnings`: **0 warnings**
+>   - `cargo clippy -p hbllm_hcir_kernel --no-default-features --features failpoints --all-targets -- -D warnings`: **0 warnings**
+>   - `cargo test --workspace --no-default-features`: **206 tests + 2 doc-tests = 208/208 passed** across 11 crates (including **56/56** `hbllm_hcir_kernel` default tests; all 55 baseline preserved + 1 new `session22_persistence` default test)
+>   - `cargo test -p hbllm_hcir_kernel --no-default-features --features failpoints`: **63/63 passed** (all 59 baseline preserved + 4 `session22_persistence` tests)
+>   - `cargo build -p hbllm_hcir_kernel --no-default-features`: pass
+>   - `cargo tree --workspace --no-default-features -e normal,build | grep -i pyo3`: **0 matches**
+>   - `test_rust_abi_version.py` + `test_rust_native_equivalence.py`: **15/15 passed**
+>   - `test_hybrid_span_index_disk.py` + `test_cu_integrated_runtime_acceptance.py`: **51/51 passed**
+>   - Outside-repo wheel smoke test (`cd /tmp`): **11/11 installed native modules imported OK**
+>   - `git diff --check`: clean
+>
+> **Baseline Reproductions on `ab74fc1c` (before fixes — `0/3` passed):**
+> - **`M1-21-01`:** `save_owned(&snap_a, &host, &ws_b, Some(&digest_a))` returned `Ok(("e7991560...", "fd4d347b..."))` instead of `Err(KernelError::Denied)` (foreign tenant overwrote A's snapshot using A's digest).
+> - **`M1-21-02`:** Direct `save_owned` hitting `AfterRenameBeforeDirSync` returned `Err(UncertainCommit)`, yet `handle.read_view().get_node("n1")` still succeeded instead of returning `Err(UncertainCommit(_))`.
+> - **`M1-21-03` (`R1`):** Older valid backup (rev `4`) offered at the authoritative path with exact live `expected_tx_revision` returned `Ok(("8998a658...", "fe18b41d...", 4))` instead of `Err(KernelError::Conflict)` (silently resurrected deleted content).
+>
+> **Session 22 Fixes (`M1-21-01`–`M1-21-03` + bonus hardening):**
+> 1. **Shared Snapshot Ownership & Integrity Validator (`store.rs`):** Added `validate_snapshot_bytes` enforcing owner partition match (`Denied` **first** to prevent probing foreign integrity/schema details), recomputed BLAKE3 `digest_body`, `Envelope::validate`, canonical graph hash, and publication partition ownership. Reused in `write_capture_locked`, `peek_disk_digest_locked` (runtime preflight), and `restore_owned_locked`. Replaced `path.exists()` with `fs::read`/`fs::metadata` matching `ErrorKind::NotFound` separately from access/metadata errors. Preserved M02 rejection of unpopulated `save_owned` (`Err(Denied)`).
+> 2. **Mandatory Common-Boundary Fencing (`store.rs`, `authority.rs`, `runtime.rs`):** Every post-rename failure (`AfterRenameBeforeDirSync`, `sync_parent_dir`, `AfterRenameBeforeInstall`, post-write revision drift) now calls `host.fence_partition_with_context(ws, ctx)` directly at the common boundary before returning `Err(UncertainCommit)`. Existing fences are never overwritten (`or_insert`). Also fixed `CommitPort::{upsert_node, upsert_edge}` to check `checked_add(1)` before mutating state.
+> 3. **Trusted Host-Side `RecoveryContext` & Lineage Verification (`authority.rs`, `publication.rs`):** Replaced `BTreeSet<Partition>` with `BTreeMap<Partition, RecoveryContext>` holding host-local `StorageIdentity` (canonicalized parent dir + filename; never serialized into portable snapshots), `last_verified_digest`, `candidate_revision`, `candidate_digest`, `base_revision`, and exact `candidate_state`. Exposed read-only `Host::recovery_context(&ws)` for authorized diagnostics. Added `PublicationLedger::is_valid_recovery_successor` (clones candidate ledger, replays resolved pending publish/delete obligations, asserts exact structural equality + exact `tx_revision` step count).
+>
+> **Recovery Matrix (`R1`–`R6`, `session22_persistence.rs`):**
+>
+> | ID | Scenario | Observed Result | Fence / State |
+> | :--- | :--- | :--- | :--- |
+> | `R1` | Older valid backup offered at authoritative path with exact live `expected_tx_revision` | `Err(Conflict)` | Fence retained; deleted `doc1` not resurrected |
+> | `R2` | (a) Divergent valid snapshot (rehashed struct-order digest) at same `candidate_revision`; (b) Exact candidate at alternate path | Both `Err(Conflict)` | Fence retained |
+> | `R3` | Malformed JSON, wrong-owner, unsupported schema (rehashed digest), or revoked handle | `Codec` / `Denied` / `UnsupportedSchema` | Fence retained; zero live/adapter effects; `Denied` > `UncertainCommit` |
+> | `R4` | Actual renamed candidate at authoritative path, then two fresh reopens | Cleared fence; `n2` live, `n1` absent; `rec1=1`, `rec2=0`, `apply_calls=0` on 2nd | Authoritative & idempotent |
+> | `R5` | Fresh Host B replays pending `doc2` after Host A fenced; forged higher-rev snapshot tested separately | Forged ext: `Err(Conflict)` (fence retained); legitimate replay: accepted via `is_valid_recovery_successor` | Zero rollback; `pending=0`, `recovery_context=None` |
+> | `R6` | First-ever save (`set_optional_extension_and_persist`) on empty partition hits `AfterRenameBeforeDirSync` | Same-Host `open_or_init` rejected (`Err(StaleRevision)`); explicit `restore_owned(..., Some(0), ...)` succeeds | Implicit clear blocked; `first=val` recovered |
+>
+> **Extended Interleaving Matrix (`T1`–`T5`, `session22_persistence.rs` — zero sleeps):**
+> - **`T1` (tombstone & extension):** Writer A paused at `AfterStagingBeforeRename` + `BeforeRename` failpoint. Peer sees committed `n1` only (`k_fail` absent). Writer B (`upsert_node("n_b")`) deterministically proves `try_lock` contention via `set_tx_contention_hook` before A releases and fails (`Err(Io)`). B's accepted state is explicitly persisted via `save_owned` and survives fresh restart.
+> - **`T2` (`commit_if_hash_matches` & `in_branch`):** Writer A paused at `AfterRenameBeforeHostInstall`; peer deterministically contends via `set_tx_contention_hook`, waits for install, then either serializes cleanly or gets `Err(StaleRevision)` — zero lost `k_a=v_a`.
+> - **`T3` (partial multi-target):** `SearchIndex` succeeds & confirms while `EmbeddingCache` fails (`Err(Io)`); `pending_count=1`. Restart #1 recovers only `EmbeddingCache` (`rec1=1`, `t1_calls=0`, `t2_calls=1`). Restart #2 is a no-op (`rec2=0`, `0` calls).
+> - **`T5` (deterministic revoke contention):** Replaced 40ms sleep with `set_revoke_contention_hook` firing inside `Host::set_access` right after `tx_lock.try_lock()` returns `None`, at both `AfterApprovalBeforeRemoval` and `AfterRemovalBeforeConfirmation`. Revocation waits until deletion completes (`doc_spans=0`), then old-epoch commit fails with `Err(Denied)`.
+> - **`M1-21-02b` (post-write install failure):** `PersistFailpoint::AfterRenameBeforeInstall` fences partition with `RecoveryContext`; explicit recovery restores `n2`.
+>
+> **Public API Matrix Deltas (Session 22):**
+> - `DurableWorkspaceStore::save_owned`: `check_grant_and_not_fenced` → `validate_snapshot_bytes` (`Denied` > `Conflict` > `UnsupportedSchema` > `StaleRevision`) → `os_lock -> partition_tx_lock -> HostState` → fences with `RecoveryContext` on any post-rename failure; rejects unpopulated partition with `Denied`.
+> - `DurableWorkspaceStore::restore_owned`: `check_handle_authorized` → `validate_snapshot_bytes` → if fenced, verifies `expected_tx_revision == Some(ctx.base_revision)`, `StorageIdentity`, and exact candidate OR `is_valid_recovery_successor`; clears fence only on verified install.
+> - `Host::recovery_context(&ws)`: grant-checked (`Denied`), allowed while fenced (read-only diagnostic).
+> - `Host::set_access` / `CommitPort::{upsert_node, commit_if_hash_matches, in_branch}`: `#[cfg(feature = "failpoints")]` `try_lock` contention hooks only (compiled out of default/release builds).
+>
+> **Restart Limitations, Operational Recovery & Remaining Scope:**
+> - **Restart guarantee:** In-memory `Host` fences and `RecoveryContext` do **not** survive process restart. A self-consistent snapshot alone cannot prove global freshness if all independent evidence is lost; the configured authoritative snapshot path is the single local source of truth after restart.
+> - **Operational reconciliation (`R5` when peer wrote new data beyond pending replay):** Host A safely refuses with `Err(Conflict)` and stays fenced; inspect `host.recovery_context(&ws)` vs disk, then open a fresh `Host` on the authoritative path to adopt newer committed state.
+> - **Historical fixtures (`471a714b`, `9a5e8c01`):** Verified via `session21_integrity.rs` (temp-copied so `.lock` sidecars never pollute `tests/fixtures/`). Note: neither commit's `hcir-fixture-runner` CLI creates snapshots with pending work or optional extensions (`save_owned` only runs on the default graph init); extended library-level fixtures with pending work/extensions are not yet archived.
+> - **Cancellation (`M1-19-08`) & CI:** Unchanged — Python worker test establishes scheduling & awaiter cancellation before `orig_query` (no native test blocking hooks in release wheels). `.github/workflows/ci.yml` collects `session22_persistence.rs` automatically under both `--no-default-features` and `--features failpoints`; remote Linux CI run pending.
+>
+> ---
+>
+> **Prior Session 21 Summary (layered on `57a51103d805cd76af5e697438d7a90a5a3ddea6`):**
 > - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
 > - **Decision:** **READY FOR M1 REVIEW** (stopping before **M2**; no self-approval, merge, or deploy)
 > - **Verified Totals (Local):**

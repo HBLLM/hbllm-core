@@ -397,12 +397,99 @@ pub(crate) struct WorkspaceSnapshotCapture {
     pub(crate) node_contributions: BTreeMap<String, BTreeMap<NodeOwner, NodeContribution>>,
 }
 
+/// Host-local identity of the authoritative snapshot file (never serialized into portable snapshots).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StorageIdentity {
+    canonical_path: std::path::PathBuf,
+}
+
+impl StorageIdentity {
+    pub(crate) fn from_path(path: &std::path::Path) -> Self {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => std::path::Path::new("."),
+        };
+        let canon_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        let file_name = path.file_name().unwrap_or(path.as_os_str());
+        Self {
+            canonical_path: canon_parent.join(file_name),
+        }
+    }
+}
+
+/// Trusted host-side recovery context captured when a partition is fenced (`M1-21-03`).
+/// Never serialized into portable symbolic data; used solely to verify incoming snapshots
+/// during fenced recovery on the originating `Host`.
+#[derive(Clone)]
+pub struct RecoveryContext {
+    pub partition: Partition,
+    pub(crate) storage_identity: StorageIdentity,
+    /// Last verified on-disk snapshot digest prior to the uncertain write (`None` on first save).
+    pub last_verified_digest: Option<String>,
+    /// Intended candidate revision & digest written during the uncertain save.
+    pub candidate_revision: u64,
+    pub candidate_digest: String,
+    /// Pre-uncertainty live revision on this `Host` (`0` on an unpopulated partition, `R6`).
+    pub base_revision: u64,
+    /// Exact in-memory candidate state attempted during the uncertain save (proves `R5` successors).
+    pub(crate) candidate_state: PartitionState,
+}
+
+impl std::fmt::Debug for RecoveryContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecoveryContext")
+            .field("partition", &self.partition)
+            .field("last_verified_digest", &self.last_verified_digest)
+            .field("candidate_revision", &self.candidate_revision)
+            .field("candidate_digest", &self.candidate_digest)
+            .field("base_revision", &self.base_revision)
+            .finish()
+    }
+}
+
+#[cfg(feature = "failpoints")]
+pub type RevokeContentionHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(feature = "failpoints")]
+static REVOKE_CONTENTION_HOOK: Mutex<Option<RevokeContentionHook>> = Mutex::new(None);
+
+#[cfg(feature = "failpoints")]
+static TX_CONTENTION_HOOK: Mutex<Option<RevokeContentionHook>> = Mutex::new(None);
+
+#[cfg(feature = "failpoints")]
+pub fn set_revoke_contention_hook(hook: Option<RevokeContentionHook>) {
+    *REVOKE_CONTENTION_HOOK.lock() = hook;
+}
+
+#[cfg(feature = "failpoints")]
+pub fn set_tx_contention_hook(hook: Option<RevokeContentionHook>) {
+    *TX_CONTENTION_HOOK.lock() = hook;
+}
+
+#[cfg(feature = "failpoints")]
+fn lock_with_tx_contention_hook(tx_lock: &Mutex<()>) -> parking_lot::MutexGuard<'_, ()> {
+    if let Some(guard) = tx_lock.try_lock() {
+        guard
+    } else {
+        let hook = TX_CONTENTION_HOOK.lock().clone();
+        if let Some(cb) = hook {
+            cb();
+        }
+        tx_lock.lock()
+    }
+}
+
+#[cfg(not(feature = "failpoints"))]
+fn lock_with_tx_contention_hook(tx_lock: &Mutex<()>) -> parking_lot::MutexGuard<'_, ()> {
+    tx_lock.lock()
+}
+
 #[derive(Default)]
 struct HostState {
     grants: BTreeMap<Partition, (GrantEpoch, bool)>,
     partitions: BTreeMap<Partition, PartitionState>,
     tx_locks: BTreeMap<Partition, Arc<Mutex<()>>>,
-    fenced_partitions: BTreeSet<Partition>,
+    fenced_partitions: BTreeMap<Partition, RecoveryContext>,
 }
 
 /// Administrative host boundary. Never exposed to plugins or cognitive code.
@@ -446,13 +533,30 @@ impl Host {
         Arc::clone(st.tx_locks.entry(partition.clone()).or_default())
     }
 
-    /// Fence all handles for `ws`'s partition after an uncertain commit until reopen.
-    pub(crate) fn fence_partition(&self, ws: &WorkspaceHandle) {
+    /// Fence all handles for `ws`'s partition with a trusted `RecoveryContext`.
+    /// Never overwrites an existing fence so prior recovery evidence cannot be lost.
+    pub(crate) fn fence_partition_with_context(&self, ws: &WorkspaceHandle, ctx: RecoveryContext) {
         if ws.host_id != self.host_id {
             return;
         }
         let mut st = self.state.lock();
-        st.fenced_partitions.insert(ws.partition.clone());
+        st.fenced_partitions
+            .entry(ws.partition.clone())
+            .or_insert(ctx);
+    }
+
+    /// Read-only inspection of the active `RecoveryContext` for an authorized handle
+    /// (usable while fenced to support explicit reconciliation diagnostics).
+    pub fn recovery_context(
+        &self,
+        ws: &WorkspaceHandle,
+    ) -> Result<Option<RecoveryContext>, KernelError> {
+        if ws.host_id != self.host_id {
+            return Err(KernelError::Denied);
+        }
+        let st = self.state.lock();
+        check_grant(&st, &ws.partition, ws.epoch)?;
+        Ok(st.fenced_partitions.get(&ws.partition).cloned())
     }
 
     /// Grant or revoke access for an authenticated `(tenant, workspace, principal)`.
@@ -472,7 +576,24 @@ impl Host {
             principal_id: principal_id.into(),
         };
         let tx_lock = self.partition_tx_lock_for(&partition);
-        let _tx_guard = tx_lock.lock();
+        let _tx_guard = {
+            #[cfg(feature = "failpoints")]
+            {
+                if let Some(guard) = tx_lock.try_lock() {
+                    guard
+                } else {
+                    let hook = REVOKE_CONTENTION_HOOK.lock().clone();
+                    if let Some(cb) = hook {
+                        cb();
+                    }
+                    tx_lock.lock()
+                }
+            }
+            #[cfg(not(feature = "failpoints"))]
+            {
+                tx_lock.lock()
+            }
+        };
         let mut st = self.state.lock();
         let next = match st.grants.get(&partition).copied() {
             Some((epoch, _)) => GrantEpoch(epoch.0.checked_add(1).ok_or(KernelError::Exhausted)?),
@@ -603,24 +724,36 @@ impl Host {
 
     /// Install a persisted candidate `PartitionState` atomically if live revision still
     /// matches `expected_base_rev` and the handle remains valid and unfenced (`M1-19-02`).
-    /// On failure **after** disk replacement already succeeded, caller must fence.
+    /// On failure **after** disk replacement already succeeded, fences with `RecoveryContext`.
     pub(crate) fn commit_candidate_if_revision(
         &self,
         ws: &WorkspaceHandle,
         expected_base_rev: u64,
         candidate: PartitionState,
+        ctx: RecoveryContext,
     ) -> Result<(), KernelError> {
         if ws.host_id != self.host_id {
             return Err(KernelError::Denied);
         }
         let mut st = self.state.lock();
+        #[cfg(feature = "failpoints")]
+        if crate::store::take_post_write_install_fail() {
+            st.fenced_partitions
+                .entry(ws.partition.clone())
+                .or_insert(ctx);
+            return Err(KernelError::UncertainCommit(
+                "injected post-write install failure; partition fenced".into(),
+            ));
+        }
         check_grant_and_not_fenced(&st, &ws.partition, ws.epoch)?;
         let current_rev = st
             .partitions
             .get(&ws.partition)
             .map_or(0, |p| p.tx_revision);
         if current_rev != expected_base_rev {
-            st.fenced_partitions.insert(ws.partition.clone());
+            st.fenced_partitions
+                .entry(ws.partition.clone())
+                .or_insert(ctx);
             return Err(KernelError::UncertainCommit(
                 "disk write succeeded but host revision drifted; partition fenced".into(),
             ));
@@ -630,20 +763,39 @@ impl Host {
     }
 
     /// Restore a verified consistent snapshot into `ws`'s partition.
-    /// Enforces host match, live grant epoch, owner match, and mandatory
-    /// `expected_tx_revision` when replacing an already-populated partition.
+    /// Enforces host match, live grant epoch, owner match, mandatory
+    /// `expected_tx_revision` when replacing a populated OR fenced partition,
+    /// and strict `RecoveryContext` lineage verification when fenced (`M1-21-03`).
     pub(crate) fn restore_workspace_snapshot(
         &self,
         ws: &WorkspaceHandle,
         snap: WorkspaceSnapshotCapture,
         expected_tx_revision: Option<u64>,
+        source_identity: &StorageIdentity,
+        incoming_digest: &str,
     ) -> Result<String, KernelError> {
         if ws.host_id != self.host_id || snap.owner_partition != ws.partition {
             return Err(KernelError::Denied);
         }
         let mut st = self.state.lock();
         check_grant(&st, &ws.partition, ws.epoch)?;
-        if let Some(existing) = st.partitions.get(&ws.partition) {
+        if let Some(ctx) = st.fenced_partitions.get(&ws.partition) {
+            // Even on an unpopulated partition (`R6`), implicit `None` cannot clear a fence.
+            match expected_tx_revision {
+                Some(exp) if exp == ctx.base_revision => {}
+                _ => return Err(KernelError::StaleRevision),
+            }
+            if source_identity != &ctx.storage_identity {
+                return Err(KernelError::Conflict);
+            }
+            let exact_candidate = incoming_digest == ctx.candidate_digest
+                && snap.tx_revision == ctx.candidate_revision;
+            let proven_successor =
+                !exact_candidate && is_valid_recovery_successor_state(&ctx.candidate_state, &snap);
+            if !exact_candidate && !proven_successor {
+                return Err(KernelError::Conflict);
+            }
+        } else if let Some(existing) = st.partitions.get(&ws.partition) {
             match expected_tx_revision {
                 Some(exp) if existing.tx_revision == exp => {}
                 Some(_) | None => return Err(KernelError::StaleRevision),
@@ -668,7 +820,7 @@ impl Host {
                 node_contributions: snap.node_contributions,
             },
         );
-        // Verified restore from durable storage clears any prior uncertain-commit fence.
+        // Verified restore from authoritative storage clears the uncertain-commit fence.
         st.fenced_partitions.remove(&ws.partition);
         Ok(hash)
     }
@@ -847,12 +999,36 @@ fn check_grant_and_not_fenced(
     epoch: GrantEpoch,
 ) -> Result<(), KernelError> {
     check_grant(st, partition, epoch)?;
-    if st.fenced_partitions.contains(partition) {
+    if st.fenced_partitions.contains_key(partition) {
         return Err(KernelError::UncertainCommit(
             "partition is fenced after uncertain commit; reopen via open_or_init".into(),
         ));
     }
     Ok(())
+}
+
+/// Verify `snap` is a strictly monotonic replay of pending obligations already present
+/// in `candidate` (`M1-21-03` / `R5`), with identical graph, ownership, contributions,
+/// extensions, required features, and exact revision accounting.
+fn is_valid_recovery_successor_state(
+    candidate: &PartitionState,
+    snap: &WorkspaceSnapshotCapture,
+) -> bool {
+    if snap.graph.canonical_hash() != candidate.graph.canonical_hash()
+        || snap.node_owners != candidate.node_owners
+        || snap.node_contributions != candidate.node_contributions
+        || snap.optional_extensions != candidate.optional_extensions
+        || snap.required_features != candidate.required_features
+    {
+        return false;
+    }
+    let Some(completed) = candidate
+        .publication
+        .is_valid_recovery_successor(&snap.publication)
+    else {
+        return false;
+    };
+    candidate.tx_revision.checked_add(completed) == Some(snap.tx_revision)
 }
 
 fn check_grant(
@@ -946,16 +1122,17 @@ impl CommitPort {
 
     pub fn upsert_node(&self, node: FastNode) -> Result<String, KernelError> {
         let tx_lock = self.lock_tx();
-        let _tx_guard = tx_lock.lock();
+        let _tx_guard = lock_with_tx_contention_hook(&tx_lock);
         let mut st = self.state.lock();
         check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
         let ps = st.partitions.entry(self.partition.clone()).or_default();
-        ps.record_contribution(node, NodeOwner::Standalone);
-        let hash = ps.graph.canonical_hash();
-        ps.tx_revision = ps
+        let next_rev = ps
             .tx_revision
             .checked_add(1)
             .ok_or(KernelError::Exhausted)?;
+        ps.record_contribution(node, NodeOwner::Standalone);
+        let hash = ps.graph.canonical_hash();
+        ps.tx_revision = next_rev;
         Ok(hash)
     }
 
@@ -965,13 +1142,14 @@ impl CommitPort {
         let mut st = self.state.lock();
         check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
         let ps = st.partitions.entry(self.partition.clone()).or_default();
-        let next = ps.graph.with_edge_added(edge);
-        let hash = next.canonical_hash();
-        ps.graph = next;
-        ps.tx_revision = ps
+        let next_rev = ps
             .tx_revision
             .checked_add(1)
             .ok_or(KernelError::Exhausted)?;
+        let next = ps.graph.with_edge_added(edge);
+        let hash = next.canonical_hash();
+        ps.graph = next;
+        ps.tx_revision = next_rev;
         Ok(hash)
     }
 
@@ -1079,7 +1257,7 @@ impl CommitPort {
         candidate: GraphState,
     ) -> Result<String, KernelError> {
         let tx_lock = self.lock_tx();
-        let _tx_guard = tx_lock.lock();
+        let _tx_guard = lock_with_tx_contention_hook(&tx_lock);
         let mut st = self.state.lock();
         check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
         let current_hash = st
@@ -1116,7 +1294,7 @@ impl CommitPort {
         };
         let value = f(&mut branch)?;
         let tx_lock = self.lock_tx();
-        let _tx_guard = tx_lock.lock();
+        let _tx_guard = lock_with_tx_contention_hook(&tx_lock);
         let mut st = self.state.lock();
         check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
         let current_rev = st

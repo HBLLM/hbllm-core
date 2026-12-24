@@ -1148,6 +1148,56 @@ impl PublicationLedger {
         let prefix = format!("{}:{}:", allowed_partition_key.len(), allowed_partition_key);
         self.docs.keys().all(|k| k.starts_with(&prefix))
     }
+
+    /// Return `Some(completed_count)` iff `next` is a strictly monotonic replay of
+    /// pending publish/delete obligations already present in `self`, with zero new
+    /// documents, zero altered live payloads/generations/incarnations, zero new
+    /// pending obligations, and exact structural equality after replaying each
+    /// resolved obligation (`M1-21-03` / `R5`).
+    pub(crate) fn is_valid_recovery_successor(&self, next: &PublicationLedger) -> Option<u64> {
+        if self.docs.len() != next.docs.len() {
+            return None;
+        }
+        let mut expected = self.clone();
+        let mut completed = 0u64;
+        for (dk, base_doc) in &self.docs {
+            let next_doc = next.docs.get(dk)?;
+            if base_doc.incarnation != next_doc.incarnation
+                || base_doc.generation != next_doc.generation
+                || base_doc.live_digest != next_doc.live_digest
+                || base_doc.live_payload != next_doc.live_payload
+            {
+                return None;
+            }
+            // Every obligation still pending in `next_doc` must already be identical in `base_doc`.
+            for (ok, nt) in &next_doc.pending_obligations {
+                if base_doc.pending_obligations.get(ok) != Some(nt) {
+                    return None;
+                }
+            }
+            // Replay every resolved obligation onto `expected`.
+            for (ok, bt) in &base_doc.pending_obligations {
+                if next_doc.pending_obligations.contains_key(ok) {
+                    continue;
+                }
+                let outcome = match bt.operation {
+                    TicketOperation::Publish => {
+                        let payload = base_doc.live_payload.as_deref()?;
+                        expected.publish_projection(bt, payload)
+                    }
+                    TicketOperation::Delete => expected.confirm_deletion(bt),
+                };
+                if outcome != PublishOutcome::Published {
+                    return None;
+                }
+                completed = completed.checked_add(1)?;
+            }
+        }
+        if completed == 0 || &expected != next {
+            return None;
+        }
+        Some(completed)
+    }
 }
 
 fn parse_kind_from_dest_key(dk: &str) -> Option<ProjectionKind> {
