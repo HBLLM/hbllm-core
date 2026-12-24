@@ -1,6 +1,65 @@
 # V4 M0/M1 Rust Migration Proof Packet
 
-> **Current Summary (Session 30 — Final M1 Durability, Historical Snapshot Compatibility, Volatile Isolation, Stale-Rollback Prevention & Strict Receipt Closure, layered on `64c12777dabf190c40ed2307157aff59ccbdd5f9`):**
+> **Current Summary (Session 31 — Bounded M1 Final Acceptance, layered on `90dac35ffc9aaac7798478fe44214b64bff3ec5e`):**
+> - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
+> - **Milestone Decisions (Separate):**
+>   - **M1:** **`READY FOR CONTRACT FREEZE`** (`PRODUCTION_VERIFIED` local; remote Linux CI triggered on push; all four `R31-01`–`R31-04` findings resolved & verified)
+>   - **M2:** **`FOUNDATION VERIFIED`** *(not complete)* — `CONTRACT_TESTED` / `INTEGRATION_VERIFIED`; `_MULTILINE_HEADS` pretty-printing, arbitrary-precision ints & typed-node/YAML parity `PARTIAL` / `NOT_IMPLEMENTED`
+>   - **M3:** **`FOUNDATION VERIFIED`** *(not complete)* — `CONTRACT_TESTED` / `INTEGRATION_VERIFIED`; full `interpreter.py` pattern unification/event bus `PARTIAL`
+>   - **M4:** **`FOUNDATION VERIFIED`** *(not complete)* — `PARTIAL` / `CONTRACT_TESTED`; temporal learning, grounding, parameter abstraction, negative evidence, promotion/retraction `NOT_IMPLEMENTED`
+>   - **M5:** **`FOUNDATION VERIFIED`** *(not complete)* — `INTEGRATION_VERIFIED` CLI only; HTTP/MCP/SSE/WS/network/plugins/Docker `NOT_IMPLEMENTED`
+>   - **M6:** **`NOT_IMPLEMENTED`** (not started)
+> - **Verified Totals (Local):**
+>   - `cargo fmt --all -- --check` & `git diff --check`: clean
+>   - `cargo clippy --workspace --no-default-features --all-targets -- -D warnings`: **0 warnings** (all **15 crates**)
+>   - `cargo clippy -p hbllm_hcir_kernel --no-default-features --features failpoints --all-targets -- -D warnings`: **0 warnings**
+>   - `cargo test --workspace --no-default-features`: **248/248 passed, 0 failed** (`+4` over Session 30 `244`: `+2` `session31_acceptance.rs` default, `+2` `r31_chained_migration_and_receipts.rs`)
+>   - `cargo test -p hbllm_hcir_kernel --no-default-features --features failpoints`: **104/104 passed, 0 failed** (`+3` over Session 30 `101`: `session31_acceptance.rs` incl. `r31_04`)
+>   - `cargo test -p hbllm_node --no-default-features --features failpoints --test r29_10_node_crash_recovery`: **1/1 passed** (genuine `SIGABRT`)
+>   - `cargo test -p hbllm_semantic_search --no-default-features --features test-hooks`: **17/17 passed**
+>   - Repeat `r31_04` OS-process crash/concurrency ×3: **3/3 passed** (17.96s, 17.45s, 17.32s)
+>   - Python ABI & compatibility suite (`test_rust_abi_version.py`, `test_rust_native_equivalence.py`, `test_hybrid_span_index_disk.py`, `test_cu_integrated_runtime_acceptance.py`): **66/66 passed**
+>   - `cargo build --workspace --no-default-features` & PyO3 tree check: **pass / 0 PyO3 matches**
+>
+> **Session 31 Findings & Contract Matrices (`R31-01`–`R31-04`):**
+>
+> | ID | Status | Implementation | Verification Evidence |
+> | :--- | :--- | :--- | :--- |
+> | `R31-01` | `PRODUCTION_VERIFIED` *(local)* | Post-integrity, post-ownership migration of persisted `legacy_turn_v0` records in `validate_snapshot_bytes` (`store.rs`) via `infer_historical_receipt_kind`; `DurableReplayRecord::validate` & `new_validated` continue rejecting `legacy_turn_v0` | `hcir_cognition::r31_chained_migration_and_receipts::r31_01_chained_historical_migrations_via_production_apis` |
+> | `R31-02` | `PRODUCTION_VERIFIED` *(local)* | Hash-linked `parent_digest: Option<String>` + bounded `lineage_digests: Vec<String>` (`LINEAGE_HISTORY_WINDOW = 256`, omitted when empty for exact historical digests); `DiskLineage` verified inside `sync_disk_if_clean_locked` (`runtime.rs`) independent of `replay_records` | `session31_acceptance::r31_02_snapshot_lineage_independent_of_replay` (`R31-02A`–`F`) |
+> | `R31-03` | `CONTRACT_TESTED` / `INTEGRATION_VERIFIED` | Single authoritative `deny_unknown_fields` receipt contract module [`receipt.rs`](../../rust/hcir_kernel/src/receipt.rs) (`ReceiptActionStatus`, `ReceiptScriptTag`, `ReceiptToken`, `ReceiptMeaning`, `VmTurnReceiptPayload`, `IntegratedTurnReceiptPayload`); `hbllm_hcir_vm::turn` reuses `ReceiptActionStatus` directly; `-209` lines of duplicate JSON probing removed from `authority.rs` | `session31_acceptance::r31_03_unified_typed_receipt_negative_matrix` + `hcir_cognition::r31_03_cross_layer_typed_receipt_roundtrip` |
+> | `R31-04` | `PRODUCTION_VERIFIED` *(local)* | Real OS-process competing-write `SIGABRT` crash matrix synchronized strictly via readiness markers, `OS_LOCK_CONTENTION_HOOK` (`TryLockError::WouldBlock`), and explicit abort signal files (zero sleeps; gated `failpoints`) | `session31_acceptance::r31_04_deterministic_crash_during_competing_writes` (Scenarios A–D, repeated ×3: **3/3 passed**) |
+>
+> **Chained Historical Upgrade Matrix (Generated from Isolated Git Worktrees):**
+> - **Provenance:** `S27`=`690980ad`, `S28`=`1e1e133a`, `S29`=`64c12777`, `S30`=`90dac35f` under `rust/hcir_kernel/tests/fixtures/`.
+>
+> | Fixture | Upgrade Chain | Outcome |
+> | :--- | :--- | :--- |
+> | `s27_to_s29.snap` | S27 → S29 (`legacy_turn_v0`) → current → persist → restart | Replays cleanly as `vm_turn`; `legacy_turn_v0` absent after persist |
+> | `s27_multi_to_s29.snap` | S27 multi → S29 (`2× legacy_turn_v0`) → current | VM replays cleanly; incomplete S27 integrated returns typed `ReceiptKindMismatch` (zero fabrication/re-exec) |
+> | `s29_mixed_legacy_modern.snap` | S27 → S29 + new S29 `vm_turn` → current → persist | Both historical & modern replay cleanly; upgraded cleanly to modern `vm_turn` |
+> | `s27_to_s30.snap` | S27 → S30 → current → persist → restart | Replays cleanly as `vm_turn` |
+> | `s28_to_s30.snap` | S28 → S30 → current → persist → restart | Replays cleanly as `integrated_turn` (observer panics if called) |
+> | `s29_to_s30.snap` | S29 → S30 → current | Replays cleanly as `vm_turn` |
+>
+> **Snapshot Continuity Policy (`R31-02`):**
+> - Automatic refresh requires `incoming_rev > last_disk_revision`, exact presence of `last_disk_digest` inside incoming `parent_digest` / `lineage_digests` (within `LINEAGE_HISTORY_WINDOW = 256`), and exact preservation of all previously known immutable `replay_records`.
+> - Missing lineage, unrelated higher-revision snapshots (even with 0 or identical replay records), equal-revision divergences, or >256 intervening commits fail closed (`Conflict`); lower revisions fail closed (`StaleRevision`). Explicit `open_or_init` / administrative `restore_owned` remain separate.
+>
+> **Competing-Write Crash Matrix (`R31-04`):**
+> - **Scenario A (crash at `AfterPrepareBeforeRename`, same key):** B contends on real `flock`, A `SIGABRT`s, B fails closed on abandoned `Prepared` record, fresh-process `recover_abandoned_prepared_authorized(CommitStagedCandidate)` promotes A cleanly (`rev == 1`).
+> - **Scenario B (crash at `AfterRecoveryCompletedBeforeRemove`, same key/same payload):** B recovers automatically & replays A's exact receipt (`replayed: true`, `rev == 1`, zero duplicate mutation).
+> - **Scenario C (crash post-commit, same key/different payload):** B returns typed `IdempotencyMismatch`, preserving A's original graph & receipt.
+> - **Scenario D (crash post-commit, different keys):** B recovers A & commits distinct key at `rev == 2` (zero lost updates).
+>
+> **Environment / Remaining Limitations (Honest):**
+> - **Pillow:** `pyproject.toml:33` pins `"Pillow>=13.0.0"`, while offline `.venv` still has `Pillow 12.2.0` (cannot verify PyPI advisory offline; CI installs from `pyproject.toml` and runs `pip-audit`).
+> - **`migration-check.sh`:** macOS BSD `awk` rejects `^(|OPEN|...)` syntax; `gawk` not installed locally (runs on Linux CI).
+> - **Local vs Remote:** All Rust/Python tests above ran locally on macOS APFS; remote Linux CI executes on push.
+>
+> ---
+>
+> **Prior Session 30 Summary (Final M1 Durability, Historical Snapshot Compatibility, Volatile Isolation, Stale-Rollback Prevention & Strict Receipt Closure, layered on `64c12777dabf190c40ed2307157aff59ccbdd5f9`):**
 > - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
 > - **Milestone Decisions (Separate):**
 >   - **M1:** **`READY FOR FINAL REVIEW`** (`PRODUCTION_VERIFIED` local; remote Linux CI triggered on push)

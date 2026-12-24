@@ -673,8 +673,9 @@ impl WorkspaceRuntime {
         self.host.get_replay_record(&self.ws, idempotency_key)
     }
 
-    /// Safely verify disk snapshot presence, freshness, and monotonic replay lineage,
-    /// refreshing ONLY if local live state has zero unpersisted modifications (`R29-01`, `R29-02`, `R30-04`).
+    /// Safely verify disk snapshot presence, freshness, hash-linked state ancestry
+    /// (independent of `replay_records`, `R31-02`), and monotonic replay lineage,
+    /// refreshing ONLY if local live state has zero unpersisted modifications.
     fn sync_disk_if_clean_locked(&mut self) -> Result<(), KernelError> {
         self.host.ensure_no_volatile_turns(&self.ws)?;
         let live_rev = self.host.tx_revision(&self.ws)?;
@@ -693,25 +694,33 @@ impl WorkspaceRuntime {
                 }
                 Ok(())
             }
-            (Some(exp), Some((cur, _, _))) if exp == cur => {
+            (Some(exp), Some(info)) if exp == info.payload_digest => {
                 if live_rev != self.last_disk_revision {
                     return Err(KernelError::DirtyLocalState);
                 }
                 Ok(())
             }
-            (Some(_), Some((_cur, incoming_rev, incoming_replay))) => {
+            (Some(exp), Some(info)) => {
                 if live_rev != self.last_disk_revision {
                     return Err(KernelError::DirtyLocalState);
                 }
-                if incoming_rev < self.last_disk_revision {
+                if info.tx_revision < self.last_disk_revision {
                     return Err(KernelError::StaleRevision);
                 }
-                if incoming_rev == self.last_disk_revision {
+                if info.tx_revision == self.last_disk_revision {
+                    return Err(KernelError::Conflict);
+                }
+                // R31-02: Verify true state ancestry INDEPENDENT of `replay_records`.
+                // `exp` MUST appear in the incoming snapshot's verified `parent_digest` /
+                // `lineage_digests` chain (within `LINEAGE_HISTORY_WINDOW`).
+                let proven_ancestor = info.parent_digest.as_deref() == Some(exp)
+                    || info.lineage_digests.iter().any(|d| d == exp);
+                if !proven_ancestor {
                     return Err(KernelError::Conflict);
                 }
                 let local_replay = self.host.durable_replay_records_snapshot(&self.ws)?;
                 for (k, local_rec) in &local_replay {
-                    match incoming_replay.get(k) {
+                    match info.replay_records.get(k) {
                         Some(inc_rec) if inc_rec == local_rec => {}
                         _ => return Err(KernelError::Conflict),
                     }
@@ -727,7 +736,7 @@ impl WorkspaceRuntime {
                 self.last_disk_revision = new_rev;
                 Ok(())
             }
-            (None, Some((_cur, _incoming_rev, _incoming_replay))) => {
+            (None, Some(_info)) => {
                 if live_rev != self.last_disk_revision {
                     return Err(KernelError::DirtyLocalState);
                 }

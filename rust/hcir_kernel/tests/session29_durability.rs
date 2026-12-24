@@ -51,7 +51,13 @@ fn valid_resp(key: &str, digest: &str, rev: u64) -> String {
     serde_json::json!({
         "idempotency_key": key,
         "payload_digest": digest,
-        "meaning": {"language_tag": "en", "tokens": []},
+        "meaning": {
+            "language_tag": "en",
+            "original_text_digest": compute_response_digest(key),
+            "tokens": [],
+            "slots": {},
+            "dominant_script": "other"
+        },
         "retrieved_node_count": 1,
         "memory_committed": true,
         "sensor_recorded": false,

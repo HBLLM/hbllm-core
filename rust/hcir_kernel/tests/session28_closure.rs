@@ -259,7 +259,13 @@ fn r28_03_04_05_20_durable_turn_protection_failure_and_crash_replay() {
                 Ok(serde_json::json!({
                     "idempotency_key": "crash-k1",
                     "payload_digest": "digest-crash-1",
-                    "meaning": {"language_tag": "en", "tokens": []},
+                    "meaning": {
+                        "language_tag": "en",
+                        "original_text_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+                        "tokens": [],
+                        "slots": {},
+                        "dominant_script": "other"
+                    },
                     "retrieved_node_count": count,
                     "memory_committed": true,
                     "sensor_recorded": false,
@@ -302,7 +308,13 @@ fn r28_03_04_05_20_durable_turn_protection_failure_and_crash_replay() {
                 Ok(serde_json::json!({
                     "idempotency_key": "fail-k1",
                     "payload_digest": "digest-fail-1",
-                    "meaning": {"language_tag": "en", "tokens": []},
+                    "meaning": {
+                        "language_tag": "en",
+                        "original_text_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+                        "tokens": [],
+                        "slots": {},
+                        "dominant_script": "other"
+                    },
                     "retrieved_node_count": count,
                     "memory_committed": true,
                     "sensor_recorded": false,

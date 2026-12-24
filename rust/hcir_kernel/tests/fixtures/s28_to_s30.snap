@@ -1,0 +1,77 @@
+{
+  "body": {
+    "schema_version": "hcir-schema/1.0",
+    "codec_version": "hcir-codec/1.0",
+    "storage_version": "hcir-storage/1.0",
+    "capability_abi_version": "hcir-cap-abi/1.0",
+    "owner_partition": {
+      "tenant_id": "t1",
+      "workspace_id": "w1",
+      "principal_id": "alice"
+    },
+    "tx_revision": 1,
+    "graph_canonical_hash": "c2fd086b1581fdc477721a6e5fd58c4ce7b49922ede29b1e916e02cbd15b60fa",
+    "optional_extensions": {},
+    "required_features": [],
+    "node_owners": {
+      "mem:s28_i1": [
+        {
+          "kind": "Standalone"
+        }
+      ]
+    },
+    "node_contributions": {
+      "mem:s28_i1": [
+        [
+          {
+            "kind": "Standalone"
+          },
+          {
+            "node_type": "concept",
+            "lifecycle": "ACTIVE",
+            "properties": {
+              "label": "heat-high",
+              "lang": "en"
+            },
+            "created_at_bits": 0
+          }
+        ]
+      ]
+    },
+    "replay_records": {
+      "s28-int-1": {
+        "schema_version": 1,
+        "receipt_kind": "integrated_turn",
+        "idempotency_key": "s28-int-1",
+        "owner_partition": {
+          "tenant_id": "t1",
+          "workspace_id": "w1",
+          "principal_id": "alice"
+        },
+        "payload_digest": "bd5d89556f00c683b0fde3adc517856175b98218a98677cc18fa255d3400f8dc",
+        "response_json": "{\"turn\":{\"idempotency_key\":\"s28-int-1\",\"payload_digest\":\"bd5d89556f00c683b0fde3adc517856175b98218a98677cc18fa255d3400f8dc\",\"meaning\":{\"language_tag\":\"en\",\"original_text_digest\":\"6302a264bd119310f36edca8c570f58be42a982a5e7705a9495bf29a2d3e0c76\",\"tokens\":[{\"surface\":\"sense\",\"normalized\":\"sense\",\"byte_start\":0,\"byte_end\":5,\"is_word\":true,\"script\":\"latin\"},{\"surface\":\"heat\",\"normalized\":\"heat\",\"byte_start\":6,\"byte_end\":10,\"is_word\":true,\"script\":\"latin\"}],\"slots\":{},\"dominant_script\":\"latin\"},\"retrieved_node_count\":1,\"memory_committed\":true,\"sensor_recorded\":false,\"action_status\":\"none\",\"revision_after\":1,\"receipt_digest\":\"e2fe4acd17768bbbaa9f7ee304e106c12110420aa66f7e94db4c025482e41c3e\",\"replayed\":false},\"snn_spike_count\":1,\"fuzzy_combined_grade\":0.5029733718731741,\"plan_order\":[],\"plan_total_cost\":0,\"integrated_digest\":\"ca25938e3f9c69d3cc84882b5b1b194db55411522f21682541d4782eb5f397fb\"}",
+        "response_digest": "d43c7c1e27d0cabd1f5e14704adea1bd133f41d7236eebd091049d00f4a22f96",
+        "revision_after": 1
+      }
+    },
+    "graph": {
+      "nodes": [
+        {
+          "id": "mem:s28_i1",
+          "node_type": "concept",
+          "lifecycle": "ACTIVE",
+          "properties": {
+            "label": "heat-high",
+            "lang": "en"
+          },
+          "created_at": 0.0
+        }
+      ],
+      "edges": []
+    },
+    "publication": {
+      "docs": {}
+    }
+  },
+  "payload_digest": "2f080345ea8dd653dffe80b6b77eba1faf1f91bc0d63e592b5a08bb8f3f82385"
+}

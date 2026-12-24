@@ -15,6 +15,7 @@ pub mod authority;
 pub mod contracts;
 pub mod ontology;
 pub mod publication;
+pub mod receipt;
 pub mod runtime;
 pub mod store;
 
@@ -38,6 +39,11 @@ pub use ontology::{
 pub use publication::{
     DerivedWorkTicket, DocumentState, DurableDeletionReceipt, DurableIndexReceipt, ProjectionKind,
     PublicationLedger, PublishOutcome, TicketOperation,
+};
+pub use receipt::{
+    validate_typed_receipt_payload, IntegratedTurnReceiptPayload, ReceiptActionStatus,
+    ReceiptMeaning, ReceiptScriptTag, ReceiptToken, VmTurnReceiptPayload,
+    LEGACY_TURN_V0_RECEIPT_KIND,
 };
 pub use runtime::{AbsenceVerifier, ProjectionTransformer, WorkspaceRuntime};
 pub use store::{DurablePublicationStore, DurableWorkspaceStore, PreparedRecoveryChoice};

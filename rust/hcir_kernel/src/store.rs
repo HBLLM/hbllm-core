@@ -285,9 +285,21 @@ struct SnapshotBody {
     /// Kernel-owned durable replay records (`B02`; omitted when empty for backward compatibility).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     replay_records: BTreeMap<String, DurableReplayRecord>,
+    /// Immediate predecessor snapshot `payload_digest` (`R31-02`; omitted when `None` for
+    /// exact historical digest compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_digest: Option<String>,
+    /// Bounded tail of ancestor snapshot `payload_digest`s proving state continuity
+    /// independent of `replay_records` (`R31-02`; omitted when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lineage_digests: Vec<String>,
     graph: PersistedGraph,
     publication: PublicationLedger,
 }
+
+/// Maximum number of ancestor digests retained in `SnapshotBody::lineage_digests` (`R31-02`).
+/// Beyond this window, automatic refresh fails closed (`Conflict`) and requires explicit reopen.
+pub const LINEAGE_HISTORY_WINDOW: usize = 256;
 
 #[derive(Serialize, Deserialize)]
 struct PersistedSnapshot {
@@ -1116,6 +1128,8 @@ fn validate_snapshot_bytes(
                 node_owners: s28.body.node_owners,
                 node_contributions: s28.body.node_contributions,
                 replay_records: upgraded,
+                parent_digest: None,
+                lineage_digests: Vec::new(),
                 graph: s28.body.graph,
                 publication: s28.body.publication,
             },
@@ -1169,7 +1183,45 @@ fn validate_snapshot_bytes(
     if snap.body.replay_records.len() > MAX_REPLAY_RECORDS {
         return Err(KernelError::ReplayCapacityExceeded);
     }
-    // 1. Strictly validate every kernel-owned durable replay record (`R30-05`).
+    // Verify lineage chain self-consistency when present (`R31-02`).
+    if let Some(ref pd) = snap.body.parent_digest {
+        if snap.body.lineage_digests.last() != Some(pd) {
+            return Err(KernelError::Conflict);
+        }
+    } else if !snap.body.lineage_digests.is_empty() {
+        return Err(KernelError::Conflict);
+    }
+    // 1. Explicit migration of previously persisted Session 29 `legacy_turn_v0` records (`R31-01`).
+    // Runs strictly AFTER ownership and historical integrity verification; never allowed for
+    // newly created modern receipts (`DurableReplayRecord::validate` rejects `legacy_turn_v0`).
+    for (map_key, rec) in &mut snap.body.replay_records {
+        if rec.receipt_kind == crate::receipt::LEGACY_TURN_V0_RECEIPT_KIND {
+            if rec.schema_version != RECEIPT_SCHEMA_VERSION {
+                return Err(KernelError::UnsupportedReceiptVersion(rec.schema_version));
+            }
+            if rec.owner_partition != *expected_partition {
+                return Err(KernelError::Denied);
+            }
+            if map_key.is_empty()
+                || rec.idempotency_key != *map_key
+                || rec.payload_digest.is_empty()
+            {
+                return Err(KernelError::UnsupportedSchema(format!(
+                    "legacy_turn_v0 migration failed for {map_key:?}: invalid key or payload_digest"
+                )));
+            }
+            if rec.response_digest.is_empty()
+                || rec.response_digest != compute_response_digest(&rec.response_json)
+            {
+                return Err(KernelError::UnsupportedSchema(format!(
+                    "legacy_turn_v0 migration failed for {map_key:?}: invalid response_digest"
+                )));
+            }
+            let inferred_kind = infer_historical_receipt_kind(&rec.response_json)?;
+            rec.receipt_kind = inferred_kind.to_string();
+        }
+    }
+    // 2. Strictly validate every kernel-owned durable replay record using typed contract (`R31-03`).
     for (map_key, rec) in &snap.body.replay_records {
         rec.validate(map_key, expected_partition, snap.body.tx_revision)?;
     }
@@ -1290,7 +1342,15 @@ fn validate_snapshot_bytes(
 /// Atomic, integrity-checked, OS-locked, authority-scoped persistence helper (items 1, 4, 5, 8).
 pub struct DurableWorkspaceStore;
 
-pub(crate) type DiskLineage = (String, u64, BTreeMap<String, DurableReplayRecord>);
+/// Verified on-disk snapshot lineage metadata for automatic refresh continuity (`R31-02`).
+#[derive(Clone, Debug)]
+pub(crate) struct DiskLineage {
+    pub(crate) payload_digest: String,
+    pub(crate) tx_revision: u64,
+    pub(crate) parent_digest: Option<String>,
+    pub(crate) lineage_digests: Vec<String>,
+    pub(crate) replay_records: BTreeMap<String, DurableReplayRecord>,
+}
 
 impl DurableWorkspaceStore {
     /// Fail closed before `open_or_init`'s missing-file branch if ANY unresolved
@@ -1303,8 +1363,8 @@ impl DurableWorkspaceStore {
         ensure_no_unresolved_recovery(path, &paths, expected_partition)
     }
 
-    /// Read and validate the on-disk snapshot `(payload_digest, tx_revision, replay_records)`
-    /// while holding `acquire_snapshot_os_lock` for freshness and lineage checks (`R30-04`).
+    /// Read and validate the on-disk snapshot lineage metadata while holding
+    /// `acquire_snapshot_os_lock` for freshness and continuity checks (`R30-04`, `R31-02`).
     pub(crate) fn peek_disk_lineage_locked(
         path: &Path,
         expected_partition: &Partition,
@@ -1318,11 +1378,13 @@ impl DurableWorkspaceStore {
             Err(e) => return Err(KernelError::Io(e.to_string())),
         };
         let validated = validate_snapshot_bytes(&bytes, expected_partition, supported_features)?;
-        Ok(Some((
-            validated.snap.payload_digest,
-            validated.snap.body.tx_revision,
-            validated.snap.body.replay_records,
-        )))
+        Ok(Some(DiskLineage {
+            payload_digest: validated.snap.payload_digest,
+            tx_revision: validated.snap.body.tx_revision,
+            parent_digest: validated.snap.body.parent_digest,
+            lineage_digests: validated.snap.body.lineage_digests,
+            replay_records: validated.snap.body.replay_records,
+        }))
     }
 
     /// Read and validate the on-disk snapshot `payload_digest` while holding `acquire_snapshot_os_lock`.
@@ -1335,7 +1397,7 @@ impl DurableWorkspaceStore {
     ) -> Result<Option<String>, KernelError> {
         Ok(
             Self::peek_disk_lineage_locked(path, expected_partition, supported_features)?
-                .map(|(d, _, _)| d),
+                .map(|info| info.payload_digest),
         )
     }
 
@@ -1462,7 +1524,7 @@ impl DurableWorkspaceStore {
         ensure_no_unresolved_recovery(path, &paths, &ws.partition_clone())?;
 
         // Distinguish NotFound from permission/metadata/corruption errors (`M1-21-01`).
-        let previous_revision = match fs::read(path) {
+        let (previous_revision, mut next_lineage, next_parent) = match fs::read(path) {
             Ok(bytes) => {
                 let expected = expected_disk_digest.ok_or(KernelError::StaleRevision)?;
                 let existing = validate_snapshot_bytes(
@@ -1473,16 +1535,30 @@ impl DurableWorkspaceStore {
                 if existing.snap.payload_digest != expected {
                     return Err(KernelError::StaleRevision);
                 }
-                Some(existing.snap.body.tx_revision)
+                let mut chain = existing.snap.body.lineage_digests;
+                chain.push(expected.to_string());
+                if chain.len() > LINEAGE_HISTORY_WINDOW {
+                    let excess = chain.len() - LINEAGE_HISTORY_WINDOW;
+                    chain.drain(0..excess);
+                }
+                (
+                    Some(existing.snap.body.tx_revision),
+                    chain,
+                    Some(expected.to_string()),
+                )
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if expected_disk_digest.is_some() {
                     return Err(KernelError::StaleRevision);
                 }
-                None
+                (None, Vec::new(), None)
             }
             Err(e) => return Err(KernelError::Io(e.to_string())),
         };
+        if next_lineage.len() > LINEAGE_HISTORY_WINDOW {
+            let excess = next_lineage.len() - LINEAGE_HISTORY_WINDOW;
+            next_lineage.drain(0..excess);
+        }
         if !capture
             .publication
             .verify_all_belong_to(&ws.partition_key())
@@ -1537,6 +1613,8 @@ impl DurableWorkspaceStore {
             node_owners: capture.node_owners,
             node_contributions,
             replay_records: capture.replay_records,
+            parent_digest: next_parent,
+            lineage_digests: next_lineage,
             graph: PersistedGraph { nodes, edges },
             publication: capture.publication,
         };

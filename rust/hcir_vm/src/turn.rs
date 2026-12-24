@@ -34,13 +34,8 @@ pub struct MemoryUpdate {
     pub label: String,
 }
 
-/// Terminal actuator decision (never executed without explicit authority).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ActionStatus {
-    None,
-    Denied,
-}
+/// Terminal actuator decision (reused from authoritative kernel contract, `R31-03`).
+pub use hbllm_hcir_kernel::ReceiptActionStatus as ActionStatus;
 
 /// Request payload for a single deterministic cognitive turn.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

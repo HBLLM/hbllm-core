@@ -1,0 +1,122 @@
+{
+  "body": {
+    "schema_version": "hcir-schema/1.0",
+    "codec_version": "hcir-codec/1.0",
+    "storage_version": "hcir-storage/1.0",
+    "capability_abi_version": "hcir-cap-abi/1.0",
+    "owner_partition": {
+      "tenant_id": "t1",
+      "workspace_id": "w1",
+      "principal_id": "alice"
+    },
+    "tx_revision": 2,
+    "graph_canonical_hash": "620443791bf8080dd95dc122f1b5f50c3380c380ca7f77a4aac2cf43d301c4ac",
+    "optional_extensions": {},
+    "required_features": [],
+    "node_owners": {
+      "mem:s27_1": [
+        {
+          "kind": "Standalone"
+        }
+      ],
+      "mem:s29_mix": [
+        {
+          "kind": "Standalone"
+        }
+      ]
+    },
+    "node_contributions": {
+      "mem:s27_1": [
+        [
+          {
+            "kind": "Standalone"
+          },
+          {
+            "node_type": "concept",
+            "lifecycle": "ACTIVE",
+            "properties": {
+              "label": "door-open",
+              "lang": "en"
+            },
+            "created_at_bits": 0
+          }
+        ]
+      ],
+      "mem:s29_mix": [
+        [
+          {
+            "kind": "Standalone"
+          },
+          {
+            "node_type": "concept",
+            "lifecycle": "ACTIVE",
+            "properties": {
+              "label": "valve-ok",
+              "lang": "en"
+            },
+            "created_at_bits": 0
+          }
+        ]
+      ]
+    },
+    "replay_records": {
+      "s27-vm-1": {
+        "schema_version": 1,
+        "receipt_kind": "legacy_turn_v0",
+        "idempotency_key": "s27-vm-1",
+        "owner_partition": {
+          "tenant_id": "t1",
+          "workspace_id": "w1",
+          "principal_id": "alice"
+        },
+        "payload_digest": "d07de2ee1d905ad19cf8d08aacbdd81f2be9eb74d7b205b3ac2b62b20e77b37e",
+        "response_json": "{\"action_status\":\"none\",\"idempotency_key\":\"s27-vm-1\",\"meaning\":{\"dominant_script\":\"latin\",\"language_tag\":\"en\",\"original_text_digest\":\"6dc1810637bcbaccec6e81780fa5bdc8312401f99658a8434062a712112afc3e\",\"slots\":{},\"tokens\":[{\"byte_end\":4,\"byte_start\":0,\"is_word\":true,\"normalized\":\"open\",\"script\":\"latin\",\"surface\":\"open\"},{\"byte_end\":9,\"byte_start\":5,\"is_word\":true,\"normalized\":\"door\",\"script\":\"latin\",\"surface\":\"door\"}]},\"memory_committed\":true,\"payload_digest\":\"d07de2ee1d905ad19cf8d08aacbdd81f2be9eb74d7b205b3ac2b62b20e77b37e\",\"receipt_digest\":\"52dbb91c1721ee3e49220d9914cee1c6b38c621ffaa56c5c9beb4921368aa067\",\"replayed\":false,\"retrieved_node_count\":1,\"revision_after\":1,\"sensor_recorded\":false}",
+        "response_digest": "144a3f9f9371df0f4bd37bd929968b752ddc99c34fcaa5ad9100e2a23a1c3402",
+        "revision_after": 1
+      },
+      "s29-modern-k": {
+        "schema_version": 1,
+        "receipt_kind": "vm_turn",
+        "idempotency_key": "s29-modern-k",
+        "owner_partition": {
+          "tenant_id": "t1",
+          "workspace_id": "w1",
+          "principal_id": "alice"
+        },
+        "payload_digest": "f11ce8f742b502fb13da9ba3befe28f1559a1274a260199b56aa8ba78bfb5fd8",
+        "response_json": "{\"idempotency_key\":\"s29-modern-k\",\"payload_digest\":\"f11ce8f742b502fb13da9ba3befe28f1559a1274a260199b56aa8ba78bfb5fd8\",\"meaning\":{\"language_tag\":\"en\",\"original_text_digest\":\"90ab695846d3870ccd37e886056640325072abc22f1f5322fbbaebd72f58a207\",\"tokens\":[{\"surface\":\"check\",\"normalized\":\"check\",\"byte_start\":0,\"byte_end\":5,\"is_word\":true,\"script\":\"latin\"},{\"surface\":\"valve\",\"normalized\":\"valve\",\"byte_start\":6,\"byte_end\":11,\"is_word\":true,\"script\":\"latin\"}],\"slots\":{},\"dominant_script\":\"latin\"},\"retrieved_node_count\":2,\"memory_committed\":true,\"sensor_recorded\":false,\"action_status\":\"none\",\"revision_after\":2,\"receipt_digest\":\"a8305662ce1416b1bbd4e7b791844aa2d9f9930d186574901f53827db7b2971b\",\"replayed\":false}",
+        "response_digest": "872f3f1ade61ef37e0ccb65beb743421981168f71cb1c05ce2b474347c8237c5",
+        "revision_after": 2
+      }
+    },
+    "graph": {
+      "nodes": [
+        {
+          "id": "mem:s27_1",
+          "node_type": "concept",
+          "lifecycle": "ACTIVE",
+          "properties": {
+            "label": "door-open",
+            "lang": "en"
+          },
+          "created_at": 0.0
+        },
+        {
+          "id": "mem:s29_mix",
+          "node_type": "concept",
+          "lifecycle": "ACTIVE",
+          "properties": {
+            "label": "valve-ok",
+            "lang": "en"
+          },
+          "created_at": 0.0
+        }
+      ],
+      "edges": []
+    },
+    "publication": {
+      "docs": {}
+    }
+  },
+  "payload_digest": "62d518254162471647ff3bc4c175dba3af795b1d28b0fab7de5766eee19c8e1d"
+}

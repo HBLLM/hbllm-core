@@ -1,0 +1,77 @@
+{
+  "body": {
+    "schema_version": "hcir-schema/1.0",
+    "codec_version": "hcir-codec/1.0",
+    "storage_version": "hcir-storage/1.0",
+    "capability_abi_version": "hcir-cap-abi/1.0",
+    "owner_partition": {
+      "tenant_id": "t1",
+      "workspace_id": "w1",
+      "principal_id": "alice"
+    },
+    "tx_revision": 1,
+    "graph_canonical_hash": "70904d8b80286c089f74ffe7ff7b4bcbd49372a5063b2030a27feb25450ea97e",
+    "optional_extensions": {},
+    "required_features": [],
+    "node_owners": {
+      "mem:s27_1": [
+        {
+          "kind": "Standalone"
+        }
+      ]
+    },
+    "node_contributions": {
+      "mem:s27_1": [
+        [
+          {
+            "kind": "Standalone"
+          },
+          {
+            "node_type": "concept",
+            "lifecycle": "ACTIVE",
+            "properties": {
+              "label": "door-open",
+              "lang": "en"
+            },
+            "created_at_bits": 0
+          }
+        ]
+      ]
+    },
+    "replay_records": {
+      "s27-vm-1": {
+        "schema_version": 1,
+        "receipt_kind": "vm_turn",
+        "idempotency_key": "s27-vm-1",
+        "owner_partition": {
+          "tenant_id": "t1",
+          "workspace_id": "w1",
+          "principal_id": "alice"
+        },
+        "payload_digest": "d07de2ee1d905ad19cf8d08aacbdd81f2be9eb74d7b205b3ac2b62b20e77b37e",
+        "response_json": "{\"action_status\":\"none\",\"idempotency_key\":\"s27-vm-1\",\"meaning\":{\"dominant_script\":\"latin\",\"language_tag\":\"en\",\"original_text_digest\":\"6dc1810637bcbaccec6e81780fa5bdc8312401f99658a8434062a712112afc3e\",\"slots\":{},\"tokens\":[{\"byte_end\":4,\"byte_start\":0,\"is_word\":true,\"normalized\":\"open\",\"script\":\"latin\",\"surface\":\"open\"},{\"byte_end\":9,\"byte_start\":5,\"is_word\":true,\"normalized\":\"door\",\"script\":\"latin\",\"surface\":\"door\"}]},\"memory_committed\":true,\"payload_digest\":\"d07de2ee1d905ad19cf8d08aacbdd81f2be9eb74d7b205b3ac2b62b20e77b37e\",\"receipt_digest\":\"52dbb91c1721ee3e49220d9914cee1c6b38c621ffaa56c5c9beb4921368aa067\",\"replayed\":false,\"retrieved_node_count\":1,\"revision_after\":1,\"sensor_recorded\":false}",
+        "response_digest": "144a3f9f9371df0f4bd37bd929968b752ddc99c34fcaa5ad9100e2a23a1c3402",
+        "revision_after": 1
+      }
+    },
+    "graph": {
+      "nodes": [
+        {
+          "id": "mem:s27_1",
+          "node_type": "concept",
+          "lifecycle": "ACTIVE",
+          "properties": {
+            "label": "door-open",
+            "lang": "en"
+          },
+          "created_at": 0.0
+        }
+      ],
+      "edges": []
+    },
+    "publication": {
+      "docs": {}
+    }
+  },
+  "payload_digest": "77af81be73b92f09ac52ff1ed1b70ccd81795a683ecdc9ca4c0420a017e84103"
+}

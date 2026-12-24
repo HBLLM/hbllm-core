@@ -146,156 +146,16 @@ impl NodeContribution {
 /// Reserved prefix forbidden on ordinary `optional_extensions` (`B02`, `R29-03`).
 pub const RESERVED_REPLAY_EXT_PREFIX: &str = "turn_receipt:";
 
-/// Current version of the kernel-owned replay receipt envelope (`R29-03`).
+/// Current version of the kernel-owned replay receipt envelope (`R29-03`, `R31-03`).
 pub const RECEIPT_SCHEMA_VERSION: u32 = 1;
 
-/// Recognized modern receipt kinds validated strictly by the kernel (`R30-05`).
-pub const VM_TURN_RECEIPT_KIND: &str = "vm_turn";
-pub const INTEGRATED_TURN_RECEIPT_KIND: &str = "integrated_turn";
-
-/// Returns `true` for recognized modern receipt kind identifiers (`R30-05`).
-pub fn is_recognized_receipt_kind(kind: &str) -> bool {
-    matches!(kind, VM_TURN_RECEIPT_KIND | INTEGRATED_TURN_RECEIPT_KIND)
-}
+pub use crate::receipt::{
+    infer_historical_receipt_kind, is_recognized_receipt_kind, INTEGRATED_TURN_RECEIPT_KIND,
+    VM_TURN_RECEIPT_KIND,
+};
 
 fn default_receipt_schema_version() -> u32 {
     RECEIPT_SCHEMA_VERSION
-}
-
-/// Validate all required structural fields of a `vm_turn` response JSON object (`R30-05`).
-fn validate_vm_turn_json_object(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    expected_key: &str,
-    expected_payload_digest: &str,
-    expected_revision: u64,
-    allow_integrated_parent: bool,
-) -> Result<(), KernelError> {
-    if !allow_integrated_parent
-        && (obj.contains_key("integrated_digest") || obj.contains_key("turn"))
-    {
-        return Err(KernelError::InvalidReceipt(
-            "integrated receipt payload presented as vm_turn".to_string(),
-        ));
-    }
-    let ek = obj
-        .get("idempotency_key")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| KernelError::InvalidReceipt("missing idempotency_key string".to_string()))?;
-    if ek != expected_key {
-        return Err(KernelError::InvalidReceipt(
-            "embedded idempotency_key mismatch".to_string(),
-        ));
-    }
-    let ed = obj
-        .get("payload_digest")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| KernelError::InvalidReceipt("missing payload_digest string".to_string()))?;
-    if ed != expected_payload_digest {
-        return Err(KernelError::InvalidReceipt(
-            "embedded payload_digest mismatch".to_string(),
-        ));
-    }
-    let er = obj
-        .get("revision_after")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| KernelError::InvalidReceipt("missing revision_after u64".to_string()))?;
-    if er != expected_revision {
-        return Err(KernelError::InvalidReceipt(format!(
-            "embedded revision_after {er} does not match record revision {expected_revision}"
-        )));
-    }
-    if !obj.get("meaning").is_some_and(|v| v.is_object()) {
-        return Err(KernelError::InvalidReceipt(
-            "missing meaning object".to_string(),
-        ));
-    }
-    if obj
-        .get("retrieved_node_count")
-        .and_then(|v| v.as_u64())
-        .is_none()
-    {
-        return Err(KernelError::InvalidReceipt(
-            "missing retrieved_node_count u64".to_string(),
-        ));
-    }
-    if obj
-        .get("memory_committed")
-        .and_then(|v| v.as_bool())
-        .is_none()
-    {
-        return Err(KernelError::InvalidReceipt(
-            "missing memory_committed bool".to_string(),
-        ));
-    }
-    if obj
-        .get("sensor_recorded")
-        .and_then(|v| v.as_bool())
-        .is_none()
-    {
-        return Err(KernelError::InvalidReceipt(
-            "missing sensor_recorded bool".to_string(),
-        ));
-    }
-    if obj
-        .get("action_status")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .is_none()
-    {
-        return Err(KernelError::InvalidReceipt(
-            "missing action_status string".to_string(),
-        ));
-    }
-    if obj
-        .get("receipt_digest")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .is_none()
-    {
-        return Err(KernelError::InvalidReceipt(
-            "missing receipt_digest string".to_string(),
-        ));
-    }
-    if obj.get("replayed").and_then(|v| v.as_bool()).is_none() {
-        return Err(KernelError::InvalidReceipt(
-            "missing replayed bool".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-/// Infer the modern `receipt_kind` strictly from a validated historical response JSON object
-/// without fabricating any missing fields (`R30-01`, `R30-02`).
-pub fn infer_historical_receipt_kind(response_json: &str) -> Result<&'static str, KernelError> {
-    let parsed: serde_json::Value = serde_json::from_str(response_json).map_err(|e| {
-        KernelError::UnsupportedSchema(format!("historical receipt invalid JSON: {e}"))
-    })?;
-    let obj = parsed.as_object().ok_or_else(|| {
-        KernelError::UnsupportedSchema("historical receipt payload must be a JSON object".into())
-    })?;
-    if obj.get("turn").is_some_and(|v| v.is_object())
-        && obj
-            .get("integrated_digest")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.is_empty())
-    {
-        return Ok(INTEGRATED_TURN_RECEIPT_KIND);
-    }
-    if obj.get("meaning").is_some_and(|v| v.is_object())
-        && obj
-            .get("receipt_digest")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.is_empty())
-        && obj.get("action_status").and_then(|v| v.as_str()).is_some()
-        && !obj.contains_key("integrated_digest")
-        && !obj.contains_key("turn")
-    {
-        return Ok(VM_TURN_RECEIPT_KIND);
-    }
-    Err(KernelError::UnsupportedSchema(
-        "historical receipt lacks complete vm_turn or integrated_turn structure".into(),
-    ))
 }
 
 /// Centralized extension key validation forbidding reserved replay prefixes (`R29-03`).
@@ -362,8 +222,8 @@ impl DurableReplayRecord {
     }
 
     /// Strictly validate schema version, recognized receipt kind, ownership,
-    /// key/payload/response integrity digests, JSON object shape, kind-specific
-    /// required fields, embedded identities/revision, and revision monotonicity (`R30-05`).
+    /// key/payload/response integrity digests, and the authoritative typed receipt
+    /// contract (`R31-03`). Rejects `legacy_turn_v0` outside historical migration.
     pub fn validate(
         &self,
         expected_map_key: &str,
@@ -408,82 +268,13 @@ impl DurableReplayRecord {
                 "response_digest mismatch".to_string(),
             ));
         }
-        let parsed: serde_json::Value = serde_json::from_str(&self.response_json)
-            .map_err(|e| KernelError::InvalidReceipt(format!("invalid response JSON: {e}")))?;
-        let obj = parsed.as_object().ok_or_else(|| {
-            KernelError::InvalidReceipt("response_json must be a JSON object".to_string())
-        })?;
-        match self.receipt_kind.as_str() {
-            VM_TURN_RECEIPT_KIND => {
-                validate_vm_turn_json_object(
-                    obj,
-                    &self.idempotency_key,
-                    &self.payload_digest,
-                    self.revision_after,
-                    false,
-                )?;
-            }
-            INTEGRATED_TURN_RECEIPT_KIND => {
-                let turn_obj = obj.get("turn").and_then(|v| v.as_object()).ok_or_else(|| {
-                    KernelError::InvalidReceipt("integrated_turn missing turn object".to_string())
-                })?;
-                validate_vm_turn_json_object(
-                    turn_obj,
-                    &self.idempotency_key,
-                    &self.payload_digest,
-                    self.revision_after,
-                    true,
-                )?;
-                if obj
-                    .get("integrated_digest")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .is_none()
-                {
-                    return Err(KernelError::InvalidReceipt(
-                        "integrated_turn missing integrated_digest string".to_string(),
-                    ));
-                }
-                if !obj.get("plan_order").is_some_and(|v| v.is_array()) {
-                    return Err(KernelError::InvalidReceipt(
-                        "integrated_turn missing plan_order array".to_string(),
-                    ));
-                }
-                if obj
-                    .get("plan_total_cost")
-                    .and_then(|v| v.as_u64())
-                    .is_none()
-                {
-                    return Err(KernelError::InvalidReceipt(
-                        "integrated_turn missing plan_total_cost u64".to_string(),
-                    ));
-                }
-                match obj.get("snn_spike_count") {
-                    Some(serde_json::Value::Null) => {}
-                    Some(v) if v.as_u64().is_some() => {}
-                    _ => {
-                        return Err(KernelError::InvalidReceipt(
-                            "integrated_turn missing/invalid snn_spike_count".to_string(),
-                        ));
-                    }
-                }
-                match obj.get("fuzzy_combined_grade") {
-                    Some(serde_json::Value::Null) => {}
-                    Some(v) if v.as_f64().is_some_and(f64::is_finite) => {}
-                    _ => {
-                        return Err(KernelError::InvalidReceipt(
-                            "integrated_turn missing/invalid fuzzy_combined_grade".to_string(),
-                        ));
-                    }
-                }
-            }
-            other => {
-                return Err(KernelError::InvalidReceipt(format!(
-                    "unrecognized receipt_kind: {other:?}"
-                )));
-            }
-        }
-        Ok(())
+        crate::receipt::validate_typed_receipt_payload(
+            &self.receipt_kind,
+            &self.response_json,
+            &self.idempotency_key,
+            &self.payload_digest,
+            self.revision_after,
+        )
     }
 }
 
