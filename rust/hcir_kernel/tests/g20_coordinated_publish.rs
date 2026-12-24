@@ -259,3 +259,129 @@ fn g20_failure_before_index_persist_retains_pending_for_recovery() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn g20_crash_after_index_persist_before_ledger_confirm_recovers_idempotently() {
+    let dir =
+        std::env::temp_dir().join(format!("hbllm_g20_crash_after_idx_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ledger_path = dir.join("pub.json");
+    let index_path = dir.join("search.hbhs");
+
+    let host = Host::new();
+    host.set_access("t1", "w1", "alice", true).unwrap();
+    let ws = host.open("t1", "w1", "alice").unwrap();
+
+    // 1. Commit r2 ("crash-item") -> pending == 1.
+    let ticket = DurablePublicationStore::commit_document_for_ws(
+        &ledger_path,
+        &host,
+        &ws,
+        "doc1",
+        "crash-item",
+        "v1",
+        ProjectionKind::SearchIndex,
+    )
+    .unwrap();
+
+    // 2. Persist derived index snapshot, then simulate crash/kill before ledger confirmation.
+    let crash_res = DurablePublicationStore::execute_coordinated_publish_for_ws(
+        &ledger_path,
+        &host,
+        &ws,
+        &ticket,
+        "crash-item",
+        |_t| {
+            let mut idx = NativeHybridSpanIndex::new();
+            idx.upsert_span(
+                "t1".into(),
+                "s1".into(),
+                "doc1".into(),
+                0,
+                "crash-item".into(),
+                vec![],
+                vec![],
+                None,
+            );
+            idx.save_snapshot(index_path.to_str().unwrap())
+                .map_err(|e| KernelError::Io(e.to_string()))?;
+            Err(KernelError::Io(
+                "simulated process termination after index persist".into(),
+            ))
+        },
+    );
+    assert!(matches!(crash_res, Err(KernelError::Io(_))));
+
+    // Ledger still retains pending ticket even though index snapshot is already persisted.
+    let pending =
+        DurablePublicationStore::pending_tickets_for_ws(&ledger_path, &host, &ws).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(DurablePublicationStore::get_visible_for_ws(
+        &ledger_path,
+        &host,
+        &ws,
+        "doc1",
+        &ProjectionKind::SearchIndex,
+    )
+    .unwrap()
+    .is_none());
+
+    // 3. Automatic recovery replays pending ticket idempotently and confirms ledger.
+    let rec1 = DurablePublicationStore::execute_coordinated_publish_for_ws(
+        &ledger_path,
+        &host,
+        &ws,
+        &pending[0],
+        "crash-item",
+        |_t| {
+            let mut idx = NativeHybridSpanIndex::new();
+            idx.upsert_span(
+                "t1".into(),
+                "s1".into(),
+                "doc1".into(),
+                0,
+                "crash-item".into(),
+                vec![],
+                vec![],
+                None,
+            );
+            idx.save_snapshot(index_path.to_str().unwrap())
+                .map(|_| ())
+                .map_err(|e| KernelError::Io(e.to_string()))
+        },
+    )
+    .unwrap();
+    assert_eq!(rec1, PublishOutcome::Published);
+
+    // 4. Repeated replay returns DuplicateReceipt (idempotent) with zero extra writes.
+    let rec2 = DurablePublicationStore::execute_coordinated_publish_for_ws(
+        &ledger_path,
+        &host,
+        &ws,
+        &ticket,
+        "crash-item",
+        |_t| panic!("duplicate replay must not rewrite index"),
+    )
+    .unwrap();
+    assert_eq!(rec2, PublishOutcome::DuplicateReceipt);
+
+    // 5. Two independent restarts confirm 1 hit and 0 pending.
+    for _ in 0..2 {
+        let reopened =
+            NativeHybridSpanIndex::load_from_snapshot(index_path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            reopened
+                .query("t1", "crash-item", 10, None, None, None)
+                .len(),
+            1
+        );
+        assert!(
+            DurablePublicationStore::pending_tickets_for_ws(&ledger_path, &host, &ws)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

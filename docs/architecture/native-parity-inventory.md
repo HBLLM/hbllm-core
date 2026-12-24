@@ -1,6 +1,6 @@
 # Function-Level Native Rust Parity Inventory (V4 M0/M1)
 
-> Tracks whether every computational/cognitive function in the Rust workspace has an **independently callable pure-Rust API** under `--no-default-features` (zero `pyo3` / `numpy` / Python). Compiling with `--no-default-features` alone does **not** certify parity.
+> **Deployment distinction:** The Cargo workspace contains **11 pure-Rust library crates** (all compile & pass tests under `--no-default-features` with zero `pyo3`/`numpy`/`Python`) and **10 Python extension wheel crates** (`cdylib` via PyO3 when default features are enabled). `hcir_kernel` is a pure-Rust crate with no Python extension wheel (`hcir-fixture-runner` binary only).
 
 ## Summary Across All 11 Workspace Crates
 

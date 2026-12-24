@@ -180,9 +180,15 @@ fn main() -> ExitCode {
             // Recover target partition from CLI arg if provided, otherwise default test partition.
             let part_spec = args.get(5).map(String::as_str).unwrap_or("t1::w1::alice");
             let ws = open_ws(&host, part_spec);
-            let outcome =
-                DurablePublicationStore::publish_for_ws(path, &host, &ws, &ticket, &args[4])
-                    .unwrap();
+            let outcome = DurablePublicationStore::execute_coordinated_publish_for_ws(
+                path,
+                &host,
+                &ws,
+                &ticket,
+                &args[4],
+                |_t| Ok(()),
+            )
+            .unwrap();
             println!("{outcome:?}");
             ExitCode::SUCCESS
         }

@@ -55,7 +55,14 @@ fn item1_injective_partition_identity_avoids_delimiter_collision() {
     .unwrap();
     assert_ne!(t1[0].partition_key, t2[0].partition_key);
     assert_eq!(
-        DurablePublicationStore::publish_for_ws(&ledger, &host, &ws1, &t2[0], "stolen"),
+        DurablePublicationStore::execute_coordinated_publish_for_ws(
+            &ledger,
+            &host,
+            &ws1,
+            &t2[0],
+            "stolen",
+            |_t| Ok(())
+        ),
         Err(KernelError::Denied)
     );
 
@@ -129,7 +136,14 @@ fn item4_workspace_scoped_read_publish_tombstone_and_recovery() {
     );
 
     assert_eq!(
-        DurablePublicationStore::publish_for_ws(&ledger, &host, &alice, &tickets[0], "rendered"),
+        DurablePublicationStore::execute_coordinated_publish_for_ws(
+            &ledger,
+            &host,
+            &alice,
+            &tickets[0],
+            "rendered",
+            |_t| Ok(())
+        ),
         Ok(PublishOutcome::Published)
     );
     assert_eq!(

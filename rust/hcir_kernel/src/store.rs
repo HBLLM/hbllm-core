@@ -190,13 +190,15 @@ fn write_file_atomic_synced(path: &Path, bytes: &[u8]) -> Result<(), KernelError
 pub struct DurableWorkspaceStore;
 
 impl DurableWorkspaceStore {
+    /// Save a new workspace snapshot. Rejects overwriting an existing file — callers
+    /// replacing an existing snapshot must use `save_replace` with `expected_disk_digest`.
     pub fn save(
         path: &Path,
         host: &Host,
         ws: &WorkspaceHandle,
         publication: &PublicationLedger,
     ) -> Result<String, KernelError> {
-        Self::save_with_extensions(
+        Self::save_initial(
             path,
             host,
             ws,
@@ -235,6 +237,7 @@ impl DurableWorkspaceStore {
         required_features: BTreeSet<String>,
     ) -> Result<String, KernelError> {
         let _lock = acquire_os_lock(path)?;
+        host.check_handle_live(ws)?;
         if path.exists() {
             return Err(KernelError::StaleRevision);
         }
@@ -561,8 +564,10 @@ impl DurablePublicationStore {
         Ok(final_outcome)
     }
 
-    /// Item 2: Workspace-bound publication verifying grant epoch and partition ownership.
-    pub fn publish_for_ws(
+    /// Item 2: Legacy direct ledger publish restricted to crate-internal tests/adapters.
+    /// Production callers must use `execute_coordinated_publish_for_ws`.
+    #[allow(dead_code)]
+    pub(crate) fn publish_for_ws(
         path: &Path,
         host: &Host,
         ws: &WorkspaceHandle,

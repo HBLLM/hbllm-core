@@ -81,6 +81,13 @@ Local writable progress copy with full `.tsv` ledgers and `proof/*.txt` files: `
    - `g20_failure_before_index_persist_retains_pending_for_recovery`: Simulated IO failure inside `write_index` leaves `pending == 1` and `visible == None`; recovery replays the retained pending ticket, persists the snapshot, and verifies `pending == 0` and `1` hit on reload.
 3. **Note on scope:** Production Python SQLite+`HybridSpanIndex` integration remains verified via `test_cu_integrated_runtime_acceptance.py` (`47/47`). Full **M2–M6** waves (`.hcir` parser/writer, VM/kernel turn, domain/service/plugin cutover, Python retirement) remain open.
 
+## Session 13 Mandatory Coordinated Publication & Crash-After-Persist (from `01b4961d`)
+1. **Coordinated publication mandatory (`store.rs`):** Restricted direct `DurablePublicationStore::publish_for_ws` to `pub(crate)`; all public publication callers (including `hcir-fixture-runner` and all integration tests) must use `execute_coordinated_publish_for_ws`.
+2. **Mandatory CAS on snapshot replacement (`store.rs`):** `DurableWorkspaceStore::save` now delegates to `save_initial` and rejects overwriting an existing file; callers replacing an existing snapshot must use `save_replace` with `expected_disk_digest`.
+3. **Crash-after-index-persist idempotent recovery (`tests/g20_coordinated_publish.rs`):** Added `g20_crash_after_index_persist_before_ledger_confirm_recovers_idempotently` — persists `NativeHybridSpanIndex`, fails before ledger confirmation (`pending == 1`, `visible == None`), verifies automatic recovery confirms ledger (`pending == 0`), verifies second replay returns `DuplicateReceipt` without rewriting the index, and confirms `1` hit across two independent restarts.
+4. **Deployment distinction (`native-parity-inventory.md`):** Explicitly distinguishes 11 pure-Rust library crates (`--no-default-features`) from 10 Python extension wheel crates (`cdylib` PyO3).
+5. **Full kernel verification:** `cargo test -p hbllm_hcir_kernel --no-default-features`: **33/33 passed**; `cargo clippy -p hbllm_hcir_kernel --all-targets -- -D warnings`: **0 warnings**.
+
 ## Note on Remaining Waves
 - Original frozen ledgers (`inventory.tsv`, `test-port.tsv`, `entrypoint_matrix.tsv`, `capability_contract_matrix.tsv`, `state_authority_matrix.tsv`, `finding_register.tsv`, `architecture.tsv`, `workspace_ports.tsv`, `discovery.tsv`) remain open for **M2–M6** service/VM/language/plugin cutover and final Python retirement.
 - On macOS, `HBLLM_Rust_Migration/migration-check.sh` hits a BSD `awk` empty-alternation error (`^(|OPEN|...)`); run it with GNU `gawk` on Linux or validate directly with Python.

@@ -48,29 +48,28 @@ fn g20_real_native_search_overlapping_workers_and_two_restarts() {
         // Worker A has read r2 bytes and waits while Worker B commits & publishes r3.
         b1_a.wait();
         b2_a.wait();
-        let outcome = DurablePublicationStore::publish_for_ws(
+        DurablePublicationStore::execute_coordinated_publish_for_ws(
             &lp_a,
             &host_a,
             &ws_a_thr,
             &t_r2,
             "replacement",
+            |_t| {
+                let mut idx = idx_a.lock().unwrap();
+                idx.upsert_span(
+                    "t1".into(),
+                    "s1".into(),
+                    "doc1".into(),
+                    0,
+                    "replacement".into(),
+                    vec![],
+                    vec![],
+                    None,
+                );
+                Ok(())
+            },
         )
-        .unwrap();
-        // Only write to the native search index if publication succeeded.
-        if outcome == PublishOutcome::Published {
-            let mut idx = idx_a.lock().unwrap();
-            idx.upsert_span(
-                "t1".into(),
-                "s1".into(),
-                "doc1".into(),
-                0,
-                "replacement".into(),
-                vec![],
-                vec![],
-                None,
-            );
-        }
-        outcome
+        .unwrap()
     });
 
     // Worker B waits until Worker A has read r2, then commits & publishes r3 ("sunflower").
@@ -85,25 +84,34 @@ fn g20_real_native_search_overlapping_workers_and_two_restarts() {
         ProjectionKind::SearchIndex,
     )
     .unwrap();
-    let out_b =
-        DurablePublicationStore::publish_for_ws(&ledger_path, &host, &ws_b, &t_r3, "sunflower")
-            .unwrap();
+    let idx_b = Arc::clone(&index);
+    let ip_b = index_path.clone();
+    let out_b = DurablePublicationStore::execute_coordinated_publish_for_ws(
+        &ledger_path,
+        &host,
+        &ws_b,
+        &t_r3,
+        "sunflower",
+        |_t| {
+            let mut idx = idx_b.lock().unwrap();
+            idx.remove_document("t1", "doc1");
+            idx.upsert_span(
+                "t1".into(),
+                "s1".into(),
+                "doc1".into(),
+                0,
+                "sunflower".into(),
+                vec![],
+                vec![],
+                None,
+            );
+            idx.save_snapshot(ip_b.to_str().unwrap())
+                .map(|_| ())
+                .map_err(|e| hbllm_hcir_kernel::KernelError::Io(e.to_string()))
+        },
+    )
+    .unwrap();
     assert_eq!(out_b, PublishOutcome::Published);
-    {
-        let mut idx = index.lock().unwrap();
-        idx.remove_document("t1", "doc1");
-        idx.upsert_span(
-            "t1".into(),
-            "s1".into(),
-            "doc1".into(),
-            0,
-            "sunflower".into(),
-            vec![],
-            vec![],
-            None,
-        );
-        idx.save_snapshot(index_path.to_str().unwrap()).unwrap();
-    }
 
     // Release Worker A -> must receive Superseded and leave search index untouched.
     barrier_r3_done.wait();

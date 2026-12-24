@@ -85,28 +85,37 @@ fn item2_and_6_workspace_bound_persistent_multi_projection_scheduling() {
 
     // Cross-workspace publish rejected.
     assert_eq!(
-        DurablePublicationStore::publish_for_ws(&ledger_path, &host, &bob, &tickets[0], "spoofed"),
+        DurablePublicationStore::execute_coordinated_publish_for_ws(
+            &ledger_path,
+            &host,
+            &bob,
+            &tickets[0],
+            "spoofed",
+            |_t| Ok(())
+        ),
         Err(KernelError::Denied)
     );
 
     // Authorized publish succeeds for each kind independently.
     assert_eq!(
-        DurablePublicationStore::publish_for_ws(
+        DurablePublicationStore::execute_coordinated_publish_for_ws(
             &ledger_path,
             &host,
             &alice,
             &tickets[0],
-            "search-ok"
+            "search-ok",
+            |_t| Ok(())
         ),
         Ok(PublishOutcome::Published)
     );
     assert_eq!(
-        DurablePublicationStore::publish_for_ws(
+        DurablePublicationStore::execute_coordinated_publish_for_ws(
             &ledger_path,
             &host,
             &alice,
             &tickets[1],
-            "graph-ok"
+            "graph-ok",
+            |_t| Ok(())
         ),
         Ok(PublishOutcome::Published)
     );
@@ -115,12 +124,13 @@ fn item2_and_6_workspace_bound_persistent_multi_projection_scheduling() {
     let mut bad_transform = tickets[0].clone();
     bad_transform.transform_version = "v999".to_string();
     assert_eq!(
-        DurablePublicationStore::publish_for_ws(
+        DurablePublicationStore::execute_coordinated_publish_for_ws(
             &ledger_path,
             &host,
             &alice,
             &bad_transform,
-            "search-ok"
+            "search-ok",
+            |_t| Ok(())
         ),
         Ok(PublishOutcome::Superseded)
     );
