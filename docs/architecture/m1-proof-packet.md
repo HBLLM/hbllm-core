@@ -1,6 +1,59 @@
 # V4 M0/M1 Rust Migration Proof Packet
 
-> **Current Summary (Session 22b — Limitation Closure, layered on `7b0b794ce9c55ef822edeacf801412e3cb9596de`):**
+> **Current Summary (Session 23 — Durable Recovery Protocol Closure, layered on `594997890bad48537dea5138aad8305e3d9972ed`):**
+> - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
+> - **Decision:** **READY FOR M1 REVIEW** (stopping before **M2**; no self-approval, merge, or deploy)
+> - **Verified Totals (Local):**
+>   - `cargo fmt --all -- --check` & `git diff --check`: clean
+>   - `cargo clippy -p hbllm_hcir_kernel --no-default-features --all-targets -- -D warnings` (default & `--features failpoints`): **0 warnings**
+>   - `cargo test --workspace --no-default-features`: **207 tests + 2 doc-tests = 209/209 passed** (`hbllm_hcir_kernel`: **57/57**; all 56 baseline preserved + `s4_path_derivation_disjoint_and_rejects_meta_dir`)
+>   - `cargo test -p hbllm_hcir_kernel --no-default-features --features failpoints`: **71/71 passed** (all 64 baseline preserved + **7/7** `session23_recovery.rs`)
+>   - `cargo test -p hbllm_semantic_search --no-default-features --features test-hooks`: **17/17 passed**
+>   - `cargo build -p hbllm_hcir_kernel --no-default-features` & PyO3 tree check: **pass / 0 PyO3 matches**
+>   - Python suites (`test_rust_abi_version.py`, `test_rust_native_equivalence.py`, `test_hybrid_span_index_disk.py`, `test_cu_integrated_runtime_acceptance.py`): **66/66 passed**
+>   - Outside-repo wheel smoke test (`cd /tmp`): **11/11 installed native modules imported OK**
+>
+> **Baseline Reproductions on `59499789` (before fixes — `0/3` passed):**
+> - **`S4`:** `workspace.snap`, `workspace.json`, and `workspace.snap.fence` collided via `with_extension("fence")`; `open_rt` on `workspace.snap.fence` failed with `Err(Denied)` (`session23_recovery.rs`).
+> - **`S5`:** Missing `ws.snap` with unresolved `ws.fence` silently initialized a fresh empty workspace in `WorkspaceRuntime::open_or_init`.
+> - **`S6`:** Fresh `Host` calling direct `save_owned` with the current disk digest bypassed `ws.fence` and overwrote `ws.snap`.
+>
+> **Session 23 Protocol Design (`store.rs`, `runtime.rs`, `authority.rs`):**
+> - **Unambiguous metadata directory (`<parent>/.hcir_meta/`):** `derive_snapshot_meta_paths` hashes the **full filename bytes** (`blake3[..32]`) to produce disjoint `<id>.lock`, `<id>.recovery.json`, and exclusive `create_new(true)` staging files `<id>.tmp.<pid>.<seq>` on the same filesystem. Paths inside `.hcir_meta/` or empty/`.`.`..` filenames fail closed with `Err(Conflict)`. `DurablePublicationStore` retains its legacy `.lock` path for `g20_multiprocess` / `hcir-fixture-runner` compatibility.
+> - **Write-ahead `RecoveryRecord v1` state transitions:**
+>
+> | Phase | Written When | Allowed Recovery Outcome | Cleanup Rule |
+> | :--- | :--- | :--- | :--- |
+> | `Prepared` | Atomically written & dir-synced **before** `fs::rename(tmp, snap)` | Disk matches `candidate_digest && candidate_revision` → `restore_owned` advances & clears; disk matches old/missing → fail closed (`Conflict`/`UncertainCommit`) until explicit operator action | Direct `save_owned` finalizes immediately; `WorkspaceRuntime` finalizes only after `commit_candidate_if_revision` succeeds |
+> | `Uncertain` | Upgraded after post-rename `sync_parent_dir` or host-install failure | Same strict `candidate_digest && candidate_revision` verification (or explicit `reconcile_fenced_to_authoritative` for strictly newer state) | `sync_parent_dir(snap)` → `Completed` → unlink → `sync_parent_dir(meta_dir)` **before** clearing in-memory fence |
+> | `Completed` | Written & dir-synced after verified install / restore | Retryable unlink + `sync_parent_dir` (idempotent on restart) | Unlink + dir-sync; errors propagate without clearing live fence |
+>
+> **Success point & filesystem guarantees:** Atomic commit occurs at `fs::rename(&tmp_path, path)` followed by `sync_parent_dir(path)`. Errors from prepare, rename, sync, unlink, or install are never silently discarded. Local tests verify simulated I/O failpoints (`S1`, `S7`) and genuine `std::process::abort()` child crashes (`S2`, `S3`); true physical power-loss durability depends on OS/filesystem `fsync` semantics (tested on macOS APFS `Darwin 24.6.0 x86_64`).
+>
+> **Session 23 Regression Matrix (`S1`–`S10`, `session23_recovery.rs` — `7/7` failpoints, `1/1` default):**
+>
+> | ID | Scenario | Fault Type | Observed Outcome |
+> | :--- | :--- | :--- | :--- |
+> | `S1` | Recovery record serialize, write, rename, dir-sync fail | Simulated I/O failpoint | Snapshot bytes unchanged; `apply_calls` unchanged; `RecoveryPrepareDirSync` retains record & fences partition |
+> | `S2` | Crash after `Prepared`, before snapshot rename (initial create & replace) | Genuine `std::process::abort()` | Initial create: `open_or_init` returns `UncertainCommit` (no empty workspace); replace: returns `Conflict` (record retained) |
+> | `S3` | Crash after snapshot rename, before host install | Genuine `std::process::abort()` | Stale backup rejected (`Conflict`); actual candidate recovers once (`rec1=1`), clears record; 2nd restart `rec2=0, apply_calls=0` |
+> | `S4` | `workspace.snap`, `workspace.json`, `workspace.snap.fence`, `workspace.snap.lock` | Integration + default | Disjoint `.hcir_meta/<id>.*` paths; fencing `workspace.snap` leaves siblings live; `.hcir_meta/*` rejected (`Conflict`) |
+> | `S5` | Fence present with missing snapshot | Integration | `open_or_init` fails closed BEFORE missing-file branch; recovery evidence retained |
+> | `S6` | Existing second runtime & fresh `Host` direct save while fenced | Integration | Existing runtime fails before adapter call (`apply_calls` unchanged); fresh `Host` `save_owned` blocked; bytes unchanged |
+> | `S7` | Recovery record remove & post-remove dir-sync fail during restore | Simulated I/O failpoint | Live fence stays active (`UncertainCommit`); subsequent retry succeeds & clears record |
+> | `S8` | Ambiguous Session 22 legacy `.fence` with two sibling stems | Integration | Fails closed (`Conflict`); legacy `.fence` preserved byte-for-byte; invalid `.hcir_meta` path rejected |
+> | `S9` | Publish/delete confirm & two clean restarts | Integration | Exactly one logical effect; `rec=0, apply_calls=0, remove_calls=0` on both restarts |
+> | `S10` | Healthy create, update, delete, direct save | Integration | Zero stranded recovery records; `recovery_context=None`; survives restarts |
+>
+> **Upgrade & Operator Recovery Procedure:**
+> - **Upgrading from Session 22:** Do not run old and new binaries concurrently against the same snapshot directory. Legacy `<stem>.fence` files are detected automatically on open/save/restore: an unambiguous single-stem marker is enforced and removed only after verified recovery + `sync_parent_dir`. An ambiguous marker (multiple files sharing `<stem>`) fails closed (`Conflict`) without deleting evidence — operator inspects the directory, moves unrelated siblings or confirms the authoritative snapshot, and never deletes `.fence` blindly.
+> - **Missing snapshot with unresolved recovery record:** Do not delete `.hcir_meta/<id>.recovery.json` to force reinitialization. Inspect `recovery_record_path(snapshot_path)` and authoritative backups; restore the matching `candidate_digest` (or run explicit `reconcile_fenced_to_authoritative` with the authorized operator's verified `expected_disk_digest` and `base_revision`).
+> - **Limits:** An in-memory fence alone cannot stop another OS process (durable `.hcir_meta/<id>.recovery.json` coordinates cross-process/cross-host safety under the snapshot OS lock). No protocol can detect freshness if **both** the snapshot and all `.hcir_meta/` evidence are simultaneously lost or rolled back.
+> - **CI / External:** `.github/workflows/ci.yml` executes `--no-default-features` and `--features failpoints` (collecting `session23_recovery.rs`); remote Linux CI run pending push. **M2–M6** not started.
+>
+> ---
+>
+> **Prior Session 22b Summary (layered on `7b0b794ce9c55ef822edeacf801412e3cb9596de`):**
 > - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
 > - **Decision:** **READY FOR M1 REVIEW** (stopping before **M2**; no self-approval, merge, or deploy)
 > - **Verified Totals (Local):**

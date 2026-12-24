@@ -128,12 +128,13 @@ impl WorkspaceRuntime {
             registry.insert(key, t);
         }
 
-        // Strict lock order: os_lock -> partition_tx_lock -> HostState mutex.
-        let _lock = crate::store::acquire_os_lock(&snapshot_path)?;
+        // Strict lock order: snapshot_os_lock -> partition_tx_lock -> HostState mutex.
+        let _lock = crate::store::acquire_snapshot_os_lock(&snapshot_path)?;
         let tx_lock = host.partition_tx_lock(&ws)?;
         let _tx_guard = tx_lock.lock();
 
         // Distinguish missing file from permission/metadata errors (`M1-21-01`).
+        // Check durable recovery metadata BEFORE treating NotFound as a fresh workspace (`S5`).
         let last_disk_digest = match std::fs::metadata(&snapshot_path) {
             Ok(_) => {
                 let (_hash, digest, _rev) = DurableWorkspaceStore::restore_owned_locked(
@@ -145,7 +146,13 @@ impl WorkspaceRuntime {
                 )?;
                 Some(digest)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                DurableWorkspaceStore::check_recovery_before_open_locked(
+                    &snapshot_path,
+                    &ws.partition_clone(),
+                )?;
+                None
+            }
             Err(e) => return Err(KernelError::Io(e.to_string())),
         };
 
@@ -278,9 +285,20 @@ impl WorkspaceRuntime {
                     ctx.clone(),
                 ) {
                     self.fenced = true;
-                    crate::store::write_fence_sidecar(&self.snapshot_path, &ctx);
+                    let _ = crate::store::mark_recovery_uncertain(&self.snapshot_path, &ctx);
                     self.host.fence_partition_with_context(&self.ws, ctx);
                     return Err(err);
+                }
+                if let Err(err) = crate::store::finalize_recovery_record(
+                    &self.snapshot_path,
+                    &self.ws.partition_clone(),
+                    &next_digest,
+                ) {
+                    self.fenced = true;
+                    self.host.fence_partition_with_context(&self.ws, ctx);
+                    return Err(KernelError::UncertainCommit(format!(
+                        "snapshot installed but recovery record cleanup failed: {err}"
+                    )));
                 }
                 self.last_disk_digest = Some(next_digest);
                 Ok(())
@@ -306,7 +324,7 @@ impl WorkspaceRuntime {
         self.ensure_not_fenced()?;
         let targets = self.resolve_targets_for_commit(transform_version, kinds)?;
 
-        let _lock = crate::store::acquire_os_lock(&self.snapshot_path)?;
+        let _lock = crate::store::acquire_snapshot_os_lock(&self.snapshot_path)?;
         let tx_lock = self.host.partition_tx_lock(&self.ws)?;
         let _tx_guard = tx_lock.lock();
         self.verify_disk_revision_locked()?;
@@ -355,7 +373,7 @@ impl WorkspaceRuntime {
     /// tombstone intent AND each per-target confirmed deletion (`T1`–`T3`).
     pub fn tombstone_and_publish(&mut self, doc_id: &str) -> Result<u64, KernelError> {
         self.ensure_not_fenced()?;
-        let _lock = crate::store::acquire_os_lock(&self.snapshot_path)?;
+        let _lock = crate::store::acquire_snapshot_os_lock(&self.snapshot_path)?;
         let tx_lock = self.host.partition_tx_lock(&self.ws)?;
         let _tx_guard = tx_lock.lock();
         self.verify_disk_revision_locked()?;
@@ -398,7 +416,7 @@ impl WorkspaceRuntime {
 
     pub fn persist(&mut self) -> Result<(String, String), KernelError> {
         self.ensure_not_fenced()?;
-        let _lock = crate::store::acquire_os_lock(&self.snapshot_path)?;
+        let _lock = crate::store::acquire_snapshot_os_lock(&self.snapshot_path)?;
         let tx_lock = self.host.partition_tx_lock(&self.ws)?;
         let _tx_guard = tx_lock.lock();
         let (graph_hash, digest) = DurableWorkspaceStore::save_owned_locked(
@@ -432,7 +450,7 @@ impl WorkspaceRuntime {
         value: impl Into<String>,
     ) -> Result<(), KernelError> {
         self.ensure_not_fenced()?;
-        let _lock = crate::store::acquire_os_lock(&self.snapshot_path)?;
+        let _lock = crate::store::acquire_snapshot_os_lock(&self.snapshot_path)?;
         let tx_lock = self.host.partition_tx_lock(&self.ws)?;
         let _tx_guard = tx_lock.lock();
         self.verify_disk_revision_locked()?;
@@ -477,7 +495,7 @@ impl WorkspaceRuntime {
         payload: &str,
     ) -> Result<PublishOutcome, KernelError> {
         self.ensure_not_fenced()?;
-        let _lock = crate::store::acquire_os_lock(&self.snapshot_path)?;
+        let _lock = crate::store::acquire_snapshot_os_lock(&self.snapshot_path)?;
         let tx_lock = self.host.partition_tx_lock(&self.ws)?;
         let _tx_guard = tx_lock.lock();
         self.verify_disk_revision_locked()?;
@@ -489,7 +507,7 @@ impl WorkspaceRuntime {
         ticket: &DerivedWorkTicket,
     ) -> Result<PublishOutcome, KernelError> {
         self.ensure_not_fenced()?;
-        let _lock = crate::store::acquire_os_lock(&self.snapshot_path)?;
+        let _lock = crate::store::acquire_snapshot_os_lock(&self.snapshot_path)?;
         let tx_lock = self.host.partition_tx_lock(&self.ws)?;
         let _tx_guard = tx_lock.lock();
         self.verify_disk_revision_locked()?;

@@ -762,6 +762,52 @@ impl Host {
         Ok(())
     }
 
+    /// Read-only preflight matching `restore_workspace_snapshot` so callers can verify
+    /// authority, `expected_tx_revision`, `StorageIdentity`, and lineage **before**
+    /// removing durable recovery metadata on disk (`Session 23 §5`, `S7`/`S8`).
+    pub(crate) fn validate_restore_preconditions(
+        &self,
+        ws: &WorkspaceHandle,
+        snap: &WorkspaceSnapshotCapture,
+        expected_tx_revision: Option<u64>,
+        source_identity: &StorageIdentity,
+        incoming_digest: &str,
+    ) -> Result<(), KernelError> {
+        if ws.host_id != self.host_id || snap.owner_partition != ws.partition {
+            return Err(KernelError::Denied);
+        }
+        let st = self.state.lock();
+        check_grant(&st, &ws.partition, ws.epoch)?;
+        if let Some(ctx) = st.fenced_partitions.get(&ws.partition) {
+            match expected_tx_revision {
+                Some(exp) if exp == ctx.base_revision => {}
+                _ => return Err(KernelError::StaleRevision),
+            }
+            if source_identity != &ctx.storage_identity {
+                return Err(KernelError::Conflict);
+            }
+            let exact_candidate = incoming_digest == ctx.candidate_digest
+                && snap.tx_revision == ctx.candidate_revision;
+            let proven_successor =
+                !exact_candidate && is_valid_recovery_successor_state(&ctx.candidate_state, snap);
+            if !exact_candidate && !proven_successor {
+                return Err(KernelError::Conflict);
+            }
+        } else if let Some(existing) = st.partitions.get(&ws.partition) {
+            match expected_tx_revision {
+                Some(exp) if existing.tx_revision == exp => {}
+                Some(_) | None => return Err(KernelError::StaleRevision),
+            }
+        }
+        if !snap
+            .publication
+            .verify_all_belong_to(&ws.partition.canonical_id())
+        {
+            return Err(KernelError::Denied);
+        }
+        Ok(())
+    }
+
     /// Restore a verified consistent snapshot into `ws`'s partition.
     /// Enforces host match, live grant epoch, owner match, mandatory
     /// `expected_tx_revision` when replacing a populated OR fenced partition,

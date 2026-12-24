@@ -1240,7 +1240,7 @@ fn durable_fence_sidecar_and_explicit_reconciliation() {
     {
         let dir = fresh_dir("fence_sidecar");
         let snap = dir.join("ws.snap");
-        let fence = snap.with_extension("fence");
+        let fence = hbllm_hcir_kernel::store::recovery_record_path(&snap).unwrap();
         let idx = dir.join("ws.hbhs");
         let old_backup = dir.join("old.snap");
 
