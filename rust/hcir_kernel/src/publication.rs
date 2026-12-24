@@ -74,11 +74,49 @@ pub enum PublishOutcome {
 pub struct DurableIndexReceipt {
     ticket: DerivedWorkTicket,
     output_digest: String,
+    artifact_path: Option<std::path::PathBuf>,
     persisted_bytes_len: usize,
     persisted_digest: String,
 }
 
 impl DurableIndexReceipt {
+    /// Construct a verified receipt by reading and hashing the **actual durable file on disk**.
+    /// Rejects missing, empty, or unreadable files.
+    pub fn from_persisted_file(
+        ticket: &DerivedWorkTicket,
+        rendered_payload: &str,
+        path: &std::path::Path,
+    ) -> Result<Self, KernelError> {
+        let meta = std::fs::metadata(path).map_err(|e| KernelError::Io(e.to_string()))?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(KernelError::Conflict);
+        }
+        let persisted_bytes = std::fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
+        Ok(Self {
+            ticket: ticket.clone(),
+            output_digest: blake3::hash(rendered_payload.as_bytes())
+                .to_hex()
+                .to_string(),
+            artifact_path: Some(path.to_path_buf()),
+            persisted_bytes_len: persisted_bytes.len(),
+            persisted_digest: blake3::hash(&persisted_bytes).to_hex().to_string(),
+        })
+    }
+
+    /// Re-verify that an artifact-backed receipt's on-disk file still exists and matches
+    /// the committed digest and length before ledger confirmation.
+    pub fn verify_on_disk(&self) -> Result<(), KernelError> {
+        if let Some(ref path) = self.artifact_path {
+            let bytes = std::fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
+            if bytes.len() != self.persisted_bytes_len
+                || blake3::hash(&bytes).to_hex().as_str() != self.persisted_digest.as_str()
+            {
+                return Err(KernelError::Conflict);
+            }
+        }
+        Ok(())
+    }
+
     /// Construct a verified receipt binding `ticket`, `rendered_payload`, and the
     /// actual persisted snapshot bytes written to durable storage.
     pub fn from_persisted_bytes(
@@ -94,9 +132,14 @@ impl DurableIndexReceipt {
             output_digest: blake3::hash(rendered_payload.as_bytes())
                 .to_hex()
                 .to_string(),
+            artifact_path: None,
             persisted_bytes_len: persisted_bytes.len(),
             persisted_digest: blake3::hash(persisted_bytes).to_hex().to_string(),
         })
+    }
+
+    pub fn artifact_path(&self) -> Option<&std::path::Path> {
+        self.artifact_path.as_deref()
     }
 
     pub fn ticket(&self) -> &DerivedWorkTicket {

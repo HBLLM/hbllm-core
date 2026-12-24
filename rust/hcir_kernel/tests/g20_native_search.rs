@@ -148,3 +148,125 @@ fn g20_real_native_search_overlapping_workers_and_two_restarts() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn g20_genuine_abort_inside_native_search_publish_auto_recovers() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    const CHILD_ENV: &str = "HBLLM_G20_NATIVE_ABORT_DIR";
+    if let Ok(dir_str) = std::env::var(CHILD_ENV) {
+        let dir = PathBuf::from(dir_str);
+        let ledger_path = dir.join("pub.json");
+        let index_path = dir.join("search.hbhs");
+        let host = Host::new();
+        host.set_access("t1", "w1", "alice", true).unwrap();
+        let ws = host.open("t1", "w1", "alice").unwrap();
+        let _ticket = DurablePublicationStore::commit_document_for_ws(
+            &ledger_path,
+            &host,
+            &ws,
+            "doc-native-abort",
+            "real-index-survives",
+            "v1",
+            ProjectionKind::SearchIndex,
+        )
+        .unwrap();
+        let mut idx = NativeHybridSpanIndex::new();
+        idx.upsert_span(
+            "t1".into(),
+            "s1".into(),
+            "doc-native-abort".into(),
+            0,
+            "real-index-survives".into(),
+            vec![],
+            vec![],
+            None,
+        );
+        idx.save_snapshot(index_path.to_str().unwrap()).unwrap();
+        // Genuine forced termination AFTER real NativeHybridSpanIndex persistence
+        // and BEFORE ledger confirmation.
+        std::process::abort();
+    }
+
+    let dir = std::env::temp_dir().join(format!("hbllm_g20_native_abort_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ledger_path = dir.join("pub.json");
+    let index_path = dir.join("search.hbhs");
+
+    let exe = std::env::current_exe().unwrap();
+    let child_out = Command::new(exe)
+        .args([
+            "--exact",
+            "g20_genuine_abort_inside_native_search_publish_auto_recovers",
+        ])
+        .env(CHILD_ENV, &dir)
+        .output()
+        .unwrap();
+    assert!(
+        !child_out.status.success(),
+        "expected abnormal termination from std::process::abort()"
+    );
+    assert!(index_path.is_file());
+
+    // Fresh initialization + automatic recovery WITHOUT manual ticket resubmission.
+    let host = Host::new();
+    host.set_access("t1", "w1", "alice", true).unwrap();
+    let ws = host.open("t1", "w1", "alice").unwrap();
+    assert_eq!(
+        DurablePublicationStore::pending_tickets_for_ws(&ledger_path, &host, &ws)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let rec1 =
+        DurablePublicationStore::recover_pending_for_ws(&ledger_path, &host, &ws, |t, payload| {
+            let mut idx = NativeHybridSpanIndex::load_from_snapshot(index_path.to_str().unwrap())
+                .unwrap_or_else(|_| NativeHybridSpanIndex::new());
+            idx.remove_document("t1", &t.doc_id);
+            idx.upsert_span(
+                "t1".into(),
+                "s1".into(),
+                t.doc_id.clone(),
+                0,
+                payload.to_string(),
+                vec![],
+                vec![],
+                None,
+            );
+            idx.save_snapshot(index_path.to_str().unwrap())
+                .map_err(|e| hbllm_hcir_kernel::KernelError::Io(e.to_string()))?;
+            DurableIndexReceipt::from_persisted_file(t, payload, &index_path)
+        })
+        .unwrap();
+    assert_eq!(rec1, 1);
+
+    // Second recovery pass is a no-op (idempotent).
+    let rec2 =
+        DurablePublicationStore::recover_pending_for_ws(&ledger_path, &host, &ws, |t, payload| {
+            DurableIndexReceipt::from_persisted_file(t, payload, &index_path)
+        })
+        .unwrap();
+    assert_eq!(rec2, 0);
+
+    // Two independent snapshot restarts verify 1 hit and 0 pending.
+    for _ in 0..2 {
+        let reopened =
+            NativeHybridSpanIndex::load_from_snapshot(index_path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            reopened
+                .query("t1", "real-index-survives", 10, None, None, None)
+                .len(),
+            1
+        );
+        assert!(
+            DurablePublicationStore::pending_tickets_for_ws(&ledger_path, &host, &ws)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

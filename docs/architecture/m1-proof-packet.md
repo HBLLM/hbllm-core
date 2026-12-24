@@ -99,6 +99,11 @@ Local writable progress copy with full `.tsv` ledgers and `proof/*.txt` files: `
    - *Real `SIGKILL` OS-lock recovery:* `m05_os_lock_recovers_after_sigkill_and_prevents_overlap` (`tests/g20_multiprocess.rs`).
 6. **Full kernel verification:** `cargo test -p hbllm_hcir_kernel --no-default-features`: **34/34 passed**; `cargo clippy -p hbllm_hcir_kernel --all-targets -- -D warnings`: **0 warnings**.
 
+## Session 15 On-Disk Receipts & Native Index Abort Recovery (from `a45b4760`)
+1. **On-disk receipt verification (`publication.rs`, `store.rs`):** Added `DurableIndexReceipt::from_persisted_file` (stats & hashes the actual durable file on disk; rejects missing/empty files) and `DurableIndexReceipt::verify_on_disk` invoked inside `execute_coordinated_publish_for_ws` before confirming publication.
+2. **Genuine `abort()` inside `NativeHybridSpanIndex` publication (`tests/g20_native_search.rs`):** `g20_genuine_abort_inside_native_search_publish_auto_recovers` spawns a child process that commits a document, persists a real `.hbhs` `NativeHybridSpanIndex` snapshot, and executes `std::process::abort()` before ledger confirmation; fresh initialization runs `recover_pending_for_ws` using `DurableIndexReceipt::from_persisted_file` (`1` recovered, second run `0` idempotent), and two independent reloads verify `1` hit and `0` pending.
+3. **Full kernel verification:** `cargo test -p hbllm_hcir_kernel --no-default-features`: **35/35 passed**; `cargo clippy -p hbllm_hcir_kernel --all-targets -- -D warnings`: **0 warnings**.
+
 ## Note on Remaining Waves
 - Original frozen ledgers (`inventory.tsv`, `test-port.tsv`, `entrypoint_matrix.tsv`, `capability_contract_matrix.tsv`, `state_authority_matrix.tsv`, `finding_register.tsv`, `architecture.tsv`, `workspace_ports.tsv`, `discovery.tsv`) remain open for **M2–M6** service/VM/language/plugin cutover and final Python retirement.
 - On macOS, `HBLLM_Rust_Migration/migration-check.sh` hits a BSD `awk` empty-alternation error (`^(|OPEN|...)`); run it with GNU `gawk` on Linux or validate directly with Python.

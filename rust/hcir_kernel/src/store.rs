@@ -543,6 +543,7 @@ impl DurablePublicationStore {
         if receipt.ticket() != ticket || receipt.output_digest() != expected_out {
             return Err(KernelError::Conflict);
         }
+        receipt.verify_on_disk()?;
 
         host.check_handle_live(ws)?;
         let final_outcome = ledger.publish_projection(ticket, rendered_payload);
