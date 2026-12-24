@@ -1833,19 +1833,24 @@ class LargeIOService:
         # (revision_id, content_hash) across navigation/hydration before persisting conflicts,
         # building output, invoking any reasoning provider, or persisting the audit record.
         snapshot_stale = False
+        expected_ref_revisions: dict[str, tuple[str, str]] = {}
+        ref_ids: set[str] = set()
+        for it_d in hydrated_items:
+            if it_d.get("doc_id"):
+                ref_ids.add(str(it_d["doc_id"]))
+        for cf_d in conflicts:
+            if cf_d.get("doc_a"):
+                ref_ids.add(str(cf_d["doc_a"]))
+            if cf_d.get("doc_b"):
+                ref_ids.add(str(cf_d["doc_b"]))
+        for er_d in enum_records:
+            if er_d.get("doc_id"):
+                ref_ids.add(str(er_d["doc_id"]))
+        for rid in ref_ids:
+            cur_m = manifest_by_id.get(rid)
+            if cur_m is not None:
+                expected_ref_revisions[rid] = (cur_m.revision_id, cur_m.content_hash)
         if pre_snap_by_id is not None and owned_doc_ids is not None:
-            ref_ids: set[str] = set()
-            for it_d in hydrated_items:
-                if it_d.get("doc_id"):
-                    ref_ids.add(str(it_d["doc_id"]))
-            for cf_d in conflicts:
-                if cf_d.get("doc_a"):
-                    ref_ids.add(str(cf_d["doc_a"]))
-                if cf_d.get("doc_b"):
-                    ref_ids.add(str(cf_d["doc_b"]))
-            for er_d in enum_records:
-                if er_d.get("doc_id"):
-                    ref_ids.add(str(er_d["doc_id"]))
             for rid in ref_ids:
                 cur_m = manifest_by_id.get(rid)
                 if (
@@ -1861,6 +1866,7 @@ class LargeIOService:
                 conflicts = []
                 enum_records = []
                 reasoning_paths = []
+                expected_ref_revisions = {}
         acl_filtered_all = (
             owned_doc_ids is not None and not hydrated_items and not conflicts and not enum_records
         )
@@ -1875,25 +1881,19 @@ class LargeIOService:
         if abstained:
             answer_text = f"[ABSTAINED] {abstention_reason}"
         else:
-            # Persist validated conflicts only after snapshot/ACL checks succeed (194726dd P1).
-            if conflicts:
-                persisted_conflicts: list[dict[str, Any]] = []
-                for rec in conflicts:
-                    src_revs: dict[str, dict[str, str]] = {}
-                    for dk in ("doc_a", "doc_b"):
-                        did = str(rec.get(dk, ""))
-                        if did and did in manifest_by_id:
-                            cm = manifest_by_id[did]
-                            src_revs[did] = {
-                                "revision_id": cm.revision_id,
-                                "content_hash": cm.content_hash,
-                            }
-                    if src_revs:
-                        rec["source_revisions"] = src_revs
-                    self.audit_store.upsert_conflict(tenant_id, rec)
-                    stored = self.audit_store.get_conflict(tenant_id, str(rec["conflict_id"]))
-                    persisted_conflicts.append(stored if stored is not None else rec)
-                conflicts = persisted_conflicts
+            # Attach source_revisions in memory; defer ALL persistence until atomic commit below.
+            for rec in conflicts:
+                src_revs: dict[str, dict[str, str]] = {}
+                for dk in ("doc_a", "doc_b"):
+                    did = str(rec.get(dk, ""))
+                    if did and did in manifest_by_id:
+                        cm = manifest_by_id[did]
+                        src_revs[did] = {
+                            "revision_id": cm.revision_id,
+                            "content_hash": cm.content_hash,
+                        }
+                if src_revs:
+                    rec["source_revisions"] = src_revs
             brief_lines = [
                 f"[{item['doc_id']}@{item['revision_id']}] {item['excerpt'].strip()}"
                 for item in hydrated_items
@@ -1965,6 +1965,49 @@ class LargeIOService:
             m.doc_id: {"revision_id": m.revision_id, "content_hash": m.content_hash}
             for m in manifests
         }
+        exec_payload = {
+            **response,
+            "include_superseded": include_superseded,
+            "principal_id": clean_pid,
+            "doc_revisions": doc_revisions,
+        }
+        if (
+            not abstained
+            and conflicts
+            and hasattr(self.audit_store, "commit_execution_and_conflicts")
+        ):
+            committed, persisted_conflicts = self.audit_store.commit_execution_and_conflicts(
+                tenant_id,
+                execution_id,
+                project_id,
+                collection_id,
+                query,
+                nav_mode.value,
+                time.time(),
+                exec_payload,
+                conflicts,
+                expected_revisions=expected_ref_revisions or None,
+                principal_id=clean_pid,
+            )
+            if committed:
+                response["conflicts"] = persisted_conflicts
+                return response
+            # Concurrent writer changed revision/hash/ACL before commit: fail closed without
+            # mutating any conflict row (5409a4b6 P1).
+            response["abstained"] = True
+            response["abstention_reason"] = "no_authorized_evidence_for_principal"
+            response["answer"] = "[ABSTAINED] no_authorized_evidence_for_principal"
+            response["confidence"] = 0.0
+            response["evidence"] = []
+            response["conflicts"] = []
+            response["enumerated_records"] = []
+            response["reasoning_paths"] = []
+            exec_payload = {
+                **response,
+                "include_superseded": include_superseded,
+                "principal_id": clean_pid,
+                "doc_revisions": doc_revisions,
+            }
         self.audit_store.save_execution(
             tenant_id,
             execution_id,
@@ -1973,12 +2016,7 @@ class LargeIOService:
             query,
             nav_mode.value,
             time.time(),
-            {
-                **response,
-                "include_superseded": include_superseded,
-                "principal_id": clean_pid,
-                "doc_revisions": doc_revisions,
-            },
+            exec_payload,
         )
         return response
 

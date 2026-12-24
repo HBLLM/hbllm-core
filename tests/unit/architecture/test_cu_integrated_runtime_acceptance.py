@@ -4194,12 +4194,21 @@ def test_194726dd_query_collection_defers_conflict_writes_until_validated(
 
         upsert_calls: list[dict[str, Any]] = []
         orig_upsert = lio.audit_store.upsert_conflict
+        orig_commit = lio.audit_store.commit_execution_and_conflicts
+        atomic_calls: list[int] = []
 
         def _spy_upsert(tenant_id: str, rec: dict[str, Any]) -> None:
             upsert_calls.append(dict(rec))
             orig_upsert(tenant_id, rec)
 
+        def _spy_commit(*args: Any, **kwargs: Any) -> Any:
+            res = orig_commit(*args, **kwargs)
+            if res[0]:
+                atomic_calls.append(len(res[1]))
+            return res
+
         lio.audit_store.upsert_conflict = _spy_upsert  # type: ignore[method-assign]
+        lio.audit_store.commit_execution_and_conflicts = _spy_commit  # type: ignore[method-assign]
         orig_nav = lio.navigator.navigate_collection
 
         def _nav_with_revision_change(**_kw: Any) -> Any:
@@ -4293,12 +4302,14 @@ def test_194726dd_query_collection_defers_conflict_writes_until_validated(
         )
         assert ok_res["abstained"] is False
         assert len(ok_res["conflicts"]) == 1
-        assert len(upsert_calls) == 1
+        assert len(upsert_calls) == 0
+        assert atomic_calls == [1]
         assert ok_res["conflicts"][0]["execution_id"] == ok_res["execution_id"]
         assert ok_res["conflicts"][0]["source_revisions"]["doc_a"]["revision_id"] == "r2"
         assert ok_res["conflicts"][0]["source_revisions"]["doc_b"]["revision_id"] == "r2"
         lio.navigator.navigate_collection = orig_nav  # type: ignore[method-assign]
         lio.audit_store.upsert_conflict = orig_upsert  # type: ignore[method-assign]
+        lio.audit_store.commit_execution_and_conflicts = orig_commit  # type: ignore[method-assign]
     finally:
         lio.close()
 
@@ -4461,3 +4472,157 @@ def test_194726dd_durable_post_commit_derived_work_recovery(tmp_path: Path) -> N
         assert any(h.doc_id == "doc_rec" for h in r3_hits)
     finally:
         svc3.close()
+
+
+def test_5409a4b6_atomic_execution_and_conflicts_prevents_stale_overwrite(
+    tmp_path: Path,
+) -> None:
+    """5409a4b6 P1: atomic conflict+execution commit + inside-tx generation/ACL CAS."""
+    import asyncio
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace as _NS
+
+    from hbllm.hcir.stores.evidence_audit_store import SQLiteEvidenceAuditStore
+    from hbllm.serving.large_io_service import LargeIOService
+
+    cf_fixture = {
+        "conflict_id": "cf_5409a4b6_stable_id",
+        "conflict_class": "contradiction",
+        "doc_a": "doc_a",
+        "doc_b": "doc_b",
+        "span_a": "s1",
+        "span_b": "s2",
+        "claim_a_text": "val is 10",
+        "claim_b_text": "val is 20",
+        "canonical_unit": "unit",
+        "lineage_explanation": "fixture conflict",
+        "requires_human_review": False,
+    }
+    bundle_fixture = _NS(
+        items=[],
+        provenance_summary={"classified_conflicts": [cf_fixture]},
+        enumerated_records=[],
+        graph_paths=[],
+        abstained=False,
+        abstention_reason="",
+        confidence=0.9,
+        partitions_scanned=1,
+        total_partitions=1,
+        coverage_score=1.0,
+        completeness_satisfied=True,
+    )
+
+    def _publish(db_path: Path, rev: str, vis: str = "private") -> None:
+        w = LargeIOService(rehydrate_on_boot=False, db_path=db_path)
+        try:
+            for k in ("doc_a", "doc_b"):
+                w.ingest_collection_document(
+                    tenant_id="t_5409",
+                    project_id="p1",
+                    collection_id="c1",
+                    doc_id=k,
+                    content=f"{k} content {rev}\n",
+                    revision_id=rev,
+                    principal_id="owner",
+                    visibility=vis,
+                    approval_status="draft",
+                )
+        finally:
+            w.close()
+
+    # 1. Late writer barrier: r1 validates & pauses, r2 commits first, r1 resumes -> MUST retain r2
+    db_late = tmp_path / "late_writer.db"
+    _publish(db_late, "r1")
+    svc = LargeIOService(rehydrate_on_boot=False, db_path=db_late)
+    try:
+        svc.navigator.navigate_collection = lambda **_kw: (bundle_fixture, False)  # type: ignore[method-assign]
+        orig_commit = svc.audit_store.commit_execution_and_conflicts
+        paused_once = False
+
+        def _interleaved_commit(*args: Any, **kwargs: Any) -> Any:
+            nonlocal paused_once
+            if not paused_once:
+                paused_once = True
+                _publish(db_late, "r2")
+                with ThreadPoolExecutor(1) as pool:
+                    r2_res = pool.submit(
+                        lambda: asyncio.run(
+                            svc.query_collection(
+                                tenant_id="t_5409",
+                                project_id="p1",
+                                collection_id="c1",
+                                query="audit",
+                                mode="global_audit",
+                                principal_id="owner",
+                                require_principal=True,
+                            )
+                        )
+                    ).result(timeout=10)
+                assert r2_res["abstained"] is False
+                assert r2_res["conflicts"][0]["source_revisions"]["doc_a"]["revision_id"] == "r2"
+                assert svc.audit_store.attach_conflict_intervention(
+                    "t_5409", "cf_5409a4b6_stable_id", "intv_keep_me"
+                )
+            return orig_commit(*args, **kwargs)
+
+        svc.audit_store.commit_execution_and_conflicts = _interleaved_commit  # type: ignore[method-assign]
+        r1_res = asyncio.run(
+            svc.query_collection(
+                tenant_id="t_5409",
+                project_id="p1",
+                collection_id="c1",
+                query="audit",
+                mode="global_audit",
+                principal_id="owner",
+                require_principal=True,
+            )
+        )
+        assert r1_res["abstained"] is True
+        assert r1_res["conflicts"] == []
+        svc.audit_store.commit_execution_and_conflicts = orig_commit  # type: ignore[method-assign]
+    finally:
+        svc.close()
+
+    for _ in range(2):
+        reopen = SQLiteEvidenceAuditStore(db_late)
+        try:
+            row = reopen.get_conflict("t_5409", "cf_5409a4b6_stable_id")
+            assert row is not None
+            assert row["source_revisions"]["doc_a"]["revision_id"] == "r2"
+            assert row["intervention_id"] == "intv_keep_me"
+            assert reopen.get_execution("t_5409", row["execution_id"]) is not None
+        finally:
+            reopen.close()
+
+    # 2. Execution insert failure rolls back conflict write atomically (zero orphan conflicts)
+    db_err = tmp_path / "exec_rollback.db"
+    _publish(db_err, "r1")
+    svc_err = LargeIOService(rehydrate_on_boot=False, db_path=db_err)
+    try:
+        svc_err.navigator.navigate_collection = lambda **_kw: (bundle_fixture, False)  # type: ignore[method-assign]
+        with sqlite3.connect(db_err) as conn:
+            conn.execute(
+                "CREATE TRIGGER fail_exec_insert BEFORE INSERT ON hcir_evidence_executions "
+                "BEGIN SELECT RAISE(ABORT, 'simulated execution insert failure'); END"
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="simulated execution insert failure"):
+            asyncio.run(
+                svc_err.query_collection(
+                    tenant_id="t_5409",
+                    project_id="p1",
+                    collection_id="c1",
+                    query="audit",
+                    mode="global_audit",
+                    principal_id="owner",
+                    require_principal=True,
+                )
+            )
+    finally:
+        svc_err.close()
+
+    reopen_err = SQLiteEvidenceAuditStore(db_err)
+    try:
+        assert reopen_err.get_conflict("t_5409", "cf_5409a4b6_stable_id") is None
+    finally:
+        reopen_err.close()
