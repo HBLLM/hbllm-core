@@ -500,6 +500,7 @@ class PythonHybridSpanIndex:
         self._tenant_stats_cache: dict[str, tuple[int, int]] = {}
         self._term_df_cache: dict[tuple[str, str], int] = {}
         self._total_active_cache: int | None = None
+        self._doc_generations: dict[tuple[str, str], int] = {}
         if self._disk_path is not None:
             self._conn = open_connection(
                 self._disk_path,
@@ -552,6 +553,12 @@ class PythonHybridSpanIndex:
                 tokenize='unicode61 tokenchars _'
             );
             CREATE VIRTUAL TABLE IF NOT EXISTS hybrid_fts_vocab USING fts5vocab(hybrid_fts, row);
+            CREATE TABLE IF NOT EXISTS hybrid_doc_generations (
+                tenant_id TEXT NOT NULL,
+                doc_id TEXT NOT NULL,
+                generation INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (tenant_id, doc_id)
+            );
             """
         )
         try:
@@ -626,6 +633,36 @@ class PythonHybridSpanIndex:
                 return ()
             return tuple(str(x) for x in json.loads(row[0]))
 
+    def _accept_generation(self, tenant_id: str, doc_id: str, doc_generation: int | None) -> bool:
+        """Return False if *doc_generation* is strictly older than the last applied generation."""
+        if doc_generation is None:
+            return True
+        gen = int(doc_generation)
+        if self._conn is not None:
+            row = self._conn.execute(
+                "SELECT generation FROM hybrid_doc_generations WHERE tenant_id = ? AND doc_id = ?",
+                (tenant_id, doc_id),
+            ).fetchone()
+            cur = int(row[0]) if row is not None else -1
+            if gen < cur:
+                return False
+            if gen > cur:
+                self._conn.execute(
+                    "INSERT INTO hybrid_doc_generations (tenant_id, doc_id, generation) "
+                    "VALUES (?, ?, ?) "
+                    "ON CONFLICT(tenant_id, doc_id) DO UPDATE SET "
+                    "generation = MAX(hybrid_doc_generations.generation, excluded.generation)",
+                    (tenant_id, doc_id, gen),
+                )
+            return True
+        key = (tenant_id, doc_id)
+        cur = self._doc_generations.get(key, -1)
+        if gen < cur:
+            return False
+        if gen > cur:
+            self._doc_generations[key] = gen
+        return True
+
     def upsert_span(
         self,
         tenant_id: str,
@@ -636,8 +673,11 @@ class PythonHybridSpanIndex:
         symbols: Sequence[str] = (),
         dense_vec: Sequence[float] = (),
         section_path: Sequence[str] | None = (),
+        doc_generation: int | None = None,
     ) -> None:
         with self._lock:
+            if not self._accept_generation(tenant_id, doc_id, doc_generation):
+                return
             if self._conn is not None:
                 tokens = _tokenize_lower(text)
                 doc_len = len(tokens)
@@ -751,8 +791,15 @@ class PythonHybridSpanIndex:
             t_idx.remove_slot(slot)
             return True
 
-    def remove_document(self, tenant_id: str, doc_id: str) -> int:
+    def remove_document(
+        self,
+        tenant_id: str,
+        doc_id: str,
+        doc_generation: int | None = None,
+    ) -> int:
         with self._lock:
+            if not self._accept_generation(tenant_id, doc_id, doc_generation):
+                return 0
             if self._conn is not None:
                 rows = self._conn.execute(
                     "SELECT rowid, span_id FROM hybrid_spans WHERE tenant_id = ? AND doc_id = ? AND active = 1",
@@ -1493,6 +1540,7 @@ class HybridSpanIndex:
         symbols: Sequence[str] = (),
         section_path: Sequence[str] | None = (),
         dense_vec: Sequence[float] | None = None,
+        doc_generation: int | None = None,
     ) -> None:
         dv: list[float] = (
             [float(x) for x in dense_vec]
@@ -1505,16 +1553,42 @@ class HybridSpanIndex:
         )
         sec_tup = tuple(str(p) for p in (section_path or ()))
         with self._lock:
-            self._backend.upsert_span(
-                str(tenant_id),
-                str(span_id),
-                str(doc_id),
-                int(ordinal),
-                str(text),
-                [str(s) for s in symbols],
-                dv,
-                list(sec_tup) if sec_tup else None,
-            )
+            if isinstance(self._backend, PythonHybridSpanIndex):
+                if not self._backend._accept_generation(
+                    str(tenant_id), str(doc_id), doc_generation
+                ):
+                    return
+                self._backend.upsert_span(
+                    str(tenant_id),
+                    str(span_id),
+                    str(doc_id),
+                    int(ordinal),
+                    str(text),
+                    [str(s) for s in symbols],
+                    dv,
+                    list(sec_tup) if sec_tup else None,
+                    doc_generation=doc_generation,
+                )
+            else:
+                if doc_generation is not None:
+                    gkey = (str(tenant_id), str(doc_id))
+                    cur = getattr(self, "_native_doc_generations", {}).get(gkey, -1)
+                    if int(doc_generation) < cur:
+                        return
+                    if not hasattr(self, "_native_doc_generations"):
+                        self._native_doc_generations: dict[tuple[str, str], int] = {}
+                    if int(doc_generation) > cur:
+                        self._native_doc_generations[gkey] = int(doc_generation)
+                self._backend.upsert_span(
+                    str(tenant_id),
+                    str(span_id),
+                    str(doc_id),
+                    int(ordinal),
+                    str(text),
+                    [str(s) for s in symbols],
+                    dv,
+                    list(sec_tup) if sec_tup else None,
+                )
             if self._disk_index_path is None:
                 if sec_tup:
                     self._section_paths[(tenant_id, span_id)] = sec_tup
@@ -1527,12 +1601,37 @@ class HybridSpanIndex:
             self._section_paths.pop((tenant_id, span_id), None)
             return bool(self._backend.remove_span(tenant_id, span_id))
 
-    def remove_document(self, tenant_id: str, doc_id: str) -> int:
+    def remove_document(
+        self,
+        tenant_id: str,
+        doc_id: str,
+        *,
+        doc_generation: int | None = None,
+    ) -> int:
         with self._lock:
+            if isinstance(self._backend, PythonHybridSpanIndex):
+                if not self._backend._accept_generation(
+                    str(tenant_id), str(doc_id), doc_generation
+                ):
+                    return 0
+                removed = int(
+                    self._backend.remove_document(tenant_id, doc_id, doc_generation=doc_generation)
+                )
+            else:
+                if doc_generation is not None:
+                    gkey = (str(tenant_id), str(doc_id))
+                    cur = getattr(self, "_native_doc_generations", {}).get(gkey, -1)
+                    if int(doc_generation) < cur:
+                        return 0
+                    if not hasattr(self, "_native_doc_generations"):
+                        self._native_doc_generations = {}
+                    if int(doc_generation) > cur:
+                        self._native_doc_generations[gkey] = int(doc_generation)
+                removed = int(self._backend.remove_document(tenant_id, doc_id))
             sids = self._doc_spans.pop((tenant_id, doc_id), ())
             for sid in sids:
                 self._section_paths.pop((tenant_id, sid), None)
-            return int(self._backend.remove_document(tenant_id, doc_id))
+            return removed
 
     def span_count(self, tenant_id: str) -> int:
         with self._lock:

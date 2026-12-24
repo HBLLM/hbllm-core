@@ -4626,3 +4626,114 @@ def test_5409a4b6_atomic_execution_and_conflicts_prevents_stale_overwrite(
         assert reopen_err.get_conflict("t_5409", "cf_5409a4b6_stable_id") is None
     finally:
         reopen_err.close()
+
+
+def test_88842481_stale_recovery_cannot_overwrite_newer_search_index(tmp_path: Path) -> None:
+    """88842481 P1: monotonic generation guards prevent stale r2 recovery from clobbering r3 index."""
+    from hbllm.hcir.stores.hybrid_span_index import HybridSpanIndex
+    from hbllm.serving.large_io_service import LargeIOService
+
+    db_path = tmp_path / "gen_guard.db"
+    idx_path = tmp_path / "gen_guard.idx"
+
+    # 1. Seed r1, then publish r2 ("replacement") with injected claim cleanup failure -> pending r2
+    idx = HybridSpanIndex(use_native=False, disk_index_path=idx_path)
+    svc1 = LargeIOService(rehydrate_on_boot=False, db_path=db_path, hybrid_index=idx)
+    try:
+        svc1.ingest_collection_document(
+            tenant_id="t_gen",
+            project_id="p1",
+            collection_id="c1",
+            doc_id="shared_doc",
+            content="initial baseline text",
+            revision_id="r1",
+            principal_id="alice",
+            visibility="private",
+            approval_status="draft",
+            rebuild_collection_graph=False,
+        )
+        # Same doc_id in another tenant must remain strictly isolated
+        svc1.ingest_collection_document(
+            tenant_id="t_other",
+            project_id="p1",
+            collection_id="c1",
+            doc_id="shared_doc",
+            content="other tenant sunflower",
+            revision_id="r1",
+            principal_id="carol",
+            visibility="private",
+            approval_status="draft",
+            rebuild_collection_graph=False,
+        )
+        orig_del = svc1.claim_store.delete_document_claims
+
+        def _fail_claims(*_a: Any, **_kw: Any) -> None:
+            raise OSError("injected claim cleanup failure")
+
+        svc1.claim_store.delete_document_claims = _fail_claims  # type: ignore[method-assign]
+        with pytest.raises(OSError, match="injected claim cleanup failure"):
+            svc1.ingest_collection_document(
+                tenant_id="t_gen",
+                project_id="p1",
+                collection_id="c1",
+                doc_id="shared_doc",
+                content="replacement",
+                revision_id="r2",
+                principal_id="alice",
+                visibility="private",
+                approval_status="draft",
+                rebuild_collection_graph=False,
+            )
+        svc1.claim_store.delete_document_claims = orig_del  # type: ignore[method-assign]
+        assert len(svc1.get_pending_derived_work("t_gen")) == 1
+    finally:
+        svc1.close()
+
+    # 2. Recover r2; pause right before writing r2 span to index, publish r3 ("sunflower")
+    # through a second handle sharing the disk index, then resume the stale r2 write.
+    svc_rec = LargeIOService(rehydrate_on_boot=False, db_path=db_path, hybrid_index=idx)
+    try:
+        orig_put = idx.upsert_span
+
+        def _pause_and_publish_r3(**kw: Any) -> None:
+            idx.upsert_span = orig_put  # type: ignore[method-assign]
+            svc_r3 = LargeIOService(rehydrate_on_boot=False, db_path=db_path, hybrid_index=idx)
+            try:
+                res_r3 = svc_r3.ingest_collection_document(
+                    tenant_id="t_gen",
+                    project_id="p1",
+                    collection_id="c1",
+                    doc_id="shared_doc",
+                    content="sunflower",
+                    revision_id="r3",
+                    principal_id="alice",
+                    visibility="private",
+                    approval_status="draft",
+                    rebuild_collection_graph=False,
+                )
+                assert res_r3["revision_id"] == "r3"
+                assert len(idx.query(tenant_id="t_gen", query_text="sunflower")) == 1
+            finally:
+                svc_r3.close()
+            # Resume the delayed stale r2 write (MUST be rejected by monotonic doc_generation!)
+            orig_put(**kw)
+
+        idx.upsert_span = _pause_and_publish_r3  # type: ignore[method-assign]
+        outcome = svc_rec.recover_pending_derived_work("t_gen")
+        assert outcome == {"recovered": 0, "superseded": 1, "failed": 0}
+        assert svc_rec.get_pending_derived_work("t_gen") == []
+        live_m = svc_rec.span_store.get_document_manifest("t_gen", "shared_doc")
+        assert live_m is not None and live_m.revision_id == "r3"
+    finally:
+        svc_rec.close()
+    idx.close()
+
+    # 3. Verify across two independent reopens of the disk-backed HybridSpanIndex
+    for _ in range(2):
+        idx_reopen = HybridSpanIndex(use_native=False, disk_index_path=idx_path)
+        try:
+            assert len(idx_reopen.query(tenant_id="t_gen", query_text="replacement")) == 0
+            assert len(idx_reopen.query(tenant_id="t_gen", query_text="sunflower")) == 1
+            assert len(idx_reopen.query(tenant_id="t_other", query_text="sunflower")) == 1
+        finally:
+            idx_reopen.close()

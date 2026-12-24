@@ -1666,6 +1666,28 @@ class SQLiteSpanStore(ISpanStore):
                                 "WHERE tenant_id = ? AND doc_id = ?",
                                 (vis, time.time(), tenant_id, live_doc_id),
                             )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS large_io_doc_generations (
+                        tenant_id TEXT NOT NULL,
+                        doc_id TEXT NOT NULL,
+                        generation INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (tenant_id, doc_id)
+                    )
+                    """
+                )
+                gen_row = conn.execute(
+                    "SELECT generation FROM large_io_doc_generations "
+                    "WHERE tenant_id = ? AND doc_id = ?",
+                    (tenant_id, live_doc_id),
+                ).fetchone()
+                next_gen = (int(gen_row[0]) if gen_row is not None else 0) + 1
+                conn.execute(
+                    "INSERT INTO large_io_doc_generations (tenant_id, doc_id, generation) "
+                    "VALUES (?, ?, ?) "
+                    "ON CONFLICT(tenant_id, doc_id) DO UPDATE SET generation = excluded.generation",
+                    (tenant_id, live_doc_id, next_gen),
+                )
                 if pending_derived_work is not None:
                     conn.execute(
                         """
@@ -1674,6 +1696,7 @@ class SQLiteSpanStore(ISpanStore):
                             doc_id TEXT NOT NULL,
                             revision_id TEXT NOT NULL,
                             content_hash TEXT NOT NULL,
+                            generation INTEGER NOT NULL DEFAULT 0,
                             project_id TEXT NOT NULL DEFAULT 'default',
                             collection_id TEXT NOT NULL DEFAULT 'default',
                             rebuild_collection_graph INTEGER NOT NULL DEFAULT 0,
@@ -1685,16 +1708,26 @@ class SQLiteSpanStore(ISpanStore):
                         )
                         """
                     )
+                    dw_cols = {
+                        str(r[1])
+                        for r in conn.execute("PRAGMA table_info(large_io_derived_work)").fetchall()
+                    }
+                    if "generation" not in dw_cols:
+                        conn.execute(
+                            "ALTER TABLE large_io_derived_work "
+                            "ADD COLUMN generation INTEGER NOT NULL DEFAULT 0"
+                        )
                     conn.execute(
                         """
                         INSERT INTO large_io_derived_work (
-                            tenant_id, doc_id, revision_id, content_hash,
+                            tenant_id, doc_id, revision_id, content_hash, generation,
                             project_id, collection_id, rebuild_collection_graph,
                             kind, status, last_error, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?)
                         ON CONFLICT(tenant_id, doc_id) DO UPDATE SET
                             revision_id = excluded.revision_id,
                             content_hash = excluded.content_hash,
+                            generation = excluded.generation,
                             project_id = excluded.project_id,
                             collection_id = excluded.collection_id,
                             rebuild_collection_graph = excluded.rebuild_collection_graph,
@@ -1708,6 +1741,7 @@ class SQLiteSpanStore(ISpanStore):
                             live_doc_id,
                             staged_m.revision_id,
                             staged_m.content_hash,
+                            next_gen,
                             str(pending_derived_work.get("project_id", staged_m.project_id)),
                             str(pending_derived_work.get("collection_id", staged_m.collection_id)),
                             1 if pending_derived_work.get("rebuild_collection_graph") else 0,
@@ -1720,6 +1754,21 @@ class SQLiteSpanStore(ISpanStore):
             except Exception:
                 conn.rollback()
                 raise
+
+    def get_doc_generation(self, tenant_id: str, doc_id: str) -> int | None:
+        """Return the monotonic publication generation for *(tenant_id, doc_id)*, if any."""
+        with self._conn() as conn:
+            has_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='large_io_doc_generations'"
+            ).fetchone()
+            if has_tbl is None:
+                return None
+            row = conn.execute(
+                "SELECT generation FROM large_io_doc_generations "
+                "WHERE tenant_id = ? AND doc_id = ?",
+                (tenant_id, doc_id),
+            ).fetchone()
+            return int(row[0]) if row is not None else None
 
     def list_all_documents(self) -> list[tuple[str, str]]:
         with self._conn() as conn:
