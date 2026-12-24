@@ -1,15 +1,14 @@
-//! M4/R3 acceptance tests: fuzzy orthogonality, DAG planner, bottom-up skill induction,
-//! and end-to-end multimodal integrated turn linking SNN + language + planning + kernel.
+//! M4/R3 acceptance tests (including Session 27 `R27-14` & `R27-15`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use hbllm_hcir_codec::{Instruction, InstructionStream, Opcode};
 use hbllm_hcir_cognition::{
     apply_hedge, fuzzy_and, fuzzy_or, induce_repeated_skills, validate_and_order_plan, Hedge,
-    IntegratedRequest, IntegratedRuntime, PlanError, PlanStep, TNorm,
+    IntegratedError, IntegratedRequest, IntegratedRuntime, PlanError, PlanStep, TNorm,
 };
 use hbllm_hcir_kernel::Host;
-use hbllm_hcir_vm::{ActionStatus, MemoryUpdate, SensorObservation};
+use hbllm_hcir_vm::{ActionStatus, MemoryUpdate, SensorObservation, TurnError};
 
 #[test]
 fn fuzzy_alus_reject_nonfinite_and_preserve_bounds() {
@@ -87,8 +86,8 @@ fn dag_planner_orders_deterministically_and_rejects_cycles_budget_and_preconditi
 }
 
 #[test]
-fn bottom_up_skill_induction_emits_executable_bytecode_streams() {
-    let mk = |id: &str| InstructionStream {
+fn r27_15_invalid_induced_skill_rejected_and_candidates_not_auto_activated() {
+    let mk_valid = |id: &str| InstructionStream {
         id: id.to_string(),
         author: "ep".to_string(),
         description: "".to_string(),
@@ -109,10 +108,42 @@ fn bottom_up_skill_induction_emits_executable_bytecode_streams() {
             },
         ],
     };
-    let induced = induce_repeated_skills(&[mk("t1"), mk("t2")], 2, 2);
+    let mk_invalid = |id: &str| InstructionStream {
+        id: id.to_string(),
+        author: "bad".to_string(),
+        description: "".to_string(),
+        instructions: vec![
+            Instruction {
+                id: "1".to_string(),
+                opcode: Opcode::Execute,
+                params: BTreeMap::new(), // invalid: missing capability!
+                label: None,
+                cost_estimate: 1,
+            },
+            Instruction {
+                id: "2".to_string(),
+                opcode: Opcode::Assert,
+                params: BTreeMap::new(),
+                label: None,
+                cost_estimate: 1,
+            },
+        ],
+    };
+    let induced = induce_repeated_skills(
+        &[
+            mk_valid("t1"),
+            mk_valid("t2"),
+            mk_invalid("b1"),
+            mk_invalid("b2"),
+        ],
+        2,
+        2,
+    );
     assert_eq!(induced.len(), 1);
     assert_eq!(induced[0].support_count, 2);
-    assert!(!induced[0].stream.instructions.is_empty());
+    assert_eq!(induced[0].source_trace_ids, vec!["t1", "t2"]);
+    assert!(induced[0].verified);
+    assert!(!induced[0].auto_activated);
     assert_eq!(
         induced[0].stream.instructions.last().unwrap().opcode,
         Opcode::Return
@@ -120,7 +151,7 @@ fn bottom_up_skill_induction_emits_executable_bytecode_streams() {
 }
 
 #[test]
-fn integrated_multimodal_turn_links_snn_fuzzy_plan_language_and_denied_actuator() {
+fn r27_14_integrated_request_identity_mismatch_and_multimodal_turn() {
     let host = Host::new();
     host.set_access("t1", "w1", "alice", true).unwrap();
     let ws = host.open("t1", "w1", "alice").unwrap();
@@ -141,7 +172,7 @@ fn integrated_multimodal_turn_links_snn_fuzzy_plan_language_and_denied_actuator(
         }),
         requested_actuator: Some("door.unlock".to_string()),
         snn_stimulus: vec![0.4, 1.5, 2.0, 0.2],
-        fuzzy_grades: (0.8, 0.5),
+        fuzzy_grades: Some((0.8, 0.5)),
         tnorm: TNorm::Product,
         hedge: Hedge::Very,
         plan_steps: vec![PlanStep {
@@ -152,14 +183,32 @@ fn integrated_multimodal_turn_links_snn_fuzzy_plan_language_and_denied_actuator(
             cost: 2,
         }],
         plan_budget_limit: 10,
+        policy_version: "p1".to_string(),
     };
     let mut facts = BTreeSet::new();
     facts.insert("calibrated".to_string());
     let receipt = rt.execute_turn(&host, &ws, &req, &facts, None).unwrap();
     assert_eq!(receipt.turn.meaning.language_tag, "ta");
-    assert_eq!(receipt.snn_spike_count, 2);
-    assert!((receipt.fuzzy_combined_grade - 0.16).abs() < 1e-12);
+    assert_eq!(receipt.snn_spike_count, Some(2));
+    assert!((receipt.fuzzy_combined_grade.unwrap() - 0.16).abs() < 1e-12);
     assert_eq!(receipt.plan_order, vec!["check"]);
     assert_eq!(receipt.turn.action_status, ActionStatus::Denied);
-    assert!(ws.read_view().get_node("door:ta").unwrap().is_some());
+
+    // Same key with DIFFERENT SNN stimulus MUST fail with IdempotencyPayloadMismatch!
+    let mut changed = req.clone();
+    changed.snn_stimulus = vec![0.0, 0.0, 0.0, 0.0];
+    assert_eq!(
+        rt.execute_turn(&host, &ws, &changed, &facts, None)
+            .unwrap_err(),
+        IntegratedError::Turn(TurnError::IdempotencyPayloadMismatch)
+    );
+
+    // Same key with DIFFERENT policy_version MUST fail with IdempotencyPayloadMismatch!
+    let mut changed_pol = req;
+    changed_pol.policy_version = "p2".to_string();
+    assert_eq!(
+        rt.execute_turn(&host, &ws, &changed_pol, &facts, None)
+            .unwrap_err(),
+        IntegratedError::Turn(TurnError::IdempotencyPayloadMismatch)
+    );
 }

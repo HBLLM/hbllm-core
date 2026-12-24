@@ -1523,6 +1523,34 @@ impl DurableWorkspaceStore {
     /// `RecoveryRecord v2` metadata (`M1-23-03`, `M1-24-03`).
     /// Requires explicit recovery-admin status on `ws` (ordinary workspace handles
     /// are rejected with `Err(KernelError::Denied)`).
+    /// Read-only helper returning the active recovery `operation_id` (if any) for `path`,
+    /// enabling explicit capability issuance bound to that exact recovery transaction (`B01`).
+    pub fn peek_recovery_operation_id(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+    ) -> Result<Option<String>, KernelError> {
+        let paths = derive_snapshot_meta_paths(path)?;
+        match read_recovery_record_checked(path, &paths)? {
+            LoadedRecovery::Current(rec) => {
+                if rec.partition != ws.partition_clone() {
+                    return Err(KernelError::Denied);
+                }
+                if rec.operation_id.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(rec.operation_id))
+                }
+            }
+            LoadedRecovery::None => Ok(host
+                .pending_finalized_recovery(ws)
+                .map(|pf| pf.operation_id)),
+            LoadedRecovery::Legacy(_) => Ok(None),
+        }
+    }
+
+    /// Reconcile a fenced partition to a strictly newer authoritative snapshot (`B01`).
+    /// Binds an internal single-use capability strictly to the current recovery `operation_id`.
     pub fn reconcile_fenced_to_authoritative(
         path: &Path,
         host: &Host,
@@ -1531,9 +1559,33 @@ impl DurableWorkspaceStore {
         expected_disk_digest: &str,
         supported_features: &BTreeSet<String>,
     ) -> Result<(String, String, u64), KernelError> {
-        let cap =
-            host.issue_recovery_capability(ws, RecoveryOp::ReconcileAuthoritative, path, None)?;
-        let (h, d, r, _receipt) = Self::reconcile_fenced_authorized(
+        let _lock = acquire_snapshot_os_lock(path)?;
+        let tx_lock = host.partition_tx_lock(ws)?;
+        let _tx_guard = tx_lock.lock();
+        let paths = derive_snapshot_meta_paths(path)?;
+        let op_id = match read_recovery_record_checked(path, &paths)? {
+            LoadedRecovery::Current(r) if !r.operation_id.is_empty() => r.operation_id,
+            LoadedRecovery::Current(_) => return Err(KernelError::Conflict),
+            LoadedRecovery::Legacy(_) => {
+                format!("legacy-reconcile-{}", paths.storage_key)
+            }
+            LoadedRecovery::None => {
+                let Some(ctx) = host.recovery_context(ws)? else {
+                    return Err(KernelError::Conflict);
+                };
+                format!(
+                    "mem-reconcile-{}-{}",
+                    paths.storage_key, ctx.candidate_digest
+                )
+            }
+        };
+        let cap = host.issue_recovery_capability(
+            ws,
+            RecoveryOp::ReconcileAuthoritative,
+            path,
+            Some(&op_id),
+        )?;
+        let (h, d, r, _receipt) = Self::reconcile_fenced_authorized_locked(
             &cap,
             path,
             host,
@@ -1592,8 +1644,10 @@ impl DurableWorkspaceStore {
             }
             _ => None,
         };
-        if cap.operation_id().is_some() && cap.operation_id() != rec_op_id {
-            return Err(KernelError::Denied);
+        if let Some(op_id) = rec_op_id {
+            if cap.operation_id() != Some(op_id) {
+                return Err(KernelError::Denied);
+            }
         }
         let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
         let validated = validate_snapshot_bytes(&bytes, &ws.partition_clone(), supported_features)?;
@@ -1702,7 +1756,9 @@ impl DurableWorkspaceStore {
             PreparedRecoveryChoice::AbortToPreviousState => RecoveryOp::AbortPrevious,
             PreparedRecoveryChoice::AcceptAuthoritativeDigest => RecoveryOp::ReconcileAuthoritative,
         };
-        let cap = host.issue_recovery_capability(ws, op, path, None)?;
+        let op_id =
+            Self::peek_recovery_operation_id(path, host, ws)?.ok_or(KernelError::Conflict)?;
+        let cap = host.issue_recovery_capability(ws, op, path, Some(&op_id))?;
         let (h, d, r, _receipt) = Self::recover_abandoned_prepared_authorized(
             &cap,
             path,
@@ -1780,12 +1836,8 @@ impl DurableWorkspaceStore {
         if rec.partition != ws.partition_clone() {
             return Err(KernelError::Denied);
         }
-        let op_id_opt = if rec.operation_id.is_empty() {
-            None
-        } else {
-            Some(rec.operation_id.as_str())
-        };
-        if cap.operation_id().is_some() && cap.operation_id() != op_id_opt {
+        // Destructive recovery MUST match the exact recovery operation_id (`B01`).
+        if rec.operation_id.is_empty() || cap.operation_id() != Some(rec.operation_id.as_str()) {
             return Err(KernelError::Denied);
         }
 
@@ -1946,9 +1998,16 @@ impl DurableWorkspaceStore {
                         Ok(_) => return Err(KernelError::Conflict),
                         Err(e) => return Err(KernelError::Io(e.to_string())),
                     }
-                    // Step 1: Strictly NON-MUTATING prevalidation (`M1-25-01`).
+                    // Step 1: Strictly NON-MUTATING prevalidation (`M1-25-01`, `B02`).
                     // Live partition and fence remain untouched until durable metadata completes!
-                    host.validate_aborted_initial_create(ws)?;
+                    let source_identity = StorageIdentity::from_path(path);
+                    host.validate_aborted_initial_create(
+                        ws,
+                        &source_identity,
+                        &rec.candidate_digest,
+                        rec.candidate_revision,
+                        rec.base_revision,
+                    )?;
                     // Step 2: Durably record unambiguous Completed("aborted_initial_create").
                     if rec.phase != RecoveryPhase::Completed {
                         let mut done = rec.clone();
@@ -1974,7 +2033,13 @@ impl DurableWorkspaceStore {
                     let _ = cleanup_obsolete_staging_locked(&paths, None);
                     // Step 4: Consume capability and apply live state transition (cannot fail).
                     host.consume_recovery_capability(cap)?;
-                    host.install_aborted_initial_create(ws)?;
+                    host.install_aborted_initial_create(
+                        ws,
+                        &source_identity,
+                        &rec.candidate_digest,
+                        rec.candidate_revision,
+                        rec.base_revision,
+                    )?;
                     let receipt = RecoveryReceipt {
                         operation_id: rec.operation_id,
                         op: RecoveryOp::AbortPrevious,

@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "description": "Independent golden fixtures for M2/R1 cross-language symbolic representation checks (C03).",
+  "sexpr_samples": [
+    {
+      "name": "negative_zero_normalizes",
+      "input": "(fact :weight -0.0 :label \"ok\")",
+      "equivalent": "(fact :weight 0.0 :label \"ok\")"
+    },
+    {
+      "name": "sinhala_unicode_preserved",
+      "input": "(concept \"c_si\" :label \"දොර අරින්න\")",
+      "expected_canonical": "(concept \"c_si\" :label \"දොර අරින්න\")"
+    },
+    {
+      "name": "tamil_unicode_preserved",
+      "input": "(concept \"c_ta\" :label \"கதவை திறக்கவும்\")",
+      "expected_canonical": "(concept \"c_ta\" :label \"கதவை திறக்கவும்\")"
+    },
+    {
+      "name": "nested_value_map",
+      "input": "(map (\"b\" 2) (\"a\" (list true nil \"hi\")))",
+      "expected_map_keys": ["a", "b"]
+    }
+  ],
+  "cost_boundaries": {
+    "max_supported": 9223372036854775807,
+    "first_rejected": 9223372036854775808
+  }
+}

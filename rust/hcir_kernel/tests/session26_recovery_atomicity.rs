@@ -262,8 +262,11 @@ fn r26_01_02_03_atomic_initial_create_abortion() {
     let rec_bytes = std::fs::read(&rec_path).unwrap();
 
     // R26-02: Failure during metadata removal MUST preserve fence & NOT consume capability!
+    let op_id = DurableWorkspaceStore::peek_recovery_operation_id(&snap, &host, ws)
+        .unwrap()
+        .unwrap();
     let cap = host
-        .issue_recovery_capability(ws, RecoveryOp::AbortPrevious, &snap, None)
+        .issue_recovery_capability(ws, RecoveryOp::AbortPrevious, &snap, Some(&op_id))
         .unwrap();
     arm_persist_failpoint(Some(PersistFailpoint::RecoveryRemoveFail));
     assert!(matches!(
@@ -432,8 +435,11 @@ fn r26_04_05_06_07_previous_state_abortion_and_retry() {
 
     // R26-07: Fail remove during same-host previous abort -> fence stays active; retry succeeds!
     let ws = rt.workspace();
+    let op_id = DurableWorkspaceStore::peek_recovery_operation_id(&snap, &host, ws)
+        .unwrap()
+        .unwrap();
     let cap = host
-        .issue_recovery_capability(ws, RecoveryOp::AbortPrevious, &snap, None)
+        .issue_recovery_capability(ws, RecoveryOp::AbortPrevious, &snap, Some(&op_id))
         .unwrap();
     arm_persist_failpoint(Some(PersistFailpoint::RecoveryRemoveDirSyncFail));
     assert!(matches!(

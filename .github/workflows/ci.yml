@@ -131,15 +131,21 @@ jobs:
           pip install maturin
           DIST_DIR="$(pwd)/dist"
           mkdir -p "$DIST_DIR"
-          for crate in rust/*/; do
-            if [ -f "$crate/Cargo.toml" ]; then
-              if [ "$(basename "$crate")" = "hcir_kernel" ]; then
-                echo "Skipping pure-Rust crate $crate (no Python wheel)"
-                continue
-              fi
-              echo "Building $crate..."
-              (cd "$crate" && maturin build --release --out "$DIST_DIR")
-            fi
+          CRATE_DIRS=$(python - <<'PY'
+          import json, os, subprocess
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"]))
+          dirs = sorted(
+              os.path.dirname(pkg["manifest_path"])
+              for pkg in meta["packages"]
+              if any("cdylib" in t.get("kind", []) for t in pkg.get("targets", []))
+          )
+          assert len(dirs) == 10, f"Expected 10 cdylib Python extension crates, got {len(dirs)}: {dirs}"
+          print("\n".join(dirs))
+          PY
+          )
+          for crate in $CRATE_DIRS; do
+            echo "Building Python extension wheel $crate..."
+            (cd "$crate" && maturin build --release --out "$DIST_DIR")
           done
           WHEEL_COUNT=$(ls -1 "$DIST_DIR"/*.whl | wc -l)
           echo "Built $WHEEL_COUNT Python extension wheels"
@@ -277,8 +283,10 @@ jobs:
       - name: Run hcir_kernel tests (failpoints)
         run: cargo test -p hbllm_hcir_kernel --no-default-features --features failpoints
 
-      - name: Build standalone hcir-fixture-runner
-        run: cargo build -p hbllm_hcir_kernel --no-default-features
+      - name: Build standalone pure-Rust binaries
+        run: |
+          cargo build --workspace --no-default-features
+          cargo build -p hbllm_hcir_kernel -p hbllm_hcir_codec -p hbllm_node --no-default-features
 
   # ── Documentation Build ──────────────────────────────────────────────
   docs-build:

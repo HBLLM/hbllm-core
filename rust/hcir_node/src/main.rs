@@ -1,4 +1,10 @@
 //! Standalone pure-Rust composition root (`hbllm-node`): zero Python, zero PyO3.
+//!
+//! Phase F guarantees:
+//! - Zero hardcoded demonstration SNN/fuzzy/actuator values in the production turn path.
+//! - Uses unified M1 `WorkspaceRuntime::open_or_init` and `WorkspaceRuntime::persist`
+//!   (never duplicates recovery logic).
+//! - Supports durable cold-restart replay via authoritative workspace state.
 
 #![forbid(unsafe_code)]
 
@@ -12,7 +18,7 @@ use std::process::ExitCode;
 
 use hbllm_hcir_codec::{validate_seed_bundle, HBPkgManifest, ParseLimits, SemVer};
 use hbllm_hcir_cognition::{Hedge, IntegratedRequest, IntegratedRuntime, TNorm};
-use hbllm_hcir_kernel::{DurableWorkspaceStore, Host};
+use hbllm_hcir_kernel::{Host, WorkspaceRuntime};
 use hbllm_hcir_vm::MemoryUpdate;
 
 use crate::config::NodeConfig;
@@ -24,7 +30,44 @@ fn usage() -> &'static str {
   hbllm-node diagnostics
   hbllm-node validate-seed <seed.hcir>
   hbllm-node validate-package <manifest.json>
+  hbllm-node turn-json <snapshot_path> <request_json_path>
   hbllm-node turn <snapshot_path> <idempotency_key> <text_query> [memory_node_id]"
+}
+
+fn execute_node_turn(
+    cfg: &NodeConfig,
+    snap_path: &Path,
+    req: &IntegratedRequest,
+) -> Result<String, String> {
+    let host = Host::new();
+    host.set_access(&cfg.tenant_id, &cfg.workspace_id, &cfg.principal_id, true)
+        .map_err(|e| format!("{e:?}"))?;
+    // Unified M1 startup & recovery contract — never duplicates snapshot recovery logic!
+    let (mut runtime, _recovered) = WorkspaceRuntime::open_or_init(
+        host.clone(),
+        &cfg.tenant_id,
+        &cfg.workspace_id,
+        &cfg.principal_id,
+        snap_path,
+        vec![],
+        &BTreeSet::new(),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let engine = IntegratedRuntime::new();
+    let receipt = engine
+        .execute_turn(&host, runtime.workspace(), req, &BTreeSet::new(), None)
+        .map_err(|e| format!("{e:?}"))?;
+    // Persist ONLY when turn actually mutated state (durable replay is a pure read!).
+    let saved_digest = if !receipt.turn.replayed {
+        Some(runtime.persist().map_err(|e| format!("{e:?}"))?)
+    } else {
+        None
+    };
+    serde_json::to_string_pretty(&serde_json::json!({
+        "receipt": receipt,
+        "saved_digest": saved_digest,
+    }))
+    .map_err(|e| e.to_string())
 }
 
 fn run() -> Result<String, String> {
@@ -85,30 +128,20 @@ fn run() -> Result<String, String> {
             }))
             .map_err(|e| e.to_string())
         }
+        "turn-json" => {
+            let snap_s = args.get(2).ok_or_else(|| usage().to_string())?;
+            let req_path = args.get(3).ok_or_else(|| usage().to_string())?;
+            let raw = fs::read_to_string(req_path).map_err(|e| e.to_string())?;
+            let req: IntegratedRequest = serde_json::from_str(&raw)
+                .map_err(|e| format!("invalid turn request JSON: {e}"))?;
+            execute_node_turn(&cfg, Path::new(snap_s), &req)
+        }
         "turn" => {
             let snap_s = args.get(2).ok_or_else(|| usage().to_string())?;
             let key = args.get(3).ok_or_else(|| usage().to_string())?;
             let text = args.get(4).ok_or_else(|| usage().to_string())?;
             let mem_id = args.get(5).cloned();
-            let snap = Path::new(snap_s);
-
-            let host = Host::new();
-            host.set_access(&cfg.tenant_id, &cfg.workspace_id, &cfg.principal_id, true)
-                .map_err(|e| format!("{e:?}"))?;
-            let ws = host
-                .open(&cfg.tenant_id, &cfg.workspace_id, &cfg.principal_id)
-                .map_err(|e| format!("{e:?}"))?;
-            let expected_digest = if snap.exists() {
-                let d =
-                    DurableWorkspaceStore::peek_disk_digest(snap).map_err(|e| format!("{e:?}"))?;
-                DurableWorkspaceStore::restore_owned(snap, &host, &ws, Some(0), &BTreeSet::new())
-                    .map_err(|e| format!("{e:?}"))?;
-                Some(d)
-            } else {
-                None
-            };
-
-            let rt = IntegratedRuntime::new();
+            // Zero fabricated SNN, fuzzy, sensor, planning, or actuator values (`F`, `R27-18`).
             let req = IntegratedRequest {
                 idempotency_key: key.clone(),
                 text_query: text.clone(),
@@ -118,25 +151,16 @@ fn run() -> Result<String, String> {
                     node_id,
                     label: text.clone(),
                 }),
-                requested_actuator: Some("actuator.untrusted".to_string()),
-                snn_stimulus: vec![1.2, 0.3],
-                fuzzy_grades: (0.9, 0.8),
+                requested_actuator: None,
+                snn_stimulus: Vec::new(),
+                fuzzy_grades: None,
                 tnorm: TNorm::Product,
                 hedge: Hedge::Somewhat,
-                plan_steps: vec![],
-                plan_budget_limit: 100,
+                plan_steps: Vec::new(),
+                plan_budget_limit: 0,
+                policy_version: String::new(),
             };
-            let receipt = rt
-                .execute_turn(&host, &ws, &req, &BTreeSet::new(), None)
-                .map_err(|e| format!("{e:?}"))?;
-            let saved_digest =
-                DurableWorkspaceStore::save_owned(snap, &host, &ws, expected_digest.as_deref())
-                    .map_err(|e| format!("{e:?}"))?;
-            serde_json::to_string_pretty(&serde_json::json!({
-                "receipt": receipt,
-                "saved_digest": saved_digest,
-            }))
-            .map_err(|e| e.to_string())
+            execute_node_turn(&cfg, Path::new(snap_s), &req)
         }
         _ => Err(usage().to_string()),
     }

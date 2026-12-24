@@ -1,6 +1,38 @@
 # V4 M0/M1 Rust Migration Proof Packet
 
-> **Current Summary (Session 26 — Atomic Recovery Abortion, Monotonic `admin_epoch` & Genuine OS-Lock Contention, layered on `d0bb62a0485d36d85116d762770eb65afe0086da`):**
+> **Current Summary (Session 27 — M1 Closure & M2–M5 Foundation Stabilization, layered on `c52166aed3407a6913137c18054068afe91d0517`):**
+> - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
+> - **Milestone Decisions (Separate):**
+>   - **M1:** **`READY FOR FINAL REVIEW`** (`PRODUCTION_VERIFIED` local; remote Linux CI pending push)
+>   - **M2:** **`FOUNDATION VERIFIED`** (`CONTRACT_TESTED` / `INTEGRATION_VERIFIED`; full `sexpr.py` typed-node/YAML parity `NOT_IMPLEMENTED`)
+>   - **M3:** **`FOUNDATION VERIFIED`** (`CONTRACT_TESTED` / `INTEGRATION_VERIFIED`; full `interpreter.py` pattern unification/event bus `PARTIAL`)
+>   - **M4:** **`FOUNDATION VERIFIED`** (`CONTRACT_TESTED` / `PARTIAL`; full cortical/world/grounding/language/vision/audio/SNN & parameter-abstraction learning `NOT_IMPLEMENTED`)
+>   - **M5:** **`FOUNDATION VERIFIED`** (`INTEGRATION_VERIFIED` standalone CLI; HTTP/MCP/SSE/WS/network/plugins/Docker `NOT_IMPLEMENTED`)
+> - **Verified Totals (Local):**
+>   - `cargo fmt --all -- --check` & `git diff --check`: clean
+>   - `cargo clippy --workspace --no-default-features --all-targets -- -D warnings`: **0 warnings** (all **15 crates**, incl. `ast.rs:205` fix)
+>   - `cargo clippy -p hbllm_hcir_kernel --no-default-features --features failpoints --all-targets -- -D warnings`: **0 warnings**
+>   - `cargo test --workspace --no-default-features`: **226/226 passed, 0 failed** (`hcir_kernel`: **57/57**, `hcir_codec`: **8/8**, `hcir_vm`: **4/4**, `hcir_cognition`: **4/4**, `hbllm_node`: **1/1**)
+>   - `cargo test -p hbllm_hcir_kernel --no-default-features --features failpoints`: **86/86 passed** (**83** Session 26 baseline + **3/3** `session27_closure.rs`: `R27-01`–`R27-03`)
+>   - `cargo test -p hbllm_semantic_search --no-default-features --features test-hooks`: **17/17 passed**
+>   - `cargo build --workspace --no-default-features` & PyO3 tree check: **pass / 0 PyO3 matches**
+>   - Python suites (`test_rust_abi_version.py`, `test_rust_native_equivalence.py`, `test_hybrid_span_index_disk.py`, `test_cu_integrated_runtime_acceptance.py`): **66/66 passed** (reconciled `15` members = `5` pure-Rust non-wheel + `10` `cdylib` wheels)
+>   - `cargo metadata` CI selector check: **10 `cdylib` wheel crates, 5 pure-Rust non-wheel crates**
+>   - `migration-check.sh reports/migration-progress m1`: `milestone mismatched: 0 unresolved: 0`
+>
+> **Session 27 Fixes (`R27-01`–`R27-18`):**
+> - **Phase A (CI & Clippy):** Fixed `needless_bool` at `rust/hcir_codec/src/ast.rs:205`. Replaced hardcoded `hcir_kernel` skip in `.github/workflows/ci.yml` with `cargo metadata --no-deps --format-version 1` filtering strictly on `cdylib` targets (`== 10`). Reconciled `test_workspace_deployment_distinguishes_pure_rust_and_python_wheel_crates` (`15` members, `5` pure-Rust non-wheel modules).
+> - **Phase B (M1 Final Closure — `B01`–`B04`):** `Host::issue_recovery_capability` rejects unbound (`operation_id: None`) destructive capabilities (`CommitStaged`, `AbortPrevious`, `ReconcileAuthoritative`). Added `DurableWorkspaceStore::peek_recovery_operation_id`. Hardened `Host::validate_aborted_initial_create` to verify exact `storage_identity`, `candidate_digest`, `candidate_revision`, and `base_revision`. `reconcile_fenced_to_authoritative` binds to the current record's `operation_id` (or in-memory `ctx` when `LoadedRecovery::None`). Verified `R27-01` (unbound/cross-op cap reuse denied), `R27-02` (same partition, wrong path rejected), and `R27-03` (genuine Unix `SIGABRT` during previous-state abortion + fresh-process recovery + clean second restart).
+> - **Phase C (M2 Codec — `C01`–`C03`):** Removed silent `cost_estimate` saturation in `rust/hcir_codec/src/bytecode.rs` (`i64::MAX` preserved, `i64::MAX + 1` explicitly rejected). Added independent golden fixture `rust/hcir_codec/tests/fixtures/m2_golden.json` (`R27-04`, `R27-05`).
+> - **Phase D (M3 VM & Turn — `D01`–`D05`):** Added `CommitPort::commit_turn_atomic` (`authority.rs`). Removed process-local replay map from `TurnEngine` in favor of workspace-scoped durable `optional_extensions["turn_receipt:<key>"]` committed atomically with staged nodes + pre-commit cancellation check (`R27-06`–`R27-10`). Upgraded `HcirVm` to nested `FORK` staging, atomic root `MERGE` via `in_branch`, read-your-writes `QUERY`/`UNIFY`, `SideEffectInFork` rejection, and mandatory `verify_stream` at both `register_skill` and `Opcode::Call` (`R27-11`–`R27-13`).
+> - **Phase E (M4 Foundation — `E01`–`E03`):** Folded full integrated context (`snn_stimulus`, `fuzzy_grades`, `tnorm`, `hedge`, `plan_steps`, `plan_budget_limit`, `policy_version`, `satisfied_facts`) into `TurnEngine::handle_turn_with_context` replay identity (`R27-14`). Explicitly documented decision-gating vs receipt-only outputs. Hardened `induce_repeated_skills` to reject invalid candidate streams, record `source_trace_ids`, and enforce `verified: true, auto_activated: false` (`R27-15`).
+> - **Phase F (M5 Standalone Node):** Removed all hardcoded SNN/fuzzy/actuator demonstration values from `hbllm-node turn`; routed through unified M1 `WorkspaceRuntime::open_or_init` & `persist()` (pure read on replay); added `turn-json` (`R27-16`–`R27-18`).
+>
+> **Dependency Audit Note:** Offline local verification environment does not run `pip-audit` against PyPI; remote CI `dependency-audit` job remains separate and required for release/publish.
+>
+> ---
+>
+> **Prior Session 26 Summary (Atomic Recovery Abortion, Monotonic `admin_epoch` & Genuine OS-Lock Contention, layered on `d0bb62a0485d36d85116d762770eb65afe0086da`):**
 > - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
 > - **Decision:** **READY FOR M1 REVIEW** (stopping before **M2**; no self-approval, merge, or deploy)
 > - **Verified Totals (Local):**

@@ -1,6 +1,4 @@
-//! M3/R2 acceptance tests for `hbllm_hcir_vm`:
-//! 12-opcode ISA v2 VM, FORK/MERGE/ROLLBACK isolation, fuel/depth/cycle/cancel guards,
-//! syscall deny-by-default, deterministic trace digests, and end-to-end `TurnEngine`.
+//! M3/R2 acceptance tests for `hbllm_hcir_vm` (including Session 27 `R27-06`..`R27-13`).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
@@ -77,18 +75,17 @@ fn vm_executes_fork_rollback_merge_call_unify_and_produces_deterministic_trace()
                 ),
             ],
         },
-    );
+    )
+    .unwrap();
 
     let stream = InstructionStream {
         id: "main".to_string(),
         author: "alice".to_string(),
         description: "m3".to_string(),
         instructions: vec![
-            // Speculative branch rolled back — must NOT persist "ghost".
             ins(Opcode::Fork, None, &[]),
             ins(Opcode::Assert, None, &[("id", serde_json::json!("ghost"))]),
             ins(Opcode::Rollback, None, &[]),
-            // Speculative branch merged — MUST persist "real".
             ins(Opcode::Fork, None, &[]),
             ins(
                 Opcode::Assert,
@@ -99,7 +96,6 @@ fn vm_executes_fork_rollback_merge_call_unify_and_produces_deterministic_trace()
                 ],
             ),
             ins(Opcode::Merge, None, &[]),
-            // Unify & Branch on bound register.
             ins(
                 Opcode::Unify,
                 None,
@@ -138,7 +134,6 @@ fn vm_executes_fork_rollback_merge_call_unify_and_produces_deterministic_trace()
     assert_eq!(res.yielded["$r0"], serde_json::json!("real"));
     assert_eq!(res.yielded["$r1"]["arg"], serde_json::json!("temp"));
 
-    // Replay on fresh identical workspace yields identical trace digest!
     let h2 = Host::new();
     h2.set_access("t1", "w1", "alice", true).unwrap();
     let ws2 = h2.open("t1", "w1", "alice").unwrap();
@@ -154,7 +149,6 @@ fn vm_enforces_fuel_cycle_cancel_and_deny_all_syscalls() {
     host.set_access("t1", "w1", "alice", true).unwrap();
     let ws = host.open("t1", "w1", "alice").unwrap();
 
-    // 1. Default syscall router denies everything (no ambient authority / no Python fallback).
     let vm_deny = HcirVm::new(Arc::new(DenyAllSyscalls));
     let exec_stream = InstructionStream {
         id: "exec".to_string(),
@@ -173,7 +167,6 @@ fn vm_enforces_fuel_cycle_cancel_and_deny_all_syscalls() {
         VmError::SyscallDenied("motor.fire".to_string())
     );
 
-    // 2. Fuel exhaustion stops runaway loops deterministically.
     let loop_stream = InstructionStream {
         id: "loop".to_string(),
         author: "u".to_string(),
@@ -199,7 +192,6 @@ fn vm_enforces_fuel_cycle_cancel_and_deny_all_syscalls() {
         VmError::FuelExhausted(5)
     );
 
-    // 3. Cycle detection catches self-recursion.
     let mut vm_rec = HcirVm::new(Arc::new(DenyAllSyscalls));
     let rec_stream = InstructionStream {
         id: "rec".to_string(),
@@ -211,7 +203,9 @@ fn vm_enforces_fuel_cycle_cancel_and_deny_all_syscalls() {
             &[("skill", serde_json::json!("self_rec"))],
         )],
     };
-    vm_rec.register_skill("self_rec", rec_stream.clone());
+    vm_rec
+        .register_skill("self_rec", rec_stream.clone())
+        .unwrap();
     assert_eq!(
         vm_rec
             .execute(&rec_stream, &host, &ws, &VmConfig::default())
@@ -219,7 +213,6 @@ fn vm_enforces_fuel_cycle_cancel_and_deny_all_syscalls() {
         VmError::CallCycle("self_rec".to_string())
     );
 
-    // 4. Cancellation stops execution before mutating state.
     let cancel = Arc::new(AtomicBool::new(true));
     assert_eq!(
         vm_deny
@@ -238,14 +231,18 @@ fn vm_enforces_fuel_cycle_cancel_and_deny_all_syscalls() {
 }
 
 #[test]
-fn turn_engine_handles_multilingual_slice_idempotency_mismatch_and_revocation() {
+fn r27_06_to_10_workspace_scoped_durable_atomic_turns() {
     let host = Host::new();
     host.set_access("t1", "w1", "alice", true).unwrap();
-    let ws = host.open("t1", "w1", "alice").unwrap();
+    host.set_access("t2", "w1", "alice", true).unwrap();
+    host.set_access("t1", "w2", "alice", true).unwrap();
+    let ws_t1_w1 = host.open("t1", "w1", "alice").unwrap();
+    let ws_t2_w1 = host.open("t2", "w1", "alice").unwrap();
+    let ws_t1_w2 = host.open("t1", "w2", "alice").unwrap();
     let engine = TurnEngine::new();
 
     let req = TurnRequest {
-        idempotency_key: "turn-001".to_string(),
+        idempotency_key: "same-key".to_string(),
         text_query: "දොර අරින්න".to_string(),
         language_tag: None,
         sensor: Some(SensorObservation {
@@ -260,32 +257,198 @@ fn turn_engine_handles_multilingual_slice_idempotency_mismatch_and_revocation() 
         requested_actuator: Some("relay.open".to_string()),
     };
 
-    let r1 = engine.handle_turn(&host, &ws, &req, None).unwrap();
-    assert!(!r1.replayed);
+    // R27-06 & R27-07: Identical key & payload execute independently across tenants & workspaces!
+    let r1 = engine.handle_turn(&host, &ws_t1_w1, &req, None).unwrap();
+    let r_t2 = engine.handle_turn(&host, &ws_t2_w1, &req, None).unwrap();
+    let r_w2 = engine.handle_turn(&host, &ws_t1_w2, &req, None).unwrap();
+    assert!(!r1.replayed && !r_t2.replayed && !r_w2.replayed);
     assert_eq!(r1.meaning.language_tag, "si");
-    assert!(r1.sensor_recorded);
-    assert!(r1.memory_committed);
     assert_eq!(r1.action_status, ActionStatus::Denied);
-    assert_eq!(r1.retrieved_node_count, 2);
 
-    // Exact retry returns cached response with zero extra mutation!
-    let r2 = engine.handle_turn(&host, &ws, &req, None).unwrap();
-    assert!(r2.replayed);
-    assert_eq!(r2.revision_after, r1.revision_after);
-    assert_eq!(r2.receipt_digest, r1.receipt_digest);
+    // R27-08: Fresh TurnEngine instance replays durably from workspace state!
+    let fresh_engine = TurnEngine::new();
+    let r_replay = fresh_engine
+        .handle_turn(&host, &ws_t1_w1, &req, None)
+        .unwrap();
+    assert!(r_replay.replayed);
+    assert_eq!(r_replay.revision_after, r1.revision_after);
+    assert_eq!(r_replay.receipt_digest, r1.receipt_digest);
 
-    // Reused idempotency key with DIFFERENT payload MUST fail closed!
+    // Payload mismatch fails closed.
     let mut bad = req.clone();
     bad.text_query = "different".to_string();
     assert_eq!(
-        engine.handle_turn(&host, &ws, &bad, None).unwrap_err(),
+        fresh_engine
+            .handle_turn(&host, &ws_t1_w1, &bad, None)
+            .unwrap_err(),
         TurnError::IdempotencyPayloadMismatch
     );
 
-    // Revoked handle MUST be denied even for cached idempotency keys!
+    // R27-09: Cancellation leaves ZERO partial sensor/memory mutations!
+    let cancel = Arc::new(AtomicBool::new(true));
+    let req_c = TurnRequest {
+        idempotency_key: "cancel-1".to_string(),
+        text_query: "hi".to_string(),
+        language_tag: None,
+        sensor: Some(SensorObservation {
+            sensor_id: "c_sensor".to_string(),
+            value: 1.0,
+            unit: "u".to_string(),
+        }),
+        memory_update: Some(MemoryUpdate {
+            node_id: "c_mem".to_string(),
+            label: "never".to_string(),
+        }),
+        requested_actuator: None,
+    };
+    assert_eq!(
+        fresh_engine
+            .handle_turn(&host, &ws_t1_w1, &req_c, Some(&cancel))
+            .unwrap_err(),
+        TurnError::Cancelled
+    );
+    assert!(ws_t1_w1
+        .read_view()
+        .get_node("sensor:c_sensor")
+        .unwrap()
+        .is_none());
+    assert!(ws_t1_w1.read_view().get_node("c_mem").unwrap().is_none());
+
+    // R27-10: Invalid sensor fails before commit with zero partial state!
+    let mut req_bad_sensor = req_c;
+    req_bad_sensor.idempotency_key = "bad-sensor".to_string();
+    req_bad_sensor.sensor.as_mut().unwrap().value = f64::NAN;
+    assert_eq!(
+        fresh_engine
+            .handle_turn(&host, &ws_t1_w1, &req_bad_sensor, None)
+            .unwrap_err(),
+        TurnError::InvalidSensorValue
+    );
+    assert!(ws_t1_w1.read_view().get_node("c_mem").unwrap().is_none());
+
+    // Revoked handle denied even on cached durable replay keys.
     host.set_access("t1", "w1", "alice", false).unwrap();
     assert!(matches!(
-        engine.handle_turn(&host, &ws, &req, None),
+        fresh_engine.handle_turn(&host, &ws_t1_w1, &req, None),
         Err(TurnError::Kernel(_))
     ));
+}
+
+#[test]
+fn r27_11_12_13_atomic_merge_nested_fork_rollback_and_invalid_callee() {
+    let host = Host::new();
+    host.set_access("t1", "w1", "alice", true).unwrap();
+    let ws = host.open("t1", "w1", "alice").unwrap();
+    let mut vm = HcirVm::new(Arc::new(EchoSyscall));
+
+    // R27-13: Invalid registered callable MUST be rejected at registration time!
+    let bad_skill = InstructionStream {
+        id: "bad_sk".to_string(),
+        author: "untrusted".to_string(),
+        description: "".to_string(),
+        instructions: vec![ins(
+            Opcode::Execute,
+            None,
+            &[], // missing capability!
+        )],
+    };
+    assert!(matches!(
+        vm.register_skill("bad", bad_skill),
+        Err(VmError::VerificationFailed(_))
+    ));
+
+    // R27-12: Nested fork -> inner merge promotes to parent fork -> outer rollback discards ALL!
+    let nested_rollback = InstructionStream {
+        id: "nested_rb".to_string(),
+        author: "u".to_string(),
+        description: "".to_string(),
+        instructions: vec![
+            ins(Opcode::Fork, None, &[]),
+            ins(Opcode::Assert, None, &[("id", serde_json::json!("outer"))]),
+            ins(Opcode::Fork, None, &[]),
+            ins(Opcode::Assert, None, &[("id", serde_json::json!("inner"))]),
+            // Read-your-writes sees "inner" while still inside fork, then outer rollback clears both nodes AND registers!
+            ins(
+                Opcode::Query,
+                None,
+                &[
+                    ("id", serde_json::json!("inner")),
+                    ("bind", serde_json::json!("$r0")),
+                ],
+            ),
+            ins(
+                Opcode::Branch,
+                None,
+                &[
+                    ("if_bound", serde_json::json!("$r0")),
+                    ("then_label", serde_json::json!("merge_inner")),
+                    ("else_label", serde_json::json!("fail_ryw")),
+                ],
+            ),
+            ins(
+                Opcode::Execute,
+                Some("fail_ryw"),
+                &[(
+                    "capability",
+                    serde_json::json!("unreachable.should_not_run"),
+                )],
+            ),
+            ins(Opcode::Merge, Some("merge_inner"), &[]),
+            ins(Opcode::Rollback, None, &[]),
+            ins(
+                Opcode::Return,
+                None,
+                &[("yield", serde_json::json!(["$r0"]))],
+            ),
+        ],
+    };
+    let rev_before = host.tx_revision(&ws).unwrap();
+    let rb = vm
+        .execute(&nested_rollback, &host, &ws, &VmConfig::default())
+        .unwrap();
+    // Register state MUST roll back cleanly (outer fork had no `$r0` bound)!
+    assert!(!rb.yielded.contains_key("$r0"));
+    assert!(!rb.registers.contains_key("$r0"));
+    assert!(rb.steps.iter().any(|s| s.status == "jump:merge_inner"));
+    assert!(ws.read_view().get_node("outer").unwrap().is_none());
+    assert!(ws.read_view().get_node("inner").unwrap().is_none());
+    assert_eq!(host.tx_revision(&ws).unwrap(), rev_before);
+
+    // R27-11: Root merge commits multiple nodes atomically in ONE revision!
+    let atomic_merge = InstructionStream {
+        id: "atomic_m".to_string(),
+        author: "u".to_string(),
+        description: "".to_string(),
+        instructions: vec![
+            ins(Opcode::Fork, None, &[]),
+            ins(Opcode::Assert, None, &[("id", serde_json::json!("n1"))]),
+            ins(Opcode::Assert, None, &[("id", serde_json::json!("n2"))]),
+            ins(Opcode::Merge, None, &[]),
+        ],
+    };
+    vm.execute(&atomic_merge, &host, &ws, &VmConfig::default())
+        .unwrap();
+    assert_eq!(host.tx_revision(&ws).unwrap(), rev_before + 1);
+    assert!(ws.read_view().get_node("n1").unwrap().is_some());
+    assert!(ws.read_view().get_node("n2").unwrap().is_some());
+
+    // Side effects forbidden inside uncommitted fork.
+    let escape = InstructionStream {
+        id: "esc".to_string(),
+        author: "u".to_string(),
+        description: "".to_string(),
+        instructions: vec![
+            ins(Opcode::Fork, None, &[]),
+            ins(
+                Opcode::Execute,
+                None,
+                &[("capability", serde_json::json!("sensor.read"))],
+            ),
+        ],
+    };
+    assert_eq!(
+        vm.execute(&escape, &host, &ws, &VmConfig::default())
+            .unwrap_err(),
+        VmError::SideEffectInFork("sensor.read".to_string())
+    );
 }

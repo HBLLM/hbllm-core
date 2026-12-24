@@ -333,10 +333,17 @@ impl InstructionStream {
                     None => HcirValue::Nil,
                 },
             );
-            m.insert(
-                "cost_estimate".to_string(),
-                HcirValue::Int(i64::try_from(ins.cost_estimate).unwrap_or(i64::MAX)),
-            );
+            let cost_i64 = i64::try_from(ins.cost_estimate).map_err(|_| {
+                ParseError::new(
+                    format!(
+                        "cost_estimate {} exceeds canonical i64 domain",
+                        ins.cost_estimate
+                    ),
+                    0,
+                    0,
+                )
+            })?;
+            m.insert("cost_estimate".to_string(), HcirValue::Int(cost_i64));
             let mut pm = BTreeMap::new();
             for (k, v) in &ins.params {
                 pm.insert(k.clone(), json_to_hcir_value(v)?);

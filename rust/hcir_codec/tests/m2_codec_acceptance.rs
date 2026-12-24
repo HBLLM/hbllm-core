@@ -339,3 +339,72 @@ fn standalone_cli_validates_sinhala_seed_without_python() {
     assert_eq!(json["bundle_kind"], "constructions");
     assert!(json["construction_count"].as_u64().unwrap() > 0);
 }
+
+#[test]
+fn r27_04_05_numeric_boundaries_and_golden_fixtures() {
+    let fixture_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/m2_golden.json");
+    let raw = std::fs::read_to_string(fixture_path).expect("read m2_golden.json");
+    let golden: serde_json::Value = serde_json::from_str(&raw).unwrap();
+
+    // R27-04: Canonical cost_estimate preserves i64::MAX exactly and REJECTS i64::MAX + 1.
+    let max_ok = golden["cost_boundaries"]["max_supported"].as_u64().unwrap();
+    let first_bad = golden["cost_boundaries"]["first_rejected"]
+        .as_u64()
+        .unwrap();
+    let mk_stream = |cost: u64| InstructionStream {
+        id: "cost".to_string(),
+        author: "t".to_string(),
+        description: "".to_string(),
+        instructions: vec![Instruction {
+            id: "i1".to_string(),
+            opcode: Opcode::Wait,
+            params: BTreeMap::new(),
+            label: None,
+            cost_estimate: cost,
+        }],
+    };
+    let d_max = mk_stream(max_ok).semantic_digest().unwrap();
+    let d_max_minus_1 = mk_stream(max_ok - 1).semantic_digest().unwrap();
+    assert_ne!(d_max, d_max_minus_1);
+    assert!(
+        mk_stream(first_bad).semantic_digest().is_err(),
+        "cost_estimate above i64::MAX must fail explicitly instead of saturating"
+    );
+
+    // R27-05: Independent golden fixtures round-trip with identical digests & Unicode preserved.
+    let lim = ParseLimits::default();
+    for sample in golden["sexpr_samples"].as_array().unwrap() {
+        let input = sample["input"].as_str().unwrap();
+        let parsed = parse_sexprs(input, lim).unwrap();
+        assert_eq!(parsed.len(), 1);
+        if let Some(eq) = sample.get("equivalent").and_then(|v| v.as_str()) {
+            let other = parse_sexprs(eq, lim).unwrap();
+            assert_eq!(
+                snode_semantic_digest(&parsed[0]).unwrap(),
+                snode_semantic_digest(&other[0]).unwrap(),
+                "sample {}",
+                sample["name"]
+            );
+        }
+        if let Some(canon) = sample.get("expected_canonical").and_then(|v| v.as_str()) {
+            assert_eq!(
+                format_canonical(&parsed[0]).unwrap(),
+                canon,
+                "sample {}",
+                sample["name"]
+            );
+        }
+        if let Some(keys) = sample.get("expected_map_keys").and_then(|v| v.as_array()) {
+            let HcirValue::Map(map) = HcirValue::from_snode(&parsed[0]).unwrap() else {
+                panic!("expected map");
+            };
+            let actual: Vec<String> = map.keys().cloned().collect();
+            let expected: Vec<String> = keys
+                .iter()
+                .map(|k| k.as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
+}

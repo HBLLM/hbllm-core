@@ -199,23 +199,23 @@ fn is_float_literal(s: &str) -> bool {
         Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
         None => (rest, None),
     };
-    let has_dot = if let Some(dot) = mantissa.find('.') {
-        let int_p = &mantissa[..dot];
-        let frac_p = &mantissa[dot + 1..];
-        if int_p.is_empty()
-            || frac_p.is_empty()
-            || !int_p.bytes().all(|b| b.is_ascii_digit())
-            || !frac_p.bytes().all(|b| b.is_ascii_digit())
-        {
-            return false;
+    let (has_dot, valid_mantissa) = match mantissa.find('.') {
+        Some(dot) => {
+            let int_p = &mantissa[..dot];
+            let frac_p = &mantissa[dot + 1..];
+            (
+                true,
+                !int_p.is_empty()
+                    && !frac_p.is_empty()
+                    && int_p.bytes().all(|b| b.is_ascii_digit())
+                    && frac_p.bytes().all(|b| b.is_ascii_digit()),
+            )
         }
-        true
-    } else {
-        if !mantissa.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-        false
+        None => (false, mantissa.bytes().all(|b| b.is_ascii_digit())),
     };
+    if !valid_mantissa {
+        return false;
+    }
     match exp {
         None => has_dot,
         Some(e) => {

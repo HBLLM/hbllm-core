@@ -793,6 +793,11 @@ impl Host {
             Some((ep, true)) => ep,
             _ => return Err(KernelError::Denied),
         };
+        // Destructive recovery capabilities MUST be bound to an exact operation_id (`B01`).
+        // Only `CleanupStaging` (which may run with no active recovery record) may omit it.
+        if allowed_op != RecoveryOp::CleanupStaging && operation_id.is_none_or(|id| id.is_empty()) {
+            return Err(KernelError::Denied);
+        }
         Ok(RecoveryCapability {
             host_id: self.host_id,
             partition: ws.partition.clone(),
@@ -1255,11 +1260,17 @@ impl Host {
         Ok(hash)
     }
 
-    /// Strictly non-mutating eligibility check for initial-create abortion (`M1-25-01`).
+    /// Strictly non-mutating eligibility check for initial-create abortion (`M1-25-01`, `B02`).
     /// Never modifies live partition state or removes the fence!
+    /// Binds to exact `source_identity`, `candidate_digest`, `candidate_revision`, and
+    /// `base_revision` so evidence from another snapshot path cannot clear a fence.
     pub(crate) fn validate_aborted_initial_create(
         &self,
         ws: &WorkspaceHandle,
+        source_identity: &StorageIdentity,
+        candidate_digest: &str,
+        candidate_revision: u64,
+        base_revision: u64,
     ) -> Result<(), KernelError> {
         if ws.host_id != self.host_id {
             return Err(KernelError::Denied);
@@ -1286,7 +1297,13 @@ impl Host {
             }
         }
         if let Some(ctx) = st.fenced_partitions.get(&ws.partition) {
-            if ctx.base_revision != 0 || ctx.last_verified_digest.is_some() {
+            if ctx.base_revision != 0
+                || ctx.last_verified_digest.is_some()
+                || &ctx.storage_identity != source_identity
+                || ctx.candidate_digest != candidate_digest
+                || ctx.candidate_revision != candidate_revision
+                || ctx.base_revision != base_revision
+            {
                 return Err(KernelError::Conflict);
             }
         }
@@ -1294,12 +1311,22 @@ impl Host {
     }
 
     /// Install an explicitly recovered initial-empty state after durable abortion
-    /// metadata has already been finalized (`M1-25-01`).
+    /// metadata has already been finalized (`M1-25-01`, `B02`).
     pub(crate) fn install_aborted_initial_create(
         &self,
         ws: &WorkspaceHandle,
+        source_identity: &StorageIdentity,
+        candidate_digest: &str,
+        candidate_revision: u64,
+        base_revision: u64,
     ) -> Result<(), KernelError> {
-        self.validate_aborted_initial_create(ws)?;
+        self.validate_aborted_initial_create(
+            ws,
+            source_identity,
+            candidate_digest,
+            candidate_revision,
+            base_revision,
+        )?;
         let mut st = self.state.lock();
         st.partitions.remove(&ws.partition);
         st.fenced_partitions.remove(&ws.partition);
@@ -1758,6 +1785,55 @@ impl CommitPort {
         ps.replace_graph_preserving_ownership(candidate)?;
         ps.tx_revision = next_rev;
         Ok(ps.graph.canonical_hash())
+    }
+
+    /// Atomically commit a staged batch of nodes together with a durable optional
+    /// extension entry (such as a workspace-scoped turn replay receipt) under ONE
+    /// transaction revision (`D02`, `D03`). Fails closed with zero partial mutation
+    /// if the partition is revoked, fenced, revision-drifted, ownership-violated,
+    /// or already has `receipt_key` recorded.
+    pub fn commit_turn_atomic(
+        &self,
+        expected_revision: Option<u64>,
+        nodes: Vec<FastNode>,
+        receipt_key: impl Into<String>,
+        receipt_json: impl Into<String>,
+    ) -> Result<(u64, String), KernelError> {
+        let tx_lock = self.lock_tx();
+        let _tx_guard = lock_with_tx_contention_hook(&tx_lock);
+        let mut st = self.state.lock();
+        check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
+        let rkey = receipt_key.into();
+        let rval = receipt_json.into();
+        let cur_rev = st
+            .partitions
+            .get(&self.partition)
+            .map_or(0, |p| p.tx_revision);
+        if let Some(exp) = expected_revision {
+            if cur_rev != exp {
+                return Err(KernelError::StaleRevision);
+            }
+        }
+        if st
+            .partitions
+            .get(&self.partition)
+            .is_some_and(|p| p.optional_extensions.contains_key(&rkey))
+        {
+            return Err(KernelError::Conflict);
+        }
+        let ps = st.partitions.entry(self.partition.clone()).or_default();
+        let mut candidate = ps.graph.snapshot();
+        for node in nodes {
+            candidate = candidate.with_node_added(node);
+        }
+        let next_rev = ps
+            .tx_revision
+            .checked_add(1)
+            .ok_or(KernelError::Exhausted)?;
+        ps.replace_graph_preserving_ownership(candidate)?;
+        ps.optional_extensions.insert(rkey, rval);
+        ps.tx_revision = next_rev;
+        Ok((next_rev, ps.graph.canonical_hash()))
     }
 
     /// Isolated branch helper: mutates a copy-on-write snapshot outside locks and

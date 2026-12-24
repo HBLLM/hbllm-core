@@ -391,15 +391,35 @@ def test_all_other_native_crates_abi() -> None:
 
 
 def test_workspace_deployment_distinguishes_pure_rust_and_python_wheel_crates() -> None:
-    """Verify Cargo workspace has 11 pure-Rust crates and 10 Python wheel extension modules."""
+    """Verify Cargo workspace has 15 pure-Rust crates (5 non-wheel + 10 Python extension wheels)."""
     import importlib
+    import json
+    import subprocess
     import tomllib
     from pathlib import Path
 
     cargo_toml = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
     members = cargo_toml["workspace"]["members"]
-    assert len(members) == 11, f"Expected 11 Cargo workspace members, got {members}"
-    assert "rust/hcir_kernel" in members
+    assert len(members) == 15, f"Expected 15 Cargo workspace members, got {members}"
+    pure_rust_only = (
+        "rust/hcir_kernel",
+        "rust/hcir_codec",
+        "rust/hcir_vm",
+        "rust/hcir_cognition",
+        "rust/hcir_node",
+    )
+    for crate_path in pure_rust_only:
+        assert crate_path in members
+
+    meta = json.loads(
+        subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"])
+    )
+    cdylib_crates = sorted(
+        Path(pkg["manifest_path"]).parent.name
+        for pkg in meta["packages"]
+        if any("cdylib" in t.get("kind", []) for t in pkg.get("targets", []))
+    )
+    assert len(cdylib_crates) == 10, f"Expected 10 cdylib crates, got {cdylib_crates}"
 
     python_wheels = (
         "hbllm_hcir_graph",
@@ -417,6 +437,13 @@ def test_workspace_deployment_distinguishes_pure_rust_and_python_wheel_crates() 
     for mod_name in python_wheels:
         assert importlib.import_module(mod_name) is not None
 
-    # hcir_kernel is a pure-Rust library/binary crate with NO Python extension wheel.
-    with pytest.raises(ModuleNotFoundError):
-        importlib.import_module("hbllm_hcir_kernel")
+    # All 5 pure-Rust crates have NO Python extension wheel.
+    for pure_mod in (
+        "hbllm_hcir_kernel",
+        "hbllm_hcir_codec",
+        "hbllm_hcir_vm",
+        "hbllm_hcir_cognition",
+        "hbllm_node",
+    ):
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module(pure_mod)
