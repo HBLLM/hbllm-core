@@ -95,13 +95,13 @@ impl ProjectionTransformer for NativeSearchTransformer {
         )
     }
 
-    fn remove_and_persist(&self, doc_id: &str) -> Result<(), KernelError> {
+    fn remove_and_persist(&self, ticket: &DerivedWorkTicket) -> Result<(), KernelError> {
         if !self.index_path.exists() {
             return Ok(());
         }
         let mut idx = NativeHybridSpanIndex::load_from_snapshot(self.index_path.to_str().unwrap())
             .map_err(|e| KernelError::Io(e.to_string()))?;
-        idx.remove_document(&self.tenant_id, doc_id);
+        idx.remove_document(&self.tenant_id, &ticket.doc_id);
         idx.save_snapshot(self.index_path.to_str().unwrap())
             .map_err(|e| KernelError::Io(e.to_string()))?;
         Ok(())

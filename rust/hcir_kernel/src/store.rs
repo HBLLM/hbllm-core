@@ -186,6 +186,19 @@ fn write_file_atomic_synced(path: &Path, bytes: &[u8]) -> Result<(), KernelError
 pub struct DurableWorkspaceStore;
 
 impl DurableWorkspaceStore {
+    /// Read the on-disk snapshot `payload_digest` while the caller already holds `acquire_os_lock`.
+    /// Returns `Ok(None)` only on `NotFound`; propagates all other I/O and codec errors.
+    pub(crate) fn peek_disk_digest_locked(path: &Path) -> Result<Option<String>, KernelError> {
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(KernelError::Io(e.to_string())),
+        };
+        let snap: PersistedSnapshot =
+            serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
+        Ok(Some(snap.payload_digest))
+    }
+
     /// Workspace-owned consistent snapshot save (items 1, 2, 9, 10).
     /// Captures graph, `tx_revision`, publication ledger, pending work, tombstones,
     /// and unknown schema extensions atomically from ONE `HostState` lock acquisition.
@@ -197,6 +210,18 @@ impl DurableWorkspaceStore {
         expected_disk_digest: Option<&str>,
     ) -> Result<(String, String), KernelError> {
         let _lock = acquire_os_lock(path)?;
+        Self::save_owned_locked(path, host, ws, expected_disk_digest, None)
+    }
+
+    /// Same as `save_owned`, for callers already holding `acquire_os_lock(path)`,
+    /// with optional byte-size budget (`KernelError::Exhausted` on overrun).
+    pub(crate) fn save_owned_locked(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        expected_disk_digest: Option<&str>,
+        max_snapshot_bytes: Option<usize>,
+    ) -> Result<(String, String), KernelError> {
         host.check_handle_live(ws)?;
         if path.exists() {
             let expected = expected_disk_digest.ok_or(KernelError::StaleRevision)?;
@@ -254,6 +279,11 @@ impl DurableWorkspaceStore {
         };
         let bytes =
             serde_json::to_vec_pretty(&snap).map_err(|e| KernelError::Codec(e.to_string()))?;
+        if let Some(limit) = max_snapshot_bytes {
+            if bytes.len() > limit {
+                return Err(KernelError::Exhausted);
+            }
+        }
         let tmp_path = write_staged_synced(path, &bytes)?;
 
         if let Err(err) = host.check_handle_live(ws) {

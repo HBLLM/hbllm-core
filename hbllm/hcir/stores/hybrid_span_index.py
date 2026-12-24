@@ -1384,6 +1384,7 @@ class HybridSpanIndex:
         self,
         *,
         use_native: bool = True,
+        require_native: bool = False,
         dense_encoder: DenseVectorIndex | None = None,
         disk_index_path: Path | str | None = None,
         snapshot_path: Path | str | None = None,
@@ -1391,6 +1392,13 @@ class HybridSpanIndex:
         self._lock = threading.RLock()
         self._disk_index_path = disk_index_path
         self._snapshot_path = Path(snapshot_path) if snapshot_path is not None else None
+        if require_native and (
+            not use_native or _RustHybridSpanIndex is None or disk_index_path is not None
+        ):
+            raise RuntimeError(
+                "Required native backend hbllm_semantic_search.NativeHybridSpanIndex "
+                "is unavailable; silent Python fallback is disabled."
+            )
         self._use_native = bool(
             use_native and _RustHybridSpanIndex is not None and disk_index_path is None
         )

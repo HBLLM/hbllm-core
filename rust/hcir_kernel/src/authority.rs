@@ -376,6 +376,81 @@ impl Host {
         Ok(out)
     }
 
+    /// Capture a private rollback checkpoint before mutating state that must persist.
+    pub(crate) fn capture_rollback_checkpoint(
+        &self,
+        ws: &WorkspaceHandle,
+    ) -> Result<Option<PartitionState>, KernelError> {
+        if ws.host_id != self.host_id {
+            return Err(KernelError::Denied);
+        }
+        let st = self.state.lock();
+        check_grant(&st, &ws.partition, ws.epoch)?;
+        Ok(st.partitions.get(&ws.partition).cloned())
+    }
+
+    /// Restore a rollback checkpoint so failed snapshot persistence leaves zero
+    /// rejected mutations visible through live workspace handles.
+    pub(crate) fn restore_rollback_checkpoint(
+        &self,
+        ws: &WorkspaceHandle,
+        checkpoint: Option<PartitionState>,
+    ) -> Result<(), KernelError> {
+        if ws.host_id != self.host_id {
+            return Err(KernelError::Denied);
+        }
+        let mut st = self.state.lock();
+        match checkpoint {
+            Some(prev) => {
+                st.partitions.insert(ws.partition.clone(), prev);
+            }
+            None => {
+                st.partitions.remove(&ws.partition);
+            }
+        }
+        Ok(())
+    }
+
+    /// Read-only inspection of pending deletion tickets owned by `ws`.
+    pub fn pending_deletion_tickets(
+        &self,
+        ws: &WorkspaceHandle,
+    ) -> Result<Vec<DerivedWorkTicket>, KernelError> {
+        if ws.host_id != self.host_id {
+            return Err(KernelError::Denied);
+        }
+        let st = self.state.lock();
+        check_grant(&st, &ws.partition, ws.epoch)?;
+        let pkey = ws.partition.canonical_id();
+        Ok(st.partitions.get(&ws.partition).map_or_else(Vec::new, |p| {
+            p.publication.pending_deletion_tickets_for(&pkey)
+        }))
+    }
+
+    /// Confirm durable deletion of a pending tombstone ticket (bumps `tx_revision`).
+    pub(crate) fn confirm_deletion_checked(
+        &self,
+        ws: &WorkspaceHandle,
+        ticket: &DerivedWorkTicket,
+    ) -> Result<PublishOutcome, KernelError> {
+        if ws.host_id != self.host_id || ticket.partition_key != ws.partition.canonical_id() {
+            return Err(KernelError::Denied);
+        }
+        let mut st = self.state.lock();
+        check_grant(&st, &ws.partition, ws.epoch)?;
+        let Some(ps) = st.partitions.get_mut(&ws.partition) else {
+            return Ok(PublishOutcome::Superseded);
+        };
+        let out = ps.publication.confirm_deletion(ticket);
+        if out == PublishOutcome::Published {
+            ps.tx_revision = ps
+                .tx_revision
+                .checked_add(1)
+                .ok_or(KernelError::Exhausted)?;
+        }
+        Ok(out)
+    }
+
     /// Read-only access to the workspace's preserved optional schema extensions.
     pub fn optional_extensions(
         &self,
@@ -569,6 +644,28 @@ impl CommitPort {
             projection_kinds,
         )?;
         ps.graph = ps.graph.with_node_added(node);
+        ps.tx_revision = next_rev;
+        Ok((next_rev, tickets))
+    }
+
+    /// Record a durable tombstone and pending deletion tickets for every affected projection
+    /// atomically inside ONE `HostState` lock acquisition.
+    pub fn tombstone_knowledge_with_projections(
+        &self,
+        doc_id: &str,
+        targets: &[(ProjectionKind, String)],
+    ) -> Result<(u64, Vec<DerivedWorkTicket>), KernelError> {
+        let mut st = self.state.lock();
+        check_grant(&st, &self.partition, self.epoch)?;
+        let pkey = self.partition.canonical_id();
+        let ps = st.partitions.entry(self.partition.clone()).or_default();
+        let next_rev = ps
+            .tx_revision
+            .checked_add(1)
+            .ok_or(KernelError::Exhausted)?;
+        let tickets = ps
+            .publication
+            .commit_tombstone_with_projections(&pkey, doc_id, targets)?;
         ps.tx_revision = next_rev;
         Ok((next_rev, tickets))
     }

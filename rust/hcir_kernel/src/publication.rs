@@ -58,6 +58,9 @@ pub struct DocumentState {
     pub pending_by_kind: BTreeMap<ProjectionKind, DerivedWorkTicket>,
     #[serde(default)]
     pub visible_by_kind: BTreeMap<ProjectionKind, PublishedProjection>,
+    /// Durable pending deletion operations for every affected persistent projection.
+    #[serde(default)]
+    pub pending_deletions_by_kind: BTreeMap<ProjectionKind, DerivedWorkTicket>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -259,6 +262,7 @@ impl PublicationLedger {
                 visible: None,
                 pending_by_kind: BTreeMap::new(),
                 visible_by_kind: BTreeMap::new(),
+                pending_deletions_by_kind: BTreeMap::new(),
             });
 
         let was_absent = entry.live_digest.is_none();
@@ -282,6 +286,7 @@ impl PublicationLedger {
         entry.visible = None;
         entry.visible_by_kind.clear();
         entry.pending_by_kind.clear();
+        entry.pending_deletions_by_kind.clear();
 
         let mut tickets = Vec::with_capacity(projection_kinds.len());
         for kind in projection_kinds {
@@ -320,12 +325,14 @@ impl PublicationLedger {
         Ok(tickets.remove(0))
     }
 
-    /// Commit a durable tombstone, invalidating visible projection and pending work.
-    pub fn commit_tombstone(
+    /// Commit a durable tombstone, invalidating visible projection and pending work,
+    /// and recording durable pending deletion tickets for every affected projection.
+    pub fn commit_tombstone_with_projections(
         &mut self,
         partition_key: &str,
         doc_id: &str,
-    ) -> Result<u64, KernelError> {
+        targets: &[(ProjectionKind, String)],
+    ) -> Result<Vec<DerivedWorkTicket>, KernelError> {
         let key = doc_key(partition_key, doc_id);
         let entry = self.docs.entry(key).or_insert_with(|| DocumentState {
             incarnation: 0,
@@ -336,7 +343,19 @@ impl PublicationLedger {
             visible: None,
             pending_by_kind: BTreeMap::new(),
             visible_by_kind: BTreeMap::new(),
+            pending_deletions_by_kind: BTreeMap::new(),
         });
+        let prior_versions: BTreeMap<ProjectionKind, String> = entry
+            .visible_by_kind
+            .iter()
+            .map(|(k, v)| (k.clone(), v.transform_version.clone()))
+            .chain(
+                entry
+                    .pending_by_kind
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.transform_version.clone())),
+            )
+            .collect();
         let next_gen = entry
             .generation
             .checked_add(1)
@@ -348,7 +367,57 @@ impl PublicationLedger {
         entry.visible = None;
         entry.pending_by_kind.clear();
         entry.visible_by_kind.clear();
-        Ok(next_gen)
+        entry.pending_deletions_by_kind.clear();
+
+        let mut tickets = Vec::with_capacity(targets.len());
+        for (kind, tv) in targets {
+            let effective_tv = prior_versions
+                .get(kind)
+                .cloned()
+                .unwrap_or_else(|| tv.clone());
+            let ticket = DerivedWorkTicket {
+                partition_key: partition_key.to_string(),
+                doc_id: doc_id.to_string(),
+                incarnation: entry.incarnation,
+                generation: next_gen,
+                input_digest: "tombstone".to_string(),
+                transform_version: effective_tv,
+                projection_kind: kind.clone(),
+            };
+            entry
+                .pending_deletions_by_kind
+                .insert(kind.clone(), ticket.clone());
+            tickets.push(ticket);
+        }
+        Ok(tickets)
+    }
+
+    /// Commit a durable tombstone, invalidating visible projection and pending work.
+    pub fn commit_tombstone(
+        &mut self,
+        partition_key: &str,
+        doc_id: &str,
+    ) -> Result<u64, KernelError> {
+        let _ = self.commit_tombstone_with_projections(partition_key, doc_id, &[])?;
+        let key = doc_key(partition_key, doc_id);
+        Ok(self.docs.get(&key).map_or(0, |d| d.generation))
+    }
+
+    /// Confirm durable completion of a pending deletion ticket.
+    /// Rejects stale tickets if a newer commit/recreate/tombstone superseded it.
+    pub fn confirm_deletion(&mut self, ticket: &DerivedWorkTicket) -> PublishOutcome {
+        let key = doc_key(&ticket.partition_key, &ticket.doc_id);
+        let Some(entry) = self.docs.get_mut(&key) else {
+            return PublishOutcome::Superseded;
+        };
+        if entry.pending_deletions_by_kind.get(&ticket.projection_kind) == Some(ticket) {
+            entry
+                .pending_deletions_by_kind
+                .remove(&ticket.projection_kind);
+            PublishOutcome::Published
+        } else {
+            PublishOutcome::Superseded
+        }
     }
 
     /// Phase 1 of two-phase coordinated publication: validate that `ticket` is still
@@ -504,6 +573,16 @@ impl PublicationLedger {
             .iter()
             .filter(|(k, _)| k.starts_with(&prefix))
             .flat_map(|(_, s)| s.pending_by_kind.values().cloned())
+            .collect()
+    }
+
+    /// Return all pending deletion tickets belonging exclusively to `partition_key`.
+    pub fn pending_deletion_tickets_for(&self, partition_key: &str) -> Vec<DerivedWorkTicket> {
+        let prefix = format!("{}:{}:", partition_key.len(), partition_key);
+        self.docs
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .flat_map(|(_, s)| s.pending_deletions_by_kind.values().cloned())
             .collect()
     }
 

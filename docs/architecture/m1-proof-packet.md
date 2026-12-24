@@ -1,6 +1,6 @@
 # V4 M0/M1 Rust Migration Proof Packet
 
-Branch: `feat/rust-hcir-migration` · Verified baseline commit: `c08b2625` (latest verified Session 17 M1 gap closure layered on `85fa0f23`)  
+Branch: `feat/rust-hcir-migration` · Verified baseline commit: `c08b2625` (latest verified Session 18 correctness hardening layered on `ee006fda`)  
 Original frozen audit tables remain untouched under `HBLLM_Rust_Migration/audit/`.  
 Local writable progress copy with full `.tsv` ledgers and `proof/*.txt` files: `reports/migration-progress/`.
 
@@ -140,6 +140,23 @@ Local writable progress copy with full `.tsv` ledgers and `proof/*.txt` files: `
 7. **Scope outside M1 pure-Rust kernel (remaining waves):**
    - Python-side serving/SQLite cutover (`hbllm/serving/`, `SpanStore`, `HybridSpanIndex`) and frozen V4 ledgers (`inventory.tsv`, `test-port.tsv`, etc.) belong to **M2–M6**.
    - `HBLLM_Rust_Migration/audit/` remains frozen and checksum-verified (`verify-files.sh` passed all files).
+
+## Session 18 M1 Correctness Hardening (from `ee006fda`)
+1. **Cross-Host persisted revision revalidation inside OS publication lock (`runtime.rs`, `store.rs`):** Added `DurableWorkspaceStore::{peek_disk_digest_locked, save_owned_locked}` and `WorkspaceRuntime::verify_disk_revision_locked`. `commit_and_publish`, `tombstone_and_publish`, `execute_registered_publish`, `execute_registered_deletion`, and `set_optional_extension_and_persist` hold ONE OS-managed `File::lock()` and verify on-disk `payload_digest == last_disk_digest` **before** any derived storage mutation (`apply_and_persist` / `remove_and_persist`), preventing stale processes/runtimes from ever modifying derived indexes.
+2. **Durable pending deletions & mandatory transformer deletion (`publication.rs`, `authority.rs`, `runtime.rs`):** Added `DocumentState::pending_deletions_by_kind`, `PublicationLedger::{commit_tombstone_with_projections, confirm_deletion, pending_deletion_tickets_for}`, `CommitPort::tombstone_knowledge_with_projections`, and `Host::{pending_deletion_tickets, confirm_deletion_checked}`. Preserves exact prior `transform_version` per projection kind on deletion tickets. Removed default no-op implementation from `ProjectionTransformer::remove_and_persist(ticket: &DerivedWorkTicket)`. `WorkspaceRuntime::open_or_init` automatically recovers both pending publications AND pending deletions.
+3. **Atomic rollback on failed snapshot persistence (`authority.rs`, `store.rs`, `runtime.rs`):** Added `Host::{capture_rollback_checkpoint, restore_rollback_checkpoint}` and optional `max_snapshot_bytes` ceiling (`KernelError::Exhausted`). Failed persistence of pending commit, tombstone, or extension restores the pre-mutation `PartitionState` checkpoint so live workspace handles never observe rejected mutations.
+4. **Concurrency, abort-on-delete, fault-injection & integrated lifecycle tests (`tests/m1_concurrency_and_faults.rs`):**
+   - `independent_runtimes_share_disk_stale_writer_cannot_touch_derived_index`: Two independent `WorkspaceRuntime` instances with separate `Host`s sharing durable storage; stale runtime returns `StaleRevision` with `apply_calls == 0`, `remove_calls == 0`, and full in-memory rollback.
+   - `genuine_abort_between_tombstone_persist_and_index_delete_auto_recovers`: Real `std::process::abort()` after durable tombstone persistence and before `NativeHybridSpanIndex::remove_document`; ordinary `open_or_init` recovers (`1` recovered, `0` pending deletions, `0` hits), second restart is idempotent (`0` recovered, `0` remove calls).
+   - `failed_persistence_rolls_back_live_state_for_disk_permission_and_exhaustion`: Verifies full rollback under resource exhaustion (`Exhausted`), disk failure (regular file blocking parent dir → `Io`), and Unix read-only permission failure (`0o555` → `Io`).
+   - `complete_integrated_lifecycle_concurrent_correction_deletion_and_two_aborts`: Two isolated workspaces, concurrent stale handle, genuine `abort()` during publish, automatic recovery, correction, genuine `abort()` during deletion, automatic deletion recovery, and dual-restart verification.
+5. **Application-level zero-fallback & cancellation tests (`hbllm/native/registry.py`, `hbllm/hcir/stores/hybrid_span_index.py`, `tests/unit/architecture/test_rust_native_equivalence.py`):** Added `NativeAccelerationRegistry.require_native()` and `HybridSpanIndex(..., require_native=True)`. Verified blocked `hbllm_semantic_search` raises `RuntimeError` (zero fallback), `HybridSpanIndex(require_native=True)` matches `PythonHybridSpanIndex` and raises `RuntimeError` when `_RustHybridSpanIndex` is missing, `asyncio.CancelledError` inside `asyncio.to_thread(native_idx.query, ...)` preserves snapshot bytes, and `compute_geodesic_path_result` agrees between native and pure-Python.
+6. **Verification results:**
+   - `cargo test -p hbllm_hcir_kernel --no-default-features`: **42/42 passed** (`1` unit test + `41` integration tests across 11 suites).
+   - `cargo clippy -p hbllm_hcir_kernel --all-targets -- -D warnings`: **0 warnings**.
+   - `cargo build -p hbllm_hcir_kernel --no-default-features`: **0 errors**.
+   - `HBLLM_DATABASE_URL="" .venv/bin/pytest tests/unit/architecture/test_rust_abi_version.py tests/unit/architecture/test_rust_native_equivalence.py -q`: **15/15 passed**.
+   - `migration-check.sh reports/migration-progress m1`: **`milestone mismatched: 0 unresolved: 0`**.
 
 ## Note on Remaining Waves
 - Original frozen ledgers (`inventory.tsv`, `test-port.tsv`, `entrypoint_matrix.tsv`, `capability_contract_matrix.tsv`, `state_authority_matrix.tsv`, `finding_register.tsv`, `architecture.tsv`, `workspace_ports.tsv`, `discovery.tsv`) remain open for **M2–M6** service/VM/language/plugin cutover and final Python retirement.

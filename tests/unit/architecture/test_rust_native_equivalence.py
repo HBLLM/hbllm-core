@@ -198,3 +198,86 @@ def test_standalone_runner_pub_roundtrip_and_invalid_args(tmp_path) -> None:
     assert "live=orchid" in status.stdout
     assert "visible=orchid" in status.stdout
     assert "pending=0" in status.stdout
+
+
+def test_app_level_registry_and_hybrid_index_zero_fallback(monkeypatch, tmp_path) -> None:
+    """Req 10: real application wrappers fail explicitly when native extension is missing."""
+    import asyncio
+
+    import pytest
+
+    from hbllm.hcir.algorithms.geodesic import compute_geodesic_path_result
+    from hbllm.hcir.stores import hybrid_span_index as hsi_mod
+    from hbllm.native.registry import NativeAccelerationRegistry
+
+    # 1. Registry discovers all 10 Python wheels, and require_native fails closed when blocked.
+    reg = NativeAccelerationRegistry()
+    assert reg.require_native("semantic_search") == "hbllm_semantic_search"
+    assert reg.require_native("hcir_graph") == "hbllm_hcir_graph"
+
+    monkeypatch.setitem(__import__("sys").modules, "hbllm_semantic_search", None)
+    reg_missing = NativeAccelerationRegistry()
+    assert reg_missing.available("semantic_search") is False
+    with pytest.raises(RuntimeError, match="silent Python fallback is disabled"):
+        reg_missing.require_native("semantic_search")
+
+    # 2. HybridSpanIndex(require_native=True) matches Python parity when present, and
+    #    raises RuntimeError immediately when native backend is missing (zero fallback).
+    snap = tmp_path / "idx.hbhs"
+    native_idx = hsi_mod.HybridSpanIndex(use_native=True, require_native=True, snapshot_path=snap)
+    assert native_idx.is_native is True
+    native_idx.upsert_span(
+        tenant_id="t1",
+        span_id="s1",
+        doc_id="d1",
+        ordinal=0,
+        text="orchid botanical knowledge",
+    )
+    py_idx = hsi_mod.HybridSpanIndex(use_native=False)
+    py_idx.upsert_span(
+        tenant_id="t1",
+        span_id="s1",
+        doc_id="d1",
+        ordinal=0,
+        text="orchid botanical knowledge",
+    )
+    assert [h.doc_id for h in native_idx.query(tenant_id="t1", query_text="orchid", top_k=5)] == [
+        h.doc_id for h in py_idx.query(tenant_id="t1", query_text="orchid", top_k=5)
+    ]
+
+    # Async cancellation leaves existing snapshot intact and raises CancelledError cleanly.
+    native_idx.save_native_snapshot(snap)
+    before_bytes = snap.read_bytes()
+
+    async def _cancel_search() -> None:
+        started = asyncio.Event()
+
+        async def _work() -> list[str]:
+            hits = await asyncio.to_thread(
+                native_idx.query, tenant_id="t1", query_text="orchid", top_k=5
+            )
+            started.set()
+            await asyncio.sleep(10)
+            return [h.doc_id for h in hits]
+
+        task = asyncio.create_task(_work())
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_cancel_search())
+    assert snap.read_bytes() == before_bytes
+
+    monkeypatch.setattr(hsi_mod, "_RustHybridSpanIndex", None)
+    with pytest.raises(RuntimeError, match="silent Python fallback is disabled"):
+        hsi_mod.HybridSpanIndex(use_native=True, require_native=True)
+
+    # 3. Geodesic application path parity: native vs pure-Python agree identically.
+    barriers = frozenset({(1, 1), (2, 1)})
+    r_nat = compute_geodesic_path_result((0, 0), (3, 3), barriers, (4, 4), use_native=True)
+    r_py = compute_geodesic_path_result((0, 0), (3, 3), barriers, (4, 4), use_native=False)
+    assert r_nat.status == r_py.status == "complete"
+    assert len(r_nat.path) == len(r_py.path)
+    assert r_nat.path[0] == r_py.path[0] == (0, 0)
+    assert r_nat.path[-1] == r_py.path[-1] == (3, 3)

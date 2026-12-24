@@ -189,6 +189,16 @@ class NativeAccelerationRegistry:
         cap = self._capabilities.get(capability)
         return cap.available if cap is not None else False
 
+    def require_native(self, capability: str) -> str:
+        """Return the loaded native module name or raise ``RuntimeError`` (zero fallback)."""
+        cap = self._capabilities.get(capability)
+        if cap is None or not cap.available or cap.native_module is None:
+            raise RuntimeError(
+                f"Required native capability {capability!r} is unavailable; "
+                "silent Python fallback is disabled."
+            )
+        return cap.native_module
+
     def should_execute_native(
         self,
         capability: str,
