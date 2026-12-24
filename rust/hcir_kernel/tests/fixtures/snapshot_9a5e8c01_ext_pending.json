@@ -1,0 +1,106 @@
+{
+  "body": {
+    "schema_version": "hcir-schema/1.0",
+    "codec_version": "hcir-codec/1.0",
+    "storage_version": "hcir-storage/1.0",
+    "capability_abi_version": "hcir-cap-abi/1.0",
+    "owner_partition": {
+      "tenant_id": "local",
+      "workspace_id": "default",
+      "principal_id": "owner"
+    },
+    "tx_revision": 3,
+    "graph_canonical_hash": "3c13e4ec9f20413687c172b0f7244fb4a4f3c1dab127069b964507b02aa84aa2",
+    "optional_extensions": {
+      "x_ext": "v1"
+    },
+    "required_features": [],
+    "node_owners": {
+      "n_doc": [
+        "doc1"
+      ],
+      "n_standalone": [
+        "__standalone__"
+      ]
+    },
+    "graph": {
+      "nodes": [
+        {
+          "id": "n_doc",
+          "node_type": "concept",
+          "lifecycle": "ACTIVE",
+          "properties": {
+            "label": "hist-doc"
+          },
+          "created_at": 1.0
+        },
+        {
+          "id": "n_standalone",
+          "node_type": "concept",
+          "lifecycle": "ACTIVE",
+          "properties": {
+            "label": "alpha"
+          },
+          "created_at": 1.0
+        }
+      ],
+      "edges": []
+    },
+    "publication": {
+      "docs": {
+        "23:5:local7:default5:owner:doc1": {
+          "incarnation": 1,
+          "generation": 1,
+          "live_digest": "be6e9bf821c18e9fb186ad69a8ae208b325b9960314577e474759492f4372583",
+          "live_payload": "hist-payload",
+          "pending": {
+            "partition_key": "5:local7:default5:owner",
+            "doc_id": "doc1",
+            "incarnation": 1,
+            "generation": 1,
+            "input_digest": "be6e9bf821c18e9fb186ad69a8ae208b325b9960314577e474759492f4372583",
+            "transform_version": "v1",
+            "projection_kind": "SearchIndex",
+            "operation": "Publish",
+            "adapter_id": "",
+            "target_id": ""
+          },
+          "visible": null,
+          "pending_by_kind": {
+            "SearchIndex": {
+              "partition_key": "5:local7:default5:owner",
+              "doc_id": "doc1",
+              "incarnation": 1,
+              "generation": 1,
+              "input_digest": "be6e9bf821c18e9fb186ad69a8ae208b325b9960314577e474759492f4372583",
+              "transform_version": "v1",
+              "projection_kind": "SearchIndex",
+              "operation": "Publish",
+              "adapter_id": "",
+              "target_id": ""
+            }
+          },
+          "visible_by_kind": {},
+          "pending_deletions_by_kind": {},
+          "pending_obligations": {
+            "P|SearchIndex|0:|0:|2:v1": {
+              "partition_key": "5:local7:default5:owner",
+              "doc_id": "doc1",
+              "incarnation": 1,
+              "generation": 1,
+              "input_digest": "be6e9bf821c18e9fb186ad69a8ae208b325b9960314577e474759492f4372583",
+              "transform_version": "v1",
+              "projection_kind": "SearchIndex",
+              "operation": "Publish",
+              "adapter_id": "",
+              "target_id": ""
+            }
+          },
+          "materialized_targets": {},
+          "completed_deletions": []
+        }
+      }
+    }
+  },
+  "payload_digest": "26c39bfe57a1911c75b003a50e7962b8e271b8b92814669e093e2810b9602f61"
+}

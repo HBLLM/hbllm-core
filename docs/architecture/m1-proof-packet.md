@@ -1,6 +1,35 @@
 # V4 M0/M1 Rust Migration Proof Packet
 
-> **Current Summary (Session 22 — layered on `ab74fc1cf116f131945d9f594f1a0b8e9509650e`):**
+> **Current Summary (Session 22b — Limitation Closure, layered on `7b0b794ce9c55ef822edeacf801412e3cb9596de`):**
+> - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
+> - **Decision:** **READY FOR M1 REVIEW** (stopping before **M2**; no self-approval, merge, or deploy)
+> - **Verified Totals (Local):**
+>   - `cargo fmt --all -- --check` & `git diff --check`: clean
+>   - `cargo clippy` (`hbllm_hcir_kernel` default & `failpoints`; `hbllm_semantic_search --no-default-features --features test-hooks`): **0 warnings**
+>   - `cargo test --workspace --no-default-features`: **206 tests + 2 doc-tests = 208/208 passed** (including **56/56** `hbllm_hcir_kernel` default tests)
+>   - `cargo test -p hbllm_hcir_kernel --no-default-features --features failpoints`: **64/64 passed** (+1 `durable_fence_sidecar_and_explicit_reconciliation`)
+>   - `cargo test -p hbllm_semantic_search --no-default-features --features test-hooks`: **17/17 passed** (+1 `native_query_entry_barrier_blocks_cleanly_and_recovers_after_release`)
+>   - `cargo build -p hbllm_hcir_kernel --no-default-features` & PyO3 tree check: **pass / 0 PyO3 matches**
+>   - `hbllm_semantic_search` release wheel rebuilt via `maturin develop --release` (default features — **zero test hooks shipped**)
+>   - Python suites (`test_rust_abi_version.py`, `test_rust_native_equivalence.py`, `test_hybrid_span_index_disk.py`, `test_cu_integrated_runtime_acceptance.py`): **66/66 passed**
+>   - Outside-repo wheel smoke test (`cd /tmp`): **11/11 installed native modules imported OK**
+>
+> **Limitations Closed in Session 22b:**
+> 1. **Restart-durable uncertainty fence (`<snapshot>.fence`):** Host-local `FenceSidecar` (strictly outside portable `SnapshotBody` JSON) is written atomically via `write_fence_sidecar` on every post-rename uncertainty (`AfterRenameBeforeDirSync`, `sync_parent_dir`, post-write install failure). Fresh `Host` restarts via `open_or_init` / `restore_owned` verify incoming snapshot matches `candidate_digest` & `candidate_revision`, rejecting older backups with `Err(Conflict)` while retaining `.fence`; the sidecar clears only after `sync_parent_dir` and verified install succeed (`durable_fence_sidecar_and_explicit_reconciliation` Part A).
+> 2. **Explicit operator reconciliation (`R5` extended peer write):** Added `DurableWorkspaceStore::reconcile_fenced_to_authoritative(path, host, ws, expected_base_revision, expected_disk_digest, supported_features)` backed by `Host::reconcile_workspace_snapshot`. Requires authorized grant, active fence, exact `base_revision`, exact `StorageIdentity`, exact `expected_disk_digest`, and strictly newer `tx_revision > candidate_revision`; clears fence & `.fence` sidecar after `sync_parent_dir`. Ordinary `restore_owned` remains strict (`Err(Conflict)`) when peer wrote beyond pending replay (`durable_fence_sidecar_and_explicit_reconciliation` Part B).
+> 3. **Extended historical fixtures with real `optional_extensions` & pending work:** Built from unmodified `hbllm_hcir_kernel` libraries exported via `git archive`:
+>    - `rust/hcir_kernel/tests/fixtures/snapshot_471a714b_ext_pending.json` (SHA-256 `c44570810394583b8bb0b1559b7fb4a1db988cce297008d286d3401d615232e7`, graph hash `3c13e4ec...a84aa2`, payload digest `367f7b9f...231ce0`) → fails closed with `Err(Conflict)` preserving fixture bytes & live state.
+>    - `rust/hcir_kernel/tests/fixtures/snapshot_9a5e8c01_ext_pending.json` (SHA-256 `bb121994ed341d20c2188f75d2487030ab005ee131f7397129db5e8c4a921da9`, graph hash `3c13e4ec...a84aa2`, payload digest `26c39bfe...02f61`) → fails closed with `Err(Codec(_))` preserving fixture bytes & live state.
+>    - Tested via `session21_integrity.rs` (temp-copied so `.lock` sidecars never pollute `tests/fixtures/`).
+> 4. **Native in-flight query barrier & GIL release (`M1-19-08`):** `PyNativeHybridSpanIndex::query` now releases the Python GIL via `py.allow_threads(...)`. Added opt-in `test-hooks` Cargo feature (excluded from `default`/release wheels) with `query` entry barrier verified by `native_query_entry_barrier_blocks_cleanly_and_recovers_after_release` (proves real native entry, deterministic barrier release, clean worker exit, and healthy subsequent query).
+>
+> **Remaining External / Out-of-Scope Note:**
+> - Remote Linux CI run on GitHub Actions has not been executed from this local session (no push performed).
+> - **M2–M6** remain untouched and pending independent owner review.
+>
+> ---
+>
+> **Prior Session 22 Summary (layered on `ab74fc1cf116f131945d9f594f1a0b8e9509650e`):**
 > - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
 > - **Decision:** **READY FOR M1 REVIEW** (stopping before **M2**; no self-approval, merge, or deploy)
 > - **Verified Totals (Local):**

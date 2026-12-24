@@ -1228,3 +1228,218 @@ fn session22_t1_t2_t3_t4_t5_extended_deterministic_interleavings() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Durable `<snapshot>.fence` sidecar survives process/Host restart and blocks older backups,
+/// while explicit `reconcile_fenced_to_authoritative` handles peer writes beyond pending replay.
+#[cfg(feature = "failpoints")]
+#[test]
+fn durable_fence_sidecar_and_explicit_reconciliation() {
+    use hbllm_hcir_kernel::store::{arm_persist_failpoint, PersistFailpoint};
+
+    // Part A: Durable `.fence` sidecar enforces candidate match across a fresh Host restart.
+    {
+        let dir = fresh_dir("fence_sidecar");
+        let snap = dir.join("ws.snap");
+        let fence = snap.with_extension("fence");
+        let idx = dir.join("ws.hbhs");
+        let old_backup = dir.join("old.snap");
+
+        let host_a = Host::new();
+        host_a.set_access("t1", "w1", "alice", true).unwrap();
+        let (mut rt_a, _) = open_rt(
+            &host_a,
+            "t1",
+            "w1",
+            "alice",
+            &snap,
+            Arc::new(Adapter::new("t1", idx.clone())),
+        );
+        rt_a.commit_and_publish(
+            node("n1", &[("label", "old-v1")]),
+            "doc1",
+            "old-v1",
+            "v1",
+            &[ProjectionKind::SearchIndex],
+        )
+        .unwrap();
+        std::fs::copy(&snap, &old_backup).unwrap();
+
+        arm_persist_failpoint(Some(PersistFailpoint::AfterRenameBeforeDirSync));
+        assert!(matches!(
+            rt_a.commit_and_publish(
+                node("n2", &[("label", "cand-v2")]),
+                "doc2",
+                "cand-v2",
+                "v1",
+                &[ProjectionKind::SearchIndex],
+            ),
+            Err(KernelError::UncertainCommit(_))
+        ));
+        assert!(fence.exists(), "durable .fence sidecar must exist");
+        let cand_bytes = std::fs::read(&snap).unwrap();
+
+        // Swap older backup onto authoritative path -> fresh Host restart MUST reject!
+        std::fs::copy(&old_backup, &snap).unwrap();
+        let host_bad = Host::new();
+        host_bad.set_access("t1", "w1", "alice", true).unwrap();
+        let err = WorkspaceRuntime::open_or_init(
+            host_bad,
+            "t1",
+            "w1",
+            "alice",
+            &snap,
+            vec![Arc::new(Adapter::new("t1", idx.clone()))],
+            &BTreeSet::new(),
+        );
+        assert!(matches!(err, Err(KernelError::Conflict)));
+        assert!(
+            fence.exists(),
+            "rejected restart must retain .fence sidecar"
+        );
+
+        // Restore actual renamed candidate -> fresh Host recovers, replays once, clears .fence!
+        std::fs::write(&snap, &cand_bytes).unwrap();
+        let host_ok = Host::new();
+        host_ok.set_access("t1", "w1", "alice", true).unwrap();
+        let (rt_ok, rec1) = open_rt(
+            &host_ok,
+            "t1",
+            "w1",
+            "alice",
+            &snap,
+            Arc::new(Adapter::new("t1", idx.clone())),
+        );
+        assert_eq!(rec1, 1);
+        assert!(
+            !fence.exists(),
+            "verified restart must clear .fence sidecar"
+        );
+        assert!(rt_ok
+            .workspace()
+            .read_view()
+            .get_node("n2")
+            .unwrap()
+            .is_some());
+
+        // Second fresh restart does zero work.
+        let host_ok2 = Host::new();
+        host_ok2.set_access("t1", "w1", "alice", true).unwrap();
+        let ad2 = Arc::new(Adapter::new("t1", idx));
+        let (_rt_ok2, rec2) = open_rt(&host_ok2, "t1", "w1", "alice", &snap, ad2.clone());
+        assert_eq!(rec2, 0);
+        assert_eq!(ad2.apply_calls.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Part B: Explicit `reconcile_fenced_to_authoritative` when peer wrote NEW data beyond replay.
+    {
+        let dir = fresh_dir("reconcile_auth");
+        let snap = dir.join("ws.snap");
+        let alt = dir.join("alt.snap");
+        let idx = dir.join("ws.hbhs");
+
+        let host_a = Host::new();
+        host_a.set_access("t1", "w1", "alice", true).unwrap();
+        let (mut rt_a, _) = open_rt(
+            &host_a,
+            "t1",
+            "w1",
+            "alice",
+            &snap,
+            Arc::new(Adapter::new("t1", idx.clone())),
+        );
+        rt_a.commit_and_publish(
+            node("n1", &[("label", "base")]),
+            "doc1",
+            "base",
+            "v1",
+            &[ProjectionKind::SearchIndex],
+        )
+        .unwrap();
+        let base_rev = rt_a.tx_revision().unwrap();
+        arm_persist_failpoint(Some(PersistFailpoint::AfterRenameBeforeDirSync));
+        assert!(matches!(
+            rt_a.commit_and_publish(
+                node("n2", &[("label", "cand")]),
+                "doc2",
+                "cand",
+                "v1",
+                &[ProjectionKind::SearchIndex],
+            ),
+            Err(KernelError::UncertainCommit(_))
+        ));
+
+        // Fresh Host B replays doc2 AND commits a brand new doc3 beyond pending replay!
+        let host_b = Host::new();
+        host_b.set_access("t1", "w1", "alice", true).unwrap();
+        let (mut rt_b, rec_b) = open_rt(
+            &host_b,
+            "t1",
+            "w1",
+            "alice",
+            &snap,
+            Arc::new(Adapter::new("t1", idx)),
+        );
+        assert_eq!(rec_b, 1);
+        rt_b.commit_and_publish(
+            node("n3", &[("label", "peer-new")]),
+            "doc3",
+            "peer-new",
+            "v1",
+            &[ProjectionKind::SearchIndex],
+        )
+        .unwrap();
+        let peer_digest = DurableWorkspaceStore::peek_disk_digest(&snap).unwrap();
+        let ws_a = rt_a.workspace();
+
+        // Ordinary restore_owned MUST refuse (cannot prove lineage after extra peer write).
+        assert_eq!(
+            DurableWorkspaceStore::restore_owned(
+                &snap,
+                &host_a,
+                ws_a,
+                Some(base_rev),
+                &BTreeSet::new()
+            ),
+            Err(KernelError::Conflict)
+        );
+        // Wrong digest rejected with StaleRevision.
+        assert_eq!(
+            DurableWorkspaceStore::reconcile_fenced_to_authoritative(
+                &snap,
+                &host_a,
+                ws_a,
+                base_rev,
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                &BTreeSet::new(),
+            ),
+            Err(KernelError::StaleRevision)
+        );
+        // Alternate path rejected with Conflict.
+        std::fs::copy(&snap, &alt).unwrap();
+        assert_eq!(
+            DurableWorkspaceStore::reconcile_fenced_to_authoritative(
+                &alt,
+                &host_a,
+                ws_a,
+                base_rev,
+                &peer_digest,
+                &BTreeSet::new(),
+            ),
+            Err(KernelError::Conflict)
+        );
+        // Explicit authorized reconciliation with exact base_rev + disk digest succeeds!
+        DurableWorkspaceStore::reconcile_fenced_to_authoritative(
+            &snap,
+            &host_a,
+            ws_a,
+            base_rev,
+            &peer_digest,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(ws_a.read_view().get_node("n3").unwrap().is_some());
+        assert!(host_a.recovery_context(ws_a).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

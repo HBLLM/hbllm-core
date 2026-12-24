@@ -709,6 +709,8 @@ impl NativeHybridSpanIndex {
         doc_filter: Option<&str>,
         doc_ids: Option<Vec<String>>,
     ) -> Vec<HitTuple> {
+        #[cfg(feature = "test-hooks")]
+        fire_query_entry_hook();
         let Some(t) = self.tenants.get(tenant_id) else {
             return Vec::new();
         };
@@ -857,8 +859,10 @@ impl PyNativeHybridSpanIndex {
     }
 
     #[pyo3(signature = (tenant_id, query_text, top_k=10, query_vec=None, doc_filter=None, doc_ids=None))]
+    #[allow(clippy::too_many_arguments)]
     fn query(
         &self,
+        py: Python<'_>,
         tenant_id: &str,
         query_text: &str,
         top_k: usize,
@@ -866,8 +870,10 @@ impl PyNativeHybridSpanIndex {
         doc_filter: Option<&str>,
         doc_ids: Option<Vec<String>>,
     ) -> Vec<HitTuple> {
-        self.0
-            .query(tenant_id, query_text, top_k, query_vec, doc_filter, doc_ids)
+        py.allow_threads(|| {
+            self.0
+                .query(tenant_id, query_text, top_k, query_vec, doc_filter, doc_ids)
+        })
     }
 
     fn save_snapshot(&self, path: &str) -> PyResult<usize> {
@@ -887,6 +893,23 @@ impl PyNativeHybridSpanIndex {
         NativeHybridSpanIndex::load_from_snapshot(path)
             .map(Self)
             .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+static QUERY_ENTRY_HOOK: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(all(test, feature = "test-hooks"))]
+pub(crate) fn set_query_entry_hook(hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+    *QUERY_ENTRY_HOOK.lock().unwrap() = hook;
+}
+
+#[cfg(feature = "test-hooks")]
+fn fire_query_entry_hook() {
+    let hook = QUERY_ENTRY_HOOK.lock().unwrap().clone();
+    if let Some(cb) = hook {
+        cb();
     }
 }
 
@@ -1113,5 +1136,53 @@ mod tests {
         let hits = idx.query("t2", "token_1199", 5, None, None, None);
         assert!(!hits.is_empty());
         assert_eq!(hits[0].0, "sp_1199");
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn native_query_entry_barrier_blocks_cleanly_and_recovers_after_release() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let mut idx = NativeHybridSpanIndex::new();
+        idx.upsert_span(
+            "t1".into(),
+            "s1".into(),
+            "d1".into(),
+            0,
+            "quantum lattice memory".into(),
+            vec![],
+            vec![],
+            None,
+        );
+        let idx = Arc::new(idx);
+        let (tx_entered, rx_entered) = std::sync::mpsc::channel();
+        let (tx_release, rx_release) = std::sync::mpsc::channel();
+        let rx_rel = Arc::new(Mutex::new(rx_release));
+
+        set_query_entry_hook(Some(Arc::new(move || {
+            let _ = tx_entered.send(());
+            let _ = rx_rel.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        })));
+
+        let worker_idx = Arc::clone(&idx);
+        let worker =
+            std::thread::spawn(move || worker_idx.query("t1", "quantum", 5, None, None, None));
+
+        // Confirm worker genuinely ENTERED native Rust query before releasing.
+        rx_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Simulate awaiter abandoning/canceling wait while native worker is blocked;
+        // release barrier deterministically in cleanup and wait for clean worker exit.
+        let _ = tx_release.send(());
+        let hits = worker.join().unwrap();
+        set_query_entry_hook(None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "s1");
+
+        // Fresh subsequent query works normally with zero stale state.
+        let fresh = idx.query("t1", "lattice", 5, None, None, None);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].0, "s1");
     }
 }

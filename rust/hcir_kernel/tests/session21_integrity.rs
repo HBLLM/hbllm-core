@@ -949,5 +949,43 @@ fn historical_fixtures_471a714b_and_9a5e8c01_fail_closed_preserving_live_state()
 
     assert_eq!(std::fs::read(&fix_471).unwrap(), bytes_471_before);
     assert_eq!(std::fs::read(&fix_9a5).unwrap(), bytes_9a5_before);
+
+    // Extended historical fixtures containing real optional_extensions ("x_ext":"v1")
+    // AND real pending publication ticket ("doc1"): verify both fail closed without
+    // modifying original fixture bytes or live host state.
+    let src_471_ext = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/snapshot_471a714b_ext_pending.json");
+    let src_9a5_ext = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/snapshot_9a5e8c01_ext_pending.json");
+    let bytes_471_ext = std::fs::read(&src_471_ext).unwrap();
+    let bytes_9a5_ext = std::fs::read(&src_9a5_ext).unwrap();
+    let fix_471_ext = dir.join("snapshot_471a714b_ext_pending.json");
+    let fix_9a5_ext = dir.join("snapshot_9a5e8c01_ext_pending.json");
+    std::fs::write(&fix_471_ext, &bytes_471_ext).unwrap();
+    std::fs::write(&fix_9a5_ext, &bytes_9a5_ext).unwrap();
+
+    let h_ext = Host::new();
+    h_ext.set_access("local", "default", "owner", true).unwrap();
+    let ws_ext = h_ext.open("local", "default", "owner").unwrap();
+    ws_ext
+        .commit_port()
+        .upsert_node(node("live_ext", &[("label", "keep-ext")]))
+        .unwrap();
+    let rev_ext = h_ext.tx_revision(&ws_ext).unwrap();
+    let hash_ext = ws_ext.read_view().canonical_hash().unwrap();
+
+    assert_eq!(
+        DurableWorkspaceStore::restore_owned(&fix_471_ext, &h_ext, &ws_ext, None, &BTreeSet::new()),
+        Err(KernelError::Conflict)
+    );
+    assert!(matches!(
+        DurableWorkspaceStore::restore_owned(&fix_9a5_ext, &h_ext, &ws_ext, None, &BTreeSet::new()),
+        Err(KernelError::Codec(_))
+    ));
+    assert_eq!(h_ext.tx_revision(&ws_ext).unwrap(), rev_ext);
+    assert_eq!(ws_ext.read_view().canonical_hash().unwrap(), hash_ext);
+    assert_eq!(std::fs::read(&src_471_ext).unwrap(), bytes_471_ext);
+    assert_eq!(std::fs::read(&src_9a5_ext).unwrap(), bytes_9a5_ext);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

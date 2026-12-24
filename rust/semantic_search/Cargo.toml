@@ -21,3 +21,4 @@ flate2 = "1.0"
 default = ["python", "extension-module"]
 python = ["dep:pyo3", "dep:numpy"]
 extension-module = ["python", "pyo3/extension-module"]
+test-hooks = []

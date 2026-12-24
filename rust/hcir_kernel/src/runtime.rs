@@ -278,6 +278,7 @@ impl WorkspaceRuntime {
                     ctx.clone(),
                 ) {
                     self.fenced = true;
+                    crate::store::write_fence_sidecar(&self.snapshot_path, &ctx);
                     self.host.fence_partition_with_context(&self.ws, ctx);
                     return Err(err);
                 }

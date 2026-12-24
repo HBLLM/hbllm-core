@@ -825,6 +825,62 @@ impl Host {
         Ok(hash)
     }
 
+    /// Explicit, auditable administrative reconciliation for a fenced partition when
+    /// another writer legitimately advanced the authoritative snapshot beyond pending
+    /// replay (`R5` extended write). Never accepts older backups, same-revision
+    /// divergences, alternate paths, or mismatched `expected_disk_digest`.
+    pub(crate) fn reconcile_workspace_snapshot(
+        &self,
+        ws: &WorkspaceHandle,
+        snap: WorkspaceSnapshotCapture,
+        expected_base_revision: u64,
+        expected_disk_digest: &str,
+        source_identity: &StorageIdentity,
+        incoming_digest: &str,
+    ) -> Result<String, KernelError> {
+        if ws.host_id != self.host_id || snap.owner_partition != ws.partition {
+            return Err(KernelError::Denied);
+        }
+        if incoming_digest != expected_disk_digest {
+            return Err(KernelError::StaleRevision);
+        }
+        let mut st = self.state.lock();
+        check_grant(&st, &ws.partition, ws.epoch)?;
+        let Some(ctx) = st.fenced_partitions.get(&ws.partition) else {
+            return Err(KernelError::Conflict);
+        };
+        if expected_base_revision != ctx.base_revision {
+            return Err(KernelError::StaleRevision);
+        }
+        if source_identity != &ctx.storage_identity {
+            return Err(KernelError::Conflict);
+        }
+        if snap.tx_revision <= ctx.candidate_revision {
+            return Err(KernelError::Conflict);
+        }
+        if !snap
+            .publication
+            .verify_all_belong_to(&ws.partition.canonical_id())
+        {
+            return Err(KernelError::Denied);
+        }
+        let hash = snap.graph.canonical_hash();
+        st.partitions.insert(
+            ws.partition.clone(),
+            PartitionState {
+                graph: snap.graph,
+                tx_revision: snap.tx_revision,
+                publication: snap.publication,
+                optional_extensions: snap.optional_extensions,
+                required_features: snap.required_features,
+                node_owners: snap.node_owners,
+                node_contributions: snap.node_contributions,
+            },
+        );
+        st.fenced_partitions.remove(&ws.partition);
+        Ok(hash)
+    }
+
     /// Read-only inspection of the workspace's current transaction revision.
     pub fn tx_revision(&self, ws: &WorkspaceHandle) -> Result<u64, KernelError> {
         if ws.host_id != self.host_id {

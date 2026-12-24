@@ -1,0 +1,76 @@
+{
+  "body": {
+    "schema_version": "hcir-schema/1.0",
+    "codec_version": "hcir-codec/1.0",
+    "storage_version": "hcir-storage/1.0",
+    "capability_abi_version": "hcir-cap-abi/1.0",
+    "owner_partition": {
+      "tenant_id": "local",
+      "workspace_id": "default",
+      "principal_id": "owner"
+    },
+    "tx_revision": 3,
+    "graph_canonical_hash": "3c13e4ec9f20413687c172b0f7244fb4a4f3c1dab127069b964507b02aa84aa2",
+    "optional_extensions": {
+      "x_ext": "v1"
+    },
+    "required_features": [],
+    "graph": {
+      "nodes": [
+        {
+          "id": "n_doc",
+          "node_type": "concept",
+          "lifecycle": "ACTIVE",
+          "properties": {
+            "label": "hist-doc"
+          },
+          "created_at": 1.0
+        },
+        {
+          "id": "n_standalone",
+          "node_type": "concept",
+          "lifecycle": "ACTIVE",
+          "properties": {
+            "label": "alpha"
+          },
+          "created_at": 1.0
+        }
+      ],
+      "edges": []
+    },
+    "publication": {
+      "docs": {
+        "23:5:local7:default5:owner:doc1": {
+          "incarnation": 1,
+          "generation": 1,
+          "live_digest": "be6e9bf821c18e9fb186ad69a8ae208b325b9960314577e474759492f4372583",
+          "live_payload": "hist-payload",
+          "pending": {
+            "partition_key": "5:local7:default5:owner",
+            "doc_id": "doc1",
+            "incarnation": 1,
+            "generation": 1,
+            "input_digest": "be6e9bf821c18e9fb186ad69a8ae208b325b9960314577e474759492f4372583",
+            "transform_version": "v1",
+            "projection_kind": "SearchIndex"
+          },
+          "visible": null,
+          "pending_by_kind": {
+            "SearchIndex": {
+              "partition_key": "5:local7:default5:owner",
+              "doc_id": "doc1",
+              "incarnation": 1,
+              "generation": 1,
+              "input_digest": "be6e9bf821c18e9fb186ad69a8ae208b325b9960314577e474759492f4372583",
+              "transform_version": "v1",
+              "projection_kind": "SearchIndex"
+            }
+          },
+          "visible_by_kind": {},
+          "pending_deletions_by_kind": {}
+        }
+      }
+    }
+  },
+  "payload_digest": "367f7b9fe4491b0eaf99500a9bf7067621c8c2af8c35cdffe3287eb5cc231ce0"
+}

@@ -261,6 +261,58 @@ fn write_file_atomic_synced(path: &Path, bytes: &[u8]) -> Result<(), KernelError
     Ok(())
 }
 
+/// Host-local durable uncertainty fence sidecar (`<snapshot>.fence`).
+/// Never written into portable `SnapshotBody` JSON; allows a fresh `Host` after process
+/// restart to reject older backups or divergent same-revision snapshots before clearing.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+struct FenceSidecar {
+    partition: Partition,
+    last_verified_digest: Option<String>,
+    candidate_revision: u64,
+    candidate_digest: String,
+    base_revision: u64,
+}
+
+fn fence_sidecar_path(snapshot_path: &Path) -> std::path::PathBuf {
+    snapshot_path.with_extension("fence")
+}
+
+pub(crate) fn write_fence_sidecar(snapshot_path: &Path, ctx: &RecoveryContext) {
+    let rec = FenceSidecar {
+        partition: ctx.partition.clone(),
+        last_verified_digest: ctx.last_verified_digest.clone(),
+        candidate_revision: ctx.candidate_revision,
+        candidate_digest: ctx.candidate_digest.clone(),
+        base_revision: ctx.base_revision,
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&rec) {
+        let _ = write_file_atomic_synced(&fence_sidecar_path(snapshot_path), &bytes);
+    }
+}
+
+fn read_fence_sidecar(snapshot_path: &Path) -> Result<Option<FenceSidecar>, KernelError> {
+    let fpath = fence_sidecar_path(snapshot_path);
+    let bytes = match fs::read(&fpath) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(KernelError::Io(e.to_string())),
+    };
+    let rec: FenceSidecar =
+        serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
+    Ok(Some(rec))
+}
+
+fn clear_fence_sidecar(snapshot_path: &Path) {
+    let fpath = fence_sidecar_path(snapshot_path);
+    match fs::remove_file(&fpath) {
+        Ok(()) => {
+            let _ = sync_parent_dir(&fpath);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {}
+    }
+}
+
 struct ValidatedSnapshot {
     snap: PersistedSnapshot,
     graph: GraphState,
@@ -566,13 +618,17 @@ impl DurableWorkspaceStore {
         };
         #[cfg(feature = "failpoints")]
         if take_persist_failpoint(PersistFailpoint::AfterRenameBeforeDirSync) {
-            host.fence_partition_with_context(ws, mk_ctx());
+            let ctx = mk_ctx();
+            write_fence_sidecar(path, &ctx);
+            host.fence_partition_with_context(ws, ctx);
             return Err(KernelError::UncertainCommit(
                 "injected dir sync failure after rename".into(),
             ));
         }
         if let Err(err) = sync_parent_dir(path) {
-            host.fence_partition_with_context(ws, mk_ctx());
+            let ctx = mk_ctx();
+            write_fence_sidecar(path, &ctx);
+            host.fence_partition_with_context(ws, ctx);
             return Err(KernelError::UncertainCommit(format!(
                 "parent directory sync failed after rename: {err}"
             )));
@@ -612,6 +668,19 @@ impl DurableWorkspaceStore {
         let tx_rev = validated.snap.body.tx_revision;
         let payload_digest = validated.snap.payload_digest;
         let expected_graph_hash = validated.graph_hash;
+
+        // Enforce durable `<snapshot>.fence` sidecar across process restarts!
+        if let Some(sidecar) = read_fence_sidecar(path)? {
+            if sidecar.partition != ws.partition_clone() {
+                return Err(KernelError::Denied);
+            }
+            let exact_candidate =
+                payload_digest == sidecar.candidate_digest && tx_rev == sidecar.candidate_revision;
+            if !exact_candidate {
+                return Err(KernelError::Conflict);
+            }
+        }
+
         let graph_hash = host.restore_workspace_snapshot(
             ws,
             WorkspaceSnapshotCapture {
@@ -628,7 +697,56 @@ impl DurableWorkspaceStore {
             &source_identity,
             &payload_digest,
         )?;
+        // Only clear the durable fence sidecar once parent directory is synced and
+        // verified state is installed cleanly.
+        if fence_sidecar_path(path).exists() {
+            sync_parent_dir(path)?;
+            clear_fence_sidecar(path);
+        }
         debug_assert_eq!(graph_hash, expected_graph_hash);
+        Ok((graph_hash, payload_digest, tx_rev))
+    }
+
+    /// Explicit, auditable administrative reconciliation for a fenced partition when
+    /// another writer legitimately advanced the authoritative snapshot beyond pending
+    /// replay (`R5` extended write). Never accepts older backups, same-revision
+    /// divergences, alternate paths, or mismatched `expected_disk_digest`.
+    pub fn reconcile_fenced_to_authoritative(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        expected_base_revision: u64,
+        expected_disk_digest: &str,
+        supported_features: &BTreeSet<String>,
+    ) -> Result<(String, String, u64), KernelError> {
+        let _lock = acquire_os_lock(path)?;
+        let tx_lock = host.partition_tx_lock(ws)?;
+        let _tx_guard = tx_lock.lock();
+        host.check_handle_authorized(ws)?;
+        let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
+        let validated = validate_snapshot_bytes(&bytes, &ws.partition_clone(), supported_features)?;
+        let source_identity = StorageIdentity::from_path(path);
+        let tx_rev = validated.snap.body.tx_revision;
+        let payload_digest = validated.snap.payload_digest;
+        let graph_hash = host.reconcile_workspace_snapshot(
+            ws,
+            WorkspaceSnapshotCapture {
+                owner_partition: validated.snap.body.owner_partition,
+                graph: validated.graph,
+                tx_revision: tx_rev,
+                publication: validated.snap.body.publication,
+                optional_extensions: validated.snap.body.optional_extensions,
+                required_features: validated.snap.body.required_features,
+                node_owners: validated.snap.body.node_owners,
+                node_contributions: validated.node_contributions,
+            },
+            expected_base_revision,
+            expected_disk_digest,
+            &source_identity,
+            &payload_digest,
+        )?;
+        sync_parent_dir(path)?;
+        clear_fence_sidecar(path);
         Ok((graph_hash, payload_digest, tx_rev))
     }
 
