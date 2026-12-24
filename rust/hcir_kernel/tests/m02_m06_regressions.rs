@@ -243,3 +243,68 @@ fn m05_m06_os_lock_persistence_and_all_version_validation() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn m03_multiple_projections_share_single_generation_independently() {
+    let mut ledger = PublicationLedger::new();
+    let tickets = ledger
+        .commit_document_with_projections(
+            "p1",
+            "doc1",
+            "payload-v1",
+            "t1",
+            &[
+                ProjectionKind::SearchIndex,
+                ProjectionKind::GraphMaterialization,
+            ],
+        )
+        .unwrap();
+    assert_eq!(tickets.len(), 2);
+    assert_eq!(tickets[0].generation, tickets[1].generation);
+    let gen1 = tickets[0].generation;
+
+    // Publish graph first; search remains pending and invisible.
+    assert_eq!(
+        ledger.publish_projection(&tickets[1], "graph-v1"),
+        PublishOutcome::Published
+    );
+    assert_eq!(
+        ledger
+            .get_visible_kind("p1", "doc1", &ProjectionKind::GraphMaterialization)
+            .map(|v| v.payload.as_str()),
+        Some("graph-v1")
+    );
+    assert!(ledger
+        .get_visible_kind("p1", "doc1", &ProjectionKind::SearchIndex)
+        .is_none());
+    assert_eq!(ledger.pending_count("p1"), 1);
+
+    // Publish search second; both visible with zero pending.
+    assert_eq!(
+        ledger.publish_projection(&tickets[0], "search-v1"),
+        PublishOutcome::Published
+    );
+    assert_eq!(ledger.pending_count("p1"), 0);
+
+    // New source revision invalidates both kinds immediately.
+    let next = ledger
+        .commit_document_with_projections(
+            "p1",
+            "doc1",
+            "payload-v2",
+            "t1",
+            &[
+                ProjectionKind::SearchIndex,
+                ProjectionKind::GraphMaterialization,
+            ],
+        )
+        .unwrap();
+    assert_eq!(next[0].generation, gen1 + 1);
+    assert_eq!(next[1].generation, gen1 + 1);
+    assert!(ledger
+        .get_visible_kind("p1", "doc1", &ProjectionKind::SearchIndex)
+        .is_none());
+    assert!(ledger
+        .get_visible_kind("p1", "doc1", &ProjectionKind::GraphMaterialization)
+        .is_none());
+}

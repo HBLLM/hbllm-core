@@ -176,6 +176,28 @@ fn main() -> ExitCode {
             println!("{gen}");
             ExitCode::SUCCESS
         }
+        "pub-lock-hold" => {
+            if args.len() < 4 {
+                eprintln!("pub-lock-hold requires <ledger_path> <ready_file>");
+                return ExitCode::from(2);
+            }
+            let lock_path = path.with_extension("lock");
+            if let Some(parent) = lock_path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .unwrap();
+            file.lock().unwrap();
+            std::fs::write(&args[3], b"LOCKED").unwrap();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+        }
         "pub-status" => {
             if args.len() < 5 {
                 eprintln!("pub-status requires <ledger_path> <partition> <doc_id>");

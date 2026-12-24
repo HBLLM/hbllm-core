@@ -51,6 +51,12 @@ pub struct DocumentState {
     pub live_payload: Option<String>,
     pub pending: Option<DerivedWorkTicket>,
     pub visible: Option<PublishedProjection>,
+    /// M03: Per-projection independent pending tickets and visible outputs
+    /// sharing the same authoritative source `generation`.
+    #[serde(default)]
+    pub pending_by_kind: BTreeMap<ProjectionKind, DerivedWorkTicket>,
+    #[serde(default)]
+    pub visible_by_kind: BTreeMap<ProjectionKind, PublishedProjection>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -77,18 +83,20 @@ impl PublicationLedger {
         Self::default()
     }
 
-    /// Commit a new document revision and its pending derived-work ticket atomically.
-    pub fn commit_document(
+    /// Commit a new document revision and schedule one or more projections under the
+    /// **same** authoritative source `generation` (M03).
+    pub fn commit_document_with_projections(
         &mut self,
         partition_key: impl Into<String>,
         doc_id: impl Into<String>,
         payload: impl Into<String>,
         transform_version: impl Into<String>,
-        projection_kind: ProjectionKind,
-    ) -> Result<DerivedWorkTicket, KernelError> {
+        projection_kinds: &[ProjectionKind],
+    ) -> Result<Vec<DerivedWorkTicket>, KernelError> {
         let pkey = partition_key.into();
         let did = doc_id.into();
         let body = payload.into();
+        let tv = transform_version.into();
         let digest = blake3::hash(body.as_bytes()).to_hex().to_string();
 
         let entry = self
@@ -101,6 +109,8 @@ impl PublicationLedger {
                 live_payload: None,
                 pending: None,
                 visible: None,
+                pending_by_kind: BTreeMap::new(),
+                visible_by_kind: BTreeMap::new(),
             });
 
         let was_absent = entry.live_digest.is_none();
@@ -117,25 +127,49 @@ impl PublicationLedger {
             .checked_add(1)
             .ok_or(KernelError::Exhausted)?;
 
-        let ticket = DerivedWorkTicket {
-            partition_key: pkey,
-            doc_id: did,
-            incarnation: next_inc,
-            generation: next_gen,
-            input_digest: digest.clone(),
-            transform_version: transform_version.into(),
-            projection_kind,
-        };
-
         entry.incarnation = next_inc;
         entry.generation = next_gen;
-        entry.live_digest = Some(digest);
+        entry.live_digest = Some(digest.clone());
         entry.live_payload = Some(body);
-        entry.pending = Some(ticket.clone());
-        // M03: immediately invalidate prior visible projection on commit so readers
-        // never observe stale r1 while r2 is pending.
         entry.visible = None;
-        Ok(ticket)
+        entry.visible_by_kind.clear();
+        entry.pending_by_kind.clear();
+
+        let mut tickets = Vec::with_capacity(projection_kinds.len());
+        for kind in projection_kinds {
+            let ticket = DerivedWorkTicket {
+                partition_key: pkey.clone(),
+                doc_id: did.clone(),
+                incarnation: next_inc,
+                generation: next_gen,
+                input_digest: digest.clone(),
+                transform_version: tv.clone(),
+                projection_kind: kind.clone(),
+            };
+            entry.pending_by_kind.insert(kind.clone(), ticket.clone());
+            tickets.push(ticket);
+        }
+        entry.pending = tickets.first().cloned();
+        Ok(tickets)
+    }
+
+    /// Commit a new document revision and its pending derived-work ticket atomically.
+    pub fn commit_document(
+        &mut self,
+        partition_key: impl Into<String>,
+        doc_id: impl Into<String>,
+        payload: impl Into<String>,
+        transform_version: impl Into<String>,
+        projection_kind: ProjectionKind,
+    ) -> Result<DerivedWorkTicket, KernelError> {
+        let mut tickets = self.commit_document_with_projections(
+            partition_key,
+            doc_id,
+            payload,
+            transform_version,
+            &[projection_kind],
+        )?;
+        Ok(tickets.remove(0))
     }
 
     /// Commit a durable tombstone, invalidating visible projection and pending work.
@@ -152,6 +186,8 @@ impl PublicationLedger {
             live_payload: None,
             pending: None,
             visible: None,
+            pending_by_kind: BTreeMap::new(),
+            visible_by_kind: BTreeMap::new(),
         });
         let next_gen = entry
             .generation
@@ -162,6 +198,8 @@ impl PublicationLedger {
         entry.live_payload = None;
         entry.pending = None;
         entry.visible = None;
+        entry.pending_by_kind.clear();
+        entry.visible_by_kind.clear();
         Ok(next_gen)
     }
 
@@ -179,11 +217,11 @@ impl PublicationLedger {
         let rendered = rendered_payload.into();
         let output_digest = blake3::hash(rendered.as_bytes()).to_hex().to_string();
 
-        if let Some(vis) = &entry.visible {
+        if let Some(vis) = entry.visible_by_kind.get(&ticket.projection_kind) {
             if vis.generation == ticket.generation
                 && vis.incarnation == ticket.incarnation
                 && vis.input_digest == ticket.input_digest
-                && entry.pending.is_none()
+                && !entry.pending_by_kind.contains_key(&ticket.projection_kind)
             {
                 return if vis.output_digest == output_digest {
                     PublishOutcome::DuplicateReceipt
@@ -196,21 +234,46 @@ impl PublicationLedger {
         let matches_live = entry.generation == ticket.generation
             && entry.incarnation == ticket.incarnation
             && entry.live_digest.as_deref() == Some(ticket.input_digest.as_str())
-            && entry.pending.as_ref() == Some(ticket);
+            && entry.pending_by_kind.get(&ticket.projection_kind) == Some(ticket);
 
         if !matches_live {
             return PublishOutcome::Superseded;
         }
 
-        entry.visible = Some(PublishedProjection {
+        let proj = PublishedProjection {
             generation: ticket.generation,
             incarnation: ticket.incarnation,
             input_digest: ticket.input_digest.clone(),
             output_digest,
             payload: rendered,
-        });
-        entry.pending = None;
+        };
+        entry
+            .visible_by_kind
+            .insert(ticket.projection_kind.clone(), proj.clone());
+        entry.pending_by_kind.remove(&ticket.projection_kind);
+        entry.visible = Some(proj);
+        entry.pending = entry.pending_by_kind.values().next().cloned();
         PublishOutcome::Published
+    }
+
+    /// M03: Return the visible projection for a specific kind only when it matches
+    /// the live document's exact incarnation, generation, and input digest.
+    pub fn get_visible_kind(
+        &self,
+        partition_key: &str,
+        doc_id: &str,
+        kind: &ProjectionKind,
+    ) -> Option<&PublishedProjection> {
+        let doc = self.docs.get(&doc_key(partition_key, doc_id))?;
+        let vis = doc.visible_by_kind.get(kind)?;
+        if vis.generation == doc.generation
+            && vis.incarnation == doc.incarnation
+            && doc.live_digest.as_deref() == Some(vis.input_digest.as_str())
+        {
+            Some(vis)
+        } else {
+            None
+        }
     }
 
     /// M03: Return the visible projection only when it matches the live document's
