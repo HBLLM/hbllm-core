@@ -1,20 +1,18 @@
-//! Integrated single-authority production workspace runtime (Sessions 16–20).
+//! Integrated single-authority production workspace runtime (Sessions 16–21).
 //!
 //! Guarantees:
-//! - Lock order strictly: `os_lock -> partition_tx_lock -> HostState mutex`.
-//! - Private staged candidate (`capture_candidate` -> `save_candidate_locked` ->
-//!   `commit_candidate_if_revision`): concurrent readers on the same `Host` see
-//!   ONLY committed state while a save is paused or failing (`M1-19-02`).
+//! - Strict lock order everywhere: `os_lock -> partition_tx_lock -> HostState mutex`.
+//! - Private candidate staging for BOTH durable intent AND final confirmation
+//!   (`capture_candidate` -> `save_candidate_locked` -> `commit_candidate_if_revision`):
+//!   concurrent readers see ONLY committed state, and failed final saves never expose
+//!   false completion (`T1`–`T3`).
 //! - `Host::set_access`/`revoke` share `partition_tx_lock` with publication and
-//!   deletion, giving ONE unambiguous authorization point (`M1-19-04`).
+//!   deletion, giving ONE unambiguous authorization ordering point (`T4`–`T5`).
 //! - Same-file version upgrades share a physical namespace `(kind, target_id)` and
-//!   replace in place via upsert — never issuing an unconditional delete for the
-//!   older version (`M1-19-01`).
-//! - Independent `AbsenceVerifier` reopens persisted storage and checks exact
-//!   scoped absence across every span — a bare caller boolean can never prove
-//!   deletion (`M1-19-03`).
-//! - Post-rename `UncertainCommit` fences ALL handles on the partition until
-//!   verified reopen (`M1-19-02`).
+//!   replace in place via upsert (`M1-19-01`).
+//! - Independent `AbsenceVerifier` proves exact scoped absence across every span (`M1-19-03`).
+//! - Post-rename `UncertainCommit` or post-save install failure fences ALL handles
+//!   on the partition until verified recovery (`T6`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -42,41 +40,29 @@ pub trait AbsenceVerifier: Send + Sync {
 
 /// Registered projection transformer owning a specific
 /// `(ProjectionKind, adapter_id, target_id, transform_version)` destination.
-///
-/// Both persistence AND verified absence deletion are mandatory.
 pub trait ProjectionTransformer: Send + Sync {
     fn adapter_id(&self) -> &'static str;
     fn projection_kind(&self) -> ProjectionKind;
     fn transform_version(&self) -> &'static str;
 
-    /// Stable logical/physical destination identifier independent of Rust layout
-    /// or process-local pointers. Defaults to `adapter_id()` for single-target adapters.
     fn target_id(&self) -> String {
         self.adapter_id().to_string()
     }
 
-    /// Expected on-disk artifact path resolved independently of any receipt returned
-    /// by `remove_and_persist` (`M1-19-03`).
     fn expected_artifact_path(&self) -> Option<PathBuf> {
         None
     }
 
-    /// Optional independent absence verifier bound to this transformer's storage format.
     fn absence_verifier(&self) -> Option<Arc<dyn AbsenceVerifier>> {
         None
     }
 
-    /// Render, durably persist, and return a file-backed `DurableIndexReceipt`
-    /// bound to `adapter_id()`, `target_id()`, and `ticket`.
     fn apply_and_persist(
         &self,
         ticket: &DerivedWorkTicket,
         payload: &str,
     ) -> Result<DurableIndexReceipt, KernelError>;
 
-    /// Durably remove derived representations for a tombstoned/superseded `ticket`
-    /// and return a `DurableDeletionReceipt` proving verified absence.
-    /// Must be idempotent across crash recovery replays.
     fn remove_and_persist(
         &self,
         ticket: &DerivedWorkTicket,
@@ -86,8 +72,8 @@ pub trait ProjectionTransformer: Send + Sync {
 type TransformerKey = (ProjectionKind, String, String, String);
 
 /// Ordinary production workspace runtime performing automatic startup recovery,
-/// private candidate staging, single-point deletion authorization, independent
-/// absence verification, and partition-wide fencing on uncertain commits.
+/// private candidate staging for both intent and confirmation, single-point
+/// deletion authorization, independent absence verification, and partition fencing.
 pub struct WorkspaceRuntime {
     host: Host,
     ws: WorkspaceHandle,
@@ -96,14 +82,15 @@ pub struct WorkspaceRuntime {
     max_snapshot_bytes: Option<usize>,
     fenced: bool,
     transformers: BTreeMap<TransformerKey, Arc<dyn ProjectionTransformer>>,
-    /// Independently registered verifiers keyed by `(adapter_id, target_id)` (`M1-19-03`).
     verifiers: BTreeMap<(String, String), Arc<dyn AbsenceVerifier>>,
 }
 
 impl WorkspaceRuntime {
     /// Open or initialize a workspace using the ordinary production startup path.
-    /// Rejects ambiguous duplicate transformer registrations (including two adapters
-    /// sharing `(kind, target_id, transform_version)`) with `KernelError::Conflict`.
+    /// Rejects ambiguous duplicate registrations with `KernelError::Conflict`.
+    /// Note: never silently clears an active partition fence on a populated same-`Host`
+    /// partition; verified recovery requires `DurableWorkspaceStore::restore_owned`
+    /// with the exact `expected_tx_revision`.
     pub fn open_or_init(
         host: Host,
         tenant_id: &str,
@@ -170,26 +157,9 @@ impl WorkspaceRuntime {
         };
 
         let recovered = rt.recover_pending_internal_locked()?;
-        if recovered > 0 {
-            let (_hash, digest) = DurableWorkspaceStore::save_owned_locked(
-                &rt.snapshot_path,
-                &rt.host,
-                &rt.ws,
-                rt.last_disk_digest.as_deref(),
-                rt.max_snapshot_bytes,
-            )
-            .inspect_err(|err| {
-                if matches!(err, KernelError::UncertainCommit(_)) {
-                    rt.fenced = true;
-                    rt.host.fence_partition(&rt.ws);
-                }
-            })?;
-            rt.last_disk_digest = Some(digest);
-        }
         Ok((rt, recovered))
     }
 
-    /// Register an independent format-specific absence verifier for `(adapter_id, target_id)`.
     pub fn register_absence_verifier(
         &mut self,
         adapter_id: impl Into<String>,
@@ -269,8 +239,47 @@ impl WorkspaceRuntime {
         Ok(())
     }
 
-    /// Commit a graph node and schedule derived projections using **private candidate staging**
-    /// (`M1-19-02`): live `HostState` is NOT mutated until the durable pending snapshot succeeds!
+    /// Stage a candidate mutation, save it durably, and install it atomically into
+    /// live `HostState` only on success. Returns `Err(UncertainCommit)` and fences the
+    /// entire partition if disk replacement succeeded but durability or install failed.
+    fn save_and_install_candidate_locked(
+        &mut self,
+        base_rev: u64,
+        candidate: crate::authority::PartitionState,
+    ) -> Result<(), KernelError> {
+        match DurableWorkspaceStore::save_candidate_locked(
+            &self.snapshot_path,
+            &self.host,
+            &self.ws,
+            &candidate,
+            self.last_disk_digest.as_deref(),
+            self.max_snapshot_bytes,
+        ) {
+            Ok((_hash, next_digest)) => {
+                if let Err(err) = self
+                    .host
+                    .commit_candidate_if_revision(&self.ws, base_rev, candidate)
+                {
+                    if matches!(err, KernelError::UncertainCommit(_)) {
+                        self.fenced = true;
+                        self.host.fence_partition(&self.ws);
+                    }
+                    return Err(err);
+                }
+                self.last_disk_digest = Some(next_digest);
+                Ok(())
+            }
+            Err(err @ KernelError::UncertainCommit(_)) => {
+                self.fenced = true;
+                self.host.fence_partition(&self.ws);
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Commit a graph node and schedule derived projections using private candidate
+    /// staging for BOTH durable intent AND each per-target confirmation (`T1`–`T3`).
     pub fn commit_and_publish(
         &mut self,
         node: FastNode,
@@ -287,42 +296,17 @@ impl WorkspaceRuntime {
         let _tx_guard = tx_lock.lock();
         self.verify_disk_revision_locked()?;
 
-        // Stage privately — concurrent readers on the same Host see ONLY committed data!
         let (base_rev, mut candidate) = self.host.capture_candidate(&self.ws)?;
         let pkey = self.ws.partition_key();
         let (rev, tickets) =
             candidate.commit_knowledge_with_targets_local(pkey, node, doc_id, content, &targets)?;
+        self.save_and_install_candidate_locked(base_rev, candidate)?;
 
-        match DurableWorkspaceStore::save_candidate_locked(
-            &self.snapshot_path,
-            &self.host,
-            &self.ws,
-            &candidate,
-            self.last_disk_digest.as_deref(),
-            self.max_snapshot_bytes,
-        ) {
-            Ok((_hash, pending_digest)) => {
-                self.host
-                    .commit_candidate_if_revision(&self.ws, base_rev, candidate)?;
-                self.last_disk_digest = Some(pending_digest);
-            }
-            Err(err @ KernelError::UncertainCommit(_)) => {
-                self.fenced = true;
-                self.host.fence_partition(&self.ws);
-                return Err(err);
-            }
-            Err(err) => {
-                // Live HostState was NEVER mutated! Zero leaked reads, zero rollback risk.
-                return Err(err);
-            }
-        }
-
-        // Execute publish tickets first, then any stale cross-destination deletion tickets.
         for ticket in tickets
             .iter()
             .filter(|t| t.operation == TicketOperation::Publish)
         {
-            let out = self.execute_registered_publish_locked(ticket, content)?;
+            let out = self.execute_registered_publish_staged_locked(ticket, content)?;
             if out == PublishOutcome::Conflict || out == PublishOutcome::Superseded {
                 return Err(KernelError::Conflict);
             }
@@ -332,25 +316,12 @@ impl WorkspaceRuntime {
             .filter(|t| t.operation == TicketOperation::Delete)
         {
             if self.resolve_transformer(ticket)?.is_some() {
-                let out = self.execute_registered_deletion_locked(ticket)?;
+                let out = self.execute_registered_deletion_staged_locked(ticket)?;
                 if out == PublishOutcome::Conflict || out == PublishOutcome::Superseded {
                     return Err(KernelError::Conflict);
                 }
             }
         }
-
-        let (_hash, final_digest) = DurableWorkspaceStore::save_owned_locked(
-            &self.snapshot_path,
-            &self.host,
-            &self.ws,
-            self.last_disk_digest.as_deref(),
-            self.max_snapshot_bytes,
-        )
-        .inspect_err(|_| {
-            self.fenced = true;
-            self.host.fence_partition(&self.ws);
-        })?;
-        self.last_disk_digest = Some(final_digest);
         Ok(rev)
     }
 
@@ -365,8 +336,8 @@ impl WorkspaceRuntime {
         self.commit_and_publish(node, doc_id, new_content, transform_version, kinds)
     }
 
-    /// Tombstone `doc_id` using private candidate staging (`M1-19-02`), deriving all
-    /// deletion obligations strictly from durable state (`D3`).
+    /// Tombstone `doc_id` using private candidate staging for BOTH the durable
+    /// tombstone intent AND each per-target confirmed deletion (`T1`–`T3`).
     pub fn tombstone_and_publish(&mut self, doc_id: &str) -> Result<u64, KernelError> {
         self.ensure_not_fenced()?;
         let _lock = crate::store::acquire_os_lock(&self.snapshot_path)?;
@@ -377,37 +348,13 @@ impl WorkspaceRuntime {
         let (base_rev, mut candidate) = self.host.capture_candidate(&self.ws)?;
         let pkey = self.ws.partition_key();
         let (rev, del_tickets) = candidate.tombstone_knowledge_derived_local(&pkey, doc_id)?;
+        self.save_and_install_candidate_locked(base_rev, candidate)?;
 
-        match DurableWorkspaceStore::save_candidate_locked(
-            &self.snapshot_path,
-            &self.host,
-            &self.ws,
-            &candidate,
-            self.last_disk_digest.as_deref(),
-            self.max_snapshot_bytes,
-        ) {
-            Ok((_hash, pending_digest)) => {
-                self.host
-                    .commit_candidate_if_revision(&self.ws, base_rev, candidate)?;
-                self.last_disk_digest = Some(pending_digest);
-            }
-            Err(err @ KernelError::UncertainCommit(_)) => {
-                self.fenced = true;
-                self.host.fence_partition(&self.ws);
-                return Err(err);
-            }
-            Err(err) => {
-                return Err(err);
-            }
-        }
-
-        let mut progressed = false;
         let mut first_err: Option<KernelError> = None;
         for ticket in &del_tickets {
             match self.resolve_transformer(ticket) {
-                Ok(Some(_)) => match self.execute_registered_deletion_locked(ticket) {
-                    Ok(PublishOutcome::Published) => progressed = true,
-                    Ok(PublishOutcome::DuplicateReceipt) => {}
+                Ok(Some(_)) => match self.execute_registered_deletion_staged_locked(ticket) {
+                    Ok(PublishOutcome::Published) | Ok(PublishOutcome::DuplicateReceipt) => {}
                     Ok(_) => {
                         if first_err.is_none() {
                             first_err = Some(KernelError::Conflict);
@@ -426,21 +373,6 @@ impl WorkspaceRuntime {
                     }
                 }
             }
-        }
-
-        if progressed {
-            let (_hash, final_digest) = DurableWorkspaceStore::save_owned_locked(
-                &self.snapshot_path,
-                &self.host,
-                &self.ws,
-                self.last_disk_digest.as_deref(),
-                self.max_snapshot_bytes,
-            )
-            .inspect_err(|_| {
-                self.fenced = true;
-                self.host.fence_partition(&self.ws);
-            })?;
-            self.last_disk_digest = Some(final_digest);
         }
 
         if let Some(err) = first_err {
@@ -480,7 +412,6 @@ impl WorkspaceRuntime {
         self.ws.commit_port().set_optional_extension(key, value)
     }
 
-    /// Stage optional extension update privately and persist (`M1-19-02`).
     pub fn set_optional_extension_and_persist(
         &mut self,
         key: impl Into<String>,
@@ -499,27 +430,7 @@ impl WorkspaceRuntime {
             .tx_revision
             .checked_add(1)
             .ok_or(KernelError::Exhausted)?;
-        match DurableWorkspaceStore::save_candidate_locked(
-            &self.snapshot_path,
-            &self.host,
-            &self.ws,
-            &candidate,
-            self.last_disk_digest.as_deref(),
-            self.max_snapshot_bytes,
-        ) {
-            Ok((_hash, digest)) => {
-                self.host
-                    .commit_candidate_if_revision(&self.ws, base_rev, candidate)?;
-                self.last_disk_digest = Some(digest);
-                Ok(())
-            }
-            Err(err @ KernelError::UncertainCommit(_)) => {
-                self.fenced = true;
-                self.host.fence_partition(&self.ws);
-                Err(err)
-            }
-            Err(err) => Err(err),
-        }
+        self.save_and_install_candidate_locked(base_rev, candidate)
     }
 
     pub fn optional_extensions(&self) -> Result<BTreeMap<String, String>, KernelError> {
@@ -556,22 +467,7 @@ impl WorkspaceRuntime {
         let tx_lock = self.host.partition_tx_lock(&self.ws)?;
         let _tx_guard = tx_lock.lock();
         self.verify_disk_revision_locked()?;
-        let out = self.execute_registered_publish_locked(ticket, payload)?;
-        if out == PublishOutcome::Published {
-            let (_hash, digest) = DurableWorkspaceStore::save_owned_locked(
-                &self.snapshot_path,
-                &self.host,
-                &self.ws,
-                self.last_disk_digest.as_deref(),
-                self.max_snapshot_bytes,
-            )
-            .inspect_err(|_| {
-                self.fenced = true;
-                self.host.fence_partition(&self.ws);
-            })?;
-            self.last_disk_digest = Some(digest);
-        }
-        Ok(out)
+        self.execute_registered_publish_staged_locked(ticket, payload)
     }
 
     pub fn execute_registered_deletion(
@@ -583,22 +479,7 @@ impl WorkspaceRuntime {
         let tx_lock = self.host.partition_tx_lock(&self.ws)?;
         let _tx_guard = tx_lock.lock();
         self.verify_disk_revision_locked()?;
-        let out = self.execute_registered_deletion_locked(ticket)?;
-        if out == PublishOutcome::Published {
-            let (_hash, digest) = DurableWorkspaceStore::save_owned_locked(
-                &self.snapshot_path,
-                &self.host,
-                &self.ws,
-                self.last_disk_digest.as_deref(),
-                self.max_snapshot_bytes,
-            )
-            .inspect_err(|_| {
-                self.fenced = true;
-                self.host.fence_partition(&self.ws);
-            })?;
-            self.last_disk_digest = Some(digest);
-        }
-        Ok(out)
+        self.execute_registered_deletion_staged_locked(ticket)
     }
 
     fn verify_disk_revision_locked(&self) -> Result<(), KernelError> {
@@ -609,8 +490,8 @@ impl WorkspaceRuntime {
         Ok(())
     }
 
-    fn execute_registered_publish_locked(
-        &self,
+    fn execute_registered_publish_staged_locked(
+        &mut self,
         ticket: &DerivedWorkTicket,
         payload: &str,
     ) -> Result<PublishOutcome, KernelError> {
@@ -639,14 +520,25 @@ impl WorkspaceRuntime {
                 payload,
             )?;
         }
-        self.host.confirm_publish_checked(&self.ws, ticket, payload)
+
+        // Stage confirmation privately and save durably BEFORE exposing completion (`T3`).
+        let (base_rev, mut candidate) = self.host.capture_candidate(&self.ws)?;
+        let next_rev = candidate
+            .tx_revision
+            .checked_add(1)
+            .ok_or(KernelError::Exhausted)?;
+        let outcome = candidate.publication.publish_projection(ticket, payload);
+        if outcome == PublishOutcome::Published {
+            candidate.tx_revision = next_rev;
+            self.save_and_install_candidate_locked(base_rev, candidate)?;
+        }
+        Ok(outcome)
     }
 
-    fn execute_registered_deletion_locked(
-        &self,
+    fn execute_registered_deletion_staged_locked(
+        &mut self,
         ticket: &DerivedWorkTicket,
     ) -> Result<PublishOutcome, KernelError> {
-        // Authorize FIRST under partition_tx_lock before resolving/invoking ANY removal.
         let approval = self.host.begin_deletion_checked(&self.ws, ticket)?;
         if approval != PublishOutcome::Published {
             return Ok(approval);
@@ -658,19 +550,18 @@ impl WorkspaceRuntime {
             ))
         })?;
 
+        #[cfg(feature = "failpoints")]
+        crate::store::fire_pause_hook(crate::store::PersistPausePoint::AfterApprovalBeforeRemoval);
+
         let expected_target = transformer.target_id();
         let receipt = transformer.remove_and_persist(ticket)?;
         receipt.verify_persistent(transformer.adapter_id(), &expected_target, ticket)?;
 
-        // M1-19-03: Reject wrong artifact path when expected path is configured.
         if let Some(expected_path) = transformer.expected_artifact_path() {
             if receipt.artifact_path() != Some(expected_path.as_path()) {
                 return Err(KernelError::Conflict);
             }
         }
-
-        // M1-19-03: Independently reopen persisted storage and verify exact scoped
-        // absence across every span — a caller boolean alone cannot prove deletion.
         let vkey = (
             transformer.adapter_id().to_string(),
             expected_target.clone(),
@@ -683,10 +574,27 @@ impl WorkspaceRuntime {
             ))
         })?;
         verifier.verify_absent(ticket, &expected_target)?;
-        self.host.confirm_deletion_checked(&self.ws, ticket)
+
+        #[cfg(feature = "failpoints")]
+        crate::store::fire_pause_hook(
+            crate::store::PersistPausePoint::AfterRemovalBeforeConfirmation,
+        );
+
+        // Stage confirmation privately and save durably BEFORE exposing completion (`T3`).
+        let (base_rev, mut candidate) = self.host.capture_candidate(&self.ws)?;
+        let next_rev = candidate
+            .tx_revision
+            .checked_add(1)
+            .ok_or(KernelError::Exhausted)?;
+        let outcome = candidate.publication.confirm_deletion(ticket);
+        if outcome == PublishOutcome::Published {
+            candidate.tx_revision = next_rev;
+            self.save_and_install_candidate_locked(base_rev, candidate)?;
+        }
+        Ok(outcome)
     }
 
-    fn recover_pending_internal_locked(&self) -> Result<usize, KernelError> {
+    fn recover_pending_internal_locked(&mut self) -> Result<usize, KernelError> {
         let mut recovered = 0usize;
         let pending = self.host.pending_tickets(&self.ws)?;
         for ticket in pending {
@@ -696,7 +604,7 @@ impl WorkspaceRuntime {
             if self.resolve_transformer(&ticket)?.is_none() {
                 continue;
             }
-            let out = self.execute_registered_publish_locked(&ticket, &payload)?;
+            let out = self.execute_registered_publish_staged_locked(&ticket, &payload)?;
             if out == PublishOutcome::Published {
                 recovered += 1;
             }
@@ -706,7 +614,7 @@ impl WorkspaceRuntime {
             if self.resolve_transformer(&ticket)?.is_none() {
                 continue;
             }
-            let out = self.execute_registered_deletion_locked(&ticket)?;
+            let out = self.execute_registered_deletion_staged_locked(&ticket)?;
             if out == PublishOutcome::Published {
                 recovered += 1;
             }

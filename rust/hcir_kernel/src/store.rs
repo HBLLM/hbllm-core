@@ -28,17 +28,45 @@ static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
 pub enum PersistFailpoint {
     BeforeRename,
     AfterRenameBeforeDirSync,
+    FinalSaveFail,
+}
+
+#[cfg(feature = "failpoints")]
+pub type PersistPauseHook = std::sync::Arc<dyn Fn(PersistPausePoint) + Send + Sync>;
+
+#[cfg(feature = "failpoints")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PersistPausePoint {
+    AfterStagingBeforeRename,
+    AfterRenameBeforeHostInstall,
+    AfterApprovalBeforeRemoval,
+    AfterRemovalBeforeConfirmation,
 }
 
 #[cfg(feature = "failpoints")]
 thread_local! {
     static NEXT_PERSIST_FAILPOINT: std::cell::Cell<Option<PersistFailpoint>> =
         const { std::cell::Cell::new(None) };
+    static PAUSE_HOOK: std::cell::RefCell<Option<PersistPauseHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(feature = "failpoints")]
 pub fn arm_persist_failpoint(fp: Option<PersistFailpoint>) {
     NEXT_PERSIST_FAILPOINT.with(|c| c.set(fp));
+}
+
+#[cfg(feature = "failpoints")]
+pub fn set_persist_pause_hook(hook: Option<PersistPauseHook>) {
+    PAUSE_HOOK.with(|h| *h.borrow_mut() = hook);
+}
+
+#[cfg(feature = "failpoints")]
+pub(crate) fn fire_pause_hook(point: PersistPausePoint) {
+    let hook = PAUSE_HOOK.with(|h| h.borrow().clone());
+    if let Some(cb) = hook {
+        cb(point);
+    }
 }
 
 #[cfg(feature = "failpoints")]
@@ -255,6 +283,8 @@ impl DurableWorkspaceStore {
         expected_disk_digest: Option<&str>,
     ) -> Result<(String, String), KernelError> {
         let _lock = acquire_os_lock(path)?;
+        let tx_lock = host.partition_tx_lock(ws)?;
+        let _tx_guard = tx_lock.lock();
         Self::save_owned_locked(path, host, ws, expected_disk_digest, None)
     }
 
@@ -393,6 +423,13 @@ impl DurableWorkspaceStore {
             return Err(err);
         }
         #[cfg(feature = "failpoints")]
+        if take_persist_failpoint(PersistFailpoint::FinalSaveFail) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(KernelError::Io("injected final save failure".into()));
+        }
+        #[cfg(feature = "failpoints")]
+        fire_pause_hook(PersistPausePoint::AfterStagingBeforeRename);
+        #[cfg(feature = "failpoints")]
         if take_persist_failpoint(PersistFailpoint::BeforeRename) {
             let _ = fs::remove_file(&tmp_path);
             return Err(KernelError::Io("injected failure before rename".into()));
@@ -414,6 +451,8 @@ impl DurableWorkspaceStore {
                 "parent directory sync failed after rename: {err}"
             )));
         }
+        #[cfg(feature = "failpoints")]
+        fire_pause_hook(PersistPausePoint::AfterRenameBeforeHostInstall);
         Ok((graph_canonical_hash, payload_digest))
     }
 
@@ -427,6 +466,8 @@ impl DurableWorkspaceStore {
         supported_features: &BTreeSet<String>,
     ) -> Result<(String, String, u64), KernelError> {
         let _lock = acquire_os_lock(path)?;
+        let tx_lock = host.partition_tx_lock(ws)?;
+        let _tx_guard = tx_lock.lock();
         Self::restore_owned_locked(path, host, ws, expected_tx_revision, supported_features)
     }
 
@@ -438,7 +479,7 @@ impl DurableWorkspaceStore {
         expected_tx_revision: Option<u64>,
         supported_features: &BTreeSet<String>,
     ) -> Result<(String, String, u64), KernelError> {
-        host.check_handle_live(ws)?;
+        host.check_handle_authorized(ws)?;
         let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
         let mut snap: PersistedSnapshot =
             serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?;

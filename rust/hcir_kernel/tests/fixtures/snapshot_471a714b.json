@@ -1,0 +1,58 @@
+{
+  "body": {
+    "schema_version": "hcir-schema/1.0",
+    "codec_version": "hcir-codec/1.0",
+    "storage_version": "hcir-storage/1.0",
+    "capability_abi_version": "hcir-cap-abi/1.0",
+    "owner_partition": {
+      "tenant_id": "local",
+      "workspace_id": "default",
+      "principal_id": "owner"
+    },
+    "tx_revision": 3,
+    "graph_canonical_hash": "caa8fd23e4129c39215c6130b328d3bad926b09fd4fcac2142bfedade739f538",
+    "optional_extensions": {},
+    "required_features": [],
+    "graph": {
+      "nodes": [
+        {
+          "id": "n1",
+          "node_type": "concept",
+          "lifecycle": "ACTIVE",
+          "properties": {
+            "label": "alpha"
+          },
+          "created_at": 1.0
+        },
+        {
+          "id": "n2",
+          "node_type": "concept",
+          "lifecycle": "ACTIVE",
+          "properties": {
+            "label": "beta"
+          },
+          "created_at": 1.0
+        }
+      ],
+      "edges": [
+        {
+          "id": "e1",
+          "edge_type": "relates",
+          "sources": [
+            "n1"
+          ],
+          "targets": [
+            "n2"
+          ],
+          "weight": 1.0,
+          "properties": {},
+          "created_at": 2.0
+        }
+      ]
+    },
+    "publication": {
+      "docs": {}
+    }
+  },
+  "payload_digest": "27b15e42ed09f1b33f8a347b26fe04858c86db93f203727f316b0f5ec229712d"
+}

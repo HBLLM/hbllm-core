@@ -310,6 +310,78 @@ impl PartitionState {
         self.tx_revision = next_rev;
         Ok((next_rev, tickets))
     }
+
+    /// Reconcile a whole-graph replacement (`commit_if_hash_matches` / `in_branch`)
+    /// with typed ownership and per-source contributions (Session 21 §3).
+    /// Rejects atomically (`Err(KernelError::Conflict)`) if the candidate edits or
+    /// removes any node carrying `NodeOwner::Document(_)` provenance.
+    pub(crate) fn replace_graph_preserving_ownership(
+        &mut self,
+        candidate: GraphState,
+    ) -> Result<(), KernelError> {
+        let mut all_ids: BTreeSet<String> = self.graph.nodes.keys().cloned().collect();
+        for id in candidate.nodes.keys() {
+            all_ids.insert(id.clone());
+        }
+
+        let mut added: Vec<FastNode> = Vec::new();
+        let mut edited_standalone: Vec<FastNode> = Vec::new();
+        let mut removed_standalone: Vec<String> = Vec::new();
+
+        for id in all_ids {
+            let old_node = self.graph.get_node(&id);
+            let new_node = candidate.get_node(&id);
+            let has_doc_owner = self
+                .node_owners
+                .get(&id)
+                .is_some_and(|owners| owners.iter().any(|o| matches!(o, NodeOwner::Document(_))));
+
+            match (old_node, new_node) {
+                (None, Some(n)) => {
+                    added.push(n.clone());
+                }
+                (Some(_), None) => {
+                    if has_doc_owner {
+                        return Err(KernelError::Conflict);
+                    }
+                    removed_standalone.push(id);
+                }
+                (Some(old), Some(new)) => {
+                    let changed = old.node_type != new.node_type
+                        || old.lifecycle != new.lifecycle
+                        || old.properties != new.properties
+                        || old.created_at.to_bits() != new.created_at.to_bits();
+                    if changed {
+                        if has_doc_owner {
+                            return Err(KernelError::Conflict);
+                        }
+                        edited_standalone.push(new.clone());
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+
+        // Apply reconciled ownership changes only after validation succeeds.
+        for nid in removed_standalone {
+            self.node_owners.remove(&nid);
+            self.node_contributions.remove(&nid);
+        }
+        for n in added.into_iter().chain(edited_standalone) {
+            let nid = n.id.clone();
+            let contrib = NodeContribution::from_node(&n);
+            self.node_owners
+                .entry(nid.clone())
+                .or_default()
+                .insert(NodeOwner::Standalone);
+            self.node_contributions
+                .entry(nid)
+                .or_default()
+                .insert(NodeOwner::Standalone, contrib);
+        }
+        self.graph = candidate;
+        Ok(())
+    }
 }
 
 /// Consistent snapshot captured from a single `HostState` lock acquisition.
@@ -445,13 +517,42 @@ impl Host {
         })
     }
 
-    /// Revalidate that `ws` belongs to this host and still holds an active grant epoch (item 4).
+    /// Revalidate that `ws` belongs to this host, holds an active grant epoch,
+    /// and is NOT fenced by an uncertain commit.
     pub(crate) fn check_handle_live(&self, ws: &WorkspaceHandle) -> Result<(), KernelError> {
         if ws.host_id != self.host_id {
             return Err(KernelError::Denied);
         }
         let st = self.state.lock();
+        check_grant_and_not_fenced(&st, &ws.partition, ws.epoch)
+    }
+
+    /// Revalidate host + live grant epoch ONLY (used by recovery/restore paths that
+    /// are explicitly permitted during a partition fence).
+    pub(crate) fn check_handle_authorized(&self, ws: &WorkspaceHandle) -> Result<(), KernelError> {
+        if ws.host_id != self.host_id {
+            return Err(KernelError::Denied);
+        }
+        let st = self.state.lock();
         check_grant(&st, &ws.partition, ws.epoch)
+    }
+
+    /// Narrow recovery diagnostic returning the partition's current `tx_revision`
+    /// even while fenced, strictly so authorized recovery can pass `expected_tx_revision`
+    /// to `DurableWorkspaceStore::restore_owned`.
+    pub fn diagnostic_tx_revision_for_recovery(
+        &self,
+        ws: &WorkspaceHandle,
+    ) -> Result<u64, KernelError> {
+        if ws.host_id != self.host_id {
+            return Err(KernelError::Denied);
+        }
+        let st = self.state.lock();
+        check_grant(&st, &ws.partition, ws.epoch)?;
+        Ok(st
+            .partitions
+            .get(&ws.partition)
+            .map_or(0, |p| p.tx_revision))
     }
 
     /// Atomically capture graph, tx_revision, publication ledger, tombstones, pending work,
@@ -502,6 +603,7 @@ impl Host {
 
     /// Install a persisted candidate `PartitionState` atomically if live revision still
     /// matches `expected_base_rev` and the handle remains valid and unfenced (`M1-19-02`).
+    /// On failure **after** disk replacement already succeeded, caller must fence.
     pub(crate) fn commit_candidate_if_revision(
         &self,
         ws: &WorkspaceHandle,
@@ -518,7 +620,10 @@ impl Host {
             .get(&ws.partition)
             .map_or(0, |p| p.tx_revision);
         if current_rev != expected_base_rev {
-            return Err(KernelError::StaleRevision);
+            st.fenced_partitions.insert(ws.partition.clone());
+            return Err(KernelError::UncertainCommit(
+                "disk write succeeded but host revision drifted; partition fenced".into(),
+            ));
         }
         st.partitions.insert(ws.partition.clone(), candidate);
         Ok(())
@@ -574,7 +679,7 @@ impl Host {
             return Err(KernelError::Denied);
         }
         let st = self.state.lock();
-        check_grant(&st, &ws.partition, ws.epoch)?;
+        check_grant_and_not_fenced(&st, &ws.partition, ws.epoch)?;
         Ok(st
             .partitions
             .get(&ws.partition)
@@ -590,7 +695,7 @@ impl Host {
             return Err(KernelError::Denied);
         }
         let st = self.state.lock();
-        check_grant(&st, &ws.partition, ws.epoch)?;
+        check_grant_and_not_fenced(&st, &ws.partition, ws.epoch)?;
         let pkey = ws.partition.canonical_id();
         Ok(st
             .partitions
@@ -608,7 +713,7 @@ impl Host {
             return Err(KernelError::Denied);
         }
         let st = self.state.lock();
-        check_grant(&st, &ws.partition, ws.epoch)?;
+        check_grant_and_not_fenced(&st, &ws.partition, ws.epoch)?;
         let pkey = ws.partition.canonical_id();
         Ok(st
             .partitions
@@ -631,39 +736,11 @@ impl Host {
             return Err(KernelError::Denied);
         }
         let st = self.state.lock();
-        check_grant(&st, &ws.partition, ws.epoch)?;
+        check_grant_and_not_fenced(&st, &ws.partition, ws.epoch)?;
         let Some(ps) = st.partitions.get(&ws.partition) else {
             return Ok(PublishOutcome::Superseded);
         };
         Ok(ps.publication.begin_publish(ticket, rendered_payload))
-    }
-
-    /// Phase 2 confirmation against the workspace-owned publication ledger (bumps `tx_revision`).
-    pub(crate) fn confirm_publish_checked(
-        &self,
-        ws: &WorkspaceHandle,
-        ticket: &DerivedWorkTicket,
-        rendered_payload: &str,
-    ) -> Result<PublishOutcome, KernelError> {
-        if ws.host_id != self.host_id
-            || ticket.partition_key != ws.partition.canonical_id()
-            || ticket.operation != TicketOperation::Publish
-        {
-            return Err(KernelError::Denied);
-        }
-        let mut st = self.state.lock();
-        check_grant(&st, &ws.partition, ws.epoch)?;
-        let Some(ps) = st.partitions.get_mut(&ws.partition) else {
-            return Ok(PublishOutcome::Superseded);
-        };
-        let out = ps.publication.publish_projection(ticket, rendered_payload);
-        if out == PublishOutcome::Published {
-            ps.tx_revision = ps
-                .tx_revision
-                .checked_add(1)
-                .ok_or(KernelError::Exhausted)?;
-        }
-        Ok(out)
     }
 
     /// Read-only inspection of pending deletion tickets owned by `ws`.
@@ -675,7 +752,7 @@ impl Host {
             return Err(KernelError::Denied);
         }
         let st = self.state.lock();
-        check_grant(&st, &ws.partition, ws.epoch)?;
+        check_grant_and_not_fenced(&st, &ws.partition, ws.epoch)?;
         let pkey = ws.partition.canonical_id();
         Ok(st.partitions.get(&ws.partition).map_or_else(Vec::new, |p| {
             p.publication.pending_deletion_tickets_for(&pkey)
@@ -696,38 +773,11 @@ impl Host {
             return Err(KernelError::Denied);
         }
         let st = self.state.lock();
-        check_grant(&st, &ws.partition, ws.epoch)?;
+        check_grant_and_not_fenced(&st, &ws.partition, ws.epoch)?;
         let Some(ps) = st.partitions.get(&ws.partition) else {
             return Ok(PublishOutcome::Superseded);
         };
         Ok(ps.publication.begin_deletion(ticket))
-    }
-
-    /// Confirm durable deletion of a pending tombstone ticket (bumps `tx_revision`).
-    pub(crate) fn confirm_deletion_checked(
-        &self,
-        ws: &WorkspaceHandle,
-        ticket: &DerivedWorkTicket,
-    ) -> Result<PublishOutcome, KernelError> {
-        if ws.host_id != self.host_id
-            || ticket.partition_key != ws.partition.canonical_id()
-            || ticket.operation != TicketOperation::Delete
-        {
-            return Err(KernelError::Denied);
-        }
-        let mut st = self.state.lock();
-        check_grant(&st, &ws.partition, ws.epoch)?;
-        let Some(ps) = st.partitions.get_mut(&ws.partition) else {
-            return Ok(PublishOutcome::Superseded);
-        };
-        let out = ps.publication.confirm_deletion(ticket);
-        if out == PublishOutcome::Published {
-            ps.tx_revision = ps
-                .tx_revision
-                .checked_add(1)
-                .ok_or(KernelError::Exhausted)?;
-        }
-        Ok(out)
     }
 
     /// Read-only access to the workspace's preserved optional schema extensions.
@@ -739,7 +789,7 @@ impl Host {
             return Err(KernelError::Denied);
         }
         let st = self.state.lock();
-        check_grant(&st, &ws.partition, ws.epoch)?;
+        check_grant_and_not_fenced(&st, &ws.partition, ws.epoch)?;
         Ok(st
             .partitions
             .get(&ws.partition)
@@ -789,17 +839,20 @@ impl WorkspaceHandle {
     }
 }
 
+/// Error precedence: unauthorized/revoked callers ALWAYS receive `Denied`
+/// before checking whether the partition is fenced.
 fn check_grant_and_not_fenced(
     st: &HostState,
     partition: &Partition,
     epoch: GrantEpoch,
 ) -> Result<(), KernelError> {
+    check_grant(st, partition, epoch)?;
     if st.fenced_partitions.contains(partition) {
         return Err(KernelError::UncertainCommit(
             "partition is fenced after uncertain commit; reopen via open_or_init".into(),
         ));
     }
-    check_grant(st, partition, epoch)
+    Ok(())
 }
 
 fn check_grant(
@@ -841,7 +894,7 @@ impl ReadView {
 
     pub fn node_count(&self) -> Result<usize, KernelError> {
         let st = self.state.lock();
-        check_grant(&st, &self.partition, self.epoch)?;
+        check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
         Ok(st
             .partitions
             .get(&self.partition)
@@ -850,7 +903,7 @@ impl ReadView {
 
     pub fn edge_count(&self) -> Result<usize, KernelError> {
         let st = self.state.lock();
-        check_grant(&st, &self.partition, self.epoch)?;
+        check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
         Ok(st
             .partitions
             .get(&self.partition)
@@ -859,7 +912,7 @@ impl ReadView {
 
     pub fn canonical_hash(&self) -> Result<String, KernelError> {
         let st = self.state.lock();
-        check_grant(&st, &self.partition, self.epoch)?;
+        check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
         Ok(st
             .partitions
             .get(&self.partition)
@@ -869,7 +922,7 @@ impl ReadView {
 
     pub fn snapshot(&self) -> Result<GraphState, KernelError> {
         let st = self.state.lock();
-        check_grant(&st, &self.partition, self.epoch)?;
+        check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
         Ok(st
             .partitions
             .get(&self.partition)
@@ -1004,25 +1057,31 @@ impl CommitPort {
         key: impl Into<String>,
         value: impl Into<String>,
     ) -> Result<(), KernelError> {
+        let tx_lock = self.lock_tx();
+        let _tx_guard = tx_lock.lock();
         let mut st = self.state.lock();
-        check_grant(&st, &self.partition, self.epoch)?;
+        check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
         let ps = st.partitions.entry(self.partition.clone()).or_default();
-        ps.optional_extensions.insert(key.into(), value.into());
-        ps.tx_revision = ps
+        let next_rev = ps
             .tx_revision
             .checked_add(1)
             .ok_or(KernelError::Exhausted)?;
+        ps.optional_extensions.insert(key.into(), value.into());
+        ps.tx_revision = next_rev;
         Ok(())
     }
 
-    /// Replace partition graph only if current hash matches `expected_hash` (CAS).
+    /// Replace partition graph only if current hash matches `expected_hash` (CAS),
+    /// preserving typed ownership and refusing edits/removals of document-owned nodes.
     pub fn commit_if_hash_matches(
         &self,
         expected_hash: &str,
         candidate: GraphState,
     ) -> Result<String, KernelError> {
+        let tx_lock = self.lock_tx();
+        let _tx_guard = tx_lock.lock();
         let mut st = self.state.lock();
-        check_grant(&st, &self.partition, self.epoch)?;
+        check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
         let current_hash = st
             .partitions
             .get(&self.partition)
@@ -1031,34 +1090,54 @@ impl CommitPort {
         if current_hash != expected_hash {
             return Err(KernelError::StaleRevision);
         }
-        let next_hash = candidate.canonical_hash();
         let ps = st.partitions.entry(self.partition.clone()).or_default();
-        ps.graph = candidate;
-        ps.tx_revision = ps
+        let next_rev = ps
             .tx_revision
             .checked_add(1)
             .ok_or(KernelError::Exhausted)?;
-        Ok(next_hash)
+        ps.replace_graph_preserving_ownership(candidate)?;
+        ps.tx_revision = next_rev;
+        Ok(ps.graph.canonical_hash())
     }
 
-    /// Isolated branch helper: mutates a copy-on-write snapshot and commits via CAS
-    /// only if the closure succeeds; any error leaves the workspace untouched.
+    /// Isolated branch helper: mutates a copy-on-write snapshot outside locks and
+    /// commits via CAS on BOTH `tx_revision` AND canonical hash, preserving ownership.
     pub fn in_branch<F, T>(&self, f: F) -> Result<(T, String), KernelError>
     where
         F: FnOnce(&mut GraphState) -> Result<T, KernelError>,
     {
-        let (base_hash, mut branch) = {
+        let (base_rev, base_hash, mut branch) = {
             let st = self.state.lock();
-            check_grant(&st, &self.partition, self.epoch)?;
-            let current = st
-                .partitions
-                .get(&self.partition)
-                .map(|p| p.graph.clone())
-                .unwrap_or_default();
-            (current.canonical_hash(), current.snapshot())
+            check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
+            let ps = st.partitions.get(&self.partition);
+            let rev = ps.map_or(0, |p| p.tx_revision);
+            let current = ps.map(|p| p.graph.clone()).unwrap_or_default();
+            (rev, current.canonical_hash(), current.snapshot())
         };
         let value = f(&mut branch)?;
-        let new_hash = self.commit_if_hash_matches(&base_hash, branch)?;
-        Ok((value, new_hash))
+        let tx_lock = self.lock_tx();
+        let _tx_guard = tx_lock.lock();
+        let mut st = self.state.lock();
+        check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
+        let current_rev = st
+            .partitions
+            .get(&self.partition)
+            .map_or(0, |p| p.tx_revision);
+        let current_hash = st
+            .partitions
+            .get(&self.partition)
+            .map(|p| p.graph.canonical_hash())
+            .unwrap_or_else(|| GraphState::default().canonical_hash());
+        if current_rev != base_rev || current_hash != base_hash {
+            return Err(KernelError::StaleRevision);
+        }
+        let ps = st.partitions.entry(self.partition.clone()).or_default();
+        let next_rev = ps
+            .tx_revision
+            .checked_add(1)
+            .ok_or(KernelError::Exhausted)?;
+        ps.replace_graph_preserving_ownership(branch)?;
+        ps.tx_revision = next_rev;
+        Ok((value, ps.graph.canonical_hash()))
     }
 }

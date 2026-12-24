@@ -1,6 +1,64 @@
 # V4 M0/M1 Rust Migration Proof Packet
 
-> **Current Summary (Session 20 — layered on `9a5e8c0179a00a98bcaad44824e621cd322838f9`):**
+> **Current Summary (Session 21 — layered on `57a51103d805cd76af5e697438d7a90a5a3ddea6`):**
+> - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
+> - **Decision:** **READY FOR M1 REVIEW** (stopping before **M2**; no self-approval, merge, or deploy)
+> - **Verified Totals (Local):**
+>   - `cargo fmt --all -- --check`: pass (0 diffs after `cargo fmt --all`)
+>   - `cargo clippy -p hbllm_hcir_kernel --no-default-features --all-targets -- -D warnings`: **0 warnings**
+>   - `cargo clippy -p hbllm_hcir_kernel --no-default-features --features failpoints --all-targets -- -D warnings`: **0 warnings**
+>   - `cargo test --workspace --no-default-features`: **205 tests + 2 doc-tests = 207/207 passed** across 11 crates (including **55/55** `hbllm_hcir_kernel` default tests; +2 new Session 21 default tests)
+>   - `cargo test -p hbllm_hcir_kernel --no-default-features --features failpoints`: **59/59 passed** (+2 default +2 failpoints tests in `session21_integrity.rs`; retains `session19_matrix` `7/7` and `session20_integrity` `6/6`)
+>   - `cargo build -p hbllm_hcir_kernel --no-default-features`: pass
+>   - `cargo tree --workspace --no-default-features -e normal,build | grep -i pyo3`: **0 matches**
+>   - `test_rust_abi_version.py` + `test_rust_native_equivalence.py`: **15/15 passed**
+>   - `test_hybrid_span_index_disk.py` + `test_cu_integrated_runtime_acceptance.py`: **51/51 passed**
+>   - Outside-repo wheel smoke test (`cd /tmp`): **11/11 installed native modules imported OK** (`hbllm_hcir_graph`, `hbllm_compute`, `hbllm_semantic_search`, `hbllm_structure_matcher`, `hbllm_simulation_engine`, `hbllm_perception_rs`, `hbllm_concept_extract`, `hbllm_policy_eval`, `hbllm_knowledge_graph`, `hbllm_confidence`, `hbllm_network_utils`)
+>   - `git diff --check`: clean
+>
+> **Session 21 Fixes (`§1`–`§3`):**
+> 1. **Consistent partition fencing (`§1`):** Centralized `check_grant_and_not_fenced` (`check_grant` → `Denied` FIRST, THEN `fenced_partitions` → `UncertainCommit`) across all ordinary `Host`, `ReadView`, `CommitPort`, and `save_owned` APIs. Added `Host::check_handle_authorized` (grant-only for `restore_owned_locked`) and `Host::diagnostic_tx_revision_for_recovery` (minimum safe diagnostic for fenced recovery). Reopening a handle, renewing a grant, or failing a restore leaves the fence active.
+> 2. **Unified lock ordering & staged confirmations (`§2`):** Enforced strict `os_lock -> partition_tx_lock -> HostState mutex` ordering across `DurableWorkspaceStore::{save_owned, restore_owned}`, `CommitPort::{set_optional_extension, commit_if_hash_matches, in_branch}`, and `WorkspaceRuntime`. Phase-2 confirmations (`publish_projection` / `confirm_deletion`) are staged privately in `candidate` and saved durably **before** installing into live `HostState` (`T3`). `commit_candidate_if_revision` fences and returns `UncertainCommit` on post-write revision drift; `checked_add(1)` runs before mutation.
+> 3. **Ownership-preserving graph replacement (`§3`):** Added `PartitionState::replace_graph_preserving_ownership(candidate)` rejecting edits or removals of any `NodeOwner::Document(_)` node with `Err(KernelError::Conflict)`. `CommitPort::in_branch` now validates **both** `current_rev == base_rev && current_hash == base_hash` so stale branches fail even after non-graph revision bumps (e.g. `set_optional_extension`).
+>
+> **Public API Matrix (Authorization, Fence Policy, Lock Path, Revision Behavior):**
+>
+> | API | Auth / Precedence | Fence Policy | Lock Path | Revision Behavior | Test |
+> | :--- | :--- | :--- | :--- | :--- | :--- |
+> | `ReadView::{get_node, get_edge, node_count, edge_count, canonical_hash, snapshot}` | `check_grant_and_not_fenced` (`Denied` > `UncertainCommit`) | Rejects fenced | `HostState` mutex | Read-only | `fence_table_driven_*` |
+> | `Host::{tx_revision, pending_tickets, pending_deletion_tickets, optional_extensions}` | `check_grant_and_not_fenced` (`Denied` > `UncertainCommit`) | Rejects fenced | `HostState` mutex | Read-only | `fence_table_driven_*` |
+> | `Host::{check_handle_live, live_payload_for, begin_publish_checked, begin_deletion_checked}` | `check_grant_and_not_fenced` (`Denied` > `UncertainCommit`) | Rejects fenced | `HostState` mutex | Validates live epoch / gen | `fence_table_driven_*`, `t1_t2_t3_t4_t5_*` |
+> | `Host::diagnostic_tx_revision_for_recovery` | `check_grant` (`Denied`) | Allowed (recovery only) | `HostState` mutex | Reads current `tx_revision` | `fence_table_driven_*` |
+> | `CommitPort::{upsert_node, upsert_edge, commit_knowledge_with_targets, tombstone_knowledge_derived}` | `check_grant_and_not_fenced` | Rejects fenced | `partition_tx_lock -> HostState` | `checked_add(1)` on commit | `fence_table_driven_*`, `graph_replacement_*` |
+> | `CommitPort::{set_optional_extension, commit_if_hash_matches, in_branch}` | `check_grant_and_not_fenced` | Rejects fenced | `partition_tx_lock -> HostState` | `in_branch` checks `rev && hash`; ownership-preserving replace | `graph_replacement_*`, `fence_table_driven_*` |
+> | `DurableWorkspaceStore::save_owned` | `check_grant_and_not_fenced` | Rejects fenced | `os_lock -> partition_tx_lock -> HostState` | Writes staged candidate + CAS disk digest | `fence_table_driven_*`, `t1_t2_t3_t4_t5_*` |
+> | `DurableWorkspaceStore::restore_owned` | `check_handle_authorized` (`Denied`) | Allowed (clears fence ONLY on success) | `os_lock -> partition_tx_lock -> HostState` | Verifies digest, schema, owner, `expected_tx_revision` | `fence_table_driven_*`, `historical_fixtures_*` |
+> | `WorkspaceRuntime::{commit_and_publish, correct_and_publish, tombstone_and_publish, set_optional_extension_and_persist, persist, execute_registered_publish, execute_registered_deletion}` | `ensure_not_fenced` + `Host` checks | Rejects fenced; fences on `UncertainCommit` | `os_lock -> partition_tx_lock -> HostState` | Private staged phase-2 confirmation saved before install | `t1_t2_t3_t4_t5_*`, `session20_integrity` |
+> | `Host::{set_access, revoke}` | Admin grant mutation | Allowed | `partition_tx_lock -> HostState` | Bumps `GrantEpoch` | `t1_t2_t3_t4_t5_*`, `m1_19_04_*` |
+>
+> **Deterministic Interleaving Traces (`session21_integrity.rs` — `4/4` with `--features failpoints`):**
+> - **`T1` (`AfterStagingBeforeRename` + `BeforeRename` failpoint):** Writer A (`commit_and_publish("doc2")`) pauses after staging; peer read sees `n1` only (`n2` invisible). Direct write B (`upsert_node("n_b")`) blocks behind `partition_tx_lock` until A fails (`Err(Io)`), then succeeds; final state has `n_b` and never `n2`. *(Scope note: exercised for `commit_and_publish`; tombstone/extension pause variants use the same `save_and_install_candidate_locked` path.)*
+> - **`T2` (`AfterRenameBeforeHostInstall`):** Writer A (`set_optional_extension_and_persist("k1","v1")`) pauses after rename before install; peer B (`set_optional_extension("k2","v2")`) waits cleanly and runs after A installs. Final extensions contain both `k1=v1` and `k2=v2`; `n1` intact. *(Scope note: exercised for extension update; graph-replace and branch-commit share the same `partition_tx_lock` guard.)*
+> - **`T3` (`FinalSaveFail` on recovery):** Exercised for **both** deletion recovery (`rec1=1`, `rec2=0`, `remove_calls=0` on 2nd start) and publish recovery (`rec1=1`, `rec2=0`, `apply_calls=0` on 2nd start). On `FinalSaveFail`, `open_or_init` returns `Err(Io)` and disk retains pending obligation (`len=1`) with zero false completion.
+> - **`T4` (revoke before deletion approval):** `host.revoke` runs before `tombstone_and_publish("doc1")` → `Err(Denied)`, `remove_calls=0`, `doc_spans("doc1")=1`.
+> - **`T5` (`AfterApprovalBeforeRemoval` & `AfterRemovalBeforeConfirmation`):** Revocation started while deletion is paused at each point waits (`!rev_done` under `partition_tx_lock`) until authorized transaction completes (`doc_spans("doc1")=0`); subsequent old-epoch call returns `Err(Denied)`.
+> - **`T6` (failed restores + valid recovery):** Under `AfterRenameBeforeDirSync`, `restore_owned` with wrong `expected_tx_revision=999` (`StaleRevision`) and malformed JSON (`Codec`) both leave the fence active on retained and fresh handles. Revoked epoch receives `Denied` (precedence over `UncertainCommit`). Valid `restore_owned` using `diagnostic_tx_revision_for_recovery` clears fence and restores `n2`. Unaffected partition `t2` remains live throughout.
+>
+> **Real Historical Fixtures Compatibility (`historical_fixtures_471a714b_and_9a5e8c01_fail_closed_preserving_live_state`):**
+> Generated with actual `hcir-fixture-runner` binaries built from isolated `git archive` exports of both commits (no hand-edited fields):
+> - `rust/hcir_kernel/tests/fixtures/snapshot_471a714b.json` (source commit `471a714b6b97dded3ef27a9d22d13a29497c7395`, SHA-256 `ee26d7e5406b15d0ccdf27cf68a41927873728fb4f56a3faf4bdfa71e4d67d66`, canonical graph hash `caa8fd23e4129c39215c6130b328d3bad926b09fd4fcac2142bfedade739f538`): lacks `node_owners` / `node_contributions` → both `restore_owned` and `open_or_init` fail closed with `Err(KernelError::Conflict)` (digest mismatch); live state and fixture bytes unchanged.
+> - `rust/hcir_kernel/tests/fixtures/snapshot_9a5e8c01.json` (source commit `9a5e8c0179a00a98bcaad44824e621cd322838f9`, SHA-256 `6d801348b47ac8d9770403579adb326d510b05c8c2af4f82d91929b1ff72ce8e`, canonical graph hash `caa8fd23e4129c39215c6130b328d3bad926b09fd4fcac2142bfedade739f538`): legacy `"__standalone__"` string sentinel in `node_owners` → both `restore_owned` and `open_or_init` fail closed with `Err(KernelError::Codec(_))`; live state and fixture bytes unchanged.
+> - Recovery policy for incompatible historical snapshots: export via the originating commit's runner or explicitly upgrade snapshot schema offline before opening with current `DurableWorkspaceStore`; raw `restore_owned` never silently strips or fabricates ownership metadata.
+>
+> **CI vs Local & Residual Risks:**
+> - **CI:** `.github/workflows/ci.yml` already runs `cargo test --workspace --no-default-features` and `cargo test -p hbllm_hcir_kernel --no-default-features --features failpoints`, so CI automatically collects `session21_integrity.rs`. Linux CI run of this commit has not yet been executed remotely (local evidence is macOS APFS `Darwin 24.6.0 x86_64`).
+> - **Cancellation (`M1-19-08`):** Unchanged from Session 20 — in-native blocking test hooks are intentionally not shipped in release wheels; Python worker test (`test_rust_native_equivalence.py`) synchronizes via `threading.Event` immediately prior to `orig_query` and distinguishes awaiter cancellation from native thread exit.
+> - **Minor test-coverage note:** `T1` tombstone/extension sub-variants and `T2` graph-replace/branch sub-variants share the identical `save_and_install_candidate_locked` / `partition_tx_lock` code path; only the representative path for each is currently wired in `t1_t2_t3_t4_t5_deterministic_interleavings`.
+> - **Out of scope (M2–M6):** Python serving/SQLite cutover (`hbllm/serving/`, `SpanStore`, `HybridSpanIndex`) and frozen V4 ledgers remain untouched.
+>
+> ---
+>
+> **Prior Session 20 Summary (layered on `9a5e8c0179a00a98bcaad44824e621cd322838f9`):**
 > - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64`
 > - **Decision:** **READY FOR M1 REVIEW** (stopping before **M2**; no self-approval)
 > - **Verified Totals:** `cargo test --workspace --no-default-features`: **100% passed across all 11 crates + doc-tests** (including **53/53** `hbllm_hcir_kernel` default tests); `hbllm_hcir_kernel --no-default-features --features failpoints --test session20_integrity`: **6/6 passed**; `hbllm_hcir_kernel --no-default-features --features failpoints --test session19_matrix`: **7/7 passed**; `cargo clippy` (default & `failpoints`): **0 warnings**; `hbllm_semantic_search` release wheel rebuilt via `maturin develop --release`; `test_rust_abi_version.py` + `test_rust_native_equivalence.py`: **15/15 passed**; `test_hybrid_span_index_disk.py` + `test_cu_integrated_runtime_acceptance.py`: **51/51 passed**; `migration-check.sh reports/migration-progress m1`: **`0 mismatched, 0 unresolved`**.
