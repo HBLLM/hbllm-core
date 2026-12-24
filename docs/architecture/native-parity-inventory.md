@@ -1,13 +1,19 @@
-# Function-Level Native Rust Parity Inventory (V4 M0/M1)
+# Function-Level Native Rust Parity Inventory (V4 M0–M5 Foundations)
 
-> **Deployment distinction:** The Cargo workspace contains **11 pure-Rust library crates** (all compile & pass tests under `--no-default-features` with zero `pyo3`/`numpy`/`Python`) and **10 Python extension wheel crates** (`cdylib` via PyO3 when default features are enabled). `hcir_kernel` is a pure-Rust crate with no Python extension wheel (`hcir-fixture-runner` binary only).
+> **Deployment distinction:** The Cargo workspace now contains **15 pure-Rust crates** (all compile & pass **224/224** tests under `--no-default-features` with zero `pyo3`/`numpy`/`Python`) and **10 Python extension wheel crates** (`cdylib` via PyO3 when default features are enabled). The 5 pure-Rust core crates (`hcir_kernel`, `hcir_codec`, `hcir_vm`, `hcir_cognition`, `hcir_node`) carry `#![forbid(unsafe_code)]` (except `hcir_codec` which also has zero `unsafe`) and zero Python dependency.
+>
+> **Honest M6 Status (Python Removal NOT Complete):** `699` `.py` files remain in `hbllm/` (`427` `hcir`, `70` `serving`, `47` `network`, `34` `perception`, `22` `runtime`, `16` `security`, `16` `benchmarks`, `15` `drivers`, `12` `actions`, `7` `cli`, `6` `persistence`, `5` `utils`, `5` `hbpkg`, `4` `plugin`, `3` `training`, `3` `observability`, `3` `config`, `2` `native`, `2` root) and `313` `.py` files remain in `plugins/`. M2–M5 now have verified standalone pure-Rust core crates and CLIs (`hcir-codec`, `hbllm-node`), while full HTTP/MCP/WebRTC/plugin/legacy-test parity and Python deletion (M6) remain follow-on waves.
 
-## Summary Across All 11 Workspace Crates
+## Summary Across All 15 Workspace Crates
 
 | Crate | Pure-Rust Modules | Python Binding Layer | Status | Remaining Python-Gated Computation |
 | :--- | :--- | :--- | :--- | :--- |
 | `hcir_graph` | `chunk`, `fold_events`, `graph`, `hash`, `algorithms` | `python.rs` | ✅ **FULL** | None |
-| `hcir_kernel` | `authority`, `contracts`, `ontology`, `publication`, `runtime`, `store`, `bin/hcir-fixture-runner` | *(none — pure Rust)* | ✅ **FULL** | None |
+| `hcir_kernel` *(M1/R0)* | `authority`, `contracts`, `ontology`, `publication`, `runtime`, `store`, `bin/hcir-fixture-runner` | *(none — pure Rust)* | ✅ **FULL** | None |
+| `hcir_codec` *(M2/R1)* | `ast`, `value`, `bytecode`, `seed`, `text`, `package`, `bin/hcir-codec` | *(none — pure Rust)* | ✅ **FOUNDATION** *(7/7)* | Full `sexpr.py` typed-node schema & YAML seed/manifest parity |
+| `hcir_vm` *(M3/R2)* | `registers`, `vm` (12 opcodes), `turn` (`TurnEngine`) | *(none — pure Rust)* | ✅ **FOUNDATION** *(3/3)* | Full `interpreter.py` unification/pattern engine, event bus & async stream |
+| `hcir_cognition` *(M4/R3)* | `fuzzy`, `planning`, `learning`, `integrated` (`IntegratedRuntime`) | *(none — pure Rust)* | ✅ **FOUNDATION** *(4/4)* | Full cortical/world/grounding/language/vision/audio/SNN parity |
+| `hcir_node` *(M5/R4)* | `config`, `bin/hbllm-node` (`status`, `health`, `diagnostics`, `validate-seed`, `validate-package`, `turn`) | *(none — pure Rust)* | ✅ **FOUNDATION** *(1/1)* | HTTP/MCP/SSE/WS server, networking, plugins, Docker/Helm |
 | `data_tools` | `clean`, `dedup` | `python.rs` | ✅ **FULL** | None |
 | `tokenizer` | `trainer`, `vocab` | `python.rs` | ✅ **FULL** | None |
 | `structure_matcher` | `matcher` | `mod python` | ✅ **FULL** | None |

@@ -1,0 +1,28 @@
+[package]
+name = "hbllm_hcir_cognition"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust M4/R3 integrated cognitive domain layer: fuzzy logic ALUs, DAG plan validator, bottom-up skill induction, and multimodal integrated turn orchestrator (zero Python/PyO3)."
+
+[lib]
+name = "hbllm_hcir_cognition"
+crate-type = ["rlib"]
+
+[features]
+default = []
+
+[dependencies]
+hbllm_compute = { path = "../compute_kernel", default-features = false }
+hbllm_concept_extract = { path = "../concept_extract", default-features = false }
+hbllm_hcir_codec = { path = "../hcir_codec", default-features = false }
+hbllm_hcir_graph = { path = "../hcir_graph", default-features = false }
+hbllm_hcir_kernel = { path = "../hcir_kernel", default-features = false }
+hbllm_hcir_vm = { path = "../hcir_vm", default-features = false }
+hbllm_knowledge_graph = { path = "../knowledge_graph", default-features = false }
+hbllm_perception_rs = { path = "../perception", default-features = false }
+hbllm_semantic_search = { path = "../semantic_search", default-features = false }
+hbllm_simulation_engine = { path = "../simulation_engine", default-features = false }
+hbllm_structure_matcher = { path = "../structure_matcher", default-features = false }
+blake3 = "1.5.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

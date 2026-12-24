@@ -8,7 +8,11 @@ members = [
     "rust/concept_extract",
     "rust/perception",
     "rust/hcir_graph",
+    "rust/hcir_codec",
     "rust/hcir_kernel",
+    "rust/hcir_vm",
+    "rust/hcir_cognition",
+    "rust/hcir_node",
     "rust/simulation_engine",
     "rust/structure_matcher",
 ]

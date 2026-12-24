@@ -1,0 +1,510 @@
+//! Pure-Rust 12-opcode ISA v2 register-unification VM executing strictly through
+//! `hbllm_hcir_kernel::Host` and `WorkspaceHandle` (State Ownership Invariant).
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use hbllm_hcir_codec::{verify_stream, InstructionStream, Opcode, StreamLimits};
+use hbllm_hcir_graph::FastNode;
+use hbllm_hcir_kernel::{Host, KernelError, WorkspaceHandle};
+use serde::{Deserialize, Serialize};
+
+use crate::registers::{CallFrame, CallStack, RegisterFile};
+
+/// Deterministic VM execution errors.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum VmError {
+    VerificationFailed(String),
+    InvalidRegister(String),
+    FuelExhausted(u64),
+    CallDepthExceeded(usize),
+    CallCycle(String),
+    Cancelled,
+    SyscallDenied(String),
+    SyscallFailed(String),
+    Kernel(String),
+    InvalidOperand(String),
+    UnknownBranchTarget(String),
+    UnknownCallee(String),
+    UnmatchedMerge,
+    UnmatchedRollback,
+}
+
+impl From<KernelError> for VmError {
+    fn from(err: KernelError) -> Self {
+        VmError::Kernel(format!("{err:?}"))
+    }
+}
+
+/// Allowlisted Layer-0 syscall router invoked by `Opcode::Execute`.
+pub trait SyscallRouter: Send + Sync {
+    fn execute(
+        &self,
+        capability: &str,
+        params: &BTreeMap<String, serde_json::Value>,
+        ws: &WorkspaceHandle,
+    ) -> Result<serde_json::Value, VmError>;
+}
+
+/// Default deny-all syscall router (zero ambient authority).
+pub struct DenyAllSyscalls;
+
+impl SyscallRouter for DenyAllSyscalls {
+    fn execute(
+        &self,
+        capability: &str,
+        _params: &BTreeMap<String, serde_json::Value>,
+        _ws: &WorkspaceHandle,
+    ) -> Result<serde_json::Value, VmError> {
+        Err(VmError::SyscallDenied(capability.to_string()))
+    }
+}
+
+/// Single step recorded in a deterministic VM execution trace.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TraceStep {
+    pub step: usize,
+    pub opcode: Opcode,
+    pub label: Option<String>,
+    pub fuel_remaining: u64,
+    pub revision_after: u64,
+    pub status: String,
+}
+
+/// Immutable result of executing an [`InstructionStream`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VmResult {
+    pub yielded: BTreeMap<String, serde_json::Value>,
+    pub registers: BTreeMap<String, serde_json::Value>,
+    pub steps: Vec<TraceStep>,
+    pub fuel_used: u64,
+    pub final_revision: u64,
+    pub trace_digest: String,
+}
+
+/// Resource and control bounds for one VM invocation.
+#[derive(Clone, Debug)]
+pub struct VmConfig {
+    pub max_fuel: u64,
+    pub max_call_depth: usize,
+    pub stream_limits: StreamLimits,
+    pub cancel_token: Option<Arc<AtomicBool>>,
+}
+
+impl Default for VmConfig {
+    fn default() -> Self {
+        Self {
+            max_fuel: 1_000,
+            max_call_depth: 16,
+            stream_limits: StreamLimits::default(),
+            cancel_token: None,
+        }
+    }
+}
+
+/// Staged mutation buffered during a `FORK` speculation branch.
+#[derive(Clone, Debug)]
+enum ForkOp {
+    Upsert(FastNode),
+    Retract(String),
+}
+
+struct ForkFrame {
+    base_revision: u64,
+    staged: Vec<ForkOp>,
+    registers: RegisterFile,
+}
+
+/// Pure-Rust ISA v2 register-unification VM.
+pub struct HcirVm {
+    syscalls: Arc<dyn SyscallRouter>,
+    skills: BTreeMap<String, InstructionStream>,
+}
+
+impl HcirVm {
+    pub fn new(syscalls: Arc<dyn SyscallRouter>) -> Self {
+        Self {
+            syscalls,
+            skills: BTreeMap::new(),
+        }
+    }
+
+    pub fn register_skill(&mut self, name: impl Into<String>, stream: InstructionStream) {
+        self.skills.insert(name.into(), stream);
+    }
+
+    /// Execute `stream` deterministically under `host`/`ws` authority.
+    pub fn execute(
+        &self,
+        stream: &InstructionStream,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        config: &VmConfig,
+    ) -> Result<VmResult, VmError> {
+        verify_stream(stream, config.stream_limits).map_err(|errs| {
+            VmError::VerificationFailed(
+                errs.into_iter()
+                    .map(|e| format!("@{}: {}", e.index, e.message))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )
+        })?;
+
+        let mut fuel = config.max_fuel;
+        let mut regs = RegisterFile::new();
+        let mut vars: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        let mut call_stack = CallStack::new(config.max_call_depth);
+        let mut forks: Vec<ForkFrame> = Vec::new();
+        let mut steps = Vec::new();
+        let mut yielded = BTreeMap::new();
+        let mut active_stream: Vec<&InstructionStream> = vec![stream];
+        let mut pc_stack: Vec<usize> = vec![0];
+
+        loop {
+            if config
+                .cancel_token
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::SeqCst))
+            {
+                return Err(VmError::Cancelled);
+            }
+            let Some(&cur_stream) = active_stream.last() else {
+                break;
+            };
+            let cur_pc = *pc_stack.last().unwrap_or(&0);
+            if cur_pc >= cur_stream.instructions.len() {
+                if let Some(frame) = call_stack.pop() {
+                    active_stream.pop();
+                    pc_stack.pop();
+                    regs = frame.registers;
+                    if let Some(caller_pc) = pc_stack.last_mut() {
+                        *caller_pc = frame.return_pc;
+                    }
+                    continue;
+                }
+                break;
+            }
+            if fuel == 0 {
+                return Err(VmError::FuelExhausted(config.max_fuel));
+            }
+            fuel -= 1;
+
+            let ins = &cur_stream.instructions[cur_pc];
+            let mut next_pc = cur_pc + 1;
+            let mut status = "ok".to_string();
+
+            match ins.opcode {
+                Opcode::Assert => {
+                    let id = ins
+                        .params
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| VmError::InvalidOperand("ASSERT missing 'id'".to_string()))?
+                        .to_string();
+                    let node_type = ins
+                        .params
+                        .get("node_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("concept")
+                        .to_string();
+                    let mut properties = HashMap::new();
+                    if let Some(obj) = ins.params.get("properties").and_then(|v| v.as_object()) {
+                        for (k, v) in obj {
+                            let s = resolve_str_or_json(v, &regs, &vars);
+                            properties.insert(k.clone(), s);
+                        }
+                    }
+                    let node = FastNode {
+                        id: id.clone(),
+                        node_type,
+                        lifecycle: "ACTIVE".to_string(),
+                        properties,
+                        created_at: 1.0,
+                    };
+                    if let Some(fork) = forks.last_mut() {
+                        fork.staged.push(ForkOp::Upsert(node));
+                        status = "staged_in_fork".to_string();
+                    } else {
+                        ws.commit_port().upsert_node(node)?;
+                    }
+                    if let Some(bind) = ins.params.get("bind").and_then(|v| v.as_str()) {
+                        regs.set(bind, serde_json::json!(id))?;
+                    }
+                }
+                Opcode::Retract => {
+                    let id = ins
+                        .params
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            VmError::InvalidOperand("RETRACT missing 'id'".to_string())
+                        })?;
+                    let resolved = resolve_token(id, &regs, &vars);
+                    if let Some(fork) = forks.last_mut() {
+                        fork.staged.push(ForkOp::Retract(resolved));
+                        status = "staged_retract".to_string();
+                    } else if let Some(mut existing) = ws.read_view().get_node(&resolved)? {
+                        existing.lifecycle = "RETRACTED".to_string();
+                        ws.commit_port().upsert_node(existing)?;
+                    } else {
+                        status = "not_found".to_string();
+                    }
+                }
+                Opcode::Query | Opcode::Unify => {
+                    let target_id = ins.params.get("id").and_then(|v| v.as_str());
+                    let node_type = ins.params.get("node_type").and_then(|v| v.as_str());
+                    let view = ws.read_view();
+                    let matched: Option<serde_json::Value> = if let Some(id) = target_id {
+                        let resolved = resolve_token(id, &regs, &vars);
+                        view.get_node(&resolved)?.map(|n| {
+                            serde_json::json!({
+                                "id": n.id,
+                                "node_type": n.node_type,
+                                "properties": n.properties,
+                            })
+                        })
+                    } else {
+                        let snap = view.snapshot()?;
+                        let nt = node_type.unwrap_or("concept");
+                        snap.nodes_of_type(nt).into_iter().next().map(|n| {
+                            serde_json::json!({
+                                "id": n.id,
+                                "node_type": n.node_type,
+                                "properties": n.properties,
+                            })
+                        })
+                    };
+                    if let Some(val) = matched {
+                        if let Some(bind) = ins.params.get("bind").and_then(|v| v.as_str()) {
+                            regs.set(bind, val.clone())?;
+                        }
+                        if let Some(bv) = ins.params.get("bind_var").and_then(|v| v.as_str()) {
+                            vars.insert(bv.to_string(), val);
+                        }
+                        status = "matched".to_string();
+                    } else {
+                        status = "no_match".to_string();
+                    }
+                }
+                Opcode::Execute => {
+                    let cap = ins
+                        .params
+                        .get("capability")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            VmError::InvalidOperand("EXECUTE missing 'capability'".to_string())
+                        })?;
+                    let res = self.syscalls.execute(cap, &ins.params, ws)?;
+                    if let Some(bind) = ins.params.get("bind").and_then(|v| v.as_str()) {
+                        regs.set(bind, res)?;
+                    }
+                }
+                Opcode::Wait => {
+                    status = "waited".to_string();
+                }
+                Opcode::Fork => {
+                    let base_rev = host.tx_revision(ws)?;
+                    forks.push(ForkFrame {
+                        base_revision: base_rev,
+                        staged: Vec::new(),
+                        registers: regs.clone(),
+                    });
+                    status = format!("fork_depth_{}", forks.len());
+                }
+                Opcode::Merge => {
+                    let fork = forks.pop().ok_or(VmError::UnmatchedMerge)?;
+                    let cur_rev = host.tx_revision(ws)?;
+                    if cur_rev != fork.base_revision {
+                        return Err(VmError::Kernel(
+                            "Conflict: revision drifted during FORK".to_string(),
+                        ));
+                    }
+                    let port = ws.commit_port();
+                    for op in fork.staged {
+                        match op {
+                            ForkOp::Upsert(n) => {
+                                port.upsert_node(n)?;
+                            }
+                            ForkOp::Retract(id) => {
+                                if let Some(mut existing) = ws.read_view().get_node(&id)? {
+                                    existing.lifecycle = "RETRACTED".to_string();
+                                    port.upsert_node(existing)?;
+                                }
+                            }
+                        }
+                    }
+                    status = "merged".to_string();
+                }
+                Opcode::Rollback => {
+                    let fork = forks.pop().ok_or(VmError::UnmatchedRollback)?;
+                    regs = fork.registers;
+                    status = "rolled_back".to_string();
+                }
+                Opcode::Branch => {
+                    let cond_ok = match ins.params.get("if_bound").and_then(|v| v.as_str()) {
+                        Some(slot) => regs.is_bound(slot)?,
+                        None => true,
+                    };
+                    let key = if cond_ok {
+                        if ins.params.contains_key("then_label") {
+                            "then_label"
+                        } else {
+                            "target"
+                        }
+                    } else {
+                        "else_label"
+                    };
+                    if let Some(lbl) = ins.params.get(key).and_then(|v| v.as_str()) {
+                        let target_pc = cur_stream
+                            .instructions
+                            .iter()
+                            .position(|i| i.label.as_deref() == Some(lbl))
+                            .ok_or_else(|| VmError::UnknownBranchTarget(lbl.to_string()))?;
+                        next_pc = target_pc;
+                        status = format!("jump:{lbl}");
+                    } else {
+                        status = "fallthrough".to_string();
+                    }
+                }
+                Opcode::Call => {
+                    let callee = ins
+                        .params
+                        .get("skill")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            VmError::InvalidOperand("CALL missing 'skill'".to_string())
+                        })?;
+                    let target = self
+                        .skills
+                        .get(callee)
+                        .ok_or_else(|| VmError::UnknownCallee(callee.to_string()))?;
+                    let rev = host.tx_revision(ws)?;
+                    let args_bytes = serde_json::to_vec(&ins.params)
+                        .map_err(|e| VmError::InvalidOperand(e.to_string()))?;
+                    let frame = CallFrame {
+                        callee_id: callee.to_string(),
+                        args_digest: blake3::hash(&args_bytes).to_hex().to_string(),
+                        graph_revision: rev,
+                        return_pc: cur_pc + 1,
+                        registers: regs.clone(),
+                    };
+                    call_stack.push(frame)?;
+                    active_stream.push(target);
+                    pc_stack.push(0);
+                    status = format!("call:{callee}");
+                    let rev_after = host.tx_revision(ws)?;
+                    steps.push(TraceStep {
+                        step: steps.len(),
+                        opcode: ins.opcode,
+                        label: ins.label.clone(),
+                        fuel_remaining: fuel,
+                        revision_after: rev_after,
+                        status,
+                    });
+                    continue;
+                }
+                Opcode::Return => {
+                    if let Some(arr) = ins.params.get("yield").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let Some(slot) = item.as_str() {
+                                if let Some(val) = regs.get(slot)? {
+                                    yielded.insert(slot.to_string(), val.clone());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(frame) = call_stack.pop() {
+                        active_stream.pop();
+                        pc_stack.pop();
+                        regs = frame.registers;
+                        for (k, v) in &yielded {
+                            let _ = regs.set(k, v.clone());
+                        }
+                        if let Some(caller_pc) = pc_stack.last_mut() {
+                            *caller_pc = frame.return_pc;
+                        }
+                        status = "returned_frame".to_string();
+                        let rev_after = host.tx_revision(ws)?;
+                        steps.push(TraceStep {
+                            step: steps.len(),
+                            opcode: ins.opcode,
+                            label: ins.label.clone(),
+                            fuel_remaining: fuel,
+                            revision_after: rev_after,
+                            status,
+                        });
+                        continue;
+                    }
+                    status = "returned_root".to_string();
+                    let rev_after = host.tx_revision(ws)?;
+                    steps.push(TraceStep {
+                        step: steps.len(),
+                        opcode: ins.opcode,
+                        label: ins.label.clone(),
+                        fuel_remaining: fuel,
+                        revision_after: rev_after,
+                        status,
+                    });
+                    break;
+                }
+            }
+
+            let rev_after = host.tx_revision(ws)?;
+            steps.push(TraceStep {
+                step: steps.len(),
+                opcode: ins.opcode,
+                label: ins.label.clone(),
+                fuel_remaining: fuel,
+                revision_after: rev_after,
+                status,
+            });
+            if let Some(slot_pc) = pc_stack.last_mut() {
+                *slot_pc = next_pc;
+            }
+        }
+
+        let final_revision = host.tx_revision(ws)?;
+        let trace_bytes =
+            serde_json::to_vec(&steps).map_err(|e| VmError::InvalidOperand(e.to_string()))?;
+        Ok(VmResult {
+            yielded,
+            registers: regs.snapshot(),
+            steps,
+            fuel_used: config.max_fuel - fuel,
+            final_revision,
+            trace_digest: blake3::hash(&trace_bytes).to_hex().to_string(),
+        })
+    }
+}
+
+fn resolve_token(
+    raw: &str,
+    regs: &RegisterFile,
+    vars: &BTreeMap<String, serde_json::Value>,
+) -> String {
+    if let Ok(Some(v)) = regs.get(raw) {
+        return v
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| v.to_string());
+    }
+    if let Some(v) = vars.get(raw) {
+        return v
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| v.to_string());
+    }
+    raw.to_string()
+}
+
+fn resolve_str_or_json(
+    v: &serde_json::Value,
+    regs: &RegisterFile,
+    vars: &BTreeMap<String, serde_json::Value>,
+) -> String {
+    match v {
+        serde_json::Value::String(s) => resolve_token(s, regs, vars),
+        other => other.to_string(),
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "hbllm_hcir_codec"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust M2/R1 HCIR S-expression codec, BLAKE3 digests, ISA v2 bytecode verifier, multilingual span tokenizer, seed validator, and .hbpkg manifest codec (zero Python/PyO3)."
+
+[lib]
+name = "hbllm_hcir_codec"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "hcir-codec"
+path = "src/bin/hcir-codec.rs"
+
+[features]
+default = []
+
+[dependencies]
+blake3 = "1.5.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
