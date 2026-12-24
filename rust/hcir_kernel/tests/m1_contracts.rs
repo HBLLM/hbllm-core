@@ -139,6 +139,7 @@ fn g21_r20a_mandatory_rejection_fixture() {
             },
         )
         .unwrap()
+        .unwrap()
         .plan_whole_override(SupportEntry {
             version: 8,
             weight_millionths: 200_000,
@@ -152,6 +153,7 @@ fn g21_r20a_mandatory_rejection_fixture() {
                 weight_millionths: 700_000,
             },
         )
+        .unwrap()
         .unwrap();
 
     let gen_before = s.generation;

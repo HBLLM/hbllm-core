@@ -39,6 +39,7 @@ pub struct PublishedProjection {
     pub generation: u64,
     pub incarnation: u64,
     pub input_digest: String,
+    pub output_digest: String,
     pub payload: String,
 }
 
@@ -56,6 +57,7 @@ pub struct DocumentState {
 pub enum PublishOutcome {
     Published,
     DuplicateReceipt,
+    Conflict,
     Superseded,
 }
 
@@ -130,6 +132,9 @@ impl PublicationLedger {
         entry.live_digest = Some(digest);
         entry.live_payload = Some(body);
         entry.pending = Some(ticket.clone());
+        // M03: immediately invalidate prior visible projection on commit so readers
+        // never observe stale r1 while r2 is pending.
+        entry.visible = None;
         Ok(ticket)
     }
 
@@ -171,6 +176,8 @@ impl PublicationLedger {
         let Some(entry) = self.docs.get_mut(&key) else {
             return PublishOutcome::Superseded;
         };
+        let rendered = rendered_payload.into();
+        let output_digest = blake3::hash(rendered.as_bytes()).to_hex().to_string();
 
         if let Some(vis) = &entry.visible {
             if vis.generation == ticket.generation
@@ -178,7 +185,11 @@ impl PublicationLedger {
                 && vis.input_digest == ticket.input_digest
                 && entry.pending.is_none()
             {
-                return PublishOutcome::DuplicateReceipt;
+                return if vis.output_digest == output_digest {
+                    PublishOutcome::DuplicateReceipt
+                } else {
+                    PublishOutcome::Conflict
+                };
             }
         }
 
@@ -195,10 +206,26 @@ impl PublicationLedger {
             generation: ticket.generation,
             incarnation: ticket.incarnation,
             input_digest: ticket.input_digest.clone(),
-            payload: rendered_payload.into(),
+            output_digest,
+            payload: rendered,
         });
         entry.pending = None;
         PublishOutcome::Published
+    }
+
+    /// M03: Return the visible projection only when it matches the live document's
+    /// exact incarnation, generation, and input digest.
+    pub fn get_visible(&self, partition_key: &str, doc_id: &str) -> Option<&PublishedProjection> {
+        let doc = self.docs.get(&doc_key(partition_key, doc_id))?;
+        let vis = doc.visible.as_ref()?;
+        if vis.generation == doc.generation
+            && vis.incarnation == doc.incarnation
+            && doc.live_digest.as_deref() == Some(vis.input_digest.as_str())
+        {
+            Some(vis)
+        } else {
+            None
+        }
     }
 
     pub fn get(&self, partition_key: &str, doc_id: &str) -> Option<&DocumentState> {

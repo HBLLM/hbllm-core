@@ -1,12 +1,14 @@
-//! Durable file-backed workspace snapshot + publication ledger for fresh-process reopen.
+//! Durable file-backed workspace snapshot + OS-locked publication store (M02, M05, M06).
 
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::Path;
 
 use hbllm_hcir_graph::{FastEdge, FastNode, GraphState};
 use serde::{Deserialize, Serialize};
 
-use crate::authority::{Host, KernelError, WorkspaceHandle};
+use crate::authority::{Host, KernelError, Partition, WorkspaceHandle};
 use crate::ontology::{
     Envelope, CAPABILITY_ABI_VERSION, CODEC_VERSION, SCHEMA_VERSION, STORAGE_VERSION,
 };
@@ -19,16 +21,45 @@ struct PersistedGraph {
 }
 
 #[derive(Serialize, Deserialize)]
-struct PersistedSnapshot {
+struct SnapshotBody {
     schema_version: String,
     codec_version: String,
     storage_version: String,
     capability_abi_version: String,
+    owner_partition: Partition,
+    optional_extensions: BTreeMap<String, String>,
+    required_features: BTreeSet<String>,
     graph: PersistedGraph,
     publication: PublicationLedger,
 }
 
-/// Atomic file-backed persistence helper for M1 standalone reopen tests.
+#[derive(Serialize, Deserialize)]
+struct PersistedSnapshot {
+    body: SnapshotBody,
+    payload_digest: String,
+}
+
+fn digest_body(body: &SnapshotBody) -> Result<String, KernelError> {
+    let bytes = serde_json::to_vec(body).map_err(|e| KernelError::Codec(e.to_string()))?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
+}
+
+fn write_file_atomic_synced(path: &Path, bytes: &[u8]) -> Result<(), KernelError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| KernelError::Io(e.to_string()))?;
+    }
+    let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
+    let mut file = File::create(&tmp_path).map_err(|e| KernelError::Io(e.to_string()))?;
+    file.write_all(bytes)
+        .map_err(|e| KernelError::Io(e.to_string()))?;
+    file.sync_all()
+        .map_err(|e| KernelError::Io(e.to_string()))?;
+    drop(file);
+    fs::rename(&tmp_path, path).map_err(|e| KernelError::Io(e.to_string()))?;
+    Ok(())
+}
+
+/// Atomic, integrity-checked, authority-scoped persistence helper (M02, M06).
 pub struct DurableWorkspaceStore;
 
 impl DurableWorkspaceStore {
@@ -38,7 +69,8 @@ impl DurableWorkspaceStore {
         ws: &WorkspaceHandle,
         publication: &PublicationLedger,
     ) -> Result<String, KernelError> {
-        let graph = host.export_partition(ws.partition()).unwrap_or_default();
+        let (owner_partition, graph) = host.export_partition_checked(ws)?;
+
         let mut nodes: Vec<FastNode> = graph
             .nodes
             .keys()
@@ -53,26 +85,25 @@ impl DurableWorkspaceStore {
             .collect();
         edges.sort_by(|a, b| a.id.cmp(&b.id));
 
-        let payload = PersistedSnapshot {
+        let body = SnapshotBody {
             schema_version: SCHEMA_VERSION.to_string(),
             codec_version: CODEC_VERSION.to_string(),
             storage_version: STORAGE_VERSION.to_string(),
             capability_abi_version: CAPABILITY_ABI_VERSION.to_string(),
+            owner_partition,
+            optional_extensions: BTreeMap::new(),
+            required_features: BTreeSet::new(),
             graph: PersistedGraph { nodes, edges },
             publication: publication.clone(),
         };
-
+        let payload_digest = digest_body(&body)?;
+        let snap = PersistedSnapshot {
+            body,
+            payload_digest,
+        };
         let bytes =
-            serde_json::to_vec_pretty(&payload).map_err(|e| KernelError::Codec(e.to_string()))?;
-
-        // Write atomically via temp file + rename so crash never leaves partial state.
-        let tmp_path = path.with_extension("tmp");
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| KernelError::Io(e.to_string()))?;
-        }
-        fs::write(&tmp_path, &bytes).map_err(|e| KernelError::Io(e.to_string()))?;
-        fs::rename(&tmp_path, path).map_err(|e| KernelError::Io(e.to_string()))?;
-
+            serde_json::to_vec_pretty(&snap).map_err(|e| KernelError::Codec(e.to_string()))?;
+        write_file_atomic_synced(path, &bytes)?;
         Ok(graph.canonical_hash())
     }
 
@@ -81,86 +112,93 @@ impl DurableWorkspaceStore {
         host: &Host,
         ws: &WorkspaceHandle,
     ) -> Result<(String, PublicationLedger), KernelError> {
+        Self::load_into_with_cas(path, host, ws, None, &BTreeSet::new())
+    }
+
+    pub fn load_into_with_cas(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        expected_current_hash: Option<&str>,
+        supported_features: &BTreeSet<String>,
+    ) -> Result<(String, PublicationLedger), KernelError> {
         let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
         let snap: PersistedSnapshot =
             serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
+
+        // M02: Verify integrity digest across all snapshot sections before mutating state.
+        let computed = digest_body(&snap.body)?;
+        if computed != snap.payload_digest {
+            return Err(KernelError::Conflict);
+        }
+
+        // M06: Preserve and validate all version domains and required features.
         let env = Envelope {
-            schema_version: snap.schema_version,
-            codec_version: snap.codec_version,
-            storage_version: snap.storage_version,
-            capability_abi_version: snap.capability_abi_version,
+            schema_version: snap.body.schema_version,
+            codec_version: snap.body.codec_version,
+            storage_version: snap.body.storage_version,
+            capability_abi_version: snap.body.capability_abi_version,
             payload_json: String::new(),
-            optional_extensions: Default::default(),
-            required_features: Default::default(),
+            optional_extensions: snap.body.optional_extensions,
+            required_features: snap.body.required_features,
         };
-        env.validate(&Default::default())?;
+        env.validate(supported_features)?;
 
         let mut graph = GraphState::new();
-        for node in snap.graph.nodes {
+        for node in snap.body.graph.nodes {
             graph = graph.with_node_added(node);
         }
-        for edge in snap.graph.edges {
+        for edge in snap.body.graph.edges {
             graph = graph.with_edge_added(edge);
         }
-        let hash = graph.canonical_hash();
-        host.import_partition(ws.partition().clone(), graph);
-        Ok((hash, snap.publication))
+
+        let hash = host.import_partition_checked(
+            ws,
+            &snap.body.owner_partition,
+            graph,
+            expected_current_hash,
+        )?;
+        Ok((hash, snap.body.publication))
     }
 }
 
-/// Pure-Rust cross-process file-locked durable store for `PublicationLedger` (G20).
-/// Uses atomic temp-file + rename and an exclusive lockfile so independent OS
-/// processes serialize pointer swaps without losing or overwriting newer generations.
+/// Pure-Rust cross-process OS-locked durable store for `PublicationLedger` (M05, G20).
+/// Uses `std::fs::File::lock()` (kernel-managed advisory lock, automatically released
+/// on process death / SIGKILL) plus synced atomic temp-file replacement.
 pub struct DurablePublicationStore;
 
-struct LockGuard(std::path::PathBuf);
-
-impl Drop for LockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
 impl DurablePublicationStore {
-    fn acquire_lock(path: &Path) -> Result<LockGuard, KernelError> {
+    fn acquire_lock(path: &Path) -> Result<File, KernelError> {
         let lock_path = path.with_extension("lock");
         if let Some(parent) = lock_path.parent() {
             fs::create_dir_all(parent).map_err(|e| KernelError::Io(e.to_string()))?;
         }
-        for _ in 0..500 {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(_) => return Ok(LockGuard(lock_path)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(e) => return Err(KernelError::Io(e.to_string())),
-            }
-        }
-        Err(KernelError::Exhausted)
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| KernelError::Io(e.to_string()))?;
+        file.lock().map_err(|e| KernelError::Io(e.to_string()))?;
+        Ok(file)
     }
 
     pub fn load(path: &Path) -> Result<PublicationLedger, KernelError> {
-        if !path.exists() {
-            return Ok(PublicationLedger::new());
-        }
-        let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(PublicationLedger::new());
+            }
+            Err(e) => return Err(KernelError::Io(e.to_string())),
+        };
         serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))
     }
 
     fn write_atomic(path: &Path, ledger: &PublicationLedger) -> Result<(), KernelError> {
         let bytes =
             serde_json::to_vec_pretty(ledger).map_err(|e| KernelError::Codec(e.to_string()))?;
-        let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| KernelError::Io(e.to_string()))?;
-        }
-        fs::write(&tmp_path, &bytes).map_err(|e| KernelError::Io(e.to_string()))?;
-        fs::rename(&tmp_path, path).map_err(|e| KernelError::Io(e.to_string()))?;
-        Ok(())
+        write_file_atomic_synced(path, &bytes)
     }
 
     pub fn commit_document(
@@ -171,7 +209,7 @@ impl DurablePublicationStore {
         transform_version: &str,
         kind: ProjectionKind,
     ) -> Result<DerivedWorkTicket, KernelError> {
-        let _guard = Self::acquire_lock(path)?;
+        let _lock = Self::acquire_lock(path)?;
         let mut ledger = Self::load(path)?;
         let ticket =
             ledger.commit_document(partition_key, doc_id, payload, transform_version, kind)?;
@@ -184,7 +222,7 @@ impl DurablePublicationStore {
         partition_key: &str,
         doc_id: &str,
     ) -> Result<u64, KernelError> {
-        let _guard = Self::acquire_lock(path)?;
+        let _lock = Self::acquire_lock(path)?;
         let mut ledger = Self::load(path)?;
         let gen = ledger.commit_tombstone(partition_key, doc_id)?;
         Self::write_atomic(path, &ledger)?;
@@ -196,7 +234,7 @@ impl DurablePublicationStore {
         ticket: &DerivedWorkTicket,
         rendered_payload: &str,
     ) -> Result<PublishOutcome, KernelError> {
-        let _guard = Self::acquire_lock(path)?;
+        let _lock = Self::acquire_lock(path)?;
         let mut ledger = Self::load(path)?;
         let outcome = ledger.publish_projection(ticket, rendered_payload);
         if outcome == PublishOutcome::Published {

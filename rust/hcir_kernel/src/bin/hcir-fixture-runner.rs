@@ -186,9 +186,8 @@ fn main() -> ExitCode {
             match ledger.get(&args[3], &args[4]) {
                 Some(doc) => {
                     let live = doc.live_payload.as_deref().unwrap_or("NONE");
-                    let vis = doc
-                        .visible
-                        .as_ref()
+                    let vis = ledger
+                        .get_visible(&args[3], &args[4])
                         .map(|v| v.payload.as_str())
                         .unwrap_or("NONE");
                     println!("live={live} visible={vis} pending={pending}");

@@ -8,11 +8,14 @@
 //!   permanently denied.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use hbllm_hcir_graph::{FastEdge, FastNode, GraphState};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+
+static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Opaque server-verified partition key. Never constructed by cognitive code.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -74,14 +77,24 @@ struct HostState {
 }
 
 /// Administrative host boundary. Never exposed to plugins or cognitive code.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Host {
+    host_id: u64,
     state: Arc<Mutex<HostState>>,
+}
+
+impl Default for Host {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Host {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            host_id: NEXT_HOST_ID.fetch_add(1, Ordering::Relaxed),
+            state: Arc::new(Mutex::new(HostState::default())),
+        }
     }
 
     /// Grant or revoke access for an authenticated `(tenant, workspace, principal)`.
@@ -135,25 +148,66 @@ impl Host {
             _ => return Err(KernelError::Denied),
         };
         Ok(WorkspaceHandle {
+            host_id: self.host_id,
             state: Arc::clone(&self.state),
             partition,
             epoch,
         })
     }
 
-    /// Export a copy of the graph state for a partition (host persistence only).
-    pub(crate) fn export_partition(&self, partition: &Partition) -> Option<GraphState> {
-        self.state.lock().graphs.get(partition).cloned()
+    /// Export a verified copy of the workspace's graph state (M02).
+    /// Rejects handles from another host, revoked/stale epochs, and missing partitions.
+    pub(crate) fn export_partition_checked(
+        &self,
+        ws: &WorkspaceHandle,
+    ) -> Result<(Partition, GraphState), KernelError> {
+        if ws.host_id != self.host_id {
+            return Err(KernelError::Denied);
+        }
+        let st = self.state.lock();
+        check_grant(&st, &ws.partition, ws.epoch)?;
+        let graph = st
+            .graphs
+            .get(&ws.partition)
+            .cloned()
+            .ok_or(KernelError::Denied)?;
+        Ok((ws.partition.clone(), graph))
     }
 
-    /// Import a verified graph state into a partition (host restore only).
-    pub(crate) fn import_partition(&self, partition: Partition, graph: GraphState) {
-        self.state.lock().graphs.insert(partition, graph);
+    /// Import a verified graph state into the workspace's own partition (M02).
+    /// Rejects cross-host handles, revoked epochs, owner mismatch, and stale destinations.
+    pub(crate) fn import_partition_checked(
+        &self,
+        ws: &WorkspaceHandle,
+        owner: &Partition,
+        graph: GraphState,
+        expected_current_hash: Option<&str>,
+    ) -> Result<String, KernelError> {
+        if ws.host_id != self.host_id || owner != &ws.partition {
+            return Err(KernelError::Denied);
+        }
+        let mut st = self.state.lock();
+        check_grant(&st, &ws.partition, ws.epoch)?;
+        if let Some(exp) = expected_current_hash {
+            let current_hash = st
+                .graphs
+                .get(&ws.partition)
+                .cloned()
+                .unwrap_or_default()
+                .canonical_hash();
+            if current_hash != exp {
+                return Err(KernelError::StaleRevision);
+            }
+        }
+        let hash = graph.canonical_hash();
+        st.graphs.insert(ws.partition.clone(), graph);
+        Ok(hash)
     }
 }
 
 /// Scoped workspace handle issued exclusively by `Host::open`.
 pub struct WorkspaceHandle {
+    host_id: u64,
     state: Arc<Mutex<HostState>>,
     partition: Partition,
     epoch: GrantEpoch,
@@ -180,10 +234,6 @@ impl WorkspaceHandle {
 
     pub fn epoch(&self) -> GrantEpoch {
         self.epoch
-    }
-
-    pub(crate) fn partition(&self) -> &Partition {
-        &self.partition
     }
 }
 

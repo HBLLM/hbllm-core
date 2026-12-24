@@ -100,13 +100,36 @@ impl SupportSnapshot {
         Ok(Some(next))
     }
 
+    /// M04: Add or update an independent source entry under R20A version monotonicity.
+    /// - Rejects invalid weight (`> 1_000_000`) with `Conflict`.
+    /// - Rejects updates older than or equal to a whole-record override barrier with `StaleRevision`.
+    /// - Rejects updates older than the existing source entry with `StaleRevision`.
+    /// - Returns `Ok(None)` on identical replay without incrementing generation.
+    /// - Rejects same-version conflicting weight with `Conflict`.
     pub fn add_source(
         &self,
         evidence: EvidenceId,
         entry: SupportEntry,
-    ) -> Result<SupportSnapshot, KernelError> {
+    ) -> Result<Option<SupportSnapshot>, KernelError> {
         if entry.weight_millionths > 1_000_000 {
             return Err(KernelError::Conflict);
+        }
+        if let Some(whole) = &self.whole {
+            if entry.version < whole.version {
+                return Err(KernelError::StaleRevision);
+            }
+        }
+        if let Some(existing) = self.sources.get(&evidence) {
+            if entry.version < existing.version {
+                return Err(KernelError::StaleRevision);
+            }
+            if entry.version == existing.version {
+                return if existing == &entry {
+                    Ok(None)
+                } else {
+                    Err(KernelError::Conflict)
+                };
+            }
         }
         let mut next = self.clone();
         next.generation = self
@@ -114,7 +137,7 @@ impl SupportSnapshot {
             .checked_add(1)
             .ok_or(KernelError::Exhausted)?;
         next.sources.insert(evidence, entry);
-        Ok(next)
+        Ok(Some(next))
     }
 
     /// Maximum active independent source weight (ignoring tombstones).
@@ -210,9 +233,22 @@ impl Envelope {
         }
     }
 
+    /// M06: Independently validate schema, codec, storage, capability ABI versions
+    /// and all declared required features.
     pub fn validate(&self, supported_features: &BTreeSet<String>) -> Result<(), KernelError> {
         if self.schema_version != SCHEMA_VERSION {
             return Err(KernelError::UnsupportedSchema(self.schema_version.clone()));
+        }
+        if self.codec_version != CODEC_VERSION {
+            return Err(KernelError::UnsupportedSchema(self.codec_version.clone()));
+        }
+        if self.storage_version != STORAGE_VERSION {
+            return Err(KernelError::UnsupportedSchema(self.storage_version.clone()));
+        }
+        if self.capability_abi_version != CAPABILITY_ABI_VERSION {
+            return Err(KernelError::UnsupportedSchema(
+                self.capability_abi_version.clone(),
+            ));
         }
         for feat in &self.required_features {
             if !supported_features.contains(feat) {
