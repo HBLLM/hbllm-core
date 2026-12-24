@@ -1,8 +1,6 @@
 //! Standalone zero-Python M1 fixture runner binary (`hcir-fixture-runner`).
 //!
-//! Usage:
-//!   hcir-fixture-runner init <snapshot_path>
-//!   hcir-fixture-runner verify <snapshot_path> <expected_hash>
+//! Uses workspace-authorized `*_for_ws` publication and recovery APIs exclusively.
 
 use std::collections::HashMap;
 use std::env;
@@ -12,7 +10,7 @@ use std::process::ExitCode;
 use hbllm_hcir_graph::{FastEdge, FastNode};
 use hbllm_hcir_kernel::{
     DerivedWorkTicket, DurablePublicationStore, DurableWorkspaceStore, Host, KernelError,
-    ProjectionKind, PublicationLedger, PublishOutcome, ReadView,
+    Partition, ProjectionKind, PublicationLedger, PublishOutcome, ReadView, WorkspaceHandle,
 };
 
 fn make_node(id: &str, node_type: &str, label: &str) -> FastNode {
@@ -31,10 +29,19 @@ fn read_node_count(view: &ReadView) -> Result<usize, KernelError> {
     view.node_count()
 }
 
+fn open_ws(host: &Host, legacy_partition: &str) -> WorkspaceHandle {
+    let p = Partition::from_legacy_delimited(legacy_partition)
+        .expect("invalid legacy partition specifier (expected tenant::workspace::principal)");
+    host.set_access(p.tenant_id(), p.workspace_id(), p.principal_id(), true)
+        .unwrap();
+    host.open(p.tenant_id(), p.workspace_id(), p.principal_id())
+        .unwrap()
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
-        eprintln!("Usage: hcir-fixture-runner <init|verify> <snapshot_path> [expected_hash]");
+        eprintln!("Usage: hcir-fixture-runner <init|verify|pub-*> <path> ...");
         return ExitCode::from(2);
     }
 
@@ -44,8 +51,7 @@ fn main() -> ExitCode {
     match cmd {
         "init" => {
             let host = Host::new();
-            host.set_access("local", "default", "owner", true).unwrap();
-            let ws = host.open("local", "default", "owner").unwrap();
+            let ws = open_ws(&host, "local::default::owner");
             let commit = ws.commit_port();
 
             let base_hash = commit
@@ -66,12 +72,10 @@ fn main() -> ExitCode {
                 })
                 .unwrap();
 
-            // Stale CAS write must be rejected.
             let stale_res =
                 commit.commit_if_hash_matches(&base_hash, ws.read_view().snapshot().unwrap());
             assert_eq!(stale_res, Err(KernelError::StaleRevision));
 
-            // Branch rollback leaves committed hash unchanged.
             let rollback_res: Result<((), String), KernelError> = commit.in_branch(|g| {
                 *g = g.with_node_added(make_node("temp", "scratch", "discard"));
                 Err(KernelError::Conflict)
@@ -79,12 +83,13 @@ fn main() -> ExitCode {
             assert_eq!(rollback_res, Err(KernelError::Conflict));
             assert_eq!(ws.read_view().canonical_hash().unwrap(), after_edge);
 
-            // G20: stale r2 cannot overwrite published r3.
-            let local_key = "5:local7:default5:owner";
+            let local_key = Partition::from_legacy_delimited("local::default::owner")
+                .unwrap()
+                .canonical_id();
             let mut pub_ledger = PublicationLedger::new();
             let t2 = pub_ledger
                 .commit_document(
-                    local_key,
+                    &local_key,
                     "doc1",
                     "replacement",
                     "v1",
@@ -93,7 +98,7 @@ fn main() -> ExitCode {
                 .unwrap();
             let t3 = pub_ledger
                 .commit_document(
-                    local_key,
+                    &local_key,
                     "doc1",
                     "sunflower",
                     "v1",
@@ -122,19 +127,23 @@ fn main() -> ExitCode {
             }
             let expected = args[3].as_str();
             let host = Host::new();
-            host.set_access("local", "default", "owner", true).unwrap();
-            let ws = host.open("local", "default", "owner").unwrap();
+            let ws = open_ws(&host, "local::default::owner");
             let (loaded_hash, ledger) = DurableWorkspaceStore::load_into(path, &host, &ws).unwrap();
 
             if loaded_hash != expected {
                 eprintln!("hash mismatch: expected={expected} actual={loaded_hash}");
                 return ExitCode::from(1);
             }
-            let doc = ledger.get("5:local7:default5:owner", "doc1").unwrap();
+            let local_key = Partition::from_legacy_delimited("local::default::owner")
+                .unwrap()
+                .canonical_id();
+            let doc = ledger.get(&local_key, "doc1").unwrap();
             assert_eq!(doc.live_payload.as_deref(), Some("sunflower"));
             assert!(doc.pending.is_none());
             assert_eq!(
-                doc.visible.as_ref().map(|v| v.payload.as_str()),
+                ledger
+                    .get_visible_kind(&local_key, "doc1", &ProjectionKind::SearchIndex)
+                    .map(|v| v.payload.as_str()),
                 Some("sunflower")
             );
             assert_eq!(read_node_count(&ws.read_view()).unwrap(), 2);
@@ -146,9 +155,12 @@ fn main() -> ExitCode {
                 eprintln!("pub-commit requires <ledger_path> <partition> <doc_id> <payload>");
                 return ExitCode::from(2);
             }
-            let ticket = DurablePublicationStore::commit_document(
+            let host = Host::new();
+            let ws = open_ws(&host, &args[3]);
+            let ticket = DurablePublicationStore::commit_document_for_ws(
                 path,
-                &args[3],
+                &host,
+                &ws,
                 &args[4],
                 &args[5],
                 "v1",
@@ -164,7 +176,13 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
             let ticket: DerivedWorkTicket = serde_json::from_str(&args[3]).unwrap();
-            let outcome = DurablePublicationStore::publish(path, &ticket, &args[4]).unwrap();
+            let host = Host::new();
+            // Recover target partition from CLI arg if provided, otherwise default test partition.
+            let part_spec = args.get(5).map(String::as_str).unwrap_or("t1::w1::alice");
+            let ws = open_ws(&host, part_spec);
+            let outcome =
+                DurablePublicationStore::publish_for_ws(path, &host, &ws, &ticket, &args[4])
+                    .unwrap();
             println!("{outcome:?}");
             ExitCode::SUCCESS
         }
@@ -173,7 +191,10 @@ fn main() -> ExitCode {
                 eprintln!("pub-tombstone requires <ledger_path> <partition> <doc_id>");
                 return ExitCode::from(2);
             }
-            let gen = DurablePublicationStore::commit_tombstone(path, &args[3], &args[4]).unwrap();
+            let host = Host::new();
+            let ws = open_ws(&host, &args[3]);
+            let gen = DurablePublicationStore::commit_tombstone_for_ws(path, &host, &ws, &args[4])
+                .unwrap();
             println!("{gen}");
             ExitCode::SUCCESS
         }
@@ -204,16 +225,27 @@ fn main() -> ExitCode {
                 eprintln!("pub-status requires <ledger_path> <partition> <doc_id>");
                 return ExitCode::from(2);
             }
+            let host = Host::new();
+            let ws = open_ws(&host, &args[3]);
+            let p = Partition::from_legacy_delimited(&args[3]).unwrap();
+            let pkey = p.canonical_id();
             let ledger = DurablePublicationStore::load(path).unwrap();
-            let pending = ledger.pending_count(&args[3]);
-            match ledger.get(&args[3], &args[4]) {
+            let pending = DurablePublicationStore::pending_tickets_for_ws(path, &host, &ws)
+                .unwrap()
+                .len();
+            let vis = DurablePublicationStore::get_visible_for_ws(
+                path,
+                &host,
+                &ws,
+                &args[4],
+                &ProjectionKind::SearchIndex,
+            )
+            .unwrap();
+            match ledger.get(&pkey, &args[4]) {
                 Some(doc) => {
                     let live = doc.live_payload.as_deref().unwrap_or("NONE");
-                    let vis = ledger
-                        .get_visible(&args[3], &args[4])
-                        .map(|v| v.payload.as_str())
-                        .unwrap_or("NONE");
-                    println!("live={live} visible={vis} pending={pending}");
+                    let vis_str = vis.as_ref().map(|v| v.payload.as_str()).unwrap_or("NONE");
+                    println!("live={live} visible={vis_str} pending={pending}");
                 }
                 None => println!("live=NONE visible=NONE pending={pending}"),
             }

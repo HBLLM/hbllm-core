@@ -225,34 +225,64 @@ impl DurableWorkspaceStore {
         )
     }
 
-    /// Item 6: Save snapshot only if current on-disk `payload_digest` matches
-    /// `expected_disk_digest` (when provided). Prevents silent concurrent clobber.
-    #[allow(clippy::too_many_arguments)]
-    pub fn save_if_disk_matches(
+    /// Create a new snapshot file; fails with `StaleRevision` if the target already exists.
+    pub fn save_initial(
         path: &Path,
         host: &Host,
         ws: &WorkspaceHandle,
         publication: &PublicationLedger,
-        expected_disk_digest: Option<&str>,
         optional_extensions: BTreeMap<String, String>,
         required_features: BTreeSet<String>,
     ) -> Result<String, KernelError> {
         let _lock = acquire_os_lock(path)?;
+        if path.exists() {
+            return Err(KernelError::StaleRevision);
+        }
+        Self::write_snapshot_locked(
+            path,
+            host,
+            ws,
+            publication,
+            optional_extensions,
+            required_features,
+        )
+    }
+
+    /// Replace an existing snapshot only if its on-disk `payload_digest` matches
+    /// `expected_disk_digest` (mandatory revision validation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_replace(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        publication: &PublicationLedger,
+        expected_disk_digest: &str,
+        optional_extensions: BTreeMap<String, String>,
+        required_features: BTreeSet<String>,
+    ) -> Result<String, KernelError> {
+        Self::save_if_disk_matches(
+            path,
+            host,
+            ws,
+            publication,
+            Some(expected_disk_digest),
+            optional_extensions,
+            required_features,
+        )
+    }
+
+    fn write_snapshot_locked(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        publication: &PublicationLedger,
+        optional_extensions: BTreeMap<String, String>,
+        required_features: BTreeSet<String>,
+    ) -> Result<String, KernelError> {
         let (owner_partition, graph) = host.export_partition_checked(ws)?;
 
-        // Item 2: Reject publication records belonging to any other partition.
         if !publication.verify_all_belong_to(&ws.partition_key()) {
             return Err(KernelError::Denied);
-        }
-
-        // Item 6: Compare-and-swap against existing on-disk snapshot digest.
-        if let Some(expected_digest) = expected_disk_digest {
-            let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
-            let current: PersistedSnapshot =
-                serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
-            if current.payload_digest != expected_digest {
-                return Err(KernelError::StaleRevision);
-            }
         }
 
         let graph_canonical_hash = graph.canonical_hash();
@@ -291,7 +321,6 @@ impl DurableWorkspaceStore {
             serde_json::to_vec_pretty(&snap).map_err(|e| KernelError::Codec(e.to_string()))?;
         let tmp_path = write_staged_synced(path, &bytes)?;
 
-        // Item 4: Revalidate authorization immediately before atomic rename publication.
         if let Err(err) = host.check_handle_live(ws) {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
@@ -299,6 +328,37 @@ impl DurableWorkspaceStore {
         fs::rename(&tmp_path, path).map_err(|e| KernelError::Io(e.to_string()))?;
         sync_parent_dir(path)?;
         Ok(graph_canonical_hash)
+    }
+
+    /// Item 6: Save snapshot only if current on-disk `payload_digest` matches
+    /// `expected_disk_digest` (when provided). Prevents silent concurrent clobber.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_if_disk_matches(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        publication: &PublicationLedger,
+        expected_disk_digest: Option<&str>,
+        optional_extensions: BTreeMap<String, String>,
+        required_features: BTreeSet<String>,
+    ) -> Result<String, KernelError> {
+        let _lock = acquire_os_lock(path)?;
+        if let Some(expected_digest) = expected_disk_digest {
+            let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
+            let current: PersistedSnapshot =
+                serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
+            if current.payload_digest != expected_digest {
+                return Err(KernelError::StaleRevision);
+            }
+        }
+        Self::write_snapshot_locked(
+            path,
+            host,
+            ws,
+            publication,
+            optional_extensions,
+            required_features,
+        )
     }
 
     /// Return the current on-disk `payload_digest` without modifying state (for CAS saves).
@@ -400,6 +460,7 @@ impl DurableWorkspaceStore {
 pub struct DurablePublicationStore;
 
 impl DurablePublicationStore {
+    /// Load raw publication ledger (host/storage internal only).
     pub fn load(path: &Path) -> Result<PublicationLedger, KernelError> {
         let bytes = match fs::read(path) {
             Ok(b) => b,
@@ -508,7 +569,31 @@ impl DurablePublicationStore {
             .cloned())
     }
 
-    pub fn commit_document(
+    /// Workspace-bound commit helper returning a single ticket under `ws`.
+    pub fn commit_document_for_ws(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        doc_id: &str,
+        payload: &str,
+        transform_version: &str,
+        kind: ProjectionKind,
+    ) -> Result<DerivedWorkTicket, KernelError> {
+        let mut tickets = Self::commit_projections_for_ws(
+            path,
+            host,
+            ws,
+            doc_id,
+            payload,
+            transform_version,
+            &[kind],
+        )?;
+        Ok(tickets.remove(0))
+    }
+
+    /// Low-level unrestricted commit (restricted to crate-internal tests/adapters).
+    #[allow(dead_code)]
+    pub(crate) fn commit_document(
         path: &Path,
         partition_key: &str,
         doc_id: &str,
@@ -524,7 +609,9 @@ impl DurablePublicationStore {
         Ok(ticket)
     }
 
-    pub fn commit_tombstone(
+    /// Low-level unrestricted tombstone (restricted to crate-internal tests/adapters).
+    #[allow(dead_code)]
+    pub(crate) fn commit_tombstone(
         path: &Path,
         partition_key: &str,
         doc_id: &str,
@@ -536,7 +623,9 @@ impl DurablePublicationStore {
         Ok(gen)
     }
 
-    pub fn publish(
+    /// Low-level unrestricted publish (restricted to crate-internal tests/adapters).
+    #[allow(dead_code)]
+    pub(crate) fn publish(
         path: &Path,
         ticket: &DerivedWorkTicket,
         rendered_payload: &str,

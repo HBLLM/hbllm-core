@@ -51,6 +51,21 @@ impl Partition {
             self.principal_id
         )
     }
+
+    /// Parse a legacy `"tenant::workspace::principal"` string into a typed `Partition`.
+    /// Rejects ambiguous strings (fewer or more than 3 segments, or empty segments)
+    /// with `KernelError::Conflict` (G18 / Session 11 item 9).
+    pub fn from_legacy_delimited(raw: &str) -> Result<Self, KernelError> {
+        let parts: Vec<&str> = raw.split("::").collect();
+        if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
+            return Err(KernelError::Conflict);
+        }
+        Ok(Self {
+            tenant_id: parts[0].to_string(),
+            workspace_id: parts[1].to_string(),
+            principal_id: parts[2].to_string(),
+        })
+    }
 }
 
 /// Monotonic grant epoch. Never wraps or resets on regrant.

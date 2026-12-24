@@ -63,6 +63,17 @@ Local writable progress copy with full `.tsv` ledgers and `proof/*.txt` files: `
 5. **Native persistent search concurrency (`semantic_search`):** Verified `snapshot_io::tests::test_snapshot_concurrent_writers_barrier_no_corruption`.
 6. **Standalone binary vs Python wrapper equivalence (`test_rust_native_equivalence.py`):** `hcir-fixture-runner init` matches `hbllm_hcir_graph.NativeGraph.canonical_hash()` identically, and invalid native calls raise explicit `ValueError` without Python fallback.
 
+## Session 11 Final M1 Hardening (from `af763ae6`)
+1. **Unrestricted public publication APIs removed (`store.rs`):** `DurablePublicationStore::{commit_document, commit_tombstone, publish}` restricted to `pub(crate)`; public surface is workspace-bound `*_for_ws` (`commit_document_for_ws`, `commit_projections_for_ws`, `publish_for_ws`, `commit_tombstone_for_ws`, `pending_tickets_for_ws`, `get_visible_for_ws`).
+2. **Fixture runner migrated (`hcir-fixture-runner.rs`):** All `pub-*` subcommands route through `Host` + `WorkspaceHandle` using `*_for_ws` APIs and `Partition::from_legacy_delimited`.
+3. **Mandatory revision validation (`store.rs`):** Added `save_initial` (fails if target exists) and `save_replace` (requires matching `expected_disk_digest`).
+4. **Two-cycle extension preservation (`session11_regressions.rs`):** Verified load → modify → `save_replace` → fresh-host reload preserves unknown optional extensions across cycles (`save_initial_save_replace_and_two_cycle_extension_preservation`).
+5. **Real native G20 search recovery (`g20_native_search.rs`):** Overlapping worker threads using `std::sync::Barrier` exercise `hbllm_semantic_search::NativeHybridSpanIndex` + `DurablePublicationStore`; verifies `r2` `Superseded`, zero `replacement` hits, one `sunflower` hit, zero pending tickets, and **two independent snapshot reloads** (`g20_real_native_search_overlapping_workers_and_two_restarts`).
+6. **Legacy delimiter partition migration (`authority.rs`):** `Partition::from_legacy_delimited` converts valid 3-segment `"t::w::p"` to injective `canonical_id` and rejects ambiguous/malformed inputs with `KernelError::Conflict` (`legacy_delimited_partition_migration_rejects_ambiguous_inputs`).
+7. **Full kernel verification:** `cargo test -p hbllm_hcir_kernel --no-default-features`: **30/30 passed** (`2/2 g20_multiprocess`, `1/1 g20_native_search`, `6/6 g25_g30_contracts`, `4/4 items_1_to_8_regressions`, `5/5 m02_m06_regressions`, `6/6 m1_contracts`, `4/4 session10_regressions`, `2/2 session11_regressions`); `cargo clippy -p hbllm_hcir_kernel --all-targets -- -D warnings`: **0 warnings**.
+
+**Status:** Ready for **independent M1 re-audit**.
+
 ## Note on Remaining Waves
 - Original frozen ledgers (`inventory.tsv`, `test-port.tsv`, `entrypoint_matrix.tsv`, `capability_contract_matrix.tsv`, `state_authority_matrix.tsv`, `finding_register.tsv`, `architecture.tsv`, `workspace_ports.tsv`, `discovery.tsv`) remain open for **M2–M6** service/VM/language/plugin cutover and final Python retirement.
 - On macOS, `HBLLM_Rust_Migration/migration-check.sh` hits a BSD `awk` empty-alternation error (`^(|OPEN|...)`); run it with GNU `gawk` on Linux or validate directly with Python.
