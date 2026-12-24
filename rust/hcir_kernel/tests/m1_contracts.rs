@@ -130,7 +130,7 @@ fn g21_r20a_mandatory_rejection_fixture() {
     let src_a = EvidenceId([1; 16]);
     let src_b = EvidenceId([2; 16]);
 
-    let s = SupportSnapshot::default()
+    let after_whole = SupportSnapshot::default()
         .add_source(
             src_a,
             SupportEntry {
@@ -145,11 +145,26 @@ fn g21_r20a_mandatory_rejection_fixture() {
             weight_millionths: 200_000,
         })
         .unwrap()
-        .unwrap()
-        .add_source(
+        .unwrap();
+
+    // Equal-version source behind whole override v8 is rejected (item 3).
+    assert_eq!(
+        after_whole.add_source(
             src_b,
             SupportEntry {
                 version: 8,
+                weight_millionths: 700_000,
+            },
+        ),
+        Err(KernelError::StaleRevision)
+    );
+
+    // Strictly newer source B at v9 succeeds.
+    let s = after_whole
+        .add_source(
+            src_b,
+            SupportEntry {
+                version: 9,
                 weight_millionths: 700_000,
             },
         )
@@ -159,27 +174,34 @@ fn g21_r20a_mandatory_rejection_fixture() {
     let gen_before = s.generation;
     assert_eq!(s.effective_support_millionths(), 700_000);
 
-    // Reject whole .1 v8, whole 0 v8, identical .2 v8, and stale v7 without mutating.
+    // Reject whole .1 v8 (stale), whole 0 v8 (stale), identical .2 v8 (stale), and stale v7 without mutating.
     assert_eq!(
         s.plan_whole_override(SupportEntry {
             version: 8,
             weight_millionths: 100_000,
         }),
-        Err(KernelError::Conflict)
+        Err(KernelError::StaleRevision)
     );
     assert_eq!(
         s.plan_whole_override(SupportEntry {
             version: 8,
             weight_millionths: 0,
         }),
-        Err(KernelError::Conflict)
+        Err(KernelError::StaleRevision)
     );
     assert_eq!(
-        s.plan_whole_override(SupportEntry {
+        after_whole.plan_whole_override(SupportEntry {
             version: 8,
             weight_millionths: 200_000,
         }),
         Ok(None)
+    );
+    assert_eq!(
+        after_whole.plan_whole_override(SupportEntry {
+            version: 8,
+            weight_millionths: 100_000,
+        }),
+        Err(KernelError::Conflict)
     );
     assert_eq!(
         s.plan_whole_override(SupportEntry {
@@ -191,10 +213,10 @@ fn g21_r20a_mandatory_rejection_fixture() {
     assert_eq!(s.generation, gen_before);
     assert_eq!(s.effective_support_millionths(), 700_000);
 
-    // Accept whole .15 v9 and increment generation exactly once.
+    // Accept whole .15 v10 and increment generation exactly once.
     let next = s
         .plan_whole_override(SupportEntry {
-            version: 9,
+            version: 10,
             weight_millionths: 150_000,
         })
         .unwrap()

@@ -39,6 +39,7 @@ pub struct PublishedProjection {
     pub generation: u64,
     pub incarnation: u64,
     pub input_digest: String,
+    pub transform_version: String,
     pub output_digest: String,
     pub payload: String,
 }
@@ -221,6 +222,7 @@ impl PublicationLedger {
             if vis.generation == ticket.generation
                 && vis.incarnation == ticket.incarnation
                 && vis.input_digest == ticket.input_digest
+                && vis.transform_version == ticket.transform_version
                 && !entry.pending_by_kind.contains_key(&ticket.projection_kind)
             {
                 return if vis.output_digest == output_digest {
@@ -244,6 +246,7 @@ impl PublicationLedger {
             generation: ticket.generation,
             incarnation: ticket.incarnation,
             input_digest: ticket.input_digest.clone(),
+            transform_version: ticket.transform_version.clone(),
             output_digest,
             payload: rendered,
         };

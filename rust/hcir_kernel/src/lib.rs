@@ -33,4 +33,4 @@ pub use ontology::{
 pub use publication::{
     DerivedWorkTicket, DocumentState, ProjectionKind, PublicationLedger, PublishOutcome,
 };
-pub use store::{DurablePublicationStore, DurableWorkspaceStore};
+pub use store::{DurablePublicationStore, DurableWorkspaceStore, LoadedSnapshot};

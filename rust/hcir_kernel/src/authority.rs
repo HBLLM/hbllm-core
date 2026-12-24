@@ -155,6 +155,15 @@ impl Host {
         })
     }
 
+    /// Revalidate that `ws` belongs to this host and still holds an active grant epoch (item 4).
+    pub(crate) fn check_handle_live(&self, ws: &WorkspaceHandle) -> Result<(), KernelError> {
+        if ws.host_id != self.host_id {
+            return Err(KernelError::Denied);
+        }
+        let st = self.state.lock();
+        check_grant(&st, &ws.partition, ws.epoch)
+    }
+
     /// Export a verified copy of the workspace's graph state (M02).
     /// Rejects handles from another host, revoked/stale epochs, and missing partitions.
     pub(crate) fn export_partition_checked(
@@ -234,6 +243,14 @@ impl WorkspaceHandle {
 
     pub fn epoch(&self) -> GrantEpoch {
         self.epoch
+    }
+
+    /// Server-scoped partition key for host-internal persistence adapters only.
+    pub(crate) fn partition_key(&self) -> String {
+        format!(
+            "{}::{}::{}",
+            self.partition.tenant_id, self.partition.workspace_id, self.partition.principal_id
+        )
     }
 }
 

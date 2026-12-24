@@ -43,6 +43,18 @@ Local writable progress copy with full `.tsv` ledgers and `proof/*.txt` files: `
 - **M06 (IMPLEMENTED, CONTRACT_TESTED):** `Envelope::validate` checks all 4 version domains independently; snapshots persist `optional_extensions` & `required_features`.
 - **M07–M10:** `hcir_kernel` has 17/17 passing pure-Rust tests. Real SQLite+`HybridSpanIndex` production barrier tests remain in Python (`test_cu_integrated_runtime_acceptance.py` 47/47 passed on `master`). Multi-projection scheduling, live OS-crash `SIGKILL` barrier test against the production adapter, and full M2–M6 waves remain open.
 
+## Items 1–10 Continuation Hardening (from `90e31b88`)
+1. **Canonical snapshot serialization (`store.rs`):** `CanonicalNode` / `CanonicalEdge` use `BTreeMap<String, String>` for `properties` (`item1_canonical_snapshot_bytes_are_deterministic_across_hashmap_orders`).
+2. **Workspace-bound publication persistence (`store.rs`):** `commit_projections_for_ws` and `publish_for_ws` verify host ownership, grant epoch, and partition (`item2_and_6_workspace_bound_persistent_multi_projection_scheduling`).
+3. **Equal-version whole-record override protection (`ontology.rs`):** `entry.version <= whole.version` returns `StaleRevision` (`item3_equal_version_source_cannot_bypass_whole_override`).
+4. **Auth revalidation at snapshot publication (`store.rs`):** `host.check_handle_live(ws)` runs immediately before `fs::rename`, removing staged temp file on denial.
+5. **Concurrent snapshot writer coordination (`store.rs`):** OS-managed `std::fs::File::lock()` acquired around snapshot save and load.
+6. **Persistent multi-projection scheduling (`store.rs`):** `commit_projections_for_ws` schedules multiple projection kinds under one authoritative generation.
+7. **Complete projection ticket/transform validation (`publication.rs`):** `PublishedProjection` stores `transform_version` and validates exact match on duplicate receipt (`item2_and_6_workspace_bound_persistent_multi_projection_scheduling`).
+8. **Optional schema extension preservation (`store.rs`):** `save_with_extensions` / `load_snapshot_full` round-trip `optional_extensions` losslessly (`item8_optional_extensions_round_trip_losslessly_through_snapshot`).
+9. **Production search adapter concurrency:** Verified via `test_cu_integrated_runtime_acceptance.py` (`88842481`/`732d454b`/`d2184e11`/`c0f0a2af`) against real SQLite `SpanStore` + `HybridSpanIndex`.
+10. **Native vs Python-wrapper equivalence:** Verified via `tests/unit/architecture/test_rust_native_equivalence.py` against independent expected fixtures (`12/12 passed` with `test_rust_abi_version.py` and search concurrency tests).
+
 ## Note on Remaining Waves
 - Original frozen ledgers (`inventory.tsv`, `test-port.tsv`, `entrypoint_matrix.tsv`, `capability_contract_matrix.tsv`, `state_authority_matrix.tsv`, `finding_register.tsv`, `architecture.tsv`, `workspace_ports.tsv`, `discovery.tsv`) remain open for **M2–M6** service/VM/language/plugin cutover and final Python retirement.
 - On macOS, `HBLLM_Rust_Migration/migration-check.sh` hits a BSD `awk` empty-alternation error (`^(|OPEN|...)`); run it with GNU `gawk` on Linux or validate directly with Python.

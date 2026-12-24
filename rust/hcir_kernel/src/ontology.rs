@@ -115,7 +115,7 @@ impl SupportSnapshot {
             return Err(KernelError::Conflict);
         }
         if let Some(whole) = &self.whole {
-            if entry.version < whole.version {
+            if entry.version <= whole.version {
                 return Err(KernelError::StaleRevision);
             }
         }
