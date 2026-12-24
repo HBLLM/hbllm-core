@@ -348,6 +348,39 @@ pub fn native_chunk_and_extract(
     })
 }
 
+/// Pure-Rust parallel regex filter returning indices of matching span texts.
+pub fn filter_matching_indices_core(texts: &[String], pattern: &str) -> Result<Vec<usize>, String> {
+    let rx = Regex::new(pattern).map_err(|e| format!("Invalid regex pattern: {e}"))?;
+    Ok(texts
+        .par_iter()
+        .enumerate()
+        .filter_map(|(idx, txt)| if rx.is_match(txt) { Some(idx) } else { None })
+        .collect())
+}
+
+/// Pure-Rust parallel scan for lines containing all lowercase query terms.
+pub fn scan_terms_lines_core(
+    items: &[(String, usize, String)],
+    terms_lower: &[String],
+) -> Vec<(String, usize, String, usize)> {
+    if terms_lower.is_empty() {
+        return Vec::new();
+    }
+    items
+        .par_iter()
+        .flat_map_iter(|(span_id, ordinal, txt)| {
+            let mut hits = Vec::new();
+            for (line_no, ln) in txt.lines().enumerate() {
+                let low = ln.to_ascii_lowercase();
+                if terms_lower.iter().all(|t| low.contains(t.as_str())) {
+                    hits.push((span_id.clone(), *ordinal, ln.trim().to_string(), line_no));
+                }
+            }
+            hits
+        })
+        .collect()
+}
+
 /// Scan span texts in parallel via Rayon and return matching indices for regex filter.
 #[cfg(feature = "python")]
 #[pyfunction]
@@ -356,16 +389,8 @@ pub fn native_filter_matching_indices(
     texts: Vec<String>,
     pattern: &str,
 ) -> PyResult<Vec<usize>> {
-    let rx = Regex::new(pattern)
-        .map_err(|e| PyValueError::new_err(format!("Invalid regex pattern: {e}")))?;
-    let indices = py.allow_threads(|| {
-        texts
-            .par_iter()
-            .enumerate()
-            .filter_map(|(idx, txt)| if rx.is_match(txt) { Some(idx) } else { None })
-            .collect::<Vec<usize>>()
-    });
-    Ok(indices)
+    py.allow_threads(|| filter_matching_indices_core(&texts, pattern))
+        .map_err(PyValueError::new_err)
 }
 
 /// Scan spans in parallel via Rayon for lines containing all lowercase query terms.
@@ -376,24 +401,7 @@ pub fn native_scan_terms_lines(
     items: Vec<(String, usize, String)>,
     terms_lower: Vec<String>,
 ) -> Vec<(String, usize, String, usize)> {
-    py.allow_threads(|| {
-        if terms_lower.is_empty() {
-            return Vec::new();
-        }
-        items
-            .par_iter()
-            .flat_map_iter(|(span_id, ordinal, txt)| {
-                let mut hits = Vec::new();
-                for (line_no, ln) in txt.lines().enumerate() {
-                    let low = ln.to_ascii_lowercase();
-                    if terms_lower.iter().all(|t| low.contains(t.as_str())) {
-                        hits.push((span_id.clone(), *ordinal, ln.trim().to_string(), line_no));
-                    }
-                }
-                hits
-            })
-            .collect()
-    })
+    py.allow_threads(|| scan_terms_lines_core(&items, &terms_lower))
 }
 
 #[cfg(test)]

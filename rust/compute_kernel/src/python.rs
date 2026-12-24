@@ -1,8 +1,7 @@
+use crate::kernels;
 use numpy::ndarray::Array2;
 use numpy::{PyArray1, PyArray2, PyReadonlyArray2};
 use pyo3::prelude::*;
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
 
 #[cfg(target_arch = "aarch64")]
 use core::arch::aarch64::*;
@@ -1003,51 +1002,31 @@ pub fn snn_step_lif_simd<'py>(
     }
     let h = shape[0];
     let w = shape[1];
-    let total = h * w;
     let mem_owned = mem.as_standard_layout().to_owned();
     let ref_owned = ref_arr.as_standard_layout().to_owned();
     let inp_owned = inp.as_standard_layout().to_owned();
 
-    let (spikes, new_mem, new_ref) = py.allow_threads(|| {
-        let mut spikes = vec![0i32; total];
-        let mut new_mem = vec![0.0f32; total];
-        let mut new_ref = vec![0i32; total];
+    let res = py
+        .allow_threads(|| {
+            kernels::snn_step_lif_core(
+                h,
+                w,
+                mem_owned.as_slice().unwrap_or(&[]),
+                ref_owned.as_slice().unwrap_or(&[]),
+                inp_owned.as_slice().unwrap_or(&[]),
+                v_thresh,
+                v_reset,
+                decay,
+                refractory_steps,
+            )
+        })
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
-        for (i, ((&m_in, &r_in), &cur_in)) in mem_owned
-            .iter()
-            .zip(ref_owned.iter())
-            .zip(inp_owned.iter())
-            .enumerate()
-        {
-            let mut m = m_in;
-            let mut r = r_in;
-            let mut spk = 0i32;
-
-            if r <= 0 {
-                m = m * decay + cur_in;
-                if m >= v_thresh {
-                    spk = 1;
-                    m = v_reset;
-                    r = refractory_steps;
-                }
-            }
-            if r > 0 {
-                r -= 1;
-            }
-
-            spikes[i] = spk;
-            new_mem[i] = m;
-            new_ref[i] = r;
-        }
-
-        (spikes, new_mem, new_ref)
-    });
-
-    let spikes_arr = Array2::from_shape_vec((h, w), spikes)
+    let spikes_arr = Array2::from_shape_vec((res.height, res.width), res.spikes)
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("Shape error: {}", e)))?;
-    let mem_arr = Array2::from_shape_vec((h, w), new_mem)
+    let mem_arr = Array2::from_shape_vec((res.height, res.width), res.membrane)
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("Shape error: {}", e)))?;
-    let ref_arr_out = Array2::from_shape_vec((h, w), new_ref)
+    let ref_arr_out = Array2::from_shape_vec((res.height, res.width), res.refractory)
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("Shape error: {}", e)))?;
 
     Ok((
@@ -1066,52 +1045,11 @@ pub fn forecast_hazard_density_simd<'py>(
     tracks: Vec<(i32, i32, i32, i32)>,
     horizon_steps: usize,
 ) -> PyResult<Bound<'py, PyArray2<f32>>> {
-    if height == 0 || width == 0 {
-        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-            "height and width must be > 0",
-        ));
-    }
-    let total = height.checked_mul(width).ok_or_else(|| {
-        PyErr::new::<pyo3::exceptions::PyValueError, _>("height * width overflow")
-    })?;
-    let density = py.allow_threads(|| {
-        let mut density = vec![0.0f32; total];
-
-        for (cur_r, cur_c, mut vr, mut vc) in tracks {
-            if vr == 0 && vc == 0 {
-                continue;
-            }
-            let mut r = cur_r;
-            let mut c = cur_c;
-
-            for step in 1..=horizon_steps {
-                r += vr;
-                c += vc;
-
-                if r < 0 || r >= height as i32 {
-                    vr = -vr;
-                    r = r.clamp(0, height as i32 - 1);
-                }
-                if c < 0 || c >= width as i32 {
-                    vc = -vc;
-                    c = c.clamp(0, width as i32 - 1);
-                }
-
-                let weight = 1.0f32 / (1.0f32 + 0.1f32 * (step as f32));
-                let idx = (r as usize) * width + (c as usize);
-                density[idx] += weight;
-            }
-        }
-
-        let max_d = density.iter().copied().fold(0.0f32, f32::max);
-        if max_d > 0.0 {
-            for val in &mut density {
-                *val /= max_d;
-            }
-        }
-
-        density
-    });
+    let density = py
+        .allow_threads(|| {
+            kernels::forecast_hazard_density_core(height, width, &tracks, horizon_steps)
+        })
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
     let arr = Array2::from_shape_vec((height, width), density)
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("Shape error: {}", e)))?;
@@ -1126,59 +1064,8 @@ pub fn causal_attribution_simd(
     cf_vals: Vec<f32>,
     weights: Vec<f32>,
 ) -> PyResult<(f32, f32)> {
-    let n = factual_vals.len();
-    if n == 0 || cf_vals.len() != n || weights.len() != n {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "Vectors must have non-zero identical lengths",
-        ));
-    }
-
-    let mut diff_sum = 0.0f32;
-    let mut total_weight = 0.0f32;
-
-    for i in 0..n {
-        let diff = (factual_vals[i] - cf_vals[i]).abs();
-        let w = weights[i];
-        diff_sum += diff * w;
-        total_weight += w;
-    }
-
-    let norm_diff = if total_weight > 0.0 {
-        diff_sum / total_weight
-    } else {
-        0.0
-    };
-
-    let pn = if norm_diff >= 1.0 {
-        1.0
-    } else {
-        norm_diff.clamp(0.0, 1.0)
-    };
-    let ps = if norm_diff >= 1.0 {
-        1.0
-    } else {
-        norm_diff.clamp(0.0, 1.0)
-    };
-
-    Ok((pn, ps))
-}
-
-#[derive(Copy, Clone, Eq, PartialEq)]
-struct AStarState {
-    cost: usize,
-    pos: usize,
-}
-
-impl Ord for AStarState {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other.cost.cmp(&self.cost)
-    }
-}
-
-impl PartialOrd for AStarState {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
+    kernels::causal_attribution_core(&factual_vals, &cf_vals, &weights)
+        .map_err(pyo3::exceptions::PyValueError::new_err)
 }
 
 /// Fast native A* grid search.
@@ -1190,83 +1077,7 @@ pub fn fast_astar_search(
     goal: (usize, usize),
     barriers: Vec<(usize, usize)>,
 ) -> Option<Vec<(usize, usize)>> {
-    if height == 0 || width == 0 {
-        return None;
-    }
-    if start.0 >= height || start.1 >= width || goal.0 >= height || goal.1 >= width {
-        return None;
-    }
-    let total = height * width;
-    let mut barrier_grid = vec![false; total];
-    for (r, c) in barriers {
-        if r < height && c < width {
-            barrier_grid[r * width + c] = true;
-        }
-    }
-    if barrier_grid[start.0 * width + start.1] || barrier_grid[goal.0 * width + goal.1] {
-        return None;
-    }
-    if start == goal {
-        return Some(vec![start]);
-    }
-
-    let start_idx = start.0 * width + start.1;
-    let goal_idx = goal.0 * width + goal.1;
-
-    let mut dist = vec![usize::MAX; total];
-    let mut parent = vec![usize::MAX; total];
-    let mut heap = BinaryHeap::new();
-
-    dist[start_idx] = 0;
-    let h0 = start.0.abs_diff(goal.0) + start.1.abs_diff(goal.1);
-    heap.push(AStarState {
-        cost: h0,
-        pos: start_idx,
-    });
-
-    let dr: [isize; 4] = [-1, 1, 0, 0];
-    let dc: [isize; 4] = [0, 0, -1, 1];
-
-    while let Some(AStarState { cost: _, pos }) = heap.pop() {
-        if pos == goal_idx {
-            let mut path = Vec::new();
-            let mut curr = goal_idx;
-            while curr != usize::MAX {
-                let r = curr / width;
-                let c = curr % width;
-                path.push((r, c));
-                curr = parent[curr];
-            }
-            path.reverse();
-            return Some(path);
-        }
-
-        let r = (pos / width) as isize;
-        let c = (pos % width) as isize;
-        let d = dist[pos];
-
-        for i in 0..4 {
-            let nr = r + dr[i];
-            let nc = c + dc[i];
-            if nr >= 0 && nr < height as isize && nc >= 0 && nc < width as isize {
-                let n_idx = (nr as usize) * width + (nc as usize);
-                if !barrier_grid[n_idx] {
-                    let next_d = d + 1;
-                    if next_d < dist[n_idx] {
-                        dist[n_idx] = next_d;
-                        parent[n_idx] = pos;
-                        let h = (nr as usize).abs_diff(goal.0) + (nc as usize).abs_diff(goal.1);
-                        heap.push(AStarState {
-                            cost: next_d + h,
-                            pos: n_idx,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    None
+    kernels::fast_astar_search_core(height, width, start, goal, &barriers)
 }
 
 /// High-performance spatial rollout simulation for MCTS.
@@ -1279,46 +1090,7 @@ pub fn bitboard_simulate_rollout(
     barriers: Vec<(usize, usize)>,
     action_deltas: Vec<(isize, isize)>,
 ) -> (bool, usize, (usize, usize)) {
-    if height == 0 || width == 0 {
-        return (false, 0, start);
-    }
-    let total = height * width;
-    let mut barrier_grid = vec![false; total];
-    for (r, c) in barriers {
-        if r < height && c < width {
-            barrier_grid[r * width + c] = true;
-        }
-    }
-
-    let mut curr_r = start.0 as isize;
-    let mut curr_c = start.1 as isize;
-
-    if (curr_r as usize, curr_c as usize) == goal {
-        return (true, 0, goal);
-    }
-
-    for (step, &(dr, dc)) in action_deltas.iter().enumerate() {
-        let nr = curr_r + dr;
-        let nc = curr_c + dc;
-
-        if nr >= 0 && nr < height as isize && nc >= 0 && nc < width as isize {
-            let n_idx = (nr as usize) * width + (nc as usize);
-            if !barrier_grid[n_idx] {
-                curr_r = nr;
-                curr_c = nc;
-            }
-        }
-
-        if (curr_r as usize, curr_c as usize) == goal {
-            return (true, step + 1, goal);
-        }
-    }
-
-    (
-        false,
-        action_deltas.len(),
-        (curr_r as usize, curr_c as usize),
-    )
+    kernels::bitboard_simulate_rollout_core(height, width, start, goal, &barriers, &action_deltas)
 }
 
 /// High-performance Kuramoto phase synchronization loop.
@@ -1330,31 +1102,7 @@ pub fn kuramoto_phase_step_simd(
     coupling_k: f32,
     dt: f32,
 ) -> Vec<f32> {
-    let n = phases.len();
-    if n <= 1 {
-        return phases;
-    }
-    let two_pi = 2.0 * std::f32::consts::PI;
-    let denom = (n - 1) as f32;
-    let k_scaled = coupling_k / denom.max(1.0);
-
-    let mut new_phases = vec![0.0f32; n];
-    for (i, &phi_i) in phases.iter().enumerate().take(n) {
-        let mut coupling_sum = 0.0f32;
-        let row_prox = proximity_matrix.get(i);
-
-        for (j, &phi_j) in phases.iter().enumerate().take(n) {
-            if i != j {
-                let weight = row_prox.and_then(|r| r.get(j)).copied().unwrap_or(1.0);
-                coupling_sum += weight * (phi_j - phi_i).sin();
-            }
-        }
-        let omega_i = omegas.get(i).copied().unwrap_or(0.0);
-        let d_phi = omega_i + k_scaled * coupling_sum;
-        let p = (phi_i + d_phi * dt) % two_pi;
-        new_phases[i] = if p < 0.0 { p + two_pi } else { p };
-    }
-    new_phases
+    kernels::kuramoto_phase_step_core(&phases, &omegas, &proximity_matrix, coupling_k, dt)
 }
 
 /// Continuous attractor multi-scale grid cell path integration step.
@@ -1366,137 +1114,7 @@ pub fn grid_cell_path_integrate_simd(
     delta_r: f32,
     delta_c: f32,
 ) -> (Vec<f32>, Vec<f32>) {
-    let n = phases_x.len().min(phases_y.len());
-    let two_pi = 2.0 * std::f32::consts::PI;
-    let mut out_x = vec![0.0f32; n];
-    let mut out_y = vec![0.0f32; n];
-
-    for i in 0..n {
-        let wl = wavelengths.get(i).copied().unwrap_or(3.0).max(0.01);
-        let k = two_pi / wl;
-
-        let px = (phases_x[i] + k * delta_c) % two_pi;
-        out_x[i] = if px < 0.0 { px + two_pi } else { px };
-
-        let py = (phases_y[i] + k * delta_r) % two_pi;
-        out_y[i] = if py < 0.0 { py + two_pi } else { py };
-    }
-    (out_x, out_y)
-}
-
-fn lif_integrate_and_normalize(
-    currents: &[f64],
-    init_v: Option<&[f32]>,
-    decay: f32,
-    num_steps: usize,
-    threshold: f32,
-) -> (Vec<f32>, Vec<f32>) {
-    let m_dim = currents.len();
-    let mut v: Vec<f64> = match init_v {
-        Some(iv) => iv.iter().map(|&x| x as f64).collect(),
-        None => vec![0.0f64; m_dim],
-    };
-    let mut rate = vec![0.0f64; m_dim];
-    let step_inv = 1.0f64 / (num_steps as f64);
-    let decay_f = decay as f64;
-    let thresh_f = threshold as f64;
-
-    for _ in 0..num_steps {
-        for m in 0..m_dim {
-            v[m] = decay_f * v[m] + 0.35 * currents[m];
-            if v[m] >= thresh_f {
-                rate[m] += step_inv;
-                v[m] -= thresh_f;
-            }
-        }
-    }
-
-    let raw: Vec<f64> = (0..m_dim)
-        .map(|m| 0.6 * rate[m] + 0.4 * v[m].tanh())
-        .collect();
-    let mean = raw.iter().sum::<f64>() / (m_dim as f64);
-    let var = raw
-        .iter()
-        .map(|r| {
-            let d = r - mean;
-            d * d
-        })
-        .sum::<f64>()
-        / (m_dim as f64);
-    let std = (var + 1e-5f64).sqrt();
-    let normed: Vec<f32> = raw
-        .iter()
-        .map(|r| ((r - mean) / std).tanh() as f32)
-        .collect();
-    let final_v: Vec<f32> = v.iter().map(|&val| val as f32).collect();
-    (normed, final_v)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn snn_patch_forward_core(
-    patch_ch: &[u8],
-    delta_patch: &[f32],
-    scalars: &[f32],
-    syn_patch: &[f32],
-    syn_delta: &[f32],
-    syn_kin: &[f32],
-    syn_bias: &[f32],
-    init_v: Option<&[f32]>,
-    decay: f32,
-    num_steps: usize,
-    threshold: f32,
-) -> Result<(Vec<f32>, Vec<f32>), &'static str> {
-    let m_dim = syn_bias.len();
-    if m_dim == 0 {
-        return Err("syn_bias must not be empty");
-    }
-    if patch_ch.len() != 25 || delta_patch.len() != 25 {
-        return Err("patch_ch and delta_patch must have length 25 (5x5)");
-    }
-    if syn_patch.len() != m_dim * 100 || syn_delta.len() != m_dim * 25 {
-        return Err("syn_patch/syn_delta size mismatch with syn_bias");
-    }
-    let s_dim = scalars.len();
-    if syn_kin.len() != m_dim * s_dim {
-        return Err("syn_kin length must equal len(syn_bias) * len(scalars)");
-    }
-    if num_steps == 0 || !(0.0..=1.0).contains(&decay) || threshold <= 0.0 {
-        return Err("num_steps >= 1, 0 <= decay <= 1, and threshold > 0 required");
-    }
-    if let Some(iv) = init_v {
-        if iv.len() != m_dim {
-            return Err("init_v length must match len(syn_bias)");
-        }
-    }
-    for &ch in patch_ch {
-        if ch >= 4 {
-            return Err("patch_ch channel index must be < 4");
-        }
-    }
-
-    let mut currents = vec![0.0f64; m_dim];
-    for m in 0..m_dim {
-        let mut acc = syn_bias[m] as f64;
-        let sp_base = m * 100;
-        let sd_base = m * 25;
-        let sk_base = m * s_dim;
-        for idx25 in 0..25 {
-            let ch = patch_ch[idx25] as usize;
-            acc += syn_patch[sp_base + idx25 * 4 + ch] as f64;
-            let d_val = delta_patch[idx25] as f64;
-            if d_val != 0.0 {
-                acc += (syn_delta[sd_base + idx25] as f64) * d_val;
-            }
-        }
-        for idx in 0..s_dim {
-            acc += (syn_kin[sk_base + idx] as f64) * (scalars[idx] as f64);
-        }
-        currents[m] = acc;
-    }
-
-    Ok(lif_integrate_and_normalize(
-        &currents, init_v, decay, num_steps, threshold,
-    ))
+    kernels::grid_cell_path_integrate_core(&phases_x, &phases_y, &wavelengths, delta_r, delta_c)
 }
 
 /// Layer-0 ALU: 5x5x4 patch + delta + kinematic scalar spiking LIF forward pass.
@@ -1516,7 +1134,7 @@ pub fn snn_patch_forward_simd(
     num_steps: usize,
     threshold: f32,
 ) -> PyResult<(Vec<f32>, Vec<f32>)> {
-    snn_patch_forward_core(
+    kernels::snn_patch_forward_core(
         &patch_ch,
         &delta_patch,
         &scalars,
@@ -1532,47 +1150,6 @@ pub fn snn_patch_forward_simd(
     .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)
 }
 
-fn snn_continuous_encode_core(
-    features: &[f32],
-    weights: &[f32],
-    bias: &[f32],
-    init_v: Option<&[f32]>,
-    decay: f32,
-    num_steps: usize,
-    threshold: f32,
-) -> Result<(Vec<f32>, Vec<f32>), &'static str> {
-    let m_dim = bias.len();
-    let d_dim = features.len();
-    if m_dim == 0 || d_dim == 0 {
-        return Err("features and bias must not be empty");
-    }
-    if weights.len() != m_dim * d_dim {
-        return Err("weights length must equal len(bias) * len(features)");
-    }
-    if num_steps == 0 || !(0.0..=1.0).contains(&decay) || threshold <= 0.0 {
-        return Err("num_steps >= 1, 0 <= decay <= 1, and threshold > 0 required");
-    }
-    if let Some(iv) = init_v {
-        if iv.len() != m_dim {
-            return Err("init_v length must match len(bias)");
-        }
-    }
-
-    let mut currents = vec![0.0f64; m_dim];
-    for m in 0..m_dim {
-        let mut acc = bias[m] as f64;
-        let w_base = m * d_dim;
-        for d in 0..d_dim {
-            acc += (weights[w_base + d] as f64) * (features[d] as f64);
-        }
-        currents[m] = acc;
-    }
-
-    Ok(lif_integrate_and_normalize(
-        &currents, init_v, decay, num_steps, threshold,
-    ))
-}
-
 /// Layer-0 ALU: General continuous vector spiking LIF encoder with persistent traces.
 #[pyfunction]
 #[pyo3(signature = (features, weights, bias, init_v=None, decay=0.65, num_steps=4, threshold=0.85))]
@@ -1585,7 +1162,7 @@ pub fn snn_continuous_encode_simd(
     num_steps: usize,
     threshold: f32,
 ) -> PyResult<(Vec<f32>, Vec<f32>)> {
-    snn_continuous_encode_core(
+    kernels::snn_continuous_encode_core(
         &features,
         &weights,
         &bias,
@@ -1595,35 +1172,6 @@ pub fn snn_continuous_encode_simd(
         threshold,
     )
     .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)
-}
-
-fn snn_eligibility_step_core(
-    traces: Vec<f32>,
-    dt_sec: f32,
-    tau_sec: f32,
-    fired_indices: &[usize],
-    spike_gain: f32,
-    prune_floor: f32,
-) -> Result<Vec<f32>, &'static str> {
-    if dt_sec < 0.0 || tau_sec <= 0.0 || prune_floor < 0.0 {
-        return Err("dt_sec >= 0, tau_sec > 0, and prune_floor >= 0 required");
-    }
-    let decay = (-(dt_sec as f64) / (tau_sec as f64)).exp();
-    let mut out: Vec<f32> = traces
-        .into_iter()
-        .map(|val| ((val as f64) * decay) as f32)
-        .collect();
-    for &idx in fired_indices {
-        if idx < out.len() {
-            out[idx] = (out[idx] + spike_gain).clamp(0.0, 4.0);
-        }
-    }
-    for val in &mut out {
-        if *val < prune_floor {
-            *val = 0.0;
-        }
-    }
-    Ok(out)
 }
 
 /// Layer-0 ALU: Exponential continuous-time spiking eligibility trace decay & update.
@@ -1637,7 +1185,7 @@ pub fn snn_eligibility_step_simd(
     spike_gain: f32,
     prune_floor: f32,
 ) -> PyResult<Vec<f32>> {
-    snn_eligibility_step_core(
+    kernels::snn_eligibility_step_core(
         traces,
         dt_sec,
         tau_sec,
@@ -1646,91 +1194,6 @@ pub fn snn_eligibility_step_simd(
         prune_floor,
     )
     .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)
-}
-
-fn snn_sparse_wta_topk_core(
-    query_tokens: &[u64],
-    doc_offsets: &[usize],
-    doc_tokens: &[u64],
-    doc_weights: &[f32],
-    top_k: usize,
-    lateral_inhibition: f32,
-    threshold: f32,
-) -> Result<Vec<(usize, f32)>, &'static str> {
-    if doc_offsets.is_empty() {
-        return Err("doc_offsets must contain at least one boundary element");
-    }
-    if doc_tokens.len() != doc_weights.len() {
-        return Err("doc_tokens and doc_weights must have equal length");
-    }
-    if !(0.0..=1.0).contains(&lateral_inhibition) {
-        return Err("lateral_inhibition must be in [0.0, 1.0]");
-    }
-    let mut prev_off = 0usize;
-    for &off in doc_offsets {
-        if off < prev_off || off > doc_tokens.len() {
-            return Err("doc_offsets must be non-decreasing and <= len(doc_tokens)");
-        }
-        prev_off = off;
-    }
-
-    let n_docs = doc_offsets.len() - 1;
-    if n_docs == 0 || query_tokens.is_empty() || top_k == 0 {
-        return Ok(Vec::new());
-    }
-
-    let q_set: HashSet<u64> = query_tokens.iter().copied().collect();
-    let mut raw_scores = vec![0.0f64; n_docs];
-    let mut pos_sum = 0.0f64;
-    let mut pos_count = 0usize;
-
-    for doc_idx in 0..n_docs {
-        let start = doc_offsets[doc_idx];
-        let end = doc_offsets[doc_idx + 1];
-        if start == end {
-            continue;
-        }
-        let mut s = 0.0f64;
-        for j in start..end {
-            if q_set.contains(&doc_tokens[j]) {
-                s += doc_weights[j] as f64;
-            }
-        }
-        if s > 0.0 {
-            let normed = s / (((end - start) as f64) + 1.0).sqrt();
-            raw_scores[doc_idx] = normed;
-            pos_sum += normed;
-            pos_count += 1;
-        }
-    }
-
-    if pos_count == 0 {
-        return Ok(Vec::new());
-    }
-
-    let mean_pos = pos_sum / (pos_count as f64);
-    let inhib = (lateral_inhibition as f64) * mean_pos;
-    let thresh_f = threshold as f64;
-
-    let mut hits: Vec<(usize, f32)> = raw_scores
-        .into_iter()
-        .enumerate()
-        .filter_map(|(doc_idx, raw)| {
-            if raw <= 0.0 {
-                return None;
-            }
-            let act = (raw - inhib).max(0.0);
-            if act >= thresh_f {
-                Some((doc_idx, act as f32))
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    hits.truncate(top_k);
-    Ok(hits)
 }
 
 /// Layer-0 ALU: Sparse spiking / soft k-WTA associative retrieval over CSR token bags.
@@ -1745,7 +1208,7 @@ pub fn snn_sparse_wta_topk(
     lateral_inhibition: f32,
     threshold: f32,
 ) -> PyResult<Vec<(usize, f32)>> {
-    snn_sparse_wta_topk_core(
+    kernels::snn_sparse_wta_topk_core(
         &query_tokens,
         &doc_offsets,
         &doc_tokens,

@@ -12,12 +12,18 @@
 #![forbid(unsafe_code)]
 
 pub mod authority;
+pub mod contracts;
 pub mod ontology;
 pub mod publication;
 pub mod store;
 
 pub use authority::{
     CommitPort, GrantEpoch, Host, KernelError, Partition, ReadView, WorkspaceHandle,
+};
+pub use contracts::{
+    select_metacognitive_action, validate_bootstrap_asset, validate_promotion, BootstrapProfile,
+    CandidatePromotion, ComputeProvider, CpuReferenceProvider, EpistemicCondition, ErasureFence,
+    ExecutionBudget, MetacognitiveAction, OriginTag, ProviderError, RetentionClass,
 };
 pub use ontology::{
     ClaimKind, Envelope, EvidenceId, RelationId, ReplayReceipt, RoleId, SupportEntry,

@@ -11,11 +11,8 @@ use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods}
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
 use rayon::prelude::*;
-#[cfg(feature = "python")]
 use regex::Regex;
-#[cfg(feature = "python")]
 use std::collections::HashMap;
-#[cfg(feature = "python")]
 use std::sync::LazyLock;
 
 mod hybrid_index;
@@ -24,14 +21,16 @@ pub use hybrid_index::NativeHybridSpanIndex;
 pub use hybrid_index::PyNativeHybridSpanIndex;
 mod snapshot_io;
 mod span_ops;
-pub use span_ops::{chunk_bytes_core, compress_blob_raw, decompress_blob_raw};
+pub use span_ops::{
+    chunk_bytes_core, compress_blob_raw, decompress_blob_raw, filter_matching_indices_core,
+    scan_terms_lines_core,
+};
 #[cfg(feature = "python")]
 pub use span_ops::{
     compress_span_blob, decompress_span_blob, native_chunk_and_extract,
     native_filter_matching_indices, native_scan_terms_lines,
 };
 
-#[cfg(feature = "python")]
 static WORD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\w+\b").unwrap());
 
 // ── Cosine Similarity ───────────────────────────────────────────────────────
@@ -73,49 +72,38 @@ pub fn cosine_similarity_batch(
 
 // ── TF-IDF ──────────────────────────────────────────────────────────────────
 
-#[cfg(feature = "python")]
-#[pyclass]
-struct TfIdfEncoder {
+/// Pure-Rust TF-IDF encoder (vocabulary, IDF, and L2-normalized dense vector encoding).
+#[derive(Clone, Debug, Default)]
+pub struct TfIdfEncoderCore {
     vocab: HashMap<String, usize>,
     idf: HashMap<String, f64>,
     doc_freqs: HashMap<String, usize>,
     doc_count: usize,
 }
 
-#[cfg(feature = "python")]
-#[pymethods]
-impl TfIdfEncoder {
-    #[new]
-    fn new() -> Self {
-        TfIdfEncoder {
-            vocab: HashMap::new(),
-            idf: HashMap::new(),
-            doc_freqs: HashMap::new(),
-            doc_count: 0,
-        }
+impl TfIdfEncoderCore {
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Add a document to the vocabulary and update IDF.
-    fn fit_token(&mut self, text: &str) {
+    pub fn fit_token(&mut self, text: &str) {
         let tokens: Vec<String> = WORD_RE
             .find_iter(&text.to_lowercase())
             .map(|m| m.as_str().to_string())
             .collect();
 
-        // Update vocabulary
         for token in &tokens {
             let next_idx = self.vocab.len();
             self.vocab.entry(token.clone()).or_insert(next_idx);
         }
 
-        // Update document frequencies (unique tokens per doc)
         let unique: std::collections::HashSet<&String> = tokens.iter().collect();
         for token in &unique {
             *self.doc_freqs.entry((*token).clone()).or_insert(0) += 1;
         }
         self.doc_count += 1;
 
-        // Recompute IDF
         for (term, df) in &self.doc_freqs {
             self.idf.insert(
                 term.clone(),
@@ -124,8 +112,8 @@ impl TfIdfEncoder {
         }
     }
 
-    /// Encode a single text into a TF-IDF vector (returned as numpy array).
-    fn encode_one<'py>(&self, py: Python<'py>, text: &str) -> Bound<'py, PyArray1<f64>> {
+    /// Encode a single text into an L2-normalized TF-IDF vector.
+    pub fn encode_one(&self, text: &str) -> Vec<f64> {
         let dim = self.vocab.len().max(1);
         let mut vec = vec![0.0f64; dim];
 
@@ -135,14 +123,11 @@ impl TfIdfEncoder {
             .collect();
 
         let total = tokens.len().max(1) as f64;
-
-        // Compute TF
         let mut tf: HashMap<&str, usize> = HashMap::new();
         for t in &tokens {
             *tf.entry(t.as_str()).or_insert(0) += 1;
         }
 
-        // TF-IDF
         for (term, count) in &tf {
             if let Some(&idx) = self.vocab.get(*term) {
                 let idf = self.idf.get(*term).copied().unwrap_or(1.0);
@@ -150,20 +135,46 @@ impl TfIdfEncoder {
             }
         }
 
-        // L2 normalize
         let n: f64 = vec.iter().map(|x| x * x).sum::<f64>().sqrt();
         if n > 0.0 {
             for v in &mut vec {
                 *v /= n;
             }
         }
-
-        PyArray1::from_vec(py, vec)
+        vec
     }
 
-    /// Get current vocabulary size.
-    fn vocab_size(&self) -> usize {
+    pub fn vocab_size(&self) -> usize {
         self.vocab.len()
+    }
+}
+
+#[cfg(feature = "python")]
+#[pyclass]
+struct TfIdfEncoder {
+    inner: TfIdfEncoderCore,
+}
+
+#[cfg(feature = "python")]
+#[pymethods]
+impl TfIdfEncoder {
+    #[new]
+    fn new() -> Self {
+        Self {
+            inner: TfIdfEncoderCore::new(),
+        }
+    }
+
+    fn fit_token(&mut self, text: &str) {
+        self.inner.fit_token(text);
+    }
+
+    fn encode_one<'py>(&self, py: Python<'py>, text: &str) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_vec(py, self.inner.encode_one(text))
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.inner.vocab_size()
     }
 }
 
@@ -293,5 +304,30 @@ mod tests {
         let h1 = content_hash("hello");
         let h2 = content_hash("world");
         assert_ne!(h1, h2);
+    }
+
+    #[test]
+    fn test_tfidf_and_span_scan_pure_rust() {
+        let mut enc = TfIdfEncoderCore::new();
+        enc.fit_token("rust kernel memory");
+        enc.fit_token("rust graph search");
+        assert_eq!(enc.vocab_size(), 5);
+        let v = enc.encode_one("rust memory");
+        let norm_sq: f64 = v.iter().map(|x| x * x).sum();
+        assert!((norm_sq - 1.0).abs() < 1e-6);
+
+        let texts = vec![
+            "alpha beta".into(),
+            "gamma delta".into(),
+            "alpha 123".into(),
+        ];
+        let hits = filter_matching_indices_core(&texts, r"^alpha\s+\d+$").unwrap();
+        assert_eq!(hits, vec![2]);
+        assert!(filter_matching_indices_core(&texts, "[unclosed").is_err());
+
+        let items = vec![("s1".into(), 0, "Hello World\nOther line".into())];
+        let term_hits = scan_terms_lines_core(&items, &["hello".into(), "world".into()]);
+        assert_eq!(term_hits.len(), 1);
+        assert_eq!(term_hits[0].0, "s1");
     }
 }
