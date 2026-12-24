@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generator": "hbllm.hcir.sexpr_blake3 + hbllm.hcir.sexpr_ast",
+  "generator": "rust/hcir_codec/scripts/generate_golden.py",
   "samples": [
     {
       "name": "unicode_en",
@@ -16,6 +16,11 @@
       "name": "unicode_ta",
       "raw": "கதவை திறக்கவும்",
       "blake3": "968cb1de8460d77c219f91aeea3cd7dc667a1e51cdfe403db99cad40bc784992"
+    },
+    {
+      "name": "escaped_quotes_and_newlines",
+      "raw": "line1\n\"quoted\"\\slash",
+      "blake3": "142c79d9c612a2b61623e00fbb10bb42df68e4a7361d375600c3f31766e68176"
     },
     {
       "name": "neg_zero_fmt",
@@ -34,5 +39,8 @@
     }
   ],
   "sexpr_roundtrip": "(concept \"c1\" :label \"දොර අරින්න\" :weight -0.0)",
-  "expected_canonical": "(concept \"c1\" :label \"දොර අරින්න\" :weight 0.0)"
+  "expected_canonical": "(concept \"c1\" :label \"දොර අරින්න\" :weight 0.0)",
+  "unsupported_parity_notes": [
+    "Typed HCIRNode/YAML seed emission parity remains pending in M2 follow-on wave."
+  ]
 }

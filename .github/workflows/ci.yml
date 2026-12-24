@@ -283,6 +283,9 @@ jobs:
       - name: Run hcir_kernel tests (failpoints)
         run: cargo test -p hbllm_hcir_kernel --no-default-features --features failpoints
 
+      - name: Run standalone hbllm-node crash recovery test (failpoints)
+        run: cargo test -p hbllm_node --no-default-features --features failpoints --test r29_10_node_crash_recovery
+
       - name: Build standalone pure-Rust binaries
         run: |
           cargo build --workspace --no-default-features

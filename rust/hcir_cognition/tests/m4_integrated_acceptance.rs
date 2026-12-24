@@ -219,11 +219,60 @@ fn r27_14_integrated_request_identity_mismatch_and_multimodal_turn() {
     );
 
     // Same key with DIFFERENT policy_version MUST fail with IdempotencyPayloadMismatch!
-    let mut changed_pol = req;
+    let mut changed_pol = req.clone();
     changed_pol.policy_version = "p2".to_string();
     assert_eq!(
         rt.execute_turn(&host, &ws, &changed_pol, &facts, None)
             .unwrap_err(),
         IntegratedError::Turn(TurnError::IdempotencyPayloadMismatch)
     );
+
+    // R29-06: Durable replay skips cognitive evaluation completely (observer count == 0 on replay)!
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = std::env::temp_dir().join(format!("hbllm_m4_r29_06_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let snap = dir.join("m4.snap");
+    let h_dur = Host::new();
+    h_dur.set_access("t1", "w1", "alice", true).unwrap();
+    let (mut wr, _) = hbllm_hcir_kernel::WorkspaceRuntime::open_or_init(
+        h_dur.clone(),
+        "t1",
+        "w1",
+        "alice",
+        &snap,
+        vec![],
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    let eval_count = AtomicUsize::new(0);
+    let obs = || {
+        eval_count.fetch_add(1, Ordering::SeqCst);
+    };
+    let r_first = rt
+        .execute_durable_turn_with_observer(&mut wr, &req, &facts, None, None, Some(&obs))
+        .unwrap();
+    assert!(!r_first.turn.replayed);
+    assert_eq!(eval_count.load(Ordering::SeqCst), 1);
+
+    // Restart with an evaluator hook that panics if invoked!
+    let h_re = Host::new();
+    h_re.set_access("t1", "w1", "alice", true).unwrap();
+    let (mut wr_re, _) = hbllm_hcir_kernel::WorkspaceRuntime::open_or_init(
+        h_re,
+        "t1",
+        "w1",
+        "alice",
+        &snap,
+        vec![],
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    let panic_obs = || panic!("cognitive evaluation MUST NOT rerun on durable replay!");
+    let r_rep = rt
+        .execute_durable_turn_with_observer(&mut wr_re, &req, &facts, None, None, Some(&panic_obs))
+        .unwrap();
+    assert!(r_rep.turn.replayed);
+    assert_eq!(r_rep.integrated_digest, r_first.integrated_digest);
+    let _ = std::fs::remove_dir_all(&dir);
 }

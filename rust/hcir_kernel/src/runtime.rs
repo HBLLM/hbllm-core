@@ -21,8 +21,8 @@ use std::sync::Arc;
 use hbllm_hcir_graph::FastNode;
 
 use crate::authority::{
-    DurableReplayRecord, Host, KernelError, RecoveryContext, StorageIdentity, WorkspaceHandle,
-    MAX_REPLAY_RECORDS,
+    validate_extension_key, DurableReplayRecord, Host, KernelError, RecoveryContext,
+    StorageIdentity, WorkspaceHandle, MAX_REPLAY_RECORDS,
 };
 use crate::publication::{
     DerivedWorkTicket, DurableDeletionReceipt, DurableIndexReceipt, ProjectionKind, PublishOutcome,
@@ -82,6 +82,9 @@ pub struct WorkspaceRuntime {
     ws: WorkspaceHandle,
     snapshot_path: PathBuf,
     last_disk_digest: Option<String>,
+    /// Live transaction revision corresponding to `last_disk_digest` (`R29-02`).
+    /// Detects unpersisted local mutations before allowing refresh from disk.
+    last_disk_revision: u64,
     max_snapshot_bytes: Option<usize>,
     fenced: bool,
     supported_features: BTreeSet<String>,
@@ -138,23 +141,23 @@ impl WorkspaceRuntime {
 
         // Distinguish missing file from permission/metadata errors (`M1-21-01`).
         // Check durable recovery metadata BEFORE treating NotFound as a fresh workspace (`S5`).
-        let last_disk_digest = match std::fs::metadata(&snapshot_path) {
+        let (last_disk_digest, last_disk_revision) = match std::fs::metadata(&snapshot_path) {
             Ok(_) => {
-                let (_hash, digest, _rev) = DurableWorkspaceStore::restore_owned_locked(
+                let (_hash, digest, rev) = DurableWorkspaceStore::restore_owned_locked(
                     &snapshot_path,
                     &host,
                     &ws,
                     None,
                     supported_features,
                 )?;
-                Some(digest)
+                (Some(digest), rev)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 DurableWorkspaceStore::check_recovery_before_open_locked(
                     &snapshot_path,
                     &ws.partition_clone(),
                 )?;
-                None
+                (None, 0)
             }
             Err(e) => return Err(KernelError::Io(e.to_string())),
         };
@@ -164,6 +167,7 @@ impl WorkspaceRuntime {
             ws,
             snapshot_path,
             last_disk_digest,
+            last_disk_revision,
             max_snapshot_bytes: None,
             fenced: false,
             supported_features: supported_features.clone(),
@@ -306,6 +310,7 @@ impl WorkspaceRuntime {
                     return Err(err);
                 }
                 self.last_disk_digest = Some(next_digest);
+                self.last_disk_revision = ctx.candidate_revision;
                 Ok(())
             }
             Err(err @ KernelError::UncertainCommit(_)) => {
@@ -437,6 +442,7 @@ impl WorkspaceRuntime {
             }
         })?;
         self.last_disk_digest = Some(digest.clone());
+        self.last_disk_revision = self.host.tx_revision(&self.ws)?;
         Ok((graph_hash, digest))
     }
 
@@ -454,15 +460,15 @@ impl WorkspaceRuntime {
         key: impl Into<String>,
         value: impl Into<String>,
     ) -> Result<(), KernelError> {
+        let key_s = key.into();
+        validate_extension_key(&key_s)?;
         self.ensure_not_fenced()?;
         let _lock = crate::store::acquire_snapshot_os_lock(&self.snapshot_path)?;
         let tx_lock = self.host.partition_tx_lock(&self.ws)?;
         let _tx_guard = tx_lock.lock();
         self.verify_disk_revision_locked()?;
         let (base_rev, mut candidate) = self.host.capture_candidate(&self.ws)?;
-        candidate
-            .optional_extensions
-            .insert(key.into(), value.into());
+        candidate.optional_extensions.insert(key_s, value.into());
         candidate.tx_revision = candidate
             .tx_revision
             .checked_add(1)
@@ -648,16 +654,90 @@ impl WorkspaceRuntime {
         self.host.get_replay_record(&self.ws, idempotency_key)
     }
 
+    /// Safely verify disk snapshot presence and refresh ONLY if local live state
+    /// has zero unpersisted modifications (`R29-01`, `R29-02`).
+    fn sync_disk_if_clean_locked(&mut self) -> Result<(), KernelError> {
+        let live_rev = self.host.tx_revision(&self.ws)?;
+        let disk_digest = DurableWorkspaceStore::peek_disk_digest_locked(
+            &self.snapshot_path,
+            &self.ws.partition_clone(),
+            &self.supported_features,
+        )?;
+        match (self.last_disk_digest.as_deref(), disk_digest.as_deref()) {
+            (Some(_), None) => Err(KernelError::Io(
+                "authoritative snapshot missing on disk".to_string(),
+            )),
+            (None, None) => {
+                if live_rev != self.last_disk_revision {
+                    return Err(KernelError::DirtyLocalState);
+                }
+                Ok(())
+            }
+            (Some(exp), Some(cur)) if exp == cur => {
+                if live_rev != self.last_disk_revision {
+                    return Err(KernelError::DirtyLocalState);
+                }
+                Ok(())
+            }
+            (_, Some(_)) => {
+                if live_rev != self.last_disk_revision {
+                    return Err(KernelError::DirtyLocalState);
+                }
+                let (_h, refreshed, new_rev) = DurableWorkspaceStore::restore_owned_locked(
+                    &self.snapshot_path,
+                    &self.host,
+                    &self.ws,
+                    Some(self.last_disk_revision),
+                    &self.supported_features,
+                )?;
+                self.last_disk_digest = Some(refreshed);
+                self.last_disk_revision = new_rev;
+                Ok(())
+            }
+        }
+    }
+
+    /// Lookup a validated **durable** replay record BEFORE running expensive cognitive
+    /// evaluation (`R29-06`). Never holds kernel locks during caller's cognitive work!
+    pub fn lookup_durable_replay_if_clean(
+        &mut self,
+        receipt_kind: &str,
+        idempotency_key: &str,
+        payload_digest: &str,
+    ) -> Result<Option<DurableReplayRecord>, KernelError> {
+        if idempotency_key.is_empty() || payload_digest.is_empty() || receipt_kind.is_empty() {
+            return Err(KernelError::InvalidReceipt(
+                "idempotency_key, receipt_kind, and payload_digest must be non-empty".to_string(),
+            ));
+        }
+        let _lock = crate::store::acquire_snapshot_os_lock(&self.snapshot_path)?;
+        let tx_lock = self.host.partition_tx_lock(&self.ws)?;
+        let _tx_guard = tx_lock.lock();
+        self.ensure_not_fenced()?;
+        self.sync_disk_if_clean_locked()?;
+        if let Some(existing) = self.host.get_replay_record(&self.ws, idempotency_key)? {
+            existing.validate(
+                idempotency_key,
+                &self.ws.partition_clone(),
+                self.last_disk_revision,
+            )?;
+            if existing.receipt_kind != receipt_kind {
+                return Err(KernelError::ReceiptKindMismatch);
+            }
+            if existing.payload_digest != payload_digest {
+                return Err(KernelError::IdempotencyMismatch);
+            }
+            return Ok(Some(existing));
+        }
+        Ok(None)
+    }
+
     /// Execute a single durable, atomic, workspace-scoped cognitive turn through the
-    /// existing M1 write-ahead private candidate persistence architecture (`B01`–`B04`).
-    ///
-    /// Live `HostState` and replay state remain 100% untouched until durable persistence,
-    /// directory sync, host installation, and recovery metadata finalization succeed.
-    /// Concurrent callers (same-host threads OR independent processes sharing disk)
-    /// serialize under `os_lock -> partition_tx_lock` so exactly ONE logical commit occurs.
+    /// existing M1 write-ahead private candidate persistence architecture (`R29-01`–`R29-07`).
     #[allow(clippy::too_many_arguments)]
     pub fn execute_durable_turn<F, C>(
         &mut self,
+        receipt_kind: &str,
         idempotency_key: &str,
         payload_digest: &str,
         staged_nodes: Vec<FastNode>,
@@ -668,49 +748,36 @@ impl WorkspaceRuntime {
         F: FnOnce(u64, usize) -> Result<String, KernelError>,
         C: FnOnce() -> Result<(), KernelError>,
     {
-        if idempotency_key.is_empty() || payload_digest.is_empty() {
-            return Err(KernelError::Codec(
-                "idempotency_key and payload_digest must be non-empty".to_string(),
+        if idempotency_key.is_empty() || payload_digest.is_empty() || receipt_kind.is_empty() {
+            return Err(KernelError::InvalidReceipt(
+                "idempotency_key, receipt_kind, and payload_digest must be non-empty".to_string(),
             ));
         }
         let _lock = crate::store::acquire_snapshot_os_lock(&self.snapshot_path)?;
         let tx_lock = self.host.partition_tx_lock(&self.ws)?;
         let _tx_guard = tx_lock.lock();
         self.ensure_not_fenced()?;
-
-        // Check durable replay state directly under BOTH locks (`B03`).
-        // If another process updated the snapshot since we opened, refresh read-only first?
-        // Only if our snapshot path exists and differs from last_disk_digest!
-        if let Some(disk_digest) = DurableWorkspaceStore::peek_disk_digest_locked(
-            &self.snapshot_path,
-            &self.ws.partition_clone(),
-            &self.supported_features,
-        )? {
-            if self.last_disk_digest.as_deref() != Some(disk_digest.as_str()) {
-                let (_h, refreshed, _r) = DurableWorkspaceStore::restore_owned_locked(
-                    &self.snapshot_path,
-                    &self.host,
-                    &self.ws,
-                    self.last_disk_digest
-                        .as_deref()
-                        .map(|_| self.host.tx_revision(&self.ws).unwrap_or(0)),
-                    &self.supported_features,
-                )?;
-                self.last_disk_digest = Some(refreshed);
-            }
-        }
+        self.sync_disk_if_clean_locked()?;
 
         if let Some(existing) = self.host.get_replay_record(&self.ws, idempotency_key)? {
+            existing.validate(
+                idempotency_key,
+                &self.ws.partition_clone(),
+                self.last_disk_revision,
+            )?;
+            if existing.receipt_kind != receipt_kind {
+                return Err(KernelError::ReceiptKindMismatch);
+            }
             if existing.payload_digest != payload_digest {
-                return Err(KernelError::Conflict);
+                return Err(KernelError::IdempotencyMismatch);
             }
             return Ok((existing, true));
         }
 
-        // Stage ALL mutations + replay record privately inside `candidate` (`B01`).
+        // Stage ALL mutations + validated versioned replay envelope privately (`R29-01`, `R29-03`).
         let (base_rev, mut candidate) = self.host.capture_candidate(&self.ws)?;
         if candidate.replay_records.len() >= MAX_REPLAY_RECORDS {
-            return Err(KernelError::Exhausted);
+            return Err(KernelError::ReplayCapacityExceeded);
         }
         let next_rev = candidate
             .tx_revision
@@ -724,17 +791,18 @@ impl WorkspaceRuntime {
         candidate.replace_graph_preserving_ownership(next_graph)?;
         candidate.tx_revision = next_rev;
 
-        // Deterministic pre-commit cancellation hook (`B04`).
+        // Deterministic pre-commit cancellation hook (`B04`, `R29-07`).
         before_commit()?;
 
         let response_json = build_response_json(next_rev, predicted_count)?;
-        let rec = DurableReplayRecord {
-            idempotency_key: idempotency_key.to_string(),
-            owner_partition: self.ws.partition_clone(),
-            payload_digest: payload_digest.to_string(),
+        let rec = DurableReplayRecord::new_validated(
+            receipt_kind,
+            idempotency_key,
+            self.ws.partition_clone(),
+            payload_digest,
             response_json,
-            revision_after: next_rev,
-        };
+            next_rev,
+        )?;
         candidate
             .replay_records
             .insert(idempotency_key.to_string(), rec.clone());

@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [features]
 default = []
+failpoints = ["hbllm_hcir_kernel/failpoints"]
 
 [dependencies]
 hbllm_hcir_codec = { path = "../hcir_codec", default-features = false }

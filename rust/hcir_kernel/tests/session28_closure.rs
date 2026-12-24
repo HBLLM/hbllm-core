@@ -251,6 +251,7 @@ fn r28_03_04_05_20_durable_turn_protection_failure_and_crash_replay() {
             }
         })));
         let _ = rt.execute_durable_turn(
+            "vm_turn",
             "crash-k1",
             "digest-crash-1",
             vec![node("n_crash", "durable")],
@@ -279,6 +280,7 @@ fn r28_03_04_05_20_durable_turn_protection_failure_and_crash_replay() {
     arm_persist_failpoint(Some(PersistFailpoint::BeforeRename));
     assert!(rt
         .execute_durable_turn(
+            "vm_turn",
             "fail-k1",
             "digest-fail-1",
             vec![node("n_fail", "should-not-exist")],
@@ -317,6 +319,7 @@ fn r28_03_04_05_20_durable_turn_protection_failure_and_crash_replay() {
     let mut rt_next = open_empty_rt(&h_next, &snap);
     let (rec, replayed) = rt_next
         .execute_durable_turn(
+            "vm_turn",
             "crash-k1",
             "digest-crash-1",
             vec![node("n_crash", "durable")],

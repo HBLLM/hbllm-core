@@ -53,6 +53,23 @@ fn execute_node_turn(
     )
     .map_err(|e| format!("{e:?}"))?;
 
+    // Optional test-only crash hook disabled in normal production builds (`R29-10`).
+    #[cfg(feature = "failpoints")]
+    if let Ok(marker_path) = env::var("HBLLM_NODE_TEST_ABORT_AFTER_COMMIT_MARKER") {
+        let mp = std::path::PathBuf::from(marker_path);
+        hbllm_hcir_kernel::store::set_persist_pause_hook(Some(std::sync::Arc::new(move |pt| {
+            if pt == hbllm_hcir_kernel::store::PersistPausePoint::AfterRecoveryCompletedBeforeRemove
+            {
+                use std::io::Write;
+                if let Ok(mut f) = fs::File::create(&mp) {
+                    let _ = f.write_all(b"MARKER:NODE_TURN_COMMITTED");
+                    let _ = f.sync_all();
+                }
+                std::process::abort();
+            }
+        })));
+    }
+
     // Single authoritative durable turn transaction (zero commit-then-persist gap!).
     let engine = IntegratedRuntime::new();
     let receipt = engine

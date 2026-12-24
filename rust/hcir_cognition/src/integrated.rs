@@ -1,12 +1,11 @@
-//! Integrated M4/R3 multimodal cognitive turn (`E01`–`E04`).
+//! Integrated M4/R3 multimodal cognitive turn (`R29-03`, `R29-06`, `R29-07`, `Phase E`).
 //!
-//! - Production durable execution: [`IntegratedRuntime::execute_durable_turn`] persists
-//!   staged observations, memory updates, and the **exact complete `IntegratedReceipt`**
-//!   inside M1's kernel-owned replay state through `WorkspaceRuntime::execute_durable_turn`.
-//! - Replay never recomputes or substitutes a default digest (`E01`).
-//! - Sensor observations stay isolated in `"sensor:"` namespace (`E02`).
-//! - `plan_steps` actively gate commit; `snn_spike_count` and `fuzzy_combined_grade`
-//!   are deterministic receipt fields (full world-model arbitration remains future M4 work).
+//! - Checks durable replay BEFORE running `evaluate_subsystems`, `lower_to_meaning_ir`,
+//!   SNN, fuzzy, or DAG planning (`R29-06`).
+//! - Reuses shared turn validation, staging, digest, response, and typed error helpers
+//!   from `hbllm_hcir_vm::turn` (`Phase E`).
+//! - Distinct `INTEGRATED_TURN_RECEIPT_KIND = "integrated_turn"` prevents ambiguous
+//!   collisions with `VM_TURN_RECEIPT_KIND = "vm_turn"` (`R29-03`).
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,13 +14,16 @@ use std::sync::Arc;
 use hbllm_compute::kernels::snn_step_lif_core;
 use hbllm_hcir_kernel::{Host, KernelError, WorkspaceRuntime};
 use hbllm_hcir_vm::{
-    MemoryUpdate, SensorObservation, TurnEngine, TurnError, TurnRequest, TurnResponse,
-    TurnStageHook,
+    build_turn_response, compute_combined_digest, stage_turn_nodes, TurnEngine, TurnError,
+    TurnRequest, TurnResponse, TurnStageHook,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::fuzzy::{apply_hedge, fuzzy_and, Hedge, TNorm};
 use crate::planning::{validate_and_order_plan, PlanError, PlanStep};
+
+/// Distinct receipt kind tag for `IntegratedRuntime` receipts (`R29-03`).
+pub const INTEGRATED_TURN_RECEIPT_KIND: &str = "integrated_turn";
 
 /// Single multimodal integrated turn request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -29,8 +31,8 @@ pub struct IntegratedRequest {
     pub idempotency_key: String,
     pub text_query: String,
     pub language_tag: Option<String>,
-    pub sensor: Option<SensorObservation>,
-    pub memory_update: Option<MemoryUpdate>,
+    pub sensor: Option<hbllm_hcir_vm::SensorObservation>,
+    pub memory_update: Option<hbllm_hcir_vm::MemoryUpdate>,
     pub requested_actuator: Option<String>,
     #[serde(default)]
     pub snn_stimulus: Vec<f32>,
@@ -59,8 +61,18 @@ fn default_hedge() -> Hedge {
 }
 
 impl IntegratedRequest {
+    pub fn to_turn_request(&self) -> TurnRequest {
+        TurnRequest {
+            idempotency_key: self.idempotency_key.clone(),
+            text_query: self.text_query.clone(),
+            language_tag: self.language_tag.clone(),
+            sensor: self.sensor.clone(),
+            memory_update: self.memory_update.clone(),
+            requested_actuator: self.requested_actuator.clone(),
+        }
+    }
+
     /// Strict canonical BLAKE3 digest covering ALL integrated inputs (`E01`).
-    /// Never substitutes a default digest on serialization error!
     pub fn context_digest(
         &self,
         satisfied_facts: &BTreeSet<String>,
@@ -154,6 +166,28 @@ fn evaluate_subsystems(
     })
 }
 
+fn wrap_integrated_receipt(
+    turn: TurnResponse,
+    eval: &SubsystemEval,
+) -> Result<IntegratedReceipt, IntegratedError> {
+    let i_bytes = serde_json::to_vec(&serde_json::json!({
+        "turn_receipt": turn.receipt_digest,
+        "snn_spikes": eval.snn_spike_count,
+        "fuzzy": eval.fuzzy_combined_grade,
+        "plan_order": eval.plan_order,
+        "plan_cost": eval.plan_total_cost,
+    }))
+    .map_err(|e| IntegratedError::Codec(e.to_string()))?;
+    Ok(IntegratedReceipt {
+        turn,
+        snn_spike_count: eval.snn_spike_count,
+        fuzzy_combined_grade: eval.fuzzy_combined_grade,
+        plan_order: eval.plan_order.clone(),
+        plan_total_cost: eval.plan_total_cost,
+        integrated_digest: blake3::hash(&i_bytes).to_hex().to_string(),
+    })
+}
+
 /// Stateless pure-Rust integrated cognitive orchestrator backed by durable M1 state.
 #[derive(Default)]
 pub struct IntegratedRuntime {
@@ -167,9 +201,9 @@ impl IntegratedRuntime {
         }
     }
 
-    /// **Authoritative durable production turn (`B01`, `E01`, `E03`).**
-    /// Stores and replays the **exact complete `IntegratedReceipt`** inside M1's
-    /// kernel-owned replay state in ONE write-ahead durable transaction!
+    /// **Authoritative durable production turn (`R29-06`, `R29-07`, `Phase E`).**
+    /// Checks durable replay BEFORE running cognitive evaluation (`on_eval` instrumentation
+    /// proves replay skips meaning lowering, SNN, fuzzy, planning, and staging!).
     pub fn execute_durable_turn(
         &self,
         runtime: &mut WorkspaceRuntime,
@@ -178,169 +212,95 @@ impl IntegratedRuntime {
         cancel_token: Option<&Arc<AtomicBool>>,
         stage_hook: Option<&dyn Fn(TurnStageHook)>,
     ) -> Result<IntegratedReceipt, IntegratedError> {
+        self.execute_durable_turn_with_observer(
+            runtime,
+            req,
+            satisfied_facts,
+            cancel_token,
+            stage_hook,
+            None,
+        )
+    }
+
+    /// Same as [`Self::execute_durable_turn`] with an optional observer invoked ONLY
+    /// when cognitive evaluation executes (never invoked on durable replay; `R29-06`).
+    pub fn execute_durable_turn_with_observer(
+        &self,
+        runtime: &mut WorkspaceRuntime,
+        req: &IntegratedRequest,
+        satisfied_facts: &BTreeSet<String>,
+        cancel_token: Option<&Arc<AtomicBool>>,
+        stage_hook: Option<&dyn Fn(TurnStageHook)>,
+        on_cognitive_eval: Option<&dyn Fn()>,
+    ) -> Result<IntegratedReceipt, IntegratedError> {
         if req.idempotency_key.is_empty() {
             return Err(IntegratedError::Turn(TurnError::EmptyIdempotencyKey));
         }
         let ctx_digest = req.context_digest(satisfied_facts)?;
-        let turn_req = TurnRequest {
-            idempotency_key: req.idempotency_key.clone(),
-            text_query: req.text_query.clone(),
-            language_tag: req.language_tag.clone(),
-            sensor: req.sensor.clone(),
-            memory_update: req.memory_update.clone(),
-            requested_actuator: req.requested_actuator.clone(),
-        };
-        let combined_digest = {
-            let base = turn_req.payload_digest()?;
-            let mut h = blake3::Hasher::new();
-            h.update(base.as_bytes());
-            h.update(b"::");
-            h.update(ctx_digest.as_bytes());
-            h.finalize().to_hex().to_string()
-        };
+        let turn_req = req.to_turn_request();
+        let combined_digest = compute_combined_digest(&turn_req, Some(&ctx_digest))?;
 
-        // Pre-validate subsystems cleanly before touching workspace state.
-        let SubsystemEval {
-            snn_spike_count,
-            fuzzy_combined_grade,
-            plan_order,
-            plan_total_cost,
-        } = evaluate_subsystems(req, satisfied_facts)?;
+        // R29-06: Authorize & check durable replay BEFORE running any cognitive evaluator!
+        if let Some(existing) = runtime
+            .lookup_durable_replay_if_clean(
+                INTEGRATED_TURN_RECEIPT_KIND,
+                &req.idempotency_key,
+                &combined_digest,
+            )
+            .map_err(|e| IntegratedError::Turn(TurnError::from(e)))?
+        {
+            let mut receipt: IntegratedReceipt = serde_json::from_str(&existing.response_json)
+                .map_err(|e| IntegratedError::Turn(TurnError::InvalidReceipt(e.to_string())))?;
+            receipt.turn.replayed = true;
+            return Ok(receipt);
+        }
+
+        // Cognitive evaluation executes ONLY for genuinely new requests!
+        if let Some(cb) = on_cognitive_eval {
+            cb();
+        }
+        let eval = evaluate_subsystems(req, satisfied_facts)?;
         let meaning =
             hbllm_hcir_codec::lower_to_meaning_ir(&req.text_query, req.language_tag.as_deref());
-        if let Some(s) = &req.sensor {
-            if !s.value.is_finite() || s.sensor_id.is_empty() {
-                return Err(IntegratedError::Turn(TurnError::InvalidSensorValue));
-            }
-        }
-        if let Some(m) = &req.memory_update {
-            if m.node_id.starts_with(hbllm_hcir_vm::SENSOR_NODE_PREFIX) {
-                return Err(IntegratedError::Turn(TurnError::IdentityCollision(
-                    m.node_id.clone(),
-                )));
-            }
-        }
-
-        if let Some(cb) = stage_hook {
-            cb(TurnStageHook::BeforeStaging);
-        }
-        if cancel_token.is_some_and(|c| c.load(Ordering::SeqCst)) {
-            return Err(IntegratedError::Turn(TurnError::Cancelled));
-        }
-
-        let mut staged = Vec::new();
-        let mut sensor_recorded = false;
-        if let Some(s) = &req.sensor {
-            let mut props = std::collections::HashMap::new();
-            props.insert("value".to_string(), s.value.to_string());
-            props.insert("unit".to_string(), s.unit.clone());
-            staged.push(hbllm_hcir_graph::FastNode {
-                id: format!("{}{}", hbllm_hcir_vm::SENSOR_NODE_PREFIX, s.sensor_id),
-                node_type: "observation".to_string(),
-                lifecycle: "ACTIVE".to_string(),
-                properties: props,
-                created_at: 0.0,
-            });
-            sensor_recorded = true;
-            if let Some(cb) = stage_hook {
-                cb(TurnStageHook::AfterSensorStaging);
-            }
-            if cancel_token.is_some_and(|c| c.load(Ordering::SeqCst)) {
-                return Err(IntegratedError::Turn(TurnError::Cancelled));
-            }
-        }
-
-        let mut memory_committed = false;
-        if let Some(m) = &req.memory_update {
-            let mut props = std::collections::HashMap::new();
-            props.insert("label".to_string(), m.label.clone());
-            props.insert("lang".to_string(), meaning.language_tag.clone());
-            staged.push(hbllm_hcir_graph::FastNode {
-                id: m.node_id.clone(),
-                node_type: "concept".to_string(),
-                lifecycle: "ACTIVE".to_string(),
-                properties: props,
-                created_at: 0.0,
-            });
-            memory_committed = true;
-            if let Some(cb) = stage_hook {
-                cb(TurnStageHook::AfterMemoryStaging);
-            }
-            if cancel_token.is_some_and(|c| c.load(Ordering::SeqCst)) {
-                return Err(IntegratedError::Turn(TurnError::Cancelled));
-            }
-        }
+        let (staged, sensor_recorded, memory_committed) =
+            stage_turn_nodes(&turn_req, &meaning, cancel_token, stage_hook)?;
 
         let (rec, replayed) = runtime
             .execute_durable_turn(
+                INTEGRATED_TURN_RECEIPT_KIND,
                 &req.idempotency_key,
                 &combined_digest,
                 staged,
                 |next_rev, predicted_count| {
-                    let action_status = if req.requested_actuator.is_some() {
-                        hbllm_hcir_vm::ActionStatus::Denied
-                    } else {
-                        hbllm_hcir_vm::ActionStatus::None
-                    };
-                    let r_bytes = serde_json::to_vec(&serde_json::json!({
-                        "key": req.idempotency_key,
-                        "payload": combined_digest,
-                        "rev": next_rev,
-                        "action": action_status,
-                    }))
-                    .map_err(|e| KernelError::Codec(e.to_string()))?;
-                    let turn = TurnResponse {
-                        idempotency_key: req.idempotency_key.clone(),
-                        payload_digest: combined_digest.clone(),
-                        meaning: meaning.clone(),
-                        retrieved_node_count: predicted_count,
+                    let turn = build_turn_response(
+                        &turn_req,
+                        &combined_digest,
+                        &meaning,
+                        predicted_count,
                         memory_committed,
                         sensor_recorded,
-                        action_status,
-                        revision_after: next_rev,
-                        receipt_digest: blake3::hash(&r_bytes).to_hex().to_string(),
-                        replayed: false,
-                    };
-                    let i_bytes = serde_json::to_vec(&serde_json::json!({
-                        "turn_receipt": turn.receipt_digest,
-                        "snn_spikes": snn_spike_count,
-                        "fuzzy": fuzzy_combined_grade,
-                        "plan_order": plan_order,
-                        "plan_cost": plan_total_cost,
-                    }))
-                    .map_err(|e| KernelError::Codec(e.to_string()))?;
-                    let receipt = IntegratedReceipt {
-                        turn,
-                        snn_spike_count,
-                        fuzzy_combined_grade,
-                        plan_order: plan_order.clone(),
-                        plan_total_cost,
-                        integrated_digest: blake3::hash(&i_bytes).to_hex().to_string(),
-                    };
-                    serde_json::to_string(&receipt).map_err(|e| KernelError::Codec(e.to_string()))
+                        next_rev,
+                    )
+                    .map_err(|e| KernelError::InvalidReceipt(format!("{e:?}")))?;
+                    let receipt = wrap_integrated_receipt(turn, &eval)
+                        .map_err(|e| KernelError::InvalidReceipt(format!("{e:?}")))?;
+                    serde_json::to_string(&receipt)
+                        .map_err(|e| KernelError::InvalidReceipt(e.to_string()))
                 },
                 || {
                     if let Some(cb) = stage_hook {
                         cb(TurnStageHook::BeforeDurableCommit);
                     }
                     if cancel_token.is_some_and(|c| c.load(Ordering::SeqCst)) {
-                        return Err(KernelError::Codec("TURN_CANCELLED".to_string()));
+                        return Err(KernelError::Cancelled);
                     }
                     Ok(())
                 },
             )
-            .map_err(|e| match e {
-                KernelError::Codec(msg) if msg == "TURN_CANCELLED" => {
-                    IntegratedError::Turn(TurnError::Cancelled)
-                }
-                KernelError::Conflict => {
-                    IntegratedError::Turn(TurnError::IdempotencyPayloadMismatch)
-                }
-                other => IntegratedError::Turn(TurnError::Kernel(other)),
-            })?;
+            .map_err(|e| IntegratedError::Turn(TurnError::from(e)))?;
 
         let mut receipt: IntegratedReceipt = serde_json::from_str(&rec.response_json)
-            .map_err(|e| IntegratedError::Codec(e.to_string()))?;
+            .map_err(|e| IntegratedError::Turn(TurnError::InvalidReceipt(e.to_string())))?;
         receipt.turn.replayed = replayed;
 
         if !replayed {
@@ -348,13 +308,15 @@ impl IntegratedRuntime {
                 cb(TurnStageHook::AfterDurableCommitBeforeReturn);
             }
             if cancel_token.is_some_and(|c| c.load(Ordering::SeqCst)) {
-                return Err(IntegratedError::Turn(TurnError::Cancelled));
+                return Err(IntegratedError::Turn(TurnError::CancellationAfterCommit(
+                    receipt.integrated_digest,
+                )));
             }
         }
         Ok(receipt)
     }
 
-    /// **In-memory-only** integrated turn (does NOT persist to disk).
+    /// **Volatile / in-memory-only** integrated turn (does NOT persist to disk).
     pub fn execute_turn(
         &self,
         host: &Host,
@@ -363,21 +325,9 @@ impl IntegratedRuntime {
         satisfied_facts: &BTreeSet<String>,
         cancel_token: Option<&Arc<AtomicBool>>,
     ) -> Result<IntegratedReceipt, IntegratedError> {
-        let SubsystemEval {
-            snn_spike_count,
-            fuzzy_combined_grade,
-            plan_order,
-            plan_total_cost,
-        } = evaluate_subsystems(req, satisfied_facts)?;
+        let eval = evaluate_subsystems(req, satisfied_facts)?;
         let ctx_digest = req.context_digest(satisfied_facts)?;
-        let turn_req = TurnRequest {
-            idempotency_key: req.idempotency_key.clone(),
-            text_query: req.text_query.clone(),
-            language_tag: req.language_tag.clone(),
-            sensor: req.sensor.clone(),
-            memory_update: req.memory_update.clone(),
-            requested_actuator: req.requested_actuator.clone(),
-        };
+        let turn_req = req.to_turn_request();
         let turn = self.turn_engine.handle_turn_with_context(
             host,
             ws,
@@ -385,21 +335,6 @@ impl IntegratedRuntime {
             Some(&ctx_digest),
             cancel_token,
         )?;
-        let bytes = serde_json::to_vec(&serde_json::json!({
-            "turn_receipt": turn.receipt_digest,
-            "snn_spikes": snn_spike_count,
-            "fuzzy": fuzzy_combined_grade,
-            "plan_order": plan_order,
-            "plan_cost": plan_total_cost,
-        }))
-        .map_err(|e| IntegratedError::Codec(e.to_string()))?;
-        Ok(IntegratedReceipt {
-            turn,
-            snn_spike_count,
-            fuzzy_combined_grade,
-            plan_order,
-            plan_total_cost,
-            integrated_digest: blake3::hash(&bytes).to_hex().to_string(),
-        })
+        wrap_integrated_receipt(turn, &eval)
     }
 }

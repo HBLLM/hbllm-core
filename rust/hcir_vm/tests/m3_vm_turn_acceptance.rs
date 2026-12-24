@@ -305,7 +305,7 @@ fn r27_06_to_10_workspace_scoped_durable_atomic_turns() {
         fresh_engine
             .handle_turn(&host, &ws_t1_w1, &req_c, Some(&cancel))
             .unwrap_err(),
-        TurnError::Cancelled
+        TurnError::CancellationBeforeCommit
     );
     assert!(ws_t1_w1
         .read_view()
@@ -326,12 +326,14 @@ fn r27_06_to_10_workspace_scoped_durable_atomic_turns() {
     );
     assert!(ws_t1_w1.read_view().get_node("c_mem").unwrap().is_none());
 
-    // Revoked handle denied even on cached durable replay keys.
+    // Revoked handle denied with precise typed `OwnershipMismatch` (`R29-07`).
     host.set_access("t1", "w1", "alice", false).unwrap();
-    assert!(matches!(
-        fresh_engine.handle_turn(&host, &ws_t1_w1, &req, None),
-        Err(TurnError::Kernel(_))
-    ));
+    assert_eq!(
+        fresh_engine
+            .handle_turn(&host, &ws_t1_w1, &req, None)
+            .unwrap_err(),
+        TurnError::OwnershipMismatch
+    );
 }
 
 #[test]
@@ -557,12 +559,12 @@ fn r28_06_07_09_10_11_durable_concurrency_and_phase_cancellation() {
         assert_eq!(
             eng.execute_durable_turn(&mut rt, &rq, None, Some(&cancel), Some(&hook))
                 .unwrap_err(),
-            TurnError::Cancelled
+            TurnError::CancellationBeforeCommit
         );
         assert!(rt.get_replay_record(key).unwrap().is_none());
     }
 
-    // R28-11: Cancel AFTER durable commit -> turn stays committed & replays cleanly!
+    // R28-11: Cancel AFTER durable commit -> returns CancellationAfterCommit & replays cleanly!
     let cancel_after = Arc::new(AtomicBool::new(false));
     let c_after = Arc::clone(&cancel_after);
     let hook_after = move |pt: TurnStageHook| {
@@ -572,17 +574,16 @@ fn r28_06_07_09_10_11_durable_concurrency_and_phase_cancellation() {
     };
     let mut rq_after = req;
     rq_after.idempotency_key = "c-after-commit".to_string();
-    assert_eq!(
+    assert!(matches!(
         eng.execute_durable_turn(
             &mut rt,
             &rq_after,
             None,
             Some(&cancel_after),
             Some(&hook_after)
-        )
-        .unwrap_err(),
-        TurnError::Cancelled
-    );
+        ),
+        Err(TurnError::CancellationAfterCommit(_))
+    ));
     let re = eng
         .execute_durable_turn(&mut rt, &rq_after, None, None, None)
         .unwrap();

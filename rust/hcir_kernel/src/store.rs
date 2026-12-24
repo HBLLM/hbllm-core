@@ -9,9 +9,10 @@ use hbllm_hcir_graph::{FastEdge, FastNode, GraphState};
 use serde::{Deserialize, Serialize};
 
 use crate::authority::{
-    DurableReplayRecord, Host, KernelError, NodeContribution, NodeOwner, Partition, PartitionState,
-    PendingFinalizedRecovery, RecoveryCapability, RecoveryContext, RecoveryOp, RecoveryReceipt,
-    StorageIdentity, WorkspaceHandle, WorkspaceSnapshotCapture,
+    compute_response_digest, validate_extension_key, DurableReplayRecord, Host, KernelError,
+    NodeContribution, NodeOwner, Partition, PartitionState, PendingFinalizedRecovery,
+    RecoveryCapability, RecoveryContext, RecoveryOp, RecoveryReceipt, StorageIdentity,
+    WorkspaceHandle, WorkspaceSnapshotCapture, RECEIPT_SCHEMA_VERSION, RESERVED_REPLAY_EXT_PREFIX,
 };
 use crate::ontology::{
     Envelope, CAPABILITY_ABI_VERSION, CODEC_VERSION, SCHEMA_VERSION, STORAGE_VERSION,
@@ -1017,14 +1018,97 @@ fn validate_snapshot_bytes(
     {
         return Err(KernelError::Denied);
     }
-    // Validate every kernel-owned durable replay record (`B02`).
+    // 1. Validate every kernel-owned durable replay record (`R29-03`).
     for (map_key, rec) in &snap.body.replay_records {
-        if rec.owner_partition != *expected_partition {
-            return Err(KernelError::Denied);
+        rec.validate(map_key, expected_partition, snap.body.tx_revision)?;
+    }
+    // 2. Explicit atomic migration of Session 27 legacy `turn_receipt:*` extensions (`R29-04`).
+    // Fails explicitly on malformed/missing-provenance/conflicting records; never drops history.
+    let legacy_keys: Vec<String> = snap
+        .body
+        .optional_extensions
+        .keys()
+        .filter(|k| k.starts_with(RESERVED_REPLAY_EXT_PREFIX))
+        .cloned()
+        .collect();
+    for ext_key in legacy_keys {
+        let Some(raw) = snap.body.optional_extensions.remove(&ext_key) else {
+            continue;
+        };
+        let key = ext_key
+            .strip_prefix(RESERVED_REPLAY_EXT_PREFIX)
+            .unwrap_or("")
+            .to_string();
+        if key.is_empty() {
+            return Err(KernelError::UnsupportedSchema(
+                "legacy turn_receipt migration failed: empty key".to_string(),
+            ));
         }
-        if map_key.is_empty() || rec.idempotency_key != *map_key || rec.payload_digest.is_empty() {
-            return Err(KernelError::Conflict);
+        let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+            KernelError::UnsupportedSchema(format!(
+                "legacy turn_receipt migration failed for {key:?}: {e}"
+            ))
+        })?;
+        let payload_digest = val
+            .get("payload_digest")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                KernelError::UnsupportedSchema(format!(
+                    "legacy turn_receipt migration failed for {key:?}: missing payload_digest"
+                ))
+            })?
+            .to_string();
+        let resp_val = val.get("response").ok_or_else(|| {
+            KernelError::UnsupportedSchema(format!(
+                "legacy turn_receipt migration failed for {key:?}: missing response"
+            ))
+        })?;
+        let resp_key = resp_val
+            .get("idempotency_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if resp_key != key {
+            return Err(KernelError::UnsupportedSchema(format!(
+                "legacy turn_receipt migration failed for {key:?}: mismatched response idempotency_key"
+            )));
         }
+        let rev_after = resp_val
+            .get("revision_after")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                KernelError::UnsupportedSchema(format!(
+                    "legacy turn_receipt migration failed for {key:?}: missing revision_after"
+                ))
+            })?;
+        let resp_json = serde_json::to_string(resp_val).map_err(|e| {
+            KernelError::UnsupportedSchema(format!(
+                "legacy turn_receipt migration failed for {key:?}: {e}"
+            ))
+        })?;
+        let migrated = DurableReplayRecord {
+            schema_version: RECEIPT_SCHEMA_VERSION,
+            receipt_kind: "legacy_turn_v0".to_string(),
+            idempotency_key: key.clone(),
+            owner_partition: expected_partition.clone(),
+            payload_digest: payload_digest.clone(),
+            response_digest: compute_response_digest(&resp_json),
+            response_json: resp_json,
+            revision_after: rev_after,
+        };
+        migrated.validate(&key, expected_partition, snap.body.tx_revision)?;
+        if let Some(existing) = snap.body.replay_records.get(&key) {
+            if existing.payload_digest != migrated.payload_digest
+                || existing.response_json != migrated.response_json
+            {
+                return Err(KernelError::Conflict);
+            }
+        } else {
+            snap.body.replay_records.insert(key, migrated);
+        }
+    }
+    for ext_key in snap.body.optional_extensions.keys() {
+        validate_extension_key(ext_key)?;
     }
 
     // Migrate pre-Session-19 pending_by_kind/visible_by_kind/pending_deletions_by_kind
@@ -1116,6 +1200,7 @@ impl DurableWorkspaceStore {
             node_owners: capture.node_owners.clone(),
             node_contributions: capture.node_contributions.clone(),
             replay_records: capture.replay_records.clone(),
+            volatile_replay_records: BTreeMap::new(),
         };
         let (graph_hash, digest) = Self::write_capture_locked(
             path,
@@ -1236,6 +1321,7 @@ impl DurableWorkspaceStore {
             node_owners: capture.node_owners.clone(),
             node_contributions: capture.node_contributions.clone(),
             replay_records: capture.replay_records.clone(),
+            volatile_replay_records: BTreeMap::new(),
         };
         let graph_canonical_hash = capture.graph.canonical_hash();
         let mut nodes: Vec<CanonicalNode> = capture

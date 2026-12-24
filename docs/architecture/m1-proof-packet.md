@@ -1,6 +1,40 @@
 # V4 M0/M1 Rust Migration Proof Packet
 
-> **Current Summary (Session 28 — Final M1 Authority Closure & Kernel-Owned Durable Cognitive Turns, layered on `690980adaca1fdc62b3f56ee8f9a99110e366a88`):**
+> **Current Summary (Session 29 — Durable Authority, Dirty-State Protection, Legacy Migration & Replay-First Integrity, layered on `1e1e133a887748bf7306426e605a56e8b5358e0d`):**
+> - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
+> - **Milestone Decisions (Separate):**
+>   - **M1:** **`READY FOR FINAL REVIEW`** (`PRODUCTION_VERIFIED` local; remote Linux CI triggered on push)
+>   - **M2:** **`FOUNDATION VERIFIED`** (`CONTRACT_TESTED` / `INTEGRATION_VERIFIED`; reproducible `generate_golden.py` vectors; full `sexpr.py` typed-node/YAML parity `NOT_IMPLEMENTED`)
+>   - **M3:** **`FOUNDATION VERIFIED`** (`CONTRACT_TESTED` / `INTEGRATION_VERIFIED`; separate volatile vs durable replay, replay-first, typed error propagation; full `interpreter.py` pattern unification/event bus `PARTIAL`)
+>   - **M4:** **`FOUNDATION VERIFIED`** (`PARTIAL` / `CONTRACT_TESTED`; replay-first observer proves zero cognitive recomputation on replay, shared `hcir_vm::turn` helpers; temporal learning/grounding/parameter abstraction/negative evidence/promotion/retraction `NOT_IMPLEMENTED`)
+>   - **M5:** **`FOUNDATION VERIFIED`** (`INTEGRATION_VERIFIED` CLI; genuine `SIGABRT` `hbllm-node` crash recovery `r29_10_node_crash_recovery`; HTTP/MCP/SSE/WS/network/plugins/Docker `NOT_IMPLEMENTED`)
+> - **Verified Totals (Local):**
+>   - `cargo fmt --all -- --check` & `git diff --check`: clean
+>   - `cargo clippy --workspace --no-default-features --all-targets -- -D warnings`: **0 warnings** (all **15 crates**)
+>   - `cargo clippy -p hbllm_hcir_kernel --no-default-features --features failpoints --all-targets -- -D warnings`: **0 warnings**
+>   - `cargo test --workspace --no-default-features`: **235/235 passed, 0 failed** (`+6` `session29_durability.rs` over Session 28 `229`)
+>   - `cargo test -p hbllm_hcir_kernel --no-default-features --features failpoints`: **95/95 passed, 0 failed** (`+6` `session29_durability.rs` over Session 28 `89`)
+>   - `cargo test -p hbllm_node --no-default-features --features failpoints --test r29_10_node_crash_recovery`: **1/1 passed** (genuine `SIGABRT`)
+>   - `cargo test -p hbllm_semantic_search --no-default-features --features test-hooks`: **17/17 passed**
+>   - `cargo build --workspace --no-default-features` & PyO3 tree check: **pass / 0 PyO3 matches**
+>   - `migration-check.sh reports/migration-progress m1`: `milestone mismatched: 0 unresolved: 0`
+>
+> **Session 29 Fixes (`R29-01`–`R29-10`):**
+> - **`R29-01` (Separate volatile & durable replay authority, `authority.rs`, `runtime.rs`):** Split `PartitionState` into `volatile_replay_records` (in-memory `CommitPort::commit_turn_atomic`, never persisted) and `replay_records` (written solely by `WorkspaceRuntime::execute_durable_turn`). Missing snapshot after durable write fails closed (`Err(Io)`), never returning a cached replay receipt (`R29-01A/B/C/D`).
+> - **`R29-02` (Dirty live-state protection, `runtime.rs`):** Tracked `last_disk_revision` alongside `last_disk_digest`; `sync_disk_if_clean_locked` propagates `tx_revision` errors and rejects refresh with `Err(DirtyLocalState)` whenever unpersisted local mutations exist.
+> - **`R29-03` (Versioned receipt envelope & centralized prefix guard, `authority.rs`, `store.rs`, `runtime.rs`):** Added `RECEIPT_SCHEMA_VERSION = 1`, `receipt_kind`, `response_digest`, and `DurableReplayRecord::validate` enforcing version, ownership, key/kind/digest, response JSON integrity, embedded identity, and `revision_after <= snapshot_revision`. Centralized `validate_extension_key` across `CommitPort::set_optional_extension`, `WorkspaceRuntime::set_optional_extension_and_persist`, and `validate_snapshot_bytes`.
+> - **`R29-04` (Legacy Session 27 `turn_receipt:*` migration, `store.rs`):** Atomically validates and migrates compatible legacy `turn_receipt:*` extensions into `replay_records` (`receipt_kind: "legacy_turn_v0"`), rejects malformed/conflicting legacy receipts explicitly (`UnsupportedSchema`/`Conflict`), and drops migrated keys on persist without losing idempotency history.
+> - **`R29-05` (Real durable concurrency, `session29_durability.rs`):** Multi-thread independent runtimes, independent `Host` instances, and separate OS processes sharing one snapshot: identical keys **both** succeed with exactly `1` commit & `1` replay; conflicting payload returns typed `IdempotencyMismatch`.
+> - **`R29-06` & `R29-07` (Replay-first execution & typed errors, `turn.rs`, `integrated.rs`, `runtime.rs`):** Added `lookup_durable_replay_if_clean` invoked **before** cognitive evaluation (proven by panicking observer on replay in `m4_integrated_acceptance.rs`). Added typed `KernelError` / `TurnError` variants (`IdempotencyMismatch`, `ReceiptKindMismatch`, `InvalidReceipt`, `UnsupportedReceiptVersion`, `ReplayCapacityExceeded`, `DirtyLocalState`, `CancellationBeforeCommit`, `CancellationAfterCommit`, `OwnershipMismatch`, `StorageConflict`), removing string `"TURN_CANCELLED"`.
+> - **`R29-08` (Retention semantics):** Bounded `MAX_REPLAY_RECORDS = 10_000` per workspace partition, fails explicitly with `ReplayCapacityExceeded` rather than silently evicting and risking duplicate execution.
+> - **`R29-09` (Reproducible Python golden generator):** Added test-only `rust/hcir_codec/scripts/generate_golden.py` regenerating `m2_cross_lang_golden.json` (English/Sinhala/Tamil/escaped strings, `-0.0`/`+inf`/`-inf`, canonical S-expr).
+> - **`R29-10` (Standalone `hbllm-node` crash recovery):** Feature-gated `failpoints` hook in `hbllm-node` (disabled in default production builds); `r29_10_node_crash_recovery.rs` verifies genuine `SIGABRT` after durable commit and exact receipt recovery on restart with zero duplicate mutation.
+> - **Phase E (Shared helpers):** Consolidated turn identity, validation, `"sensor:"` namespace check, staging, response construction, and error translation inside `hbllm_hcir_vm::turn`, reused by `hbllm_hcir_cognition::integrated`.
+> - **Pillow Dependency Audit Note:** `pyproject.toml` already pins `"Pillow>=13.0.0"`; local `.venv` still has `Pillow 12.2.0` installed (not suppressed; refresh `.venv` online or let CI install `>=13.0.0` cleanly).
+>
+> ---
+>
+> **Prior Session 28 Summary (Final M1 Authority Closure & Kernel-Owned Durable Cognitive Turns, layered on `690980adaca1fdc62b3f56ee8f9a99110e366a88`):**
 > - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
 > - **Milestone Decisions (Separate):**
 >   - **M1:** **`READY FOR FINAL REVIEW`** (`PRODUCTION_VERIFIED` local; remote Linux CI pending push)

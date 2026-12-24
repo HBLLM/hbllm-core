@@ -91,6 +91,13 @@ pub enum KernelError {
     InvalidRoles,
     Superseded,
     Exhausted,
+    ReplayCapacityExceeded,
+    IdempotencyMismatch,
+    ReceiptKindMismatch,
+    InvalidReceipt(String),
+    UnsupportedReceiptVersion(u32),
+    DirtyLocalState,
+    Cancelled,
     Io(String),
     Codec(String),
     /// Post-rename directory sync failed or commit durability is uncertain.
@@ -136,28 +143,141 @@ impl NodeContribution {
     }
 }
 
-/// Reserved prefix forbidden on ordinary `optional_extensions` (`B02`, `R28-05`).
+/// Reserved prefix forbidden on ordinary `optional_extensions` (`B02`, `R29-03`).
 pub const RESERVED_REPLAY_EXT_PREFIX: &str = "turn_receipt:";
 
-/// Explicit bounded retention limit for kernel-owned durable replay records (`B02`).
+/// Current version of the kernel-owned replay receipt envelope (`R29-03`).
+pub const RECEIPT_SCHEMA_VERSION: u32 = 1;
+
+fn default_receipt_schema_version() -> u32 {
+    RECEIPT_SCHEMA_VERSION
+}
+
+/// Centralized extension key validation forbidding reserved replay prefixes (`R29-03`).
+pub fn validate_extension_key(key: &str) -> Result<(), KernelError> {
+    if key.starts_with(RESERVED_REPLAY_EXT_PREFIX) {
+        return Err(KernelError::Denied);
+    }
+    Ok(())
+}
+
+/// Explicit bounded retention limit for kernel-owned durable replay records (`R29-08`).
 /// Never silently evicts records (which could allow duplicate execution); returns
-/// `Err(KernelError::Exhausted)` when full.
+/// `Err(KernelError::ReplayCapacityExceeded)` when full.
 pub const MAX_REPLAY_RECORDS: usize = 10_000;
 
-/// Kernel-controlled, partition-bound durable turn replay record (`B02`).
+/// Compute canonical BLAKE3 integrity digest of a receipt response payload.
+pub fn compute_response_digest(response_json: &str) -> String {
+    blake3::hash(response_json.as_bytes()).to_hex().to_string()
+}
+
+/// Kernel-controlled, versioned, partition-bound replay receipt envelope (`R29-03`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DurableReplayRecord {
+    #[serde(default = "default_receipt_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub receipt_kind: String,
     pub idempotency_key: String,
     pub owner_partition: Partition,
     pub payload_digest: String,
     pub response_json: String,
+    #[serde(default)]
+    pub response_digest: String,
     pub revision_after: u64,
+}
+
+impl DurableReplayRecord {
+    /// Construct and validate a new versioned replay receipt envelope (`R29-03`).
+    pub fn new_validated(
+        receipt_kind: impl Into<String>,
+        idempotency_key: impl Into<String>,
+        owner_partition: Partition,
+        payload_digest: impl Into<String>,
+        response_json: impl Into<String>,
+        revision_after: u64,
+    ) -> Result<Self, KernelError> {
+        let key = idempotency_key.into();
+        let kind = receipt_kind.into();
+        let digest = payload_digest.into();
+        let resp = response_json.into();
+        let resp_digest = compute_response_digest(&resp);
+        let rec = Self {
+            schema_version: RECEIPT_SCHEMA_VERSION,
+            receipt_kind: kind,
+            idempotency_key: key.clone(),
+            owner_partition: owner_partition.clone(),
+            payload_digest: digest,
+            response_json: resp,
+            response_digest: resp_digest,
+            revision_after,
+        };
+        rec.validate(&key, &owner_partition, revision_after)?;
+        Ok(rec)
+    }
+
+    /// Strictly validate schema version, ownership, key/kind/digest presence,
+    /// response JSON integrity, and revision monotonicity (`R29-03`).
+    pub fn validate(
+        &self,
+        expected_map_key: &str,
+        expected_partition: &Partition,
+        snapshot_revision: u64,
+    ) -> Result<(), KernelError> {
+        if self.schema_version != RECEIPT_SCHEMA_VERSION {
+            return Err(KernelError::UnsupportedReceiptVersion(self.schema_version));
+        }
+        if self.owner_partition != *expected_partition {
+            return Err(KernelError::Denied);
+        }
+        if expected_map_key.is_empty()
+            || self.idempotency_key != expected_map_key
+            || self.payload_digest.is_empty()
+            || self.receipt_kind.is_empty()
+        {
+            return Err(KernelError::InvalidReceipt(
+                "missing or mismatched key/kind/payload_digest".to_string(),
+            ));
+        }
+        if self.revision_after > snapshot_revision {
+            return Err(KernelError::InvalidReceipt(format!(
+                "record revision {} exceeds snapshot revision {}",
+                self.revision_after, snapshot_revision
+            )));
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&self.response_json)
+            .map_err(|e| KernelError::InvalidReceipt(format!("invalid response JSON: {e}")))?;
+        let computed = compute_response_digest(&self.response_json);
+        if !self.response_digest.is_empty() && self.response_digest != computed {
+            return Err(KernelError::InvalidReceipt(
+                "response_digest mismatch".to_string(),
+            ));
+        }
+        // If embedded turn response carries idempotency_key/payload_digest, enforce consistency!
+        let embedded = parsed.get("turn").unwrap_or(&parsed);
+        if let Some(ek) = embedded.get("idempotency_key").and_then(|v| v.as_str()) {
+            if ek != self.idempotency_key {
+                return Err(KernelError::InvalidReceipt(
+                    "embedded idempotency_key mismatch".to_string(),
+                ));
+            }
+        }
+        if let Some(ed) = embedded.get("payload_digest").and_then(|v| v.as_str()) {
+            if ed != self.payload_digest {
+                return Err(KernelError::InvalidReceipt(
+                    "embedded payload_digest mismatch".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Single authoritative per-workspace state owned inside `Host`'s mutex.
 /// Graph, transaction position, publication ledger (generations, pending work,
 /// visible projections, tombstones), node ownership/contributions, kernel-owned
-/// replay records, and schema extensions always move together under ONE transaction boundary.
+/// durable replay records, isolated volatile replay records (`R29-01`), and
+/// schema extensions always move together under ONE transaction boundary.
 #[derive(Clone, Default)]
 pub(crate) struct PartitionState {
     pub(crate) graph: GraphState,
@@ -169,8 +289,11 @@ pub(crate) struct PartitionState {
     pub(crate) node_owners: BTreeMap<String, BTreeSet<NodeOwner>>,
     /// Per-source node contributions for deterministic re-materialization (`M1-19-06`).
     pub(crate) node_contributions: BTreeMap<String, BTreeMap<NodeOwner, NodeContribution>>,
-    /// Kernel-owned durable turn replay records (protected from `optional_extensions`).
+    /// Kernel-owned **durable** replay records (written ONLY via `WorkspaceRuntime::execute_durable_turn`).
     pub(crate) replay_records: BTreeMap<String, DurableReplayRecord>,
+    /// Isolated **volatile** replay records (written by in-memory `CommitPort::commit_turn_atomic`;
+    /// NEVER persisted as durable authority, `R29-01`).
+    pub(crate) volatile_replay_records: BTreeMap<String, DurableReplayRecord>,
 }
 
 impl PartitionState {
@@ -1131,6 +1254,7 @@ impl Host {
                 node_owners: snap.node_owners,
                 node_contributions: snap.node_contributions,
                 replay_records: snap.replay_records,
+                volatile_replay_records: BTreeMap::new(),
             },
         );
         // Verified restore from authoritative storage clears the uncertain-commit fence.
@@ -1197,6 +1321,7 @@ impl Host {
                 node_owners: snap.node_owners,
                 node_contributions: snap.node_contributions,
                 replay_records: snap.replay_records,
+                volatile_replay_records: BTreeMap::new(),
             },
         );
         st.fenced_partitions.remove(&ws.partition);
@@ -1278,6 +1403,7 @@ impl Host {
                 node_owners: snap.node_owners,
                 node_contributions: snap.node_contributions,
                 replay_records: snap.replay_records,
+                volatile_replay_records: BTreeMap::new(),
             },
         );
         st.fenced_partitions.remove(&ws.partition);
@@ -1467,7 +1593,8 @@ impl Host {
         Ok(ps.publication.begin_deletion(ticket))
     }
 
-    /// Direct O(log n) lookup of a kernel-owned replay record without cloning extensions (`B02`).
+    /// Direct O(log n) lookup of a kernel-owned **durable** replay record (`R29-01`, `B02`).
+    /// Never returns volatile-only in-memory receipts!
     pub fn get_replay_record(
         &self,
         ws: &WorkspaceHandle,
@@ -1482,6 +1609,26 @@ impl Host {
             .partitions
             .get(&ws.partition)
             .and_then(|p| p.replay_records.get(idempotency_key).cloned()))
+    }
+
+    /// Direct O(log n) lookup across volatile (in-memory) then durable replay records
+    /// for **in-memory-only** `TurnEngine::handle_turn` calls (`R29-01`).
+    pub fn get_volatile_or_durable_replay_record(
+        &self,
+        ws: &WorkspaceHandle,
+        idempotency_key: &str,
+    ) -> Result<Option<DurableReplayRecord>, KernelError> {
+        if ws.host_id != self.host_id {
+            return Err(KernelError::Denied);
+        }
+        let st = self.state.lock();
+        check_grant_and_not_fenced(&st, &ws.partition, ws.epoch)?;
+        Ok(st.partitions.get(&ws.partition).and_then(|p| {
+            p.volatile_replay_records
+                .get(idempotency_key)
+                .or_else(|| p.replay_records.get(idempotency_key))
+                .cloned()
+        }))
     }
 
     /// Read-only access to the workspace's preserved optional schema extensions.
@@ -1783,16 +1930,14 @@ impl CommitPort {
 
     /// Attach or update an unknown optional schema extension preserved across all
     /// subsequent workspace persistence cycles.
-    /// Rejects reserved replay prefixes (`turn_receipt:`) with `Err(KernelError::Denied)` (`B02`).
+    /// Rejects reserved replay prefixes (`turn_receipt:`) via centralized validation (`R29-03`).
     pub fn set_optional_extension(
         &self,
         key: impl Into<String>,
         value: impl Into<String>,
     ) -> Result<(), KernelError> {
         let key_s = key.into();
-        if key_s.starts_with(RESERVED_REPLAY_EXT_PREFIX) {
-            return Err(KernelError::Denied);
-        }
+        validate_extension_key(&key_s)?;
         let tx_lock = self.lock_tx();
         let _tx_guard = tx_lock.lock();
         let mut st = self.state.lock();
@@ -1836,15 +1981,15 @@ impl CommitPort {
         Ok(ps.graph.canonical_hash())
     }
 
-    /// Atomically commit a staged batch of nodes together with a **kernel-owned**
-    /// durable replay record under ONE transaction revision (`B02`, `D02`, `D03`).
-    /// Never touches `optional_extensions`. Fails closed with zero partial mutation
-    /// if the partition is revoked, fenced, revision-drifted, ownership-violated,
-    /// full (`MAX_REPLAY_RECORDS`), or already has `idempotency_key` recorded.
+    /// Atomically commit a staged batch of nodes together with an **isolated volatile**
+    /// replay record under ONE in-memory revision (`R29-01`, `R29-03`, `R29-07`).
+    /// Never writes into durable `replay_records` (only `WorkspaceRuntime::execute_durable_turn`
+    /// may promote durable replay authority).
     pub fn commit_turn_atomic(
         &self,
         expected_revision: Option<u64>,
         nodes: Vec<FastNode>,
+        receipt_kind: impl Into<String>,
         idempotency_key: impl Into<String>,
         payload_digest: impl Into<String>,
         response_json: impl Into<String>,
@@ -1853,12 +1998,13 @@ impl CommitPort {
         let _tx_guard = lock_with_tx_contention_hook(&tx_lock);
         let mut st = self.state.lock();
         check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
+        let kind = receipt_kind.into();
         let key = idempotency_key.into();
         let digest = payload_digest.into();
         let resp = response_json.into();
-        if key.is_empty() || digest.is_empty() {
-            return Err(KernelError::Codec(
-                "replay key and payload digest must be non-empty".to_string(),
+        if key.is_empty() || digest.is_empty() || kind.is_empty() {
+            return Err(KernelError::InvalidReceipt(
+                "replay key, kind, and payload digest must be non-empty".to_string(),
             ));
         }
         let cur_rev = st
@@ -1871,11 +2017,23 @@ impl CommitPort {
             }
         }
         if let Some(ps_ref) = st.partitions.get(&self.partition) {
-            if ps_ref.replay_records.contains_key(&key) {
+            if let Some(existing) = ps_ref
+                .volatile_replay_records
+                .get(&key)
+                .or_else(|| ps_ref.replay_records.get(&key))
+            {
+                if existing.receipt_kind != kind {
+                    return Err(KernelError::ReceiptKindMismatch);
+                }
+                if existing.payload_digest != digest {
+                    return Err(KernelError::IdempotencyMismatch);
+                }
                 return Err(KernelError::Conflict);
             }
-            if ps_ref.replay_records.len() >= MAX_REPLAY_RECORDS {
-                return Err(KernelError::Exhausted);
+            if ps_ref.volatile_replay_records.len() + ps_ref.replay_records.len()
+                >= MAX_REPLAY_RECORDS
+            {
+                return Err(KernelError::ReplayCapacityExceeded);
             }
         }
         let ps = st.partitions.entry(self.partition.clone()).or_default();
@@ -1887,17 +2045,16 @@ impl CommitPort {
             .tx_revision
             .checked_add(1)
             .ok_or(KernelError::Exhausted)?;
-        ps.replace_graph_preserving_ownership(candidate)?;
-        ps.replay_records.insert(
+        let rec = DurableReplayRecord::new_validated(
+            kind,
             key.clone(),
-            DurableReplayRecord {
-                idempotency_key: key,
-                owner_partition: self.partition.clone(),
-                payload_digest: digest,
-                response_json: resp,
-                revision_after: next_rev,
-            },
-        );
+            self.partition.clone(),
+            digest,
+            resp,
+            next_rev,
+        )?;
+        ps.replace_graph_preserving_ownership(candidate)?;
+        ps.volatile_replay_records.insert(key, rec);
         ps.tx_revision = next_rev;
         Ok((next_rev, ps.graph.canonical_hash()))
     }
