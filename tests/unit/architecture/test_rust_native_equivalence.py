@@ -73,3 +73,41 @@ def test_native_semantic_search_wrappers_match_independent_expectations() -> Non
         ["alpha beta", "gamma delta", "alpha 123"], r"^alpha\s+\d+$"
     )
     assert hits == [2]
+
+
+def test_standalone_rust_binary_matches_python_native_graph_hash(tmp_path) -> None:
+    """Item 9: standalone hcir-fixture-runner executable yields identical HCIR_STATE_V3 hash."""
+    import subprocess
+    from pathlib import Path
+
+    import hbllm_hcir_graph
+
+    runner = Path("target/debug/hcir-fixture-runner")
+    if not runner.exists():
+        subprocess.run(
+            ["cargo", "build", "-p", "hbllm_hcir_kernel", "--no-default-features"],
+            check=True,
+        )
+    snap = tmp_path / "ws.json"
+    out = subprocess.run(
+        [str(runner), "init", str(snap)], capture_output=True, text=True, check=True
+    )
+    rust_hash = out.stdout.strip()
+    assert len(rust_hash) == 64
+
+    g = hbllm_hcir_graph.NativeGraph()
+    g.add_node("n1", "concept", "ACTIVE", {"label": "alpha"}, 1.0)
+    g.add_node("n2", "concept", "ACTIVE", {"label": "beta"}, 1.0)
+    g.add_edge("e1", "relates", ["n1"], ["n2"], 1.0, {}, 2.0)
+    assert g.canonical_hash() == rust_hash
+
+
+def test_native_errors_fail_explicitly_without_python_fallback() -> None:
+    """Item 10: invalid native arguments raise typed errors instead of falling back."""
+    import hbllm_compute
+    import pytest
+
+    with pytest.raises(ValueError):
+        hbllm_compute.causal_attribution_simd([], [], [])
+    with pytest.raises(ValueError):
+        hbllm_compute.forecast_hazard_density_simd(0, 0, [(0, 0, 1, 0)], 1)

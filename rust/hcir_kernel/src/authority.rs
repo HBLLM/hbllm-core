@@ -37,6 +37,20 @@ impl Partition {
     pub fn principal_id(&self) -> &str {
         &self.principal_id
     }
+
+    /// Unambiguous, injective length-framed composite identity (item 1).
+    /// Prevents delimiter collisions such as `("a::b", "c", "d")` vs `("a", "b::c", "d")`.
+    pub fn canonical_id(&self) -> String {
+        format!(
+            "{}:{}{}:{}{}:{}",
+            self.tenant_id.len(),
+            self.tenant_id,
+            self.workspace_id.len(),
+            self.workspace_id,
+            self.principal_id.len(),
+            self.principal_id
+        )
+    }
 }
 
 /// Monotonic grant epoch. Never wraps or resets on regrant.
@@ -247,10 +261,7 @@ impl WorkspaceHandle {
 
     /// Server-scoped partition key for host-internal persistence adapters only.
     pub(crate) fn partition_key(&self) -> String {
-        format!(
-            "{}::{}::{}",
-            self.partition.tenant_id, self.partition.workspace_id, self.partition.principal_id
-        )
+        self.partition.canonical_id()
     }
 }
 

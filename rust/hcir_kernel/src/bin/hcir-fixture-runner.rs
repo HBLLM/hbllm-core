@@ -80,10 +80,11 @@ fn main() -> ExitCode {
             assert_eq!(ws.read_view().canonical_hash().unwrap(), after_edge);
 
             // G20: stale r2 cannot overwrite published r3.
+            let local_key = "5:local7:default5:owner";
             let mut pub_ledger = PublicationLedger::new();
             let t2 = pub_ledger
                 .commit_document(
-                    "local::default::owner",
+                    local_key,
                     "doc1",
                     "replacement",
                     "v1",
@@ -92,7 +93,7 @@ fn main() -> ExitCode {
                 .unwrap();
             let t3 = pub_ledger
                 .commit_document(
-                    "local::default::owner",
+                    local_key,
                     "doc1",
                     "sunflower",
                     "v1",
@@ -129,7 +130,7 @@ fn main() -> ExitCode {
                 eprintln!("hash mismatch: expected={expected} actual={loaded_hash}");
                 return ExitCode::from(1);
             }
-            let doc = ledger.get("local::default::owner", "doc1").unwrap();
+            let doc = ledger.get("5:local7:default5:owner", "doc1").unwrap();
             assert_eq!(doc.live_payload.as_deref(), Some("sunflower"));
             assert!(doc.pending.is_none());
             assert_eq!(

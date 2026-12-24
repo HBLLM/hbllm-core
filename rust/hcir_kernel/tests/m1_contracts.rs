@@ -314,7 +314,7 @@ fn standalone_fixture_runner_roundtrips_across_processes() {
     let ws2 = host2.open("local", "default", "owner").unwrap();
     let (loaded_hash, ledger2) = DurableWorkspaceStore::load_into(&snap, &host2, &ws2).unwrap();
     assert_eq!(loaded_hash, saved_hash);
-    assert_eq!(ledger2.pending_count("local::default::owner"), 0);
+    assert_eq!(ledger2.pending_count("5:local7:default5:owner"), 0);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

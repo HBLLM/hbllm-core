@@ -101,6 +101,8 @@ struct SnapshotBody {
     storage_version: String,
     capability_abi_version: String,
     owner_partition: Partition,
+    /// Item 2: Canonical graph hash bound inside the snapshot integrity envelope.
+    graph_canonical_hash: String,
     optional_extensions: BTreeMap<String, String>,
     required_features: BTreeSet<String>,
     graph: PersistedGraph,
@@ -157,9 +159,30 @@ fn write_staged_synced(path: &Path, bytes: &[u8]) -> Result<std::path::PathBuf, 
     Ok(tmp_path)
 }
 
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) -> Result<(), KernelError> {
+    if let Some(parent) = path.parent() {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        File::open(dir)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| KernelError::Io(e.to_string()))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) -> Result<(), KernelError> {
+    Ok(())
+}
+
 fn write_file_atomic_synced(path: &Path, bytes: &[u8]) -> Result<(), KernelError> {
     let tmp_path = write_staged_synced(path, bytes)?;
     fs::rename(&tmp_path, path).map_err(|e| KernelError::Io(e.to_string()))?;
+    sync_parent_dir(path)?;
     Ok(())
 }
 
@@ -191,10 +214,48 @@ impl DurableWorkspaceStore {
         optional_extensions: BTreeMap<String, String>,
         required_features: BTreeSet<String>,
     ) -> Result<String, KernelError> {
-        // Item 5: Serialize concurrent snapshot writers with an OS-managed lock.
+        Self::save_if_disk_matches(
+            path,
+            host,
+            ws,
+            publication,
+            None,
+            optional_extensions,
+            required_features,
+        )
+    }
+
+    /// Item 6: Save snapshot only if current on-disk `payload_digest` matches
+    /// `expected_disk_digest` (when provided). Prevents silent concurrent clobber.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_if_disk_matches(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        publication: &PublicationLedger,
+        expected_disk_digest: Option<&str>,
+        optional_extensions: BTreeMap<String, String>,
+        required_features: BTreeSet<String>,
+    ) -> Result<String, KernelError> {
         let _lock = acquire_os_lock(path)?;
         let (owner_partition, graph) = host.export_partition_checked(ws)?;
 
+        // Item 2: Reject publication records belonging to any other partition.
+        if !publication.verify_all_belong_to(&ws.partition_key()) {
+            return Err(KernelError::Denied);
+        }
+
+        // Item 6: Compare-and-swap against existing on-disk snapshot digest.
+        if let Some(expected_digest) = expected_disk_digest {
+            let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
+            let current: PersistedSnapshot =
+                serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
+            if current.payload_digest != expected_digest {
+                return Err(KernelError::StaleRevision);
+            }
+        }
+
+        let graph_canonical_hash = graph.canonical_hash();
         let mut nodes: Vec<CanonicalNode> = graph
             .nodes
             .keys()
@@ -215,6 +276,7 @@ impl DurableWorkspaceStore {
             storage_version: STORAGE_VERSION.to_string(),
             capability_abi_version: CAPABILITY_ABI_VERSION.to_string(),
             owner_partition,
+            graph_canonical_hash: graph_canonical_hash.clone(),
             optional_extensions,
             required_features,
             graph: PersistedGraph { nodes, edges },
@@ -235,7 +297,17 @@ impl DurableWorkspaceStore {
             return Err(err);
         }
         fs::rename(&tmp_path, path).map_err(|e| KernelError::Io(e.to_string()))?;
-        Ok(graph.canonical_hash())
+        sync_parent_dir(path)?;
+        Ok(graph_canonical_hash)
+    }
+
+    /// Return the current on-disk `payload_digest` without modifying state (for CAS saves).
+    pub fn peek_disk_digest(path: &Path) -> Result<String, KernelError> {
+        let _lock = acquire_os_lock(path)?;
+        let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
+        let snap: PersistedSnapshot =
+            serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
+        Ok(snap.payload_digest)
     }
 
     pub fn load_into(
@@ -294,6 +366,19 @@ impl DurableWorkspaceStore {
         }
         for edge in snap.body.graph.edges {
             graph = graph.with_edge_added(FastEdge::from(edge));
+        }
+
+        // Item 2: Verify graph hash matches the committed snapshot binding and
+        // every publication record belongs to the authorized workspace.
+        if graph.canonical_hash() != snap.body.graph_canonical_hash {
+            return Err(KernelError::Conflict);
+        }
+        if !snap
+            .body
+            .publication
+            .verify_all_belong_to(&ws.partition_key())
+        {
+            return Err(KernelError::Denied);
         }
 
         let graph_hash = host.import_partition_checked(
@@ -377,6 +462,50 @@ impl DurablePublicationStore {
             Self::write_atomic(path, &ledger)?;
         }
         Ok(outcome)
+    }
+
+    /// Item 4: Workspace-bound tombstone commit.
+    pub fn commit_tombstone_for_ws(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        doc_id: &str,
+    ) -> Result<u64, KernelError> {
+        let _lock = acquire_os_lock(path)?;
+        host.check_handle_live(ws)?;
+        let mut ledger = Self::load(path)?;
+        let gen = ledger.commit_tombstone(&ws.partition_key(), doc_id)?;
+        host.check_handle_live(ws)?;
+        Self::write_atomic(path, &ledger)?;
+        Ok(gen)
+    }
+
+    /// Item 4: Workspace-bound recovery query listing only this workspace's pending tickets.
+    pub fn pending_tickets_for_ws(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+    ) -> Result<Vec<DerivedWorkTicket>, KernelError> {
+        let _lock = acquire_os_lock(path)?;
+        host.check_handle_live(ws)?;
+        let ledger = Self::load(path)?;
+        Ok(ledger.pending_tickets_for(&ws.partition_key()))
+    }
+
+    /// Item 4: Workspace-bound visible projection read.
+    pub fn get_visible_for_ws(
+        path: &Path,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        doc_id: &str,
+        kind: &ProjectionKind,
+    ) -> Result<Option<crate::publication::PublishedProjection>, KernelError> {
+        let _lock = acquire_os_lock(path)?;
+        host.check_handle_live(ws)?;
+        let ledger = Self::load(path)?;
+        Ok(ledger
+            .get_visible_kind(&ws.partition_key(), doc_id, kind)
+            .cloned())
     }
 
     pub fn commit_document(

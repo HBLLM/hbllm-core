@@ -305,4 +305,20 @@ impl PublicationLedger {
             .filter(|(k, s)| k.starts_with(&prefix) && s.pending.is_some())
             .count()
     }
+
+    /// Return all pending tickets belonging exclusively to `partition_key` (item 4).
+    pub fn pending_tickets_for(&self, partition_key: &str) -> Vec<DerivedWorkTicket> {
+        let prefix = format!("{}:{}:", partition_key.len(), partition_key);
+        self.docs
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .flat_map(|(_, s)| s.pending_by_kind.values().cloned())
+            .collect()
+    }
+
+    /// Item 2: Verify every document entry in this ledger belongs to `allowed_partition_key`.
+    pub fn verify_all_belong_to(&self, allowed_partition_key: &str) -> bool {
+        let prefix = format!("{}:{}:", allowed_partition_key.len(), allowed_partition_key);
+        self.docs.keys().all(|k| k.starts_with(&prefix))
+    }
 }

@@ -55,6 +55,14 @@ Local writable progress copy with full `.tsv` ledgers and `proof/*.txt` files: `
 9. **Production search adapter concurrency:** Verified via `test_cu_integrated_runtime_acceptance.py` (`88842481`/`732d454b`/`d2184e11`/`c0f0a2af`) against real SQLite `SpanStore` + `HybridSpanIndex`.
 10. **Native vs Python-wrapper equivalence:** Verified via `tests/unit/architecture/test_rust_native_equivalence.py` against independent expected fixtures (`12/12 passed` with `test_rust_abi_version.py` and search concurrency tests).
 
+## Session 10 Hardening (from `0f403c3e`)
+1. **Injective partition identity (`authority.rs`):** `Partition::canonical_id` uses length-framed segments (`item1_injective_partition_identity_avoids_delimiter_collision`).
+2. **Snapshot graph & publication binding (`store.rs`, `publication.rs`):** `SnapshotBody::graph_canonical_hash` verified on load; `verify_all_belong_to` rejects foreign publication records (`item2_snapshot_rejects_foreign_publication_records`).
+3. **Scoped publication APIs (`store.rs`):** Added `commit_tombstone_for_ws`, `pending_tickets_for_ws`, `get_visible_for_ws` alongside `commit_projections_for_ws` and `publish_for_ws` (`item4_workspace_scoped_read_publish_tombstone_and_recovery`).
+4. **Extension round-trip & CAS disk save (`store.rs`):** `save_if_disk_matches`, `peek_disk_digest`, and Unix `sync_parent_dir` after rename (`item5_6_7_extensions_roundtrip_cas_save_and_orphan_tmp_ignored`).
+5. **Native persistent search concurrency (`semantic_search`):** Verified `snapshot_io::tests::test_snapshot_concurrent_writers_barrier_no_corruption`.
+6. **Standalone binary vs Python wrapper equivalence (`test_rust_native_equivalence.py`):** `hcir-fixture-runner init` matches `hbllm_hcir_graph.NativeGraph.canonical_hash()` identically, and invalid native calls raise explicit `ValueError` without Python fallback.
+
 ## Note on Remaining Waves
 - Original frozen ledgers (`inventory.tsv`, `test-port.tsv`, `entrypoint_matrix.tsv`, `capability_contract_matrix.tsv`, `state_authority_matrix.tsv`, `finding_register.tsv`, `architecture.tsv`, `workspace_ports.tsv`, `discovery.tsv`) remain open for **M2–M6** service/VM/language/plugin cutover and final Python retirement.
 - On macOS, `HBLLM_Rust_Migration/migration-check.sh` hits a BSD `awk` empty-alternation error (`^(|OPEN|...)`); run it with GNU `gawk` on Linux or validate directly with Python.
