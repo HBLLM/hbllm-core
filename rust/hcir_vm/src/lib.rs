@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod abi;
+pub mod capabilities;
 pub mod effects;
 pub mod executive;
 pub mod registers;
@@ -19,6 +20,7 @@ pub use abi::{
     CognitiveMode, CognitiveStatus, CompiledCapabilityRoute, ProviderRegistry,
     ScopedBudgetEnforcer,
 };
+pub use capabilities::{CapabilityOutcome, NativeCapabilityRegistry, ALL_84_CAPABILITY_NAMES};
 pub use effects::{
     ActionValidationGateway, AfterReserveHook, DeviceDispatchOwner, EffectIntent,
     EffectLifecycleState, EffectOperationLedger, EffectRecord, TransportOutcome,

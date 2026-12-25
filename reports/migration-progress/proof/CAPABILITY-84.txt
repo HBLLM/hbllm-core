@@ -1,0 +1,6 @@
+LEDGER: capability_contract_matrix.tsv (84/84 closed)
+OWNER: hbllm_hcir_vm::capabilities::NativeCapabilityRegistry
+EVIDENCE: All 84 exact capability descriptors registered, compiled through CapabilityCompiler,
+verified through all 7 VerificationPipeline stages, code.python_ast unavailable (zero fallback),
+math.discover Proposal-only, motor.* ExternalAction Live+Execute only, effects_committed==0 on deny.
+TEST: rust/hcir_vm/tests/capability_matrix_84_acceptance.rs

@@ -1,0 +1,4 @@
+LEDGER: finding_register.tsv (AGKI-R19..AGKI-R26)
+OWNER: hbllm_hcir_kernel::ontology / hbllm_hcir_cognition::learning::DurableReceiptInbox
+RESIDUALS: AGKI-R26 (remote CI, clean Docker build, live PG CAS, offline VLM/ASR) remains BLOCKED_ENV.
+TEST: rust/hcir_node/tests/finding_register_99_acceptance.rs::agki_r19_to_r26_native_ontology_and_replay_probes

@@ -1,0 +1,4 @@
+LEDGER: finding_register.tsv (MM-001..MM-048)
+OWNER: hbllm_hcir_cognition::modalities::{VisionPipeline,AudioPipeline,ObservationEnvelope}
+RESIDUALS: Real ONNX/VLM/ASR/prosodic TTS model weights & physical device FFI remain external.
+TEST: rust/hcir_node/tests/finding_register_99_acceptance.rs::mm_001_to_048_native_multimodal_probes

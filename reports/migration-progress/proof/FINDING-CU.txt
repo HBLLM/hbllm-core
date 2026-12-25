@@ -1,0 +1,4 @@
+LEDGER: finding_register.tsv (CU-001..CU-029)
+OWNER: hbllm_hcir_vm::capabilities::NativeCapabilityRegistry / hbllm_hcir_kernel / hbllm_node
+RESIDUALS: Live PostgreSQL distributed ACL/outbox & remote CI remain external-env items.
+TEST: rust/hcir_node/tests/finding_register_99_acceptance.rs::cu_001_to_029_native_finding_probes

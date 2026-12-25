@@ -1,0 +1,4 @@
+LEDGER: finding_register.tsv (CU-R01..CU-R13)
+OWNER: hbllm_node::{large_io,auth,server} / hbllm_hcir_vm::{effects,executive}
+RESIDUALS: Full Python-free Docker/PG/distributed multi-node parity remains external-env.
+TEST: rust/hcir_node/tests/finding_register_99_acceptance.rs::cu_r01_to_r13_native_reaudit_probes
