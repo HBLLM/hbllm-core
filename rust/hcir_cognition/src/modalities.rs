@@ -134,6 +134,14 @@ impl VisionPipeline {
     pub fn track(&self, object_id: &str) -> Option<&TrackedObject> {
         self.tracks.get(object_id)
     }
+
+    pub fn restore_track(&mut self, obj: TrackedObject) {
+        self.tracks.insert(obj.object_id.clone(), obj);
+    }
+
+    pub fn all_tracks(&self) -> Vec<&TrackedObject> {
+        self.tracks.values().collect()
+    }
 }
 
 // ── Audio Pipeline ──────────────────────────────────────────────────────────

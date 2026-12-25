@@ -155,19 +155,17 @@ impl MobileRuntimeBridge {
             Ok(k) => k,
             Err(e) => return err_json(e),
         };
+        let port = match self.state.open_workspace(&key) {
+            Ok(p) => p,
+            Err(e) => return err_json(e),
+        };
         let res = self
             .state
             .docs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .publish_generation(
-                &req.doc_id,
-                &key.tenant_id,
-                None,
-                req.spans,
-                req.claims,
-                None,
-            );
+            .scoped(port.workspace())
+            .publish(&req.doc_id, None, req.spans, req.claims, None);
         match res {
             Ok(gen) => {
                 serde_json::json!({"ok": true, "doc_id": req.doc_id, "generation": gen}).to_string()
@@ -186,12 +184,18 @@ impl MobileRuntimeBridge {
             Ok(k) => k,
             Err(e) => return err_json(e),
         };
+        let port = match self.state.open_workspace(&key) {
+            Ok(p) => p,
+            Err(e) => return err_json(e),
+        };
+        let view = port.read_view();
         let hits = self
             .state
             .docs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .query_spans(&key.tenant_id, &req.query, req.top_k, None);
+            .read_scoped(&view)
+            .query_spans(&req.query, req.top_k, None);
         serde_json::json!({"ok": true, "hits": hits, "count": hits.len()}).to_string()
     }
 

@@ -16,16 +16,20 @@ use std::sync::Arc;
 
 use hbllm_compute::kernels::snn_step_lif_core;
 use hbllm_hcir_graph::FastNode;
-use hbllm_hcir_kernel::{Host, KernelError, ReceiptFusedSummary, WorkspaceRuntime};
+use hbllm_hcir_kernel::{Host, KernelError, ReadView, ReceiptFusedSummary, WorkspaceRuntime};
 use hbllm_hcir_vm::{
-    build_turn_response, compute_combined_digest, stage_turn_nodes, ScopedBudgetEnforcer,
-    TurnEngine, TurnError, TurnRequest, TurnResponse, TurnStageHook,
+    build_turn_response, compute_combined_digest, stage_turn_nodes, BranchMode, CapabilityClass,
+    CognitiveMode, CognitiveStatus, ScopedBudgetEnforcer, TurnEngine, TurnError, TurnRequest,
+    TurnResponse, TurnStageHook, VerificationContext, VerificationPipeline,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::cortical::{CorticalInput, CorticalPipeline};
 use crate::fuzzy::{apply_hedge, fuzzy_and, Hedge, TNorm};
 use crate::language::{AnswerPlanner, DialogueState, EvidenceRetriever, RoleBoundClaim};
+use crate::mind_graph::{
+    hydrate_reasoning_engine, hydrate_vision_pipeline, hydrate_world_model, tracked_object_to_node,
+};
 use crate::modalities::{
     AudioError, AudioPipeline, SensorFusionEngine, SensorSample, VisionPipeline,
 };
@@ -253,6 +257,7 @@ pub enum IntegratedError {
     Sensor(&'static str),
     Quantity(&'static str),
     Cortical(&'static str),
+    CorticalVerificationDenied(CognitiveStatus),
     AnswerPlan(String),
     Plan(PlanError),
     Turn(TurnError),
@@ -283,6 +288,7 @@ struct SubsystemEval {
 fn evaluate_subsystems(
     req: &IntegratedRequest,
     satisfied_facts: &BTreeSet<String>,
+    read_view: Option<&ReadView>,
 ) -> Result<SubsystemEval, IntegratedError> {
     let fuzzy_combined_grade = match req.fuzzy_grades {
         Some((a, b)) => {
@@ -311,13 +317,18 @@ fn evaluate_subsystems(
     let fused = if req.has_fused_inputs() {
         let mut summary = ReceiptFusedSummary::default();
 
-        // 1. VisionPipeline frame validation + object tracking across occlusion.
+        // 1. VisionPipeline frame validation + object tracking across occlusion (hydrated from ReadView).
         if let Some(ref vis) = req.vision_input {
-            let mut vp = VisionPipeline::new(vis.max_width, vis.max_height);
+            let mut vp = match read_view {
+                Some(rv) => hydrate_vision_pipeline(rv, vis.max_width, vis.max_height)
+                    .map_err(|e| IntegratedError::Codec(format!("{e:?}")))?,
+                None => VisionPipeline::new(vis.max_width, vis.max_height),
+            };
             vp.validate_frame(vis.frame_width, vis.frame_height, vis.channels)
                 .map_err(IntegratedError::Vision)?;
             for (oid, bbox, occ) in &vis.tracks {
-                vp.update_track(oid, *bbox, *occ, vis.frame_index, &vis.frame_digest);
+                let updated = vp.update_track(oid, *bbox, *occ, vis.frame_index, &vis.frame_digest);
+                extra_nodes.push(tracked_object_to_node(&updated).map_err(IntegratedError::Codec)?);
             }
             summary.vision_tracked_objects = vis.tracks.len();
         }
@@ -384,23 +395,83 @@ fn evaluate_subsystems(
             summary.response_plan_digest = Some(plan.plan_digest);
         }
 
-        // 6. CorticalPipeline 5-stage epistemic cycle staged into the same atomic commit.
+        // 6. CorticalPipeline 5-stage epistemic cycle hydrated from ReadView and gated
+        //    through the 7-stage VerificationPipeline (incl. ADR 009 taint firewall).
         if let Some(ref ci) = req.cortical_input {
-            let pipeline = CorticalPipeline::new(
-                ci.width.max(ci.height).max(64),
-                ci.raw_observation.len().max(4096),
-                60_000,
-            );
-            let mut vp = VisionPipeline::new(
-                ci.width.max(ci.height).max(64),
-                ci.width.max(ci.height).max(64),
-            );
-            let mut wm = WorldModel::new();
-            let re = ReasoningEngine::new();
+            let dim = ci.width.max(ci.height).max(64);
+            let pipeline = CorticalPipeline::new(dim, ci.raw_observation.len().max(4096), 60_000);
+            let mut vp = match read_view {
+                Some(rv) => hydrate_vision_pipeline(rv, dim, dim)
+                    .map_err(|e| IntegratedError::Codec(format!("{e:?}")))?,
+                None => VisionPipeline::new(dim, dim),
+            };
+            let mut wm = match read_view {
+                Some(rv) => {
+                    hydrate_world_model(rv).map_err(|e| IntegratedError::Codec(format!("{e:?}")))?
+                }
+                None => WorldModel::new(),
+            };
+            let re = match read_view {
+                Some(rv) => hydrate_reasoning_engine(rv)
+                    .map_err(|e| IntegratedError::Codec(format!("{e:?}")))?,
+                None => ReasoningEngine::new(),
+            };
             let mut budget = ScopedBudgetEnforcer::new(64, 8, 65_536, 10_000, false);
             let res = pipeline
                 .run_cycle(ci, &mut vp, &mut wm, &re, &mut budget)
                 .map_err(IntegratedError::Cortical)?;
+            if !res.proposed_ops.is_empty() {
+                let tainted = ci.envelope.allowed_use == "non_executable"
+                    || ci.envelope.allowed_use == "fictional"
+                    || ci.envelope.allowed_use == "tainted"
+                    || ci
+                        .envelope
+                        .metadata
+                        .get("epistemic_modality")
+                        .is_some_and(|m| m == "fictional")
+                    || ci
+                        .envelope
+                        .metadata
+                        .get("tainted")
+                        .is_some_and(|t| t == "true");
+                let attempts_verifier_mod = res.proposed_ops.iter().any(|op| {
+                    let k = op.kind.to_ascii_lowercase();
+                    let n = op.node_id.to_ascii_lowercase();
+                    k.contains("verifier")
+                        || k.contains("constitutional_rule")
+                        || n.contains("verifier")
+                        || n.contains("constitutional_rule")
+                });
+                let vctx = VerificationContext {
+                    branch_mode: BranchMode::Live,
+                    cognitive_mode: CognitiveMode::Execute,
+                    capability_class: CapabilityClass::StateWrite,
+                    authenticated_principal: ci.principal.clone(),
+                    granted_scopes: ci.granted_scopes.clone(),
+                    required_scopes: BTreeSet::from(["state.write".to_string()]),
+                    grant_expired: false,
+                    grant_revoked: false,
+                    schema_valid: true,
+                    schema_version_supported: true,
+                    existing_normative_tier: 1,
+                    proposed_normative_tier: 1,
+                    attempts_verifier_modification: attempts_verifier_mod,
+                    requested_steps: res.proposed_ops.len() as u64,
+                    max_steps: 64,
+                    requested_bytes: res.proposed_ops.len().saturating_mul(256),
+                    max_bytes: 65_536,
+                    deadline_ms: ci.deadline_ms,
+                    now_ms: ci.now_ms,
+                    tainted_evidence_for_privileged_op: tainted,
+                    violates_constitutional_rule: attempts_verifier_mod,
+                    policy_allows: true,
+                    requires_human_intervention: false,
+                };
+                let verdict = VerificationPipeline::new().verify(&vctx);
+                if !verdict.approved {
+                    return Err(IntegratedError::CorticalVerificationDenied(verdict.status));
+                }
+            }
             summary.cortical_approved = Some(res.motor.approved);
             summary.cortical_proposed_ops = res.proposed_ops.len();
             for op in res.proposed_ops {
@@ -414,6 +485,9 @@ fn evaluate_subsystems(
                     properties: props,
                     created_at: ci.now_ms as f64,
                 });
+            }
+            for track in vp.all_tracks() {
+                extra_nodes.push(tracked_object_to_node(track).map_err(IntegratedError::Codec)?);
             }
         }
 
@@ -532,7 +606,8 @@ impl IntegratedRuntime {
         if let Some(cb) = on_cognitive_eval {
             cb();
         }
-        let eval = evaluate_subsystems(req, satisfied_facts)?;
+        let view = runtime.workspace().read_view();
+        let eval = evaluate_subsystems(req, satisfied_facts, Some(&view))?;
         let meaning =
             hbllm_hcir_codec::lower_to_meaning_ir(&req.text_query, req.language_tag.as_deref());
         let (mut staged, sensor_recorded, memory_committed) =
@@ -599,7 +674,8 @@ impl IntegratedRuntime {
         satisfied_facts: &BTreeSet<String>,
         cancel_token: Option<&Arc<AtomicBool>>,
     ) -> Result<IntegratedReceipt, IntegratedError> {
-        let eval = evaluate_subsystems(req, satisfied_facts)?;
+        let view = ws.read_view();
+        let eval = evaluate_subsystems(req, satisfied_facts, Some(&view))?;
         let ctx_digest = req.context_digest(satisfied_facts)?;
         let turn_req = req.to_turn_request();
         let turn = self.turn_engine.handle_turn_with_context(

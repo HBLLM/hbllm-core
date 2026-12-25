@@ -13,6 +13,7 @@ pub mod fuzzy;
 pub mod integrated;
 pub mod language;
 pub mod learning;
+pub mod mind_graph;
 pub mod modalities;
 pub mod planning;
 pub mod world;
@@ -41,6 +42,16 @@ pub use learning::{
     anti_unify_tokens, fold_trace_with_library, induce_repeated_skills, DurableReceiptInbox,
     FeedbackDisposition, FeedbackOutcome, InducedSkill, LearningFeedbackGate, PendingIntent,
     PromotedSkill, PromotionGovernor,
+};
+pub use mind_graph::{
+    affordance_node_id, affordance_to_node, causal_law_node_id, causal_law_to_node, claim_node_id,
+    claim_to_node, hydrate_promotion_governor, hydrate_promotion_governor_from_graph,
+    hydrate_reasoning_engine, hydrate_reasoning_engine_from_graph, hydrate_vision_pipeline,
+    hydrate_vision_pipeline_from_graph, hydrate_world_model, hydrate_world_model_from_graph,
+    node_to_claim, node_to_preference, node_to_skill, node_to_tracked_object, preference_node_id,
+    preference_to_node, skill_node_id, skill_to_node, tracked_object_node_id,
+    tracked_object_to_node, NODE_TYPE_AFFORDANCE, NODE_TYPE_CAUSAL_LAW, NODE_TYPE_CLAIM,
+    NODE_TYPE_PREFERENCE, NODE_TYPE_SKILL, NODE_TYPE_TRACKED_OBJECT,
 };
 pub use modalities::{
     AudioError, AudioPipeline, ObservationEnvelope, OcrSpan, OutputEventKind, OutputLifecycleEvent,

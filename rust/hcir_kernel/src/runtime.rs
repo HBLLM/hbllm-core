@@ -519,6 +519,52 @@ impl WorkspaceRuntime {
         &self.ws
     }
 
+    pub fn partition(&self) -> &crate::authority::Partition {
+        self.ws.partition()
+    }
+
+    pub fn durable_replay_count(&self) -> Result<usize, KernelError> {
+        self.host.durable_replay_count(&self.ws)
+    }
+
+    /// Atomically mutate graph state and a validated optional extension inside one
+    /// write-ahead durable transaction, preserving document-owned node invariants.
+    pub fn transact_graph_and_extension<F, R>(
+        &mut self,
+        extension_key: &str,
+        mutate: F,
+    ) -> Result<R, KernelError>
+    where
+        F: FnOnce(
+            &mut hbllm_hcir_graph::GraphState,
+            Option<&str>,
+        ) -> Result<(Option<String>, R), KernelError>,
+    {
+        validate_extension_key(extension_key)?;
+        self.ensure_not_fenced()?;
+        let _lock = crate::store::acquire_snapshot_os_lock(&self.snapshot_path)?;
+        let tx_lock = self.host.partition_tx_lock(&self.ws)?;
+        let _tx_guard = tx_lock.lock();
+        self.sync_disk_if_clean_locked()?;
+
+        let (base_rev, mut candidate) = self.host.capture_candidate(&self.ws)?;
+        let mut next_graph = candidate.graph.snapshot();
+        let prev_ext = candidate.optional_extensions.get(extension_key).cloned();
+        let (next_ext, out) = mutate(&mut next_graph, prev_ext.as_deref())?;
+        candidate.replace_graph_preserving_ownership(next_graph)?;
+        if let Some(val) = next_ext {
+            candidate
+                .optional_extensions
+                .insert(extension_key.to_string(), val);
+        }
+        candidate.tx_revision = candidate
+            .tx_revision
+            .checked_add(1)
+            .ok_or(KernelError::Exhausted)?;
+        self.save_and_install_candidate_locked(base_rev, candidate)?;
+        Ok(out)
+    }
+
     pub fn execute_registered_publish(
         &mut self,
         ticket: &DerivedWorkTicket,

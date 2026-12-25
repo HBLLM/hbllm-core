@@ -8,14 +8,17 @@
 //! 5. Idempotent double-replay (zero extra writes on second pass).
 //! 6. Reversible rollback preserving original source untouched.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
-use hbllm_hcir_kernel::{LegacyAliasMap, Partition, SymbolId};
+use hbllm_hcir_cognition::hbllm_hcir_graph::FastNode;
+use hbllm_hcir_kernel::{LegacyAliasMap, Partition, SymbolId, WorkspaceRuntime};
 use serde::{Deserialize, Serialize};
 
+use crate::large_io::AtomicDocumentStore;
 use crate::sqlite_reader::SqliteReader;
+use crate::state_persist::WORKSPACE_STATE_EXT_KEY;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LegacySourceRecord {
@@ -306,6 +309,255 @@ impl DataMigrationEngine {
             unknown_tables,
             skipped_retired_or_test_tables,
             migration,
+        })
+    }
+
+    /// Directly import a legacy SQLite format-3 database (+ committed-only `-wal` frames)
+    /// into a live caller-scoped [`WorkspaceRuntime`] and [`AtomicDocumentStore`] (`G09`, `G14`).
+    ///
+    /// - **Zero `tenant_id` / `workspace_id` parameters**: scope is derived solely from
+    ///   `runtime.partition()`.
+    /// - Rows explicitly tagged for another tenant or workspace are **quarantined** (never leaked).
+    /// - `large_io_doc_tombstones` are applied via `docs.scoped(...).forget(...)`.
+    /// - `hcir_documents`, `hcir_spans`, and `hybrid_spans` are published via
+    ///   `docs.scoped(...).publish(...)` and never resurrect tombstoned documents.
+    /// - All other active rows are committed atomically as homoiconic `FastNode`s in ONE
+    ///   `runtime.transact_graph_and_extension(...)` transaction.
+    /// - Running a second time is strictly idempotent (`migration.writes_performed == 0`).
+    pub fn migrate_sqlite_into_workspace(
+        &self,
+        db_path: &Path,
+        runtime: &mut WorkspaceRuntime,
+        docs: &mut AtomicDocumentStore,
+        aliases: &mut LegacyAliasMap,
+        watermark: u64,
+    ) -> Result<SqliteMigrationReport, String> {
+        let partition = runtime.partition().clone();
+        let target_tenant = partition.tenant_id();
+        let target_ws = partition.workspace_id();
+
+        let reader = SqliteReader::open(db_path)?;
+        let snap = reader.read_all_tables()?;
+        let mut table_inventory = Vec::with_capacity(snap.tables.len());
+        let mut unknown_tables = Vec::new();
+        let mut skipped_retired_or_test_tables = Vec::new();
+        let mut source_count = 0usize;
+        let mut migrated_count = 0usize;
+        let mut quarantined_count = 0usize;
+        let mut writes = 0usize;
+        let mut digest_entries: BTreeMap<String, String> = BTreeMap::new();
+        let mut staged_nodes: Vec<FastNode> = Vec::new();
+
+        for table in snap.tables {
+            let disp = classify_sql_table(&table.name);
+            table_inventory.push(SqliteTableInventory {
+                table: table.name.clone(),
+                row_count: table.rows.len(),
+                columns: table.columns.clone(),
+                disposition: disp,
+            });
+            match disp {
+                None => {
+                    unknown_tables.push(table.name);
+                    continue;
+                }
+                Some(SqlTableDisposition::RetiredNoFallback)
+                | Some(SqlTableDisposition::TestFixtureOnly) => {
+                    skipped_retired_or_test_tables.push(table.name);
+                    continue;
+                }
+                Some(_) => {}
+            }
+
+            for row in table.rows {
+                source_count += 1;
+                let row_tenant = row
+                    .values
+                    .get("tenant_id")
+                    .and_then(|v| v.as_text())
+                    .filter(|s| !s.is_empty());
+                let row_ws = row
+                    .values
+                    .get("workspace_id")
+                    .and_then(|v| v.as_text())
+                    .filter(|s| !s.is_empty());
+                if row_tenant.is_some_and(|t| t != target_tenant)
+                    || row_ws.is_some_and(|w| w != target_ws)
+                {
+                    quarantined_count += 1;
+                    continue;
+                }
+
+                let row_key = row
+                    .values
+                    .get("id")
+                    .or_else(|| row.values.get("doc_id"))
+                    .or_else(|| row.values.get("concept_id"))
+                    .or_else(|| row.values.get("key"))
+                    .or_else(|| row.values.get("node_id"))
+                    .map(|v| v.to_lossless_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("rowid:{}", row.rowid));
+                let legacy_id = format!("{}:{}", table.name, row_key);
+                let payload = serde_json::to_string(&row.values)
+                    .map_err(|e| format!("serialize sqlite row {legacy_id}: {e}"))?;
+                let digest = blake3::hash(format!("{}|{}", table.name, payload).as_bytes())
+                    .to_hex()
+                    .to_string();
+
+                if table.name == "large_io_doc_tombstones" {
+                    let doc_id = row
+                        .values
+                        .get("doc_id")
+                        .or_else(|| row.values.get("id"))
+                        .or_else(|| row.values.get("key"))
+                        .map(|v| v.to_lossless_string())
+                        .unwrap_or_else(|| row_key.clone());
+                    let already_forgotten = docs
+                        .read_scoped(&runtime.workspace().read_view())
+                        .is_forgotten(&doc_id);
+                    if !already_forgotten {
+                        docs.scoped(runtime.workspace()).forget(&doc_id)?;
+                        writes += 1;
+                    }
+                    migrated_count += 1;
+                    digest_entries.insert(format!("tombstone:{doc_id}"), digest);
+                    continue;
+                }
+
+                if matches!(
+                    table.name.as_str(),
+                    "hcir_documents" | "hcir_spans" | "hybrid_spans"
+                ) {
+                    let doc_id = row
+                        .values
+                        .get("doc_id")
+                        .or_else(|| row.values.get("id"))
+                        .map(|v| v.to_lossless_string())
+                        .unwrap_or_else(|| row_key.clone());
+                    let doc_key = if table.name == "hcir_documents" {
+                        doc_id
+                    } else {
+                        format!("{}:{row_key}", table.name)
+                    };
+                    let span_text = row
+                        .values
+                        .get("content")
+                        .or_else(|| row.values.get("text"))
+                        .or_else(|| row.values.get("span_text"))
+                        .or_else(|| row.values.get("body"))
+                        .or_else(|| row.values.get("payload"))
+                        .and_then(|v| v.as_text())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| payload.clone());
+                    let spans = vec![span_text];
+                    let view = runtime.workspace().read_view();
+                    let reader_sc = docs.read_scoped(&view);
+                    if reader_sc.is_forgotten(&doc_key) {
+                        migrated_count += 1;
+                        digest_entries.insert(format!("doc_forgotten:{doc_key}"), digest);
+                        continue;
+                    }
+                    if let Some(pinned) = reader_sc.pin_active(&doc_key) {
+                        if pinned.spans == spans {
+                            migrated_count += 1;
+                            digest_entries.insert(format!("doc:{doc_key}"), digest);
+                        } else {
+                            quarantined_count += 1;
+                        }
+                        continue;
+                    }
+                    drop(view);
+                    docs.scoped(runtime.workspace()).publish(
+                        &doc_key,
+                        None,
+                        spans,
+                        vec![],
+                        None,
+                    )?;
+                    writes += 1;
+                    migrated_count += 1;
+                    digest_entries.insert(format!("doc:{doc_key}"), digest);
+                    continue;
+                }
+
+                let hash = blake3::hash(
+                    format!("{}|{}|{}", target_tenant, target_ws, legacy_id).as_bytes(),
+                );
+                let mut id_bytes = [0u8; 16];
+                id_bytes.copy_from_slice(&hash.as_bytes()[..16]);
+                let sym_id = SymbolId(id_bytes);
+                let opaque_id = format!("sym:{}", &hash.to_hex()[..16]);
+
+                let existing = runtime
+                    .workspace()
+                    .read_view()
+                    .get_node(&opaque_id)
+                    .map_err(|e| format!("{e:?}"))?;
+                if let Some(node) = existing {
+                    if node.properties.get("digest").map(String::as_str) == Some(digest.as_str()) {
+                        migrated_count += 1;
+                        digest_entries.insert(opaque_id, digest);
+                    } else {
+                        quarantined_count += 1;
+                    }
+                    continue;
+                }
+
+                if aliases
+                    .register_alias(partition.clone(), &legacy_id, sym_id)
+                    .is_err()
+                {
+                    quarantined_count += 1;
+                    continue;
+                }
+
+                let mut props = HashMap::new();
+                props.insert("legacy_id".to_string(), legacy_id);
+                props.insert("kind".to_string(), table.name.clone());
+                props.insert("payload".to_string(), payload);
+                props.insert("digest".to_string(), digest.clone());
+                props.insert("source_table".to_string(), table.name.clone());
+                props.insert("watermark".to_string(), watermark.to_string());
+                staged_nodes.push(FastNode {
+                    id: opaque_id.clone(),
+                    node_type: format!("migrated:{}", table.name),
+                    lifecycle: "ACTIVE".to_string(),
+                    properties: props,
+                    created_at: watermark as f64,
+                });
+                digest_entries.insert(opaque_id, digest);
+                migrated_count += 1;
+                writes += 1;
+            }
+        }
+
+        if !staged_nodes.is_empty() {
+            runtime
+                .transact_graph_and_extension(WORKSPACE_STATE_EXT_KEY, |graph, _prev_ext| {
+                    for node in staged_nodes {
+                        *graph = graph.with_node_added(node);
+                    }
+                    Ok((None, ()))
+                })
+                .map_err(|e| format!("{e:?}"))?;
+        }
+
+        let target_bytes = serde_json::to_vec(&digest_entries).unwrap_or_default();
+        Ok(SqliteMigrationReport {
+            page_size: snap.page_size,
+            committed_wal_frames: snap.committed_wal_frames,
+            ignored_uncommitted_wal_frames: snap.ignored_uncommitted_wal_frames,
+            table_inventory,
+            unknown_tables,
+            skipped_retired_or_test_tables,
+            migration: MigrationReport {
+                source_count,
+                migrated_count,
+                quarantined_count,
+                writes_performed: writes,
+                target_digest: blake3::hash(&target_bytes).to_hex().to_string(),
+            },
         })
     }
 }

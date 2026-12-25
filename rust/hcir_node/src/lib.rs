@@ -26,7 +26,8 @@ pub use entrypoints::{
 pub use ffi_bridge::MobileRuntimeBridge;
 pub use hcir_handlers::{dispatch_catalog_http_real, HttpReply, InterventionRecord};
 pub use large_io::{
-    AtomicDocumentStore, PinnedRead, PublishFaultPoint, SpanSearchHit, StagedDocument,
+    scoped_doc_key, AtomicDocumentStore, PinnedRead, PublishFaultPoint, ScopedDocumentPort,
+    ScopedDocumentReader, SpanSearchHit, StagedDocument,
 };
 pub use migration::{
     classify_sql_table, DataMigrationEngine, LegacySourceRecord, MigratedRecord, MigrationReport,
@@ -46,4 +47,8 @@ pub use server::{
 pub use sqlite_reader::{
     parse_create_table_columns, SqliteDatabaseSnapshot, SqliteReader, SqliteRow, SqliteTableDump,
     SqliteValue,
+};
+pub use state_persist::{
+    partition_snapshot_path, AdminDirectory, ScopedWorkspacePort, WorkspaceOperationalState,
+    WORKSPACE_STATE_EXT_KEY,
 };

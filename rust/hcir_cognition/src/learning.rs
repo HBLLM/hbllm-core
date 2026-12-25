@@ -326,6 +326,29 @@ impl PromotionGovernor {
     pub fn active_skills(&self) -> Vec<&PromotedSkill> {
         self.skills.values().filter(|s| s.active).collect()
     }
+
+    pub fn all_skills(&self) -> Vec<&PromotedSkill> {
+        self.skills.values().collect()
+    }
+
+    /// Reconstruct a governor from graph-stored [`PromotedSkill`] records,
+    /// re-verifying every executable ISA v2 `InstructionStream`.
+    pub fn from_validated_skills(
+        skills: Vec<PromotedSkill>,
+    ) -> Result<Self, hbllm_hcir_kernel::KernelError> {
+        let limits = StreamLimits::default();
+        let mut map = BTreeMap::new();
+        for skill in skills {
+            if verify_stream(&skill.stream, limits).is_err() {
+                return Err(hbllm_hcir_kernel::KernelError::InvalidReceipt(format!(
+                    "invalid stored skill bytecode for {:?}",
+                    skill.skill_id
+                )));
+            }
+            map.insert(skill.skill_id.clone(), skill);
+        }
+        Ok(Self { skills: map })
+    }
 }
 
 /// Hierarchical bottom-up trace folding (`AGENTS.md` Rule 1.10):

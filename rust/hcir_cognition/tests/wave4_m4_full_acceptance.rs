@@ -969,3 +969,225 @@ fn integrated_runtime_fuses_all_m4_subsystems_atomically_and_replays_cleanly() {
     assert_eq!(replay.integrated_digest, receipt.integrated_digest);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn integrated_runtime_persists_and_hydrates_vision_tracks_across_turns() {
+    use hbllm_hcir_cognition::IntegratedVisionInput;
+    use hbllm_hcir_kernel::WorkspaceRuntime;
+
+    let dir = std::env::temp_dir().join(format!(
+        "hbllm_track_persist_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let snap = dir.join("tracks.snap");
+    let ir = IntegratedRuntime::new();
+    let facts = BTreeSet::new();
+
+    // Turn 1: observe cup_1 visible at frame 1.
+    let host1 = Host::new();
+    host1.set_access("t1", "w1", "alice", true).unwrap();
+    let (mut rt1, _) =
+        WorkspaceRuntime::open_or_init(host1, "t1", "w1", "alice", &snap, vec![], &BTreeSet::new())
+            .unwrap();
+    let req1 = IntegratedRequest {
+        idempotency_key: "trk-1".into(),
+        text_query: "observe cup".into(),
+        language_tag: Some("en".into()),
+        vision_input: Some(IntegratedVisionInput {
+            max_width: 64,
+            max_height: 64,
+            frame_width: 32,
+            frame_height: 32,
+            channels: 3,
+            frame_index: 1,
+            frame_digest: "f-1".into(),
+            tracks: vec![("cup_1".into(), [1.0, 2.0, 3.0, 4.0], false)],
+        }),
+        ..IntegratedRequest::default()
+    };
+    let r1 = ir
+        .execute_durable_turn(&mut rt1, &req1, &facts, None, None)
+        .unwrap();
+    assert_eq!(r1.fused.as_ref().unwrap().vision_tracked_objects, 1);
+    let node1 = rt1
+        .workspace()
+        .read_view()
+        .get_node("track:cup_1")
+        .unwrap()
+        .expect("track:cup_1 persisted in graph");
+    assert_eq!(node1.node_type, "tracked_object");
+    assert_eq!(
+        node1.properties.get("last_seen_frame").map(String::as_str),
+        Some("1")
+    );
+    drop(rt1);
+
+    // Cold reopen in fresh Host -> Turn 2 sees cup_1 occluded at frame 2.
+    let host2 = Host::new();
+    host2.set_access("t1", "w1", "alice", true).unwrap();
+    let (mut rt2, _) =
+        WorkspaceRuntime::open_or_init(host2, "t1", "w1", "alice", &snap, vec![], &BTreeSet::new())
+            .unwrap();
+    let req2 = IntegratedRequest {
+        idempotency_key: "trk-2".into(),
+        text_query: "cup occluded".into(),
+        language_tag: Some("en".into()),
+        vision_input: Some(IntegratedVisionInput {
+            max_width: 64,
+            max_height: 64,
+            frame_width: 32,
+            frame_height: 32,
+            channels: 3,
+            frame_index: 2,
+            frame_digest: "f-2".into(),
+            tracks: vec![("cup_1".into(), [1.5, 2.0, 3.5, 4.0], true)],
+        }),
+        ..IntegratedRequest::default()
+    };
+    let r2 = ir
+        .execute_durable_turn(&mut rt2, &req2, &facts, None, None)
+        .unwrap();
+    assert!(r2.fused.as_ref().unwrap().vision_tracked_objects >= 1);
+    let node2 = rt2
+        .workspace()
+        .read_view()
+        .get_node("track:cup_1")
+        .unwrap()
+        .expect("track:cup_1 updated in graph");
+    // Hydration proof: because cup_1 was occluded on frame 2 and hydrated from ReadView,
+    // VisionPipeline preserves last_seen_frame = 1 (instead of resetting to 2) and marks occluded = true.
+    assert_eq!(
+        node2.properties.get("last_seen_frame").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        node2.properties.get("occluded").map(String::as_str),
+        Some("true")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn integrated_runtime_denies_tainted_or_unauthorized_cortical_proposals() {
+    use hbllm_hcir_cognition::{CorticalInput, IntegratedError};
+    use hbllm_hcir_kernel::WorkspaceRuntime;
+    use hbllm_hcir_vm::CognitiveStatus;
+
+    let dir = std::env::temp_dir().join(format!(
+        "hbllm_cort_gate_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let snap = dir.join("gate.snap");
+    let host = Host::new();
+    host.set_access("t1", "w1", "alice", true).unwrap();
+    let (mut rt, _) =
+        WorkspaceRuntime::open_or_init(host, "t1", "w1", "alice", &snap, vec![], &BTreeSet::new())
+            .unwrap();
+    let rev_before = rt.tx_revision().unwrap();
+    let ir = IntegratedRuntime::new();
+    let raw_obs = b"gate-obs".to_vec();
+    let digest = blake3::hash(&raw_obs).to_hex().to_string();
+
+    // 1. ADR 009 taint (`allowed_use = "fictional"`) must be denied with zero rev advance.
+    let req_tainted = IntegratedRequest {
+        idempotency_key: "gate-taint".into(),
+        text_query: "fictional proposal".into(),
+        cortical_input: Some(CorticalInput {
+            frame_index: 1,
+            height: 8,
+            width: 8,
+            start: (0, 0),
+            goal: (2, 2),
+            static_barriers: vec![],
+            hazard_tracks: vec![],
+            hazard_horizon: 2,
+            hazard_threshold: 0.5,
+            observed_objects: vec![("obj_t".into(), [0.0, 0.0, 1.0, 1.0], false)],
+            raw_observation: raw_obs.clone(),
+            envelope: ObservationEnvelope {
+                observation_id: "obs-taint".into(),
+                source_id: "story".into(),
+                modality: "vision".into(),
+                sequence: 1,
+                timestamp_ms: 1_000,
+                clock_domain: "mono".into(),
+                payload_digest: digest.clone(),
+                payload_bytes_len: raw_obs.len(),
+                allowed_use: "fictional".into(),
+                metadata: BTreeMap::new(),
+            },
+            principal: Some("alice".into()),
+            granted_scopes: BTreeSet::from(["state.write".into()]),
+            now_ms: 1_000,
+            deadline_ms: 10_000,
+        }),
+        ..IntegratedRequest::default()
+    };
+    let err1 = ir
+        .execute_durable_turn(&mut rt, &req_tainted, &BTreeSet::new(), None, None)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err1,
+            IntegratedError::CorticalVerificationDenied(CognitiveStatus::Denied)
+        ),
+        "expected CorticalVerificationDenied(Denied) for fictional taint, got {err1:?}"
+    );
+    assert_eq!(rt.tx_revision().unwrap(), rev_before);
+
+    // 2. Missing `state.write` scope must be denied with zero rev advance.
+    let req_unauth = IntegratedRequest {
+        idempotency_key: "gate-noscope".into(),
+        text_query: "unauthorized write".into(),
+        cortical_input: Some(CorticalInput {
+            frame_index: 1,
+            height: 8,
+            width: 8,
+            start: (0, 0),
+            goal: (2, 2),
+            static_barriers: vec![],
+            hazard_tracks: vec![],
+            hazard_horizon: 2,
+            hazard_threshold: 0.5,
+            observed_objects: vec![("obj_u".into(), [0.0, 0.0, 1.0, 1.0], false)],
+            raw_observation: raw_obs.clone(),
+            envelope: ObservationEnvelope {
+                observation_id: "obs-u".into(),
+                source_id: "cam-1".into(),
+                modality: "vision".into(),
+                sequence: 2,
+                timestamp_ms: 2_000,
+                clock_domain: "mono".into(),
+                payload_digest: digest,
+                payload_bytes_len: raw_obs.len(),
+                allowed_use: "epistemic".into(),
+                metadata: BTreeMap::new(),
+            },
+            principal: Some("alice".into()),
+            granted_scopes: BTreeSet::new(),
+            now_ms: 2_000,
+            deadline_ms: 10_000,
+        }),
+        ..IntegratedRequest::default()
+    };
+    let err2 = ir
+        .execute_durable_turn(&mut rt, &req_unauth, &BTreeSet::new(), None, None)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err2,
+            IntegratedError::CorticalVerificationDenied(CognitiveStatus::Denied)
+        ),
+        "expected CorticalVerificationDenied(Denied) for missing scope, got {err2:?}"
+    );
+    assert_eq!(rt.tx_revision().unwrap(), rev_before);
+    let _ = std::fs::remove_dir_all(&dir);
+}

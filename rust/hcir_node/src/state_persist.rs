@@ -1,17 +1,32 @@
-//! Atomic JSON persistence for `NodeServerState` auxiliary runtime stores
-//! (`auth_state.json`, `node_state.json`), using `Vec` encodings for composite-key
-//! maps so `serde_json` never fails on tuple keys. Zero `unsafe`.
+//! Scoped single-authority persistence for `hbllm-node` (`G14`, `G15`, `AGENTS.md` §1.1/1.5/1.9).
+//!
+//! Replaces the parallel global `node_state.json` store with:
+//! - [`ScopedWorkspacePort`]: wraps a caller-scoped [`WorkspaceRuntime`] where
+//!   - **cognitive knowledge** (skills, claims, tracked objects, affordances, causal laws,
+//!     preferences) lives as homoiconic `FastNode`s inside `GraphState`, and
+//!   - **operational state** (`feedback_gate`, `receipt_inbox`, `emotion`, `scheduler`,
+//!     `devices`, `collections`, `interventions`, `mailboxes`, `proactive_alerts`,
+//!     `consolidation_runs`) lives inside `optional_extensions[WORKSPACE_STATE_EXT_KEY]`.
+//!   - **Zero `tenant_id` or `SessionKey` arguments** appear on any port method!
+//! - [`AdminDirectory`]: non-cognitive partition registry (`admin_directory.json`) solely
+//!   for admin tenant/intervention enumeration.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hbllm_hcir_cognition::{
-    DurableReceiptInbox, LearningFeedbackGate, PromotionGovernor, ReasoningEngine,
+    claim_to_node, hydrate_promotion_governor, hydrate_reasoning_engine, node_to_preference,
+    preference_node_id, preference_to_node, skill_to_node, ClaimEntry, DurableReceiptInbox,
+    FeedbackDisposition, FeedbackOutcome, InducedSkill, LearningFeedbackGate, PendingIntent,
+    PromotedSkill, PromotionGovernor, ReasoningEngine,
 };
-use hbllm_hcir_kernel::{Partition, PreferenceEntry};
+use hbllm_hcir_kernel::{
+    CandidatePromotion, KernelError, Partition, PreferenceEntry, ReadView, WorkspaceHandle,
+    WorkspaceRuntime, RESERVED_PREFERENCE_METADATA_KEYS,
+};
 use hbllm_hcir_vm::Scheduler;
 use serde::{Deserialize, Serialize};
 
@@ -19,25 +34,260 @@ use crate::auth::SessionKey;
 use crate::hcir_handlers::InterventionRecord;
 use crate::server::EmotionEntry;
 
+/// Reserved `optional_extensions` key holding per-partition operational state inside
+/// the partition's own `WorkspaceRuntime` snapshot.
+pub const WORKSPACE_STATE_EXT_KEY: &str = "hcir.workspace_state.v1";
+
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Unambiguous, collision-free snapshot path bound to all three components of `Partition`
+/// (`tenant_id`, `workspace_id`, `principal_id`) via `partition.canonical_id()`.
+/// Matches `SnapshotBody::owner_partition` 1:1 so two principals never collide.
+pub fn partition_snapshot_path(data_dir: &Path, partition: &Partition) -> PathBuf {
+    let digest = blake3::hash(partition.canonical_id().as_bytes()).to_hex();
+    data_dir.join(format!("ws_{}.snap", &digest[..32]))
+}
+
+/// Non-cognitive partition index persisted to `<data_dir>/admin_directory.json`
+/// solely for admin enumeration (`GET /v1/admin/tenants`, `/v1/admin/interventions`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct NodeStateSnapshot {
-    pub requests_served: u64,
-    pub known_workspaces: Vec<(String, String)>,
-    pub preferences: Vec<(Partition, String, PreferenceEntry)>,
-    pub emotions: Vec<(SessionKey, EmotionEntry)>,
-    pub devices: Vec<(SessionKey, BTreeMap<String, serde_json::Value>)>,
+pub struct AdminDirectory {
+    pub partitions: BTreeSet<SessionKey>,
+}
+
+/// Per-partition operational state persisted atomically inside the partition's own
+/// `WorkspaceRuntime` snapshot under [`WORKSPACE_STATE_EXT_KEY`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct WorkspaceOperationalState {
+    pub emotion: Option<EmotionEntry>,
+    pub devices: BTreeMap<String, serde_json::Value>,
     pub scheduler: Scheduler,
-    pub reasoning: ReasoningEngine,
-    pub mailboxes: Vec<(SessionKey, Vec<serde_json::Value>)>,
-    pub proactive_alerts: Vec<(SessionKey, Vec<serde_json::Value>)>,
-    pub consolidation_runs: Vec<(SessionKey, u64)>,
-    pub collections: Vec<((String, String), BTreeSet<String>)>,
+    pub mailboxes: Vec<serde_json::Value>,
+    pub proactive_alerts: Vec<serde_json::Value>,
+    pub consolidation_runs: u64,
+    pub collections: BTreeMap<String, BTreeSet<String>>,
     pub interventions: BTreeMap<String, InterventionRecord>,
     pub feedback_gate: LearningFeedbackGate,
     pub receipt_inbox: DurableReceiptInbox,
-    pub promotion_governor: PromotionGovernor,
+}
+
+/// Zero-`tenant_id` scoped handle bundling `WorkspaceRuntime`, homoiconic graph mind
+/// reads/writes, and atomic per-partition operational state transactions.
+pub struct ScopedWorkspacePort {
+    rt: WorkspaceRuntime,
+}
+
+impl ScopedWorkspacePort {
+    pub fn new(rt: WorkspaceRuntime) -> Self {
+        Self { rt }
+    }
+
+    pub fn workspace(&self) -> &WorkspaceHandle {
+        self.rt.workspace()
+    }
+
+    pub fn read_view(&self) -> ReadView {
+        self.rt.workspace().read_view()
+    }
+
+    pub fn runtime(&self) -> &WorkspaceRuntime {
+        &self.rt
+    }
+
+    pub fn runtime_mut(&mut self) -> &mut WorkspaceRuntime {
+        &mut self.rt
+    }
+
+    pub fn durable_replay_count(&self) -> Result<usize, KernelError> {
+        self.rt.durable_replay_count()
+    }
+
+    /// Decode per-partition operational state fail-closed on corrupt JSON.
+    pub fn read_operational(&self) -> Result<WorkspaceOperationalState, String> {
+        let exts = self
+            .rt
+            .optional_extensions()
+            .map_err(|e| format!("{e:?}"))?;
+        let Some(raw) = exts.get(WORKSPACE_STATE_EXT_KEY) else {
+            return Ok(WorkspaceOperationalState::default());
+        };
+        serde_json::from_str(raw)
+            .map_err(|e| format!("corrupt workspace operational state extension: {e}"))
+    }
+
+    /// Atomically mutate per-partition operational state via M1 write-ahead commit.
+    pub fn mutate_operational<F, R>(&mut self, f: F) -> Result<R, String>
+    where
+        F: FnOnce(&mut WorkspaceOperationalState) -> Result<R, String>,
+    {
+        self.rt
+            .transact_graph_and_extension(WORKSPACE_STATE_EXT_KEY, |_graph, prev_ext| {
+                let mut ops: WorkspaceOperationalState = match prev_ext {
+                    Some(raw) => serde_json::from_str(raw).map_err(|e| {
+                        KernelError::Codec(format!("corrupt operational state: {e}"))
+                    })?,
+                    None => WorkspaceOperationalState::default(),
+                };
+                let out = f(&mut ops).map_err(KernelError::Codec)?;
+                let encoded =
+                    serde_json::to_string(&ops).map_err(|e| KernelError::Codec(e.to_string()))?;
+                Ok((Some(encoded), out))
+            })
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    /// Promote a verified executable skill as a homoiconic `skill_node` in this workspace's graph.
+    pub fn promote_skill(
+        &mut self,
+        candidate: &InducedSkill,
+        candidate_meta: &CandidatePromotion,
+        live_generation: u64,
+        dependencies: BTreeSet<String>,
+    ) -> Result<PromotedSkill, String> {
+        self.rt
+            .transact_graph_and_extension(WORKSPACE_STATE_EXT_KEY, |graph, _prev_ext| {
+                let mut gov = hbllm_hcir_cognition::hydrate_promotion_governor_from_graph(graph)?;
+                gov.promote(candidate, candidate_meta, live_generation, dependencies)?;
+                let promoted = gov
+                    .active_skill(&candidate.skill_id)
+                    .cloned()
+                    .ok_or(KernelError::Conflict)?;
+                let node = skill_to_node(&promoted).map_err(KernelError::Codec)?;
+                *graph = graph.with_node_added(node);
+                Ok((None, promoted))
+            })
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    /// List active promoted skills strictly from this workspace's graph (`G15`).
+    pub fn active_skills(&self) -> Result<Vec<PromotedSkill>, String> {
+        let gov: PromotionGovernor =
+            hydrate_promotion_governor(&self.read_view()).map_err(|e| format!("{e:?}"))?;
+        Ok(gov.active_skills().into_iter().cloned().collect())
+    }
+
+    /// Add a [`ClaimEntry`] as a homoiconic `claim_node` in this workspace's graph.
+    pub fn add_claim(&mut self, claim: ClaimEntry) -> Result<(), String> {
+        let node = claim_to_node(&claim)?;
+        self.rt
+            .transact_graph_and_extension(WORKSPACE_STATE_EXT_KEY, |graph, _prev_ext| {
+                *graph = graph.with_node_added(node);
+                Ok((None, ()))
+            })
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    /// Hydrate [`ReasoningEngine`] strictly from this workspace's graph `claim_node`s.
+    pub fn reasoning_engine(&self) -> Result<ReasoningEngine, String> {
+        hydrate_reasoning_engine(&self.read_view()).map_err(|e| format!("{e:?}"))
+    }
+
+    /// Persist a scoped preference as a homoiconic `value_node` inside this workspace's graph.
+    pub fn set_preference(
+        &mut self,
+        key: &str,
+        value: &str,
+        metadata: BTreeMap<String, String>,
+    ) -> Result<PreferenceEntry, KernelError> {
+        if key.is_empty() {
+            return Err(KernelError::InvalidRoles);
+        }
+        for reserved in RESERVED_PREFERENCE_METADATA_KEYS {
+            if metadata.contains_key(*reserved) {
+                return Err(KernelError::Denied);
+            }
+        }
+        let partition = self.rt.partition().clone();
+        let key_s = key.to_string();
+        let val_s = value.to_string();
+        self.rt
+            .transact_graph_and_extension(WORKSPACE_STATE_EXT_KEY, |graph, _prev_ext| {
+                let nid = preference_node_id(&key_s);
+                let next_rev = match graph.get_node(&nid) {
+                    Some(existing) => {
+                        let prev =
+                            node_to_preference(existing, &partition).map_err(KernelError::Codec)?;
+                        prev.revision.checked_add(1).ok_or(KernelError::Exhausted)?
+                    }
+                    None => 1,
+                };
+                let entry = PreferenceEntry {
+                    partition,
+                    key: key_s,
+                    value: val_s,
+                    metadata,
+                    revision: next_rev,
+                };
+                let node = preference_to_node(&entry).map_err(KernelError::Codec)?;
+                *graph = graph.with_node_added(node);
+                Ok((None, entry))
+            })
+    }
+
+    pub fn get_preference(&self, key: &str) -> Result<Option<PreferenceEntry>, String> {
+        let nid = preference_node_id(key);
+        let node = self
+            .read_view()
+            .get_node(&nid)
+            .map_err(|e| format!("{e:?}"))?;
+        let Some(n) = node else {
+            return Ok(None);
+        };
+        node_to_preference(&n, self.rt.partition()).map(Some)
+    }
+
+    pub fn set_emotion(
+        &mut self,
+        label: &str,
+        valence: f64,
+        arousal: f64,
+    ) -> Result<EmotionEntry, String> {
+        if !valence.is_finite() || !arousal.is_finite() {
+            return Err("valence and arousal must be finite".to_string());
+        }
+        let entry = EmotionEntry {
+            label: label.to_string(),
+            valence: valence.clamp(-1.0, 1.0),
+            arousal: arousal.clamp(0.0, 1.0),
+        };
+        let cloned = entry.clone();
+        self.mutate_operational(|ops| {
+            ops.emotion = Some(cloned);
+            Ok(())
+        })?;
+        Ok(entry)
+    }
+
+    pub fn get_emotion(&self) -> Result<Option<EmotionEntry>, String> {
+        Ok(self.read_operational()?.emotion)
+    }
+
+    pub fn submit_training_receipt(
+        &mut self,
+        receipt_digest: &str,
+        sequence: u64,
+        source_id: &str,
+    ) -> Result<bool, String> {
+        self.mutate_operational(|ops| {
+            ops.receipt_inbox
+                .submit(receipt_digest, sequence, source_id)
+                .map_err(str::to_string)
+        })
+    }
+
+    pub fn admit_feedback(
+        &mut self,
+        intent: Option<PendingIntent>,
+        outcome: &FeedbackOutcome,
+    ) -> Result<(FeedbackDisposition, i64), String> {
+        self.mutate_operational(|ops| {
+            if let Some(i) = intent {
+                ops.feedback_gate.register_intent(i);
+            }
+            let disp = ops.feedback_gate.admit(outcome);
+            Ok((disp, ops.feedback_gate.total_reward))
+        })
+    }
 }
 
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {

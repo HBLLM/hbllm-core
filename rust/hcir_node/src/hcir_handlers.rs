@@ -6,6 +6,7 @@
 //! zero Python fallback, `#![forbid(unsafe_code)]`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::Ordering;
 
 use hbllm_hcir_codec::{
     decode_hcir_document, document_semantic_digest, encode_hcir_document, lower_to_meaning_ir,
@@ -14,7 +15,6 @@ use hbllm_hcir_codec::{
 use hbllm_hcir_cognition::hbllm_hcir_graph::{FastEdge, FastNode};
 use hbllm_hcir_cognition::hbllm_perception_rs::ffi::NativePerceptionCore;
 use hbllm_hcir_cognition::{ClaimEntry, FeedbackOutcome, IntegratedRequest, PendingIntent};
-use hbllm_hcir_kernel::{Host, Partition, WorkspaceRuntime};
 use hbllm_hcir_vm::{BranchMode, CognitiveMode, CognitiveStatus, EffectIntent, TransportOutcome};
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +22,7 @@ use crate::auth::AuthClaims;
 use crate::entrypoints::{base64_encode, EntrypointDescriptor, EntrypointDisposition};
 use crate::plugins::adapter_disposition_manifest;
 use crate::server::NodeServerState;
+use crate::state_persist::{ScopedWorkspacePort, WORKSPACE_STATE_EXT_KEY};
 
 /// Record tracked in `NodeServerState::interventions` (`ADR 009`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -63,42 +64,23 @@ impl HttpReply {
     }
 }
 
-fn open_workspace_rt(
+fn open_port(
     state: &NodeServerState,
     key: &crate::auth::SessionKey,
-) -> Result<(Host, WorkspaceRuntime), String> {
-    let host = Host::new();
-    host.set_access(&key.tenant_id, &key.workspace_id, &key.principal_id, true)
-        .map_err(|e| format!("{e:?}"))?;
-    let snap =
-        crate::server::workspace_snapshot_path(&state.data_dir, &key.tenant_id, &key.workspace_id);
-    let (rt, _) = WorkspaceRuntime::open_or_init(
-        host.clone(),
-        &key.tenant_id,
-        &key.workspace_id,
-        &key.principal_id,
-        &snap,
-        vec![],
-        &BTreeSet::new(),
-    )
-    .map_err(|e| format!("{e:?}"))?;
-    Ok((host, rt))
+) -> Result<ScopedWorkspacePort, String> {
+    state.open_workspace(key)
 }
 
-fn parse_partition(key: &crate::auth::SessionKey) -> Result<Partition, String> {
-    Partition::from_legacy_delimited(&format!(
-        "{}::{}::{}",
-        key.tenant_id, key.workspace_id, key.principal_id
-    ))
-    .map_err(|e| format!("{e:?}"))
-}
-
-fn json_body(body: &[u8]) -> serde_json::Value {
+fn parse_catalog_json_body(body: &[u8]) -> Result<serde_json::Value, String> {
     if body.is_empty() {
-        serde_json::json!({})
-    } else {
-        serde_json::from_slice(body).unwrap_or_else(|_| serde_json::json!({}))
+        return Ok(serde_json::json!({}));
     }
+    let val: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("invalid JSON body: {e}"))?;
+    if !val.is_object() {
+        return Err("JSON body must be an object".to_string());
+    }
+    Ok(val)
 }
 
 fn extract_str<'a>(v: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
@@ -216,7 +198,12 @@ pub fn dispatch_catalog_http_real(
         );
     }
 
-    let payload = json_body(body);
+    let payload = match parse_catalog_json_body(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return HttpReply::json(400, "Bad Request", &serde_json::json!({"error": e}));
+        }
+    };
     let qparams = parse_query_params(query);
     let canonical_path = match ep.disposition {
         EntrypointDisposition::ConsolidatedAlias { canonical } => canonical,
@@ -234,10 +221,7 @@ pub fn dispatch_catalog_http_real(
             | "/v1/cognitive/telemetry"
     ) {
         if canonical_path == "/metrics" {
-            let count = *state
-                .requests_served
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let count = state.requests_served.load(Ordering::Relaxed);
             let docs = state
                 .docs
                 .lock()
@@ -248,10 +232,7 @@ pub fn dispatch_catalog_http_real(
             );
             return HttpReply::text(200, "OK", "text/plain; version=0.0.4", txt);
         }
-        let reqs = *state
-            .requests_served
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let reqs = state.requests_served.load(Ordering::Relaxed);
         return HttpReply::json(
             200,
             "OK",
@@ -353,6 +334,13 @@ pub fn dispatch_catalog_http_real(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .revoke_principal(target.clone());
+            if let Err(e) = state.persist_auth() {
+                return HttpReply::json(
+                    500,
+                    "Internal Server Error",
+                    &serde_json::json!({"error": e}),
+                );
+            }
             HttpReply::json(
                 200,
                 "OK",
@@ -392,12 +380,19 @@ pub fn dispatch_catalog_http_real(
                 })
                 .unwrap_or_default();
             let expected = payload.get("expected_generation").and_then(|v| v.as_u64());
-            match state
-                .docs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .publish_generation(doc_id, &key.tenant_id, expected, spans, claims_list, None)
-            {
+            let port = match open_port(state, key) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let mut docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut scoped = docs_guard.scoped(port.workspace());
+            match scoped.publish(doc_id, expected, spans, claims_list, None) {
                 Ok(gen) => HttpReply::json(
                     200,
                     "OK",
@@ -419,11 +414,21 @@ pub fn dispatch_catalog_http_real(
                         .filter_map(|x| x.as_str().map(str::to_string))
                         .collect()
                 });
-            let hits = state
-                .docs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .query_spans(&key.tenant_id, query_text, top_k, doc_ids);
+            let port = match open_port(state, key) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let view = port.read_view();
+            let docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
+            let hits = docs_guard
+                .read_scoped(&view)
+                .query_spans(query_text, top_k, doc_ids);
             HttpReply::json(
                 200,
                 "OK",
@@ -515,12 +520,19 @@ pub fn dispatch_catalog_http_real(
         }
         ("POST", "/v1/documents/forget") => {
             let doc_id = extract_str(&payload, &["doc_id", "id"]).unwrap_or("");
-            match state
-                .docs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .forget_document(doc_id, &key.tenant_id)
-            {
+            let port = match open_port(state, key) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let mut docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut scoped = docs_guard.scoped(port.workspace());
+            match scoped.forget(doc_id) {
                 Ok(removed) => HttpReply::json(
                     200,
                     "OK",
@@ -531,12 +543,26 @@ pub fn dispatch_catalog_http_real(
         }
         ("POST", "/collections") => {
             let cid = extract_str(&payload, &["collection_id", "id", "name"]).unwrap_or("default");
-            state
-                .collections
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry((key.tenant_id.clone(), cid.to_string()))
-                .or_default();
+            let mut port = match open_port(state, key) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            if let Err(e) = port.mutate_operational(|ops| {
+                ops.collections.entry(cid.to_string()).or_default();
+                Ok(())
+            }) {
+                return HttpReply::json(
+                    500,
+                    "Internal Server Error",
+                    &serde_json::json!({"error": e}),
+                );
+            }
             HttpReply::json(
                 200,
                 "OK",
@@ -544,14 +570,27 @@ pub fn dispatch_catalog_http_real(
             )
         }
         ("GET", "/collections") => {
-            let ids: Vec<String> = state
-                .collections
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .keys()
-                .filter(|(t, _)| t == &key.tenant_id)
-                .map(|(_, c)| c.clone())
-                .collect();
+            let port = match open_port(state, key) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let ops = match port.read_operational() {
+                Ok(o) => o,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let ids: Vec<String> = ops.collections.keys().cloned().collect();
             HttpReply::json(
                 200,
                 "OK",
@@ -583,24 +622,39 @@ pub fn dispatch_catalog_http_real(
                     extract_str(&payload, &["text", "content"]).map(|t| vec![t.to_string()])
                 })
                 .unwrap_or_default();
-            let gen = match state
-                .docs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .publish_generation(doc_id, &key.tenant_id, None, spans, vec![], None)
-            {
-                Ok(g) => g,
+            let mut port = match open_port(state, key) {
+                Ok(p) => p,
                 Err(e) => {
-                    return HttpReply::json(409, "Conflict", &serde_json::json!({"error": e}))
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
                 }
             };
-            state
-                .collections
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry((key.tenant_id.clone(), cid.to_string()))
-                .or_default()
-                .insert(doc_id.to_string());
+            let gen = {
+                let mut docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
+                let mut scoped = docs_guard.scoped(port.workspace());
+                match scoped.publish(doc_id, None, spans, vec![], None) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        return HttpReply::json(409, "Conflict", &serde_json::json!({"error": e}))
+                    }
+                }
+            };
+            if let Err(e) = port.mutate_operational(|ops| {
+                ops.collections
+                    .entry(cid.to_string())
+                    .or_default()
+                    .insert(doc_id.to_string());
+                Ok(())
+            }) {
+                return HttpReply::json(
+                    500,
+                    "Internal Server Error",
+                    &serde_json::json!({"error": e}),
+                );
+            }
             HttpReply::json(
                 200,
                 "OK",
@@ -612,11 +666,29 @@ pub fn dispatch_catalog_http_real(
                 .get("collection_id")
                 .map(String::as_str)
                 .unwrap_or("default");
-            let doc_ids: Vec<String> = state
+            let port = match open_port(state, key) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let ops = match port.read_operational() {
+                Ok(o) => o,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let doc_ids: Vec<String> = ops
                 .collections
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&(key.tenant_id.clone(), cid.to_string()))
+                .get(cid)
                 .map(|s| s.iter().cloned().collect())
                 .unwrap_or_default();
             HttpReply::json(
@@ -630,11 +702,29 @@ pub fn dispatch_catalog_http_real(
                 .get("collection_id")
                 .map(String::as_str)
                 .unwrap_or("default");
-            let doc_ids: Vec<String> = state
+            let port = match open_port(state, key) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let ops = match port.read_operational() {
+                Ok(o) => o,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let doc_ids: Vec<String> = ops
                 .collections
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&(key.tenant_id.clone(), cid.to_string()))
+                .get(cid)
                 .map(|s| s.iter().cloned().collect())
                 .unwrap_or_default();
             let q = extract_str(&payload, &["query", "q", "text"]).unwrap_or("");
@@ -646,11 +736,11 @@ pub fn dispatch_catalog_http_real(
             let hits = if doc_ids.is_empty() {
                 Vec::new()
             } else {
-                state
-                    .docs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .query_spans(&key.tenant_id, q, top_k, Some(doc_ids))
+                let view = port.read_view();
+                let docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
+                docs_guard
+                    .read_scoped(&view)
+                    .query_spans(q, top_k, Some(doc_ids))
             };
             HttpReply::json(
                 200,
@@ -659,11 +749,27 @@ pub fn dispatch_catalog_http_real(
             )
         }
         ("GET", "/collections/{collection_id}/conflicts") => {
-            let conflicts = state
-                .reasoning
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .detect_contradictions();
+            let port = match open_port(state, key) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let engine = match port.reasoning_engine() {
+                Ok(r) => r,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let conflicts = engine.detect_contradictions();
             HttpReply::json(
                 200,
                 "OK",
@@ -683,11 +789,28 @@ pub fn dispatch_catalog_http_real(
                 resolved: false,
                 resolution: None,
             };
-            state
-                .interventions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(rec.intervention_id.clone(), rec.clone());
+            let mut port = match open_port(state, key) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let rec_clone = rec.clone();
+            if let Err(e) = port.mutate_operational(|ops| {
+                ops.interventions
+                    .insert(rec_clone.intervention_id.clone(), rec_clone);
+                Ok(())
+            }) {
+                return HttpReply::json(
+                    500,
+                    "Internal Server Error",
+                    &serde_json::json!({"error": e}),
+                );
+            }
             HttpReply::json(200, "OK", &serde_json::to_value(rec).unwrap_or_default())
         }
         ("GET", "/executions/{execution_id}") => {
@@ -828,10 +951,17 @@ pub fn dispatch_catalog_http_real(
                     &serde_json::json!({"error": "device_id required"}),
                 );
             }
-            let part_key = format!(
-                "{}::{}::{}",
-                key.tenant_id, key.workspace_id, key.principal_id
-            );
+            let port = match open_port(state, key) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let part_key = port.workspace().partition().canonical_id();
             let op_id = extract_str(&payload, &["operation_id"])
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("devop:{dev_id}:{now_ms}"));
@@ -901,13 +1031,27 @@ pub fn dispatch_catalog_http_real(
                 .get("device_id")
                 .map(String::as_str)
                 .unwrap_or("");
-            let removed = state
-                .devices
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_mut(key)
-                .and_then(|m| m.remove(dev_id))
-                .is_some();
+            let mut port = match open_port(state, key) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let removed =
+                match port.mutate_operational(|ops| Ok(ops.devices.remove(dev_id).is_some())) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return HttpReply::json(
+                            500,
+                            "Internal Server Error",
+                            &serde_json::json!({"error": e}),
+                        )
+                    }
+                };
             let gen = state.device_owner.revoke_device(dev_id);
             HttpReply::json(
                 200,
@@ -916,17 +1060,35 @@ pub fn dispatch_catalog_http_real(
             )
         }
         ("GET", p) if p.starts_with("/v1/devices") => {
-            let devs = state.devices.lock().unwrap_or_else(|e| e.into_inner());
-            let ws_devs = devs.get(key).cloned().unwrap_or_default();
+            let port = match open_port(state, key) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let ops = match port.read_operational() {
+                Ok(o) => o,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
             if let Some(dev_id) = path_params.get("device_id") {
-                let d = ws_devs.get(dev_id).cloned();
+                let d = ops.devices.get(dev_id).cloned();
                 HttpReply::json(
                     if d.is_some() { 200 } else { 404 },
                     "OK",
                     &serde_json::json!({"device_id": dev_id, "device": d}),
                 )
             } else {
-                let list: Vec<&serde_json::Value> = ws_devs.values().collect();
+                let list: Vec<&serde_json::Value> = ops.devices.values().collect();
                 HttpReply::json(
                     200,
                     "OK",
@@ -976,14 +1138,27 @@ pub fn dispatch_catalog_http_real(
         ("GET", "/interventions")
         | ("GET", "/interventions/delegations")
         | ("GET", "/interventions/stream") => {
-            let items: Vec<InterventionRecord> = state
-                .interventions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .values()
-                .filter(|r| r.tenant_id == key.tenant_id)
-                .cloned()
-                .collect();
+            let port = match open_port(state, key) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let ops = match port.read_operational() {
+                Ok(o) => o,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let items: Vec<InterventionRecord> = ops.interventions.values().cloned().collect();
             if canonical_path == "/interventions/stream" {
                 let ev = format!(
                     "data: {}\n\n",
@@ -1003,13 +1178,27 @@ pub fn dispatch_catalog_http_real(
                 .get("intervention_id")
                 .map(String::as_str)
                 .unwrap_or("");
-            let item = state
-                .interventions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(iid)
-                .filter(|r| r.tenant_id == key.tenant_id)
-                .cloned();
+            let port = match open_port(state, key) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let ops = match port.read_operational() {
+                Ok(o) => o,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let item = ops.interventions.get(iid).cloned();
             HttpReply::json(
                 if item.is_some() { 200 } else { 404 },
                 "OK",
@@ -1024,20 +1213,37 @@ pub fn dispatch_catalog_http_real(
             let res_txt = extract_str(&payload, &["resolution", "decision"])
                 .unwrap_or("approved")
                 .to_string();
-            let mut map = state
-                .interventions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(rec) = map.get_mut(iid).filter(|r| r.tenant_id == key.tenant_id) {
+            let mut port = match open_port(state, key) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            match port.mutate_operational(|ops| {
+                let Some(rec) = ops.interventions.get_mut(iid) else {
+                    return Ok(None);
+                };
                 rec.resolved = true;
                 rec.resolution = Some(res_txt);
-                HttpReply::json(200, "OK", &serde_json::to_value(rec).unwrap_or_default())
-            } else {
-                HttpReply::json(
+                Ok(Some(rec.clone()))
+            }) {
+                Ok(Some(rec)) => {
+                    HttpReply::json(200, "OK", &serde_json::to_value(rec).unwrap_or_default())
+                }
+                Ok(None) => HttpReply::json(
                     404,
                     "Not Found",
                     &serde_json::json!({"error": "intervention not found"}),
-                )
+                ),
+                Err(e) => HttpReply::json(
+                    500,
+                    "Internal Server Error",
+                    &serde_json::json!({"error": e}),
+                ),
             }
         }
         ("DELETE", "/interventions/delegations/{grant_id}") => {
@@ -1047,13 +1253,20 @@ pub fn dispatch_catalog_http_real(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .revoke_token(&gid);
+            if let Err(e) = state.persist_auth() {
+                return HttpReply::json(
+                    500,
+                    "Internal Server Error",
+                    &serde_json::json!({"error": e}),
+                );
+            }
             HttpReply::json(200, "OK", &serde_json::json!({"revoked_grant_id": gid}))
         }
 
         // ── Knowledge Graph, Sync, Feedback, Rules, Epistemics ──────────────
         ("POST", "/sync/semantic") | ("POST", "/sync/episodic") => {
-            let (_, mut rt) = match open_workspace_rt(state, key) {
-                Ok(pair) => pair,
+            let mut port = match open_port(state, key) {
+                Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
                         500,
@@ -1062,90 +1275,102 @@ pub fn dispatch_catalog_http_real(
                     )
                 }
             };
-            let handle = rt.workspace();
-            let mut nodes_added = 0usize;
-            let mut edges_added = 0usize;
-            if let Some(nodes) = payload.get("nodes").and_then(|v| v.as_array()) {
-                for n in nodes {
-                    if let Some(id) = n.get("id").and_then(|v| v.as_str()) {
-                        let mut props = HashMap::new();
-                        if let Some(lbl) = n.get("label").and_then(|v| v.as_str()) {
-                            props.insert("label".to_string(), lbl.to_string());
+            let claim_node = if let Some(claim) = payload.get("claim") {
+                match serde_json::from_value::<ClaimEntry>(claim.clone()) {
+                    Ok(entry) => match hbllm_hcir_cognition::claim_to_node(&entry) {
+                        Ok(n) => Some(n),
+                        Err(e) => {
+                            return HttpReply::json(
+                                400,
+                                "Bad Request",
+                                &serde_json::json!({"error": e}),
+                            )
                         }
-                        if handle
-                            .commit_port()
-                            .upsert_node(FastNode {
-                                id: id.to_string(),
-                                node_type: n
-                                    .get("node_type")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("concept")
-                                    .to_string(),
-                                lifecycle: "ACTIVE".to_string(),
-                                properties: props,
-                                created_at: 1.0,
-                            })
-                            .is_ok()
-                        {
-                            nodes_added += 1;
-                        }
+                    },
+                    Err(e) => {
+                        return HttpReply::json(
+                            400,
+                            "Bad Request",
+                            &serde_json::json!({"error": format!("invalid claim: {e}")}),
+                        )
                     }
                 }
-            }
-            if let Some(edges) = payload.get("edges").and_then(|v| v.as_array()) {
-                for (i, e) in edges.iter().enumerate() {
-                    if let (Some(src), Some(tgt)) = (
-                        e.get("source").and_then(|v| v.as_str()),
-                        e.get("target").and_then(|v| v.as_str()),
-                    ) {
-                        let eid = e
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                            .unwrap_or_else(|| format!("edge:{src}:{tgt}:{i}"));
-                        if handle
-                            .commit_port()
-                            .upsert_edge(FastEdge {
-                                id: eid,
-                                edge_type: e
-                                    .get("edge_type")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("relates")
-                                    .to_string(),
-                                sources: vec![src.to_string()],
-                                targets: vec![tgt.to_string()],
-                                weight: e.get("weight").and_then(|v| v.as_f64()).unwrap_or(1.0),
-                                properties: HashMap::new(),
-                                created_at: 1.0,
-                            })
-                            .is_ok()
-                        {
-                            edges_added += 1;
+            } else {
+                None
+            };
+            let res = port.runtime_mut().transact_graph_and_extension(
+                WORKSPACE_STATE_EXT_KEY,
+                |graph, _prev_ext| {
+                    let mut nodes_added = 0usize;
+                    let mut edges_added = 0usize;
+                    if let Some(nodes) = payload.get("nodes").and_then(|v| v.as_array()) {
+                        for n in nodes {
+                            if let Some(id) = n.get("id").and_then(|v| v.as_str()) {
+                                let mut props = HashMap::new();
+                                if let Some(lbl) = n.get("label").and_then(|v| v.as_str()) {
+                                    props.insert("label".to_string(), lbl.to_string());
+                                }
+                                *graph = graph.with_node_added(FastNode {
+                                    id: id.to_string(),
+                                    node_type: n
+                                        .get("node_type")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("concept")
+                                        .to_string(),
+                                    lifecycle: "ACTIVE".to_string(),
+                                    properties: props,
+                                    created_at: 1.0,
+                                });
+                                nodes_added += 1;
+                            }
                         }
                     }
-                }
-            }
-            if let Some(claim) = payload.get("claim") {
-                if let Ok(entry) = serde_json::from_value::<ClaimEntry>(claim.clone()) {
-                    state
-                        .reasoning
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .add_claim(entry);
-                }
-            }
-            if let Err(e) = rt.persist() {
-                return HttpReply::json(
+                    if let Some(edges) = payload.get("edges").and_then(|v| v.as_array()) {
+                        for (i, e) in edges.iter().enumerate() {
+                            if let (Some(src), Some(tgt)) = (
+                                e.get("source").and_then(|v| v.as_str()),
+                                e.get("target").and_then(|v| v.as_str()),
+                            ) {
+                                let eid = e
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| format!("edge:{src}:{tgt}:{i}"));
+                                *graph = graph.with_edge_added(FastEdge {
+                                    id: eid,
+                                    edge_type: e
+                                        .get("edge_type")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("relates")
+                                        .to_string(),
+                                    sources: vec![src.to_string()],
+                                    targets: vec![tgt.to_string()],
+                                    weight: e.get("weight").and_then(|v| v.as_f64()).unwrap_or(1.0),
+                                    properties: HashMap::new(),
+                                    created_at: 1.0,
+                                });
+                                edges_added += 1;
+                            }
+                        }
+                    }
+                    if let Some(cn) = claim_node {
+                        *graph = graph.with_node_added(cn);
+                    }
+                    Ok((None, (nodes_added, edges_added)))
+                },
+            );
+            match res {
+                Ok((nodes_added, edges_added)) => HttpReply::json(
+                    200,
+                    "OK",
+                    &serde_json::json!({"synced": true, "nodes_added": nodes_added, "edges_added": edges_added}),
+                ),
+                Err(e) => HttpReply::json(
                     500,
                     "Internal Server Error",
                     &serde_json::json!({"error": format!("{e:?}")}),
-                );
+                ),
             }
-            HttpReply::json(
-                200,
-                "OK",
-                &serde_json::json!({"synced": true, "nodes_added": nodes_added, "edges_added": edges_added}),
-            )
         }
         ("GET", "/knowledge/path") => {
             let start = qparams
@@ -1163,8 +1388,8 @@ pub fn dispatch_catalog_http_real(
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(6usize)
                 .min(16);
-            let (_, rt) = match open_workspace_rt(state, key) {
-                Ok(pair) => pair,
+            let port = match open_port(state, key) {
+                Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
                         500,
@@ -1173,7 +1398,7 @@ pub fn dispatch_catalog_http_real(
                     )
                 }
             };
-            let snap = match rt.workspace().read_view().snapshot() {
+            let snap = match port.read_view().snapshot() {
                 Ok(s) => s,
                 Err(e) => {
                     return HttpReply::json(
@@ -1191,8 +1416,8 @@ pub fn dispatch_catalog_http_real(
             )
         }
         ("GET", "/knowledge/stats") => {
-            let (_, rt) = match open_workspace_rt(state, key) {
-                Ok(pair) => pair,
+            let port = match open_port(state, key) {
+                Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
                         500,
@@ -1201,7 +1426,8 @@ pub fn dispatch_catalog_http_real(
                     )
                 }
             };
-            let snap = match rt.workspace().read_view().snapshot() {
+            let view = port.read_view();
+            let snap = match view.snapshot() {
                 Ok(s) => s,
                 Err(e) => {
                     return HttpReply::json(
@@ -1215,7 +1441,8 @@ pub fn dispatch_catalog_http_real(
                 .docs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .index_doc_count();
+                .read_scoped(&view)
+                .doc_count();
             HttpReply::json(
                 200,
                 "OK",
@@ -1233,8 +1460,8 @@ pub fn dispatch_catalog_http_real(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(2)
                 .min(4) as usize;
-            let (_, rt) = match open_workspace_rt(state, key) {
-                Ok(pair) => pair,
+            let port = match open_port(state, key) {
+                Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
                         500,
@@ -1243,7 +1470,7 @@ pub fn dispatch_catalog_http_real(
                     )
                 }
             };
-            let snap = match rt.workspace().read_view().snapshot() {
+            let snap = match port.read_view().snapshot() {
                 Ok(s) => s,
                 Err(e) => {
                     return HttpReply::json(
@@ -1262,8 +1489,8 @@ pub fn dispatch_catalog_http_real(
         }
         ("GET", "/knowledge/{entity}") => {
             let entity = path_params.get("entity").map(String::as_str).unwrap_or("");
-            let (_, rt) = match open_workspace_rt(state, key) {
-                Ok(pair) => pair,
+            let port = match open_port(state, key) {
+                Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
                         500,
@@ -1272,7 +1499,7 @@ pub fn dispatch_catalog_http_real(
                     )
                 }
             };
-            let node = rt.workspace().read_view().get_node(entity).ok().flatten();
+            let node = port.read_view().get_node(entity).ok().flatten();
             HttpReply::json(
                 if node.is_some() { 200 } else { 404 },
                 "OK",
@@ -1280,8 +1507,8 @@ pub fn dispatch_catalog_http_real(
             )
         }
         ("GET", "/rules") => {
-            let (_, rt) = match open_workspace_rt(state, key) {
-                Ok(pair) => pair,
+            let port = match open_port(state, key) {
+                Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
                         500,
@@ -1290,7 +1517,7 @@ pub fn dispatch_catalog_http_real(
                     )
                 }
             };
-            let snap = match rt.workspace().read_view().snapshot() {
+            let snap = match port.read_view().snapshot() {
                 Ok(s) => s,
                 Err(e) => {
                     return HttpReply::json(
@@ -1308,8 +1535,8 @@ pub fn dispatch_catalog_http_real(
             )
         }
         (_, "/memory/{session_id}") => {
-            let (_, rt) = match open_workspace_rt(state, key) {
-                Ok(pair) => pair,
+            let port = match open_port(state, key) {
+                Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
                         500,
@@ -1318,7 +1545,8 @@ pub fn dispatch_catalog_http_real(
                     )
                 }
             };
-            let snap = match rt.workspace().read_view().snapshot() {
+            let view = port.read_view();
+            let snap = match view.snapshot() {
                 Ok(s) => s,
                 Err(e) => {
                     return HttpReply::json(
@@ -1332,7 +1560,8 @@ pub fn dispatch_catalog_http_real(
                 .docs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .list_tenant_docs(&key.tenant_id);
+                .read_scoped(&view)
+                .list_docs();
             HttpReply::json(
                 200,
                 "OK",
@@ -1344,18 +1573,13 @@ pub fn dispatch_catalog_http_real(
             )
         }
         ("POST", "/feedback") => {
-            let mut gate = state
-                .feedback_gate
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Ok(intent) = serde_json::from_value::<PendingIntent>(
+            let intent = serde_json::from_value::<PendingIntent>(
                 payload
                     .get("intent")
                     .cloned()
                     .unwrap_or(serde_json::json!(null)),
-            ) {
-                gate.register_intent(intent);
-            }
+            )
+            .ok();
             let outcome = match serde_json::from_value::<FeedbackOutcome>(payload.clone()) {
                 Ok(o) => o,
                 Err(e) => {
@@ -1366,12 +1590,28 @@ pub fn dispatch_catalog_http_real(
                     )
                 }
             };
-            let disp = gate.admit(&outcome);
-            HttpReply::json(
-                200,
-                "OK",
-                &serde_json::json!({"disposition": disp, "total_reward": gate.total_reward}),
-            )
+            let mut port = match open_port(state, key) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            match port.admit_feedback(intent, &outcome) {
+                Ok((disp, total_reward)) => HttpReply::json(
+                    200,
+                    "OK",
+                    &serde_json::json!({"disposition": disp, "total_reward": total_reward}),
+                ),
+                Err(e) => HttpReply::json(
+                    500,
+                    "Internal Server Error",
+                    &serde_json::json!({"error": e}),
+                ),
+            }
         }
         ("GET", "/studio/hcir/workspaces") => HttpReply::json(
             200,
@@ -1383,8 +1623,8 @@ pub fn dispatch_catalog_http_real(
                 .get("tier_name")
                 .map(String::as_str)
                 .unwrap_or("persistent");
-            let (_, rt) = match open_workspace_rt(state, key) {
-                Ok(pair) => pair,
+            let port = match open_port(state, key) {
+                Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
                         500,
@@ -1393,7 +1633,7 @@ pub fn dispatch_catalog_http_real(
                     )
                 }
             };
-            let snap = match rt.workspace().read_view().snapshot() {
+            let snap = match port.read_view().snapshot() {
                 Ok(s) => s,
                 Err(e) => {
                     return HttpReply::json(
@@ -1410,19 +1650,36 @@ pub fn dispatch_catalog_http_real(
             )
         }
         ("GET", "/studio/epistemics/status") => {
-            let claims_n = state
-                .reasoning
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .claims()
-                .len();
-            let runs = state
-                .consolidation_runs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(key)
-                .copied()
-                .unwrap_or(0);
+            let port = match open_port(state, key) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let claims_n = match port.reasoning_engine() {
+                Ok(r) => r.claims().len(),
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let runs = match port.read_operational() {
+                Ok(o) => o.consolidation_runs,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
             HttpReply::json(
                 200,
                 "OK",
@@ -1431,11 +1688,27 @@ pub fn dispatch_catalog_http_real(
         }
         ("GET", "/studio/epistemics/contradictions")
         | ("POST", "/studio/epistemics/contradictions/scan") => {
-            let pairs = state
-                .reasoning
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .detect_contradictions();
+            let port = match open_port(state, key) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let engine = match port.reasoning_engine() {
+                Ok(r) => r,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let pairs = engine.detect_contradictions();
             HttpReply::json(
                 200,
                 "OK",
@@ -1456,20 +1729,36 @@ pub fn dispatch_catalog_http_real(
         // ── Personalization & Task Proposals ────────────────────────────────
         ("GET", "/personalization/profile") => {
             let pref_key = qparams.get("key").map(String::as_str).unwrap_or("default");
-            let pref = parse_partition(key).ok().and_then(|p| {
-                state
-                    .preferences
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_preference(&p, pref_key)
-                    .cloned()
-            });
-            let emotion = state
-                .emotions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(key)
-                .cloned();
+            let port = match open_port(state, key) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let pref = match port.get_preference(pref_key) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let emotion = match port.get_emotion() {
+                Ok(em) => em,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
             HttpReply::json(
                 200,
                 "OK",
@@ -1479,18 +1768,17 @@ pub fn dispatch_catalog_http_real(
         ("PATCH", "/personalization/profile") => {
             let pref_key = extract_str(&payload, &["key"]).unwrap_or("default");
             let pref_val = extract_str(&payload, &["value"]).unwrap_or("");
-            let part = match parse_partition(key) {
+            let mut port = match open_port(state, key) {
                 Ok(p) => p,
                 Err(e) => {
-                    return HttpReply::json(400, "Bad Request", &serde_json::json!({"error": e}))
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
                 }
             };
-            match state
-                .preferences
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .set_preference(part, pref_key, pref_val, BTreeMap::new())
-            {
+            match port.set_preference(pref_key, pref_val, BTreeMap::new()) {
                 Ok(entry) => {
                     HttpReply::json(200, "OK", &serde_json::to_value(entry).unwrap_or_default())
                 }
@@ -1501,11 +1789,33 @@ pub fn dispatch_catalog_http_real(
                 ),
             }
         }
-        ("DELETE", "/personalization/profile") => HttpReply::json(
-            200,
-            "OK",
-            &serde_json::json!({"cleared": true, "tenant_id": key.tenant_id}),
-        ),
+        ("DELETE", "/personalization/profile") => {
+            let mut port = match open_port(state, key) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            if let Err(e) = port.mutate_operational(|ops| {
+                ops.emotion = None;
+                Ok(())
+            }) {
+                return HttpReply::json(
+                    500,
+                    "Internal Server Error",
+                    &serde_json::json!({"error": e}),
+                );
+            }
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"cleared": true, "tenant_id": key.tenant_id}),
+            )
+        }
         ("POST", "/v1/tasks/propose") => {
             let out = state.execute_capability(
                 key,

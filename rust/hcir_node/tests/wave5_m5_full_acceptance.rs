@@ -602,7 +602,7 @@ fn g09_pure_rust_sqlite_wal_reader_overflow_and_idempotent_migration() {
 fn priority_1_2_hardening_restart_persistence_and_real_studio_admin_reads() {
     use hbllm_hcir_codec::{Instruction, InstructionStream, Opcode};
     use hbllm_hcir_cognition::induce_repeated_skills;
-    use hbllm_hcir_kernel::{CandidatePromotion, DeploymentProfile, Partition};
+    use hbllm_hcir_kernel::{CandidatePromotion, DeploymentProfile};
     use hbllm_node::{resolve_auth_secret, workspace_snapshot_path};
 
     let dir = tmp_dir("p12");
@@ -722,24 +722,13 @@ fn priority_1_2_hardening_restart_persistence_and_real_studio_admin_reads() {
     state
         .dispatch_device_event(&alice, "pump-1", serde_json::json!({"on": true}))
         .unwrap();
-    let part = Partition::from_legacy_delimited("t_alpha::w_main::alice").unwrap();
-    state
-        .preferences
-        .lock()
-        .unwrap()
-        .set_preference(part.clone(), "theme", "calm", BTreeMap::new())
+    let mut alice_port = state.open_workspace(&alice).unwrap();
+    alice_port
+        .set_preference("theme", "calm", BTreeMap::new())
         .unwrap();
-    state
-        .emotions
-        .lock()
-        .unwrap()
-        .set(alice.clone(), "focused", 0.5, 0.3)
-        .unwrap();
-    state
-        .receipt_inbox
-        .lock()
-        .unwrap()
-        .submit("rcpt-p12", 0, "sensor-x")
+    alice_port.set_emotion("focused", 0.5, 0.3).unwrap();
+    alice_port
+        .submit_training_receipt("rcpt-p12", 0, "sensor-x")
         .unwrap();
     let mk = |id: &str| InstructionStream {
         id: id.into(),
@@ -763,11 +752,8 @@ fn priority_1_2_hardening_restart_persistence_and_real_studio_admin_reads() {
         ],
     };
     let cands = induce_repeated_skills(&[mk("t1"), mk("t2")], 2, 2);
-    state
-        .promotion_governor
-        .lock()
-        .unwrap()
-        .promote(
+    alice_port
+        .promote_skill(
             &cands[0],
             &CandidatePromotion {
                 candidate_id: cands[0].skill_id.clone(),
@@ -779,7 +765,11 @@ fn priority_1_2_hardening_restart_persistence_and_real_studio_admin_reads() {
             BTreeSet::new(),
         )
         .unwrap();
-    state.persist_state().unwrap();
+    drop(alice_port);
+    assert!(
+        !dir.join("node_state.json").exists(),
+        "parallel global node_state.json must not exist"
+    );
 
     // Real Studio & Admin reads reflect actual data (no empty stubs!).
     let (gc, gb) = http_req(addr, "GET", "/v1/studio/graph", Some(&alice_tok), "");
@@ -843,26 +833,16 @@ fn priority_1_2_hardening_restart_persistence_and_real_studio_admin_reads() {
     let nv2: serde_json::Value = serde_json::from_str(&nb2).unwrap();
     assert_eq!(nv2["telemetry"]["consolidation_runs"], 1);
     assert_eq!(nv2["telemetry"]["receipt_inbox_seen"], 1);
+    let alice_port2 = state2.open_workspace(&alice).unwrap();
     assert_eq!(
-        state2
-            .preferences
-            .lock()
-            .unwrap()
-            .get_preference(&part, "theme")
-            .unwrap()
-            .value,
+        alice_port2.get_preference("theme").unwrap().unwrap().value,
         "calm"
     );
-    assert_eq!(
-        state2.emotions.lock().unwrap().get(&alice).unwrap().label,
-        "focused"
-    );
-    assert!(state2
+    assert_eq!(alice_port2.get_emotion().unwrap().unwrap().label, "focused");
+    assert!(alice_port2
+        .read_operational()
+        .unwrap()
         .devices
-        .lock()
-        .unwrap()
-        .get(&alice)
-        .unwrap()
         .contains_key("pump-1"));
 
     // 5. CLI diagnostics lists all 15 crates & mint-token issues a working bearer token.
@@ -894,5 +874,491 @@ fn priority_1_2_hardening_restart_persistence_and_real_studio_admin_reads() {
     assert!(mv["token"].as_str().unwrap().contains('.'));
     assert!(mint_dir.join("auth_state.json").exists());
     assert!(mint_dir.join(".local_auth_secret").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scoped_workspace_port_multi_tenant_isolation_and_doc_forget_isolation() {
+    use hbllm_hcir_codec::{Instruction, InstructionStream, Opcode};
+    use hbllm_hcir_cognition::induce_repeated_skills;
+    use hbllm_hcir_kernel::CandidatePromotion;
+    use hbllm_node::{dispatch_catalog_http_real, find_entrypoint};
+
+    let dir = tmp_dir("g15_isolation");
+    let secret = "test-strong-secret-0123456789abcdef";
+    let mut auth = AuthService::new(secret);
+    let future_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 600_000;
+    let alice = SessionKey {
+        tenant_id: "t_alpha".into(),
+        workspace_id: "w_shared".into(),
+        principal_id: "alice".into(),
+    };
+    let carol = SessionKey {
+        tenant_id: "t_beta".into(),
+        workspace_id: "w_shared".into(),
+        principal_id: "carol".into(),
+    };
+    auth.open_session("s-a".into(), alice.clone(), future_ms);
+    auth.open_session("s-c".into(), carol.clone(), future_ms);
+    let alice_claims = AuthClaims {
+        token_id: "tok-a".into(),
+        key: alice.clone(),
+        is_admin: false,
+        scopes: BTreeSet::new(),
+        expires_at_ms: future_ms,
+    };
+    let carol_claims = AuthClaims {
+        token_id: "tok-c".into(),
+        key: carol.clone(),
+        is_admin: false,
+        scopes: BTreeSet::new(),
+        expires_at_ms: future_ms,
+    };
+    let alice_tok = auth.mint_bearer(&alice_claims).unwrap();
+    let carol_tok = auth.mint_bearer(&carol_claims).unwrap();
+
+    let docs = AtomicDocumentStore::open_or_create(dir.join("docs.json")).unwrap();
+    let state = Arc::new(NodeServerState::try_new(auth, docs, dir.clone()).unwrap());
+    let server = NodeServer::bind("127.0.0.1:0", Arc::clone(&state)).unwrap();
+    let addr = server.local_addr();
+
+    // Alice promotes a skill, adds a claim, submits feedback, sets a preference, and publishes doc-shared.
+    let mk = |id: &str| InstructionStream {
+        id: id.into(),
+        author: "sim".into(),
+        description: "".into(),
+        instructions: vec![
+            Instruction {
+                id: "1".into(),
+                opcode: Opcode::Query,
+                params: BTreeMap::new(),
+                label: None,
+                cost_estimate: 1,
+            },
+            Instruction {
+                id: "2".into(),
+                opcode: Opcode::Assert,
+                params: BTreeMap::new(),
+                label: None,
+                cost_estimate: 1,
+            },
+        ],
+    };
+    let cands = induce_repeated_skills(&[mk("t1"), mk("t2")], 2, 2);
+    {
+        let mut ap = state.open_workspace(&alice).unwrap();
+        ap.promote_skill(
+            &cands[0],
+            &CandidatePromotion {
+                candidate_id: cands[0].skill_id.clone(),
+                base_generation: 1,
+                synthetic_only: false,
+                approved: true,
+            },
+            1,
+            BTreeSet::new(),
+        )
+        .unwrap();
+    }
+
+    let ep_sync = find_entrypoint("HTTP", "POST", "/sync/semantic").unwrap().0;
+    let sync_body = serde_json::json!({
+        "nodes": [{"id": "n1", "label": "alpha_only"}],
+        "claim": {
+            "claim_id": "cl-alpha",
+            "subject": "sensor-a",
+            "predicate": "state",
+            "object": "open",
+            "negated": false,
+            "epistemic_confidence": 0.9,
+            "source_id": "doc-alpha"
+        }
+    })
+    .to_string();
+    assert_eq!(
+        dispatch_catalog_http_real(
+            &state,
+            ep_sync,
+            BTreeMap::new(),
+            None,
+            Some(&alice_claims),
+            sync_body.as_bytes(),
+            1000
+        )
+        .code,
+        200
+    );
+
+    let ep_pref_set = find_entrypoint("HTTP", "PATCH", "/personalization/profile")
+        .unwrap()
+        .0;
+    assert_eq!(
+        dispatch_catalog_http_real(
+            &state,
+            ep_pref_set,
+            BTreeMap::new(),
+            None,
+            Some(&alice_claims),
+            br#"{"key":"tone","value":"concise"}"#,
+            1000
+        )
+        .code,
+        200
+    );
+
+    let ep_ingest = find_entrypoint("HTTP", "POST", "/v1/large-io/ingest")
+        .unwrap()
+        .0;
+    assert_eq!(
+        dispatch_catalog_http_real(
+            &state,
+            ep_ingest,
+            BTreeMap::new(),
+            None,
+            Some(&alice_claims),
+            br#"{"doc_id":"doc-shared","spans":["alpha secret span"]}"#,
+            1000
+        )
+        .code,
+        200
+    );
+    assert_eq!(
+        dispatch_catalog_http_real(
+            &state,
+            ep_ingest,
+            BTreeMap::new(),
+            None,
+            Some(&carol_claims),
+            br#"{"doc_id":"doc-shared","spans":["beta public span"]}"#,
+            1000
+        )
+        .code,
+        200
+    );
+
+    // Carol must see zero skills, zero claims, and None preference from Alice.
+    let (_, csb) = http_req(addr, "GET", "/v1/studio/skills", Some(&carol_tok), "");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&csb).unwrap()["count"],
+        0
+    );
+    let ep_epist = find_entrypoint("HTTP", "GET", "/studio/epistemics/status")
+        .unwrap()
+        .0;
+    let ae = dispatch_catalog_http_real(
+        &state,
+        ep_epist,
+        BTreeMap::new(),
+        None,
+        Some(&alice_claims),
+        b"",
+        1000,
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&ae.body).unwrap()["claims"],
+        1
+    );
+    let ce = dispatch_catalog_http_real(
+        &state,
+        ep_epist,
+        BTreeMap::new(),
+        None,
+        Some(&carol_claims),
+        b"",
+        1000,
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&ce.body).unwrap()["claims"],
+        0
+    );
+    let ep_pref_get = find_entrypoint("HTTP", "GET", "/personalization/profile")
+        .unwrap()
+        .0;
+    let cp = dispatch_catalog_http_real(
+        &state,
+        ep_pref_get,
+        BTreeMap::new(),
+        Some("key=tone"),
+        Some(&carol_claims),
+        b"",
+        1000,
+    );
+    assert!(serde_json::from_str::<serde_json::Value>(&cp.body).unwrap()["preference"].is_null());
+
+    // Alice forgets doc-shared -> Alice gets 0 hits & cannot republish; Carol stays intact!
+    assert_eq!(
+        http_req(
+            addr,
+            "POST",
+            "/v1/documents/forget",
+            Some(&alice_tok),
+            r#"{"doc_id":"doc-shared"}"#,
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        dispatch_catalog_http_real(
+            &state,
+            ep_ingest,
+            BTreeMap::new(),
+            None,
+            Some(&alice_claims),
+            br#"{"doc_id":"doc-shared","spans":["revived"]}"#,
+            1000
+        )
+        .code,
+        409
+    );
+
+    let ep_query = find_entrypoint("HTTP", "POST", "/v1/large-io/query")
+        .unwrap()
+        .0;
+    let aq = dispatch_catalog_http_real(
+        &state,
+        ep_query,
+        BTreeMap::new(),
+        None,
+        Some(&alice_claims),
+        br#"{"query":"alpha secret"}"#,
+        1000,
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&aq.body).unwrap()["count"],
+        0
+    );
+    let cq = dispatch_catalog_http_real(
+        &state,
+        ep_query,
+        BTreeMap::new(),
+        None,
+        Some(&carol_claims),
+        br#"{"query":"beta public"}"#,
+        1000,
+    );
+    let cv: serde_json::Value = serde_json::from_str(&cq.body).unwrap();
+    assert_eq!(cv["count"], 1);
+    assert_eq!(cv["hits"][0]["text"], "beta public span");
+
+    // Cold restart preserves both Alice's tombstone and Carol's doc-shared!
+    drop(server);
+    drop(state);
+    let docs2 = AtomicDocumentStore::open_or_create(dir.join("docs.json")).unwrap();
+    let state2 =
+        Arc::new(NodeServerState::try_new(AuthService::new(secret), docs2, dir.clone()).unwrap());
+    let server2 = NodeServer::bind("127.0.0.1:0", Arc::clone(&state2)).unwrap();
+    let addr2 = server2.local_addr();
+    let (_, asb2) = http_req(addr2, "GET", "/v1/studio/skills", Some(&alice_tok), "");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&asb2).unwrap()["count"],
+        1
+    );
+    let (_, csb2) = http_req(addr2, "GET", "/v1/studio/skills", Some(&carol_tok), "");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&csb2).unwrap()["count"],
+        0
+    );
+    let cq2 = dispatch_catalog_http_real(
+        &state2,
+        ep_query,
+        BTreeMap::new(),
+        None,
+        Some(&carol_claims),
+        br#"{"query":"beta public"}"#,
+        1000,
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&cq2.body).unwrap()["count"],
+        1
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fail_closed_startup_on_corrupt_auth_and_catalog_malformed_json_400() {
+    use hbllm_node::{dispatch_catalog_http_real, find_entrypoint, partition_snapshot_path};
+
+    // 1. Corrupt auth_state.json -> try_new fails closed.
+    let dir_auth = tmp_dir("corrupt_auth");
+    std::fs::write(dir_auth.join("auth_state.json"), "{corrupt").unwrap();
+    let docs_a = AtomicDocumentStore::open_or_create(dir_auth.join("docs.json")).unwrap();
+    assert!(
+        NodeServerState::try_new(
+            AuthService::new("test-strong-secret-0123456789abcdef"),
+            docs_a,
+            dir_auth.clone()
+        )
+        .is_err(),
+        "try_new must fail closed on corrupt auth_state.json"
+    );
+    let _ = std::fs::remove_dir_all(&dir_auth);
+
+    // 2. Corrupt admin_directory.json -> try_new fails closed.
+    let dir_admin = tmp_dir("corrupt_admin");
+    std::fs::write(dir_admin.join("admin_directory.json"), "{corrupt").unwrap();
+    let docs_b = AtomicDocumentStore::open_or_create(dir_admin.join("docs.json")).unwrap();
+    assert!(
+        NodeServerState::try_new(
+            AuthService::new("test-strong-secret-0123456789abcdef"),
+            docs_b,
+            dir_admin.clone()
+        )
+        .is_err(),
+        "try_new must fail closed on corrupt admin_directory.json"
+    );
+    let _ = std::fs::remove_dir_all(&dir_admin);
+
+    // 3. Malformed / non-object JSON -> HTTP 400 on catalog routes; corrupt .snap -> HTTP 500 on /v1/studio/graph.
+    let dir = tmp_dir("strict_400_500");
+    let secret = "test-strong-secret-0123456789abcdef";
+    let mut auth = AuthService::new(secret);
+    let future_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 600_000;
+    let alice = SessionKey {
+        tenant_id: "t_s".into(),
+        workspace_id: "w_s".into(),
+        principal_id: "alice".into(),
+    };
+    auth.open_session("s-alice".into(), alice.clone(), future_ms);
+    let alice_claims = AuthClaims {
+        token_id: "tok-a".into(),
+        key: alice.clone(),
+        is_admin: false,
+        scopes: BTreeSet::new(),
+        expires_at_ms: future_ms,
+    };
+    let alice_tok = auth.mint_bearer(&alice_claims).unwrap();
+    let docs = AtomicDocumentStore::open_or_create(dir.join("docs.json")).unwrap();
+    let state = Arc::new(NodeServerState::try_new(auth, docs, dir.clone()).unwrap());
+    let server = NodeServer::bind("127.0.0.1:0", Arc::clone(&state)).unwrap();
+    let addr = server.local_addr();
+
+    for (method, path) in [
+        ("POST", "/v1/large-io/ingest"),
+        ("POST", "/feedback"),
+        ("PATCH", "/personalization/profile"),
+    ] {
+        let ep = find_entrypoint("HTTP", method, path).unwrap().0;
+        for bad in [&b"{bad"[..], &b"[1,2]"[..]] {
+            let reply = dispatch_catalog_http_real(
+                &state,
+                ep,
+                BTreeMap::new(),
+                None,
+                Some(&alice_claims),
+                bad,
+                1000,
+            );
+            assert_eq!(reply.code, 400, "expected 400 for {method} {path}");
+        }
+    }
+
+    let snap_path = {
+        let p = state.open_workspace(&alice).unwrap();
+        partition_snapshot_path(&dir, p.workspace().partition())
+    };
+    std::fs::write(&snap_path, b"corrupt-snapshot-bytes").unwrap();
+    let (code, _) = http_req(addr, "GET", "/v1/studio/graph", Some(&alice_tok), "");
+    assert_eq!(
+        code, 500,
+        "corrupt workspace snapshot must fail closed with HTTP 500"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn migrate_sqlite_into_workspace_zero_tenant_arg_quarantine_and_idempotency() {
+    let dir = tmp_dir("sqlite_into_ws");
+    let db_path = dir.join("legacy.db");
+    let sql = "\
+        CREATE TABLE hcir_documents (doc_id TEXT PRIMARY KEY, tenant_id TEXT, workspace_id TEXT, content TEXT);\
+        CREATE TABLE hcir_claims (id TEXT PRIMARY KEY, tenant_id TEXT, workspace_id TEXT, payload TEXT);\
+        CREATE TABLE large_io_doc_tombstones (doc_id TEXT PRIMARY KEY, tenant_id TEXT, workspace_id TEXT);\
+        INSERT INTO hcir_documents VALUES ('d_alpha', 't_alpha', 'w_main', 'alpha turbine manual');\
+        INSERT INTO hcir_documents VALUES ('d_other', 't_other', 'w_other', 'foreign secret');\
+        INSERT INTO hcir_claims VALUES ('c_alpha', 't_alpha', 'w_main', 'pressure=150');\
+        INSERT INTO hcir_claims VALUES ('c_other', 't_other', 'w_other', 'leak=blocked');\
+        INSERT INTO large_io_doc_tombstones VALUES ('d_erased', 't_alpha', 'w_main');";
+    let status = Command::new("sqlite3")
+        .arg(&db_path)
+        .arg(sql)
+        .status()
+        .expect("sqlite3 fixture creation");
+    assert!(status.success());
+
+    let docs = AtomicDocumentStore::open_or_create(dir.join("docs.json")).unwrap();
+    let state = NodeServerState::try_new(
+        AuthService::new("test-strong-secret-0123456789abcdef"),
+        docs,
+        dir.clone(),
+    )
+    .unwrap();
+    let alice = SessionKey {
+        tenant_id: "t_alpha".into(),
+        workspace_id: "w_main".into(),
+        principal_id: "alice".into(),
+    };
+    let mut port = state.open_workspace(&alice).unwrap();
+    let mut aliases = LegacyAliasMap::new();
+    let engine = DataMigrationEngine::new();
+
+    let r1 = {
+        let mut docs_guard = state.docs.lock().unwrap();
+        engine
+            .migrate_sqlite_into_workspace(
+                &db_path,
+                port.runtime_mut(),
+                &mut docs_guard,
+                &mut aliases,
+                1,
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        r1.migration.quarantined_count, 2,
+        "cross-tenant rows must be quarantined"
+    );
+    assert_eq!(
+        r1.migration.writes_performed, 3,
+        "d_alpha + c_alpha + d_erased tombstone"
+    );
+
+    // Verify alpha doc and claim exist, erased doc is forgotten, and foreign data never leaked.
+    let view = port.read_view();
+    let docs_guard = state.docs.lock().unwrap();
+    let scoped_r = docs_guard.read_scoped(&view);
+    assert!(scoped_r.pin_active("d_alpha").is_some());
+    assert!(scoped_r.pin_active("d_other").is_none());
+    assert!(scoped_r.is_forgotten("d_erased"));
+    assert_eq!(scoped_r.query_spans("foreign secret", 5, None).len(), 0);
+    drop(docs_guard);
+    let snap = view.snapshot().unwrap();
+    assert_eq!(snap.nodes_of_type("migrated:hcir_claims").len(), 1);
+    drop(snap);
+    drop(view);
+
+    // Second pass is strictly idempotent: zero writes, identical digest.
+    let r2 = {
+        let mut docs_guard = state.docs.lock().unwrap();
+        engine
+            .migrate_sqlite_into_workspace(
+                &db_path,
+                port.runtime_mut(),
+                &mut docs_guard,
+                &mut aliases,
+                1,
+            )
+            .unwrap()
+    };
+    assert_eq!(r2.migration.writes_performed, 0);
+    assert_eq!(r2.migration.quarantined_count, 2);
+    assert_eq!(r2.migration.target_digest, r1.migration.target_digest);
     let _ = std::fs::remove_dir_all(&dir);
 }

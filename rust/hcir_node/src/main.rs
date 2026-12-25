@@ -39,6 +39,7 @@ fn usage() -> &'static str {
   hbllm-node migrate <source_json> <target_json>
   hbllm-node inspect-sqlite <sqlite_db_path>
   hbllm-node migrate-sqlite <sqlite_db_path> <target_json> [default_tenant] [default_workspace]
+  hbllm-node import-sqlite <sqlite_db_path> <data_dir>
   hbllm-node backup <src_path> <backup_path>
   hbllm-node restore <backup_path> <dst_path> [expected_digest]
   hbllm-node validate-seed <seed.hcir>
@@ -338,6 +339,31 @@ fn run() -> Result<String, String> {
             }))
             .map_err(|e| e.to_string())
         }
+        "import-sqlite" => {
+            let db_path = args.get(2).ok_or_else(|| usage().to_string())?;
+            let data_dir = PathBuf::from(args.get(3).ok_or_else(|| usage().to_string())?);
+            fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+            let env_secret = env::var("HBLLM_AUTH_SECRET").ok();
+            let secret = resolve_auth_secret(cfg.profile, env_secret.as_deref(), &data_dir)?;
+            let docs = AtomicDocumentStore::open_or_create(data_dir.join("documents.json"))?;
+            let state = NodeServerState::try_new(AuthService::new(&secret), docs, data_dir)?;
+            let key = SessionKey {
+                tenant_id: cfg.tenant_id.clone(),
+                workspace_id: cfg.workspace_id.clone(),
+                principal_id: cfg.principal_id.clone(),
+            };
+            let mut port = state.open_workspace(&key)?;
+            let mut docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut aliases = LegacyAliasMap::new();
+            let report = DataMigrationEngine::new().migrate_sqlite_into_workspace(
+                Path::new(db_path),
+                port.runtime_mut(),
+                &mut docs_guard,
+                &mut aliases,
+                1,
+            )?;
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
+        }
         "serve" => {
             let bind_addr = args.get(2).ok_or_else(|| usage().to_string())?;
             let data_dir = PathBuf::from(args.get(3).ok_or_else(|| usage().to_string())?);
@@ -345,11 +371,11 @@ fn run() -> Result<String, String> {
             let env_secret = env::var("HBLLM_AUTH_SECRET").ok();
             let secret = resolve_auth_secret(cfg.profile, env_secret.as_deref(), &data_dir)?;
             let docs = AtomicDocumentStore::open_or_create(data_dir.join("documents.json"))?;
-            let state = Arc::new(NodeServerState::new(
+            let state = Arc::new(NodeServerState::try_new(
                 AuthService::new(&secret),
                 docs,
                 data_dir,
-            ));
+            )?);
             let srv = NodeServer::bind(bind_addr, state)?;
             println!("SERVING {}", srv.local_addr());
             loop {

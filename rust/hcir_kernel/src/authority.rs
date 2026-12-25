@@ -1716,6 +1716,19 @@ impl Host {
             .get(&ws.partition)
             .map_or_else(BTreeMap::new, |p| p.optional_extensions.clone()))
     }
+
+    /// Count of durably committed replay records owned by `ws`.
+    pub fn durable_replay_count(&self, ws: &WorkspaceHandle) -> Result<usize, KernelError> {
+        if ws.host_id != self.host_id {
+            return Err(KernelError::Denied);
+        }
+        let st = self.state.lock();
+        check_grant_and_not_fenced(&st, &ws.partition, ws.epoch)?;
+        Ok(st
+            .partitions
+            .get(&ws.partition)
+            .map_or(0, |p| p.replay_records.len()))
+    }
 }
 
 /// Scoped workspace handle issued exclusively by `Host::open`.
@@ -1747,6 +1760,12 @@ impl WorkspaceHandle {
 
     pub fn epoch(&self) -> GrantEpoch {
         self.epoch
+    }
+
+    /// Read-only borrow of the server-verified partition bound to this handle.
+    /// Constructors and fields of `Partition` remain private.
+    pub fn partition(&self) -> &Partition {
+        &self.partition
     }
 
     /// Server-scoped partition key for host-internal persistence adapters only.
@@ -1837,6 +1856,11 @@ pub struct ReadView {
 }
 
 impl ReadView {
+    /// Read-only borrow of the server-verified partition bound to this view.
+    pub fn partition(&self) -> &Partition {
+        &self.partition
+    }
+
     pub fn get_node(&self, id: &str) -> Result<Option<FastNode>, KernelError> {
         let st = self.state.lock();
         check_grant_and_not_fenced(&st, &self.partition, self.epoch)?;
@@ -1902,6 +1926,11 @@ pub struct CommitPort {
 }
 
 impl CommitPort {
+    /// Read-only borrow of the server-verified partition bound to this port.
+    pub fn partition(&self) -> &Partition {
+        &self.partition
+    }
+
     fn lock_tx(&self) -> Arc<Mutex<()>> {
         let mut st = self.state.lock();
         Arc::clone(st.tx_locks.entry(self.partition.clone()).or_default())

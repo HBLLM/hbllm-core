@@ -122,6 +122,18 @@ impl WorldModel {
     pub fn law(&self, law_id: &str) -> Option<&CausalLaw> {
         self.laws.get(law_id)
     }
+
+    pub fn insert_law(&mut self, law: CausalLaw) {
+        self.laws.insert(law.law_id.clone(), law);
+    }
+
+    pub fn laws(&self) -> Vec<&CausalLaw> {
+        self.laws.values().collect()
+    }
+
+    pub fn affordances(&self) -> &BTreeMap<String, BTreeSet<String>> {
+        &self.affordances
+    }
 }
 
 // ── Reasoning Engine (proofs, analogy, contradiction, abduction, G30) ───────

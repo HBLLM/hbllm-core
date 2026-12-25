@@ -1,38 +1,34 @@
-//! M5/R4 incremental out-of-core atomic document publication, reader generation pinning,
-//! and durable forget tombstones (`G03`, `G25`, `G28`).
+//! M5/R4 tenant-isolated, incremental out-of-core atomic document publication,
+//! reader generation pinning, and durable forget tombstones (`G03`, `G15`, `G25`, `G28`).
 //!
 //! Storage layout next to manifest `path` (e.g. `docs.json`):
-//! - `path`: compact v2 JSON manifest (`active_generations`, `generation_meta`, `erasure_fence`,
-//!   `index_generation_seq`) — holds ZERO span/claim text in memory or in the manifest file.
-//! - `<path>.store/gens/<blake3(doc_id)>/g<gen>.json`: immutable per-generation document files
+//! - `path`: compact v3 JSON manifest (`format_version: 3`, `active_generations`,
+//!   `generation_meta`, `erasure_fence`, `index_generation_seq`) keyed strictly by
+//!   length-prefixed `scoped_doc_key(tenant_id, doc_id)` so identical local `doc_id`s
+//!   across distinct tenants NEVER collide on pointers, files, or tombstones.
+//! - `<path>.store/gens/<blake3(scoped_key)>/g<gen>.json`: immutable per-generation files
 //!   written and fsynced privately before any manifest pointer swap.
-//! - `<path>.store/index.hbhs` + `index.seq`: compressed binary `NativeHybridSpanIndex`
-//!   snapshot persisted incrementally across writes so restarts load directly in streaming mode.
+//! - `<path>.store/index.<seq>.hbhs`: compressed binary `NativeHybridSpanIndex` snapshot
+//!   written and fsynced BEFORE the manifest pointer swap (previous sequence stays intact
+//!   until the manifest rename succeeds; single-doc index rollback on any write failure).
 //!
-//! Legacy v1 single-file manifests (inline `generations` payloads) are automatically upgraded
-//! to v2 on `open_or_create` with zero data loss.
-//!
-//! Guarantees:
-//! - Writes each new generation under private immutable storage (zero partial visibility).
-//! - Fault at ANY store or swap boundary leaves the prior committed generation and live index
-//!   untouched and removes unreferenced staged files best-effort.
-//! - `publish_generation` and `forget_document` update `NativeHybridSpanIndex` incrementally
-//!   per document (`remove_document` + `upsert_span`) — zero O(corpus) full rebuild.
-//! - Active readers pin their immutable generation across concurrent updates.
-//! - `forget_document` records a durable tombstone + `ErasureFence` FIRST, removes only the
-//!   document's spans, and physically unlinks its generation files from disk (`G25`).
+//! Legacy v1 (inline) and v2 (bare `doc_id`) manifests auto-upgrade to v3 on open.
+//! Production callers obtain narrow zero-`tenant_id` ports via:
+//! - [`AtomicDocumentStore::scoped`] (`&WorkspaceHandle`) -> [`ScopedDocumentPort`]
+//! - [`AtomicDocumentStore::read_scoped`] (`&ReadView`) -> [`ScopedDocumentReader`]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use hbllm_hcir_kernel::ErasureFence;
+use hbllm_hcir_kernel::{ErasureFence, ReadView, WorkspaceHandle};
 use hbllm_semantic_search::NativeHybridSpanIndex;
 use serde::{Deserialize, Serialize};
 
 const MANIFEST_FORMAT_V2: u32 = 2;
+const MANIFEST_FORMAT_V3: u32 = 3;
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Fault-injection phase hook used exclusively in `G03` crash/failure tests.
@@ -66,27 +62,43 @@ struct GenerationMeta {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct ManifestV2 {
+struct ManifestV3 {
     format_version: u32,
+    /// `scoped_doc_key(tenant_id, doc_id) -> active generation`
     active_generations: BTreeMap<String, u64>,
+    /// `scoped_doc_key(tenant_id, doc_id) -> generation -> metadata`
     generation_meta: BTreeMap<String, BTreeMap<u64, GenerationMeta>>,
+    /// Tenant-scoped erasure fence keyed strictly by `scoped_doc_key(tenant_id, doc_id)`.
     erasure_fence: ErasureFence,
+    /// Diagnostic-only index for legacy single-arg `AtomicDocumentStore::is_forgotten(doc_id)`.
+    /// NEVER used to block publish/pin/query for another tenant (`G15`).
+    #[serde(default)]
+    forgotten_doc_ids_any_tenant: BTreeSet<String>,
     index_generation_seq: u64,
 }
 
-impl Default for ManifestV2 {
+impl Default for ManifestV3 {
     fn default() -> Self {
         Self {
-            format_version: MANIFEST_FORMAT_V2,
+            format_version: MANIFEST_FORMAT_V3,
             active_generations: BTreeMap::new(),
             generation_meta: BTreeMap::new(),
             erasure_fence: ErasureFence::default(),
+            forgotten_doc_ids_any_tenant: BTreeSet::new(),
             index_generation_seq: 0,
         }
     }
 }
 
-/// Legacy v1 single-file catalog decoded ONLY for automatic migration to v2.
+/// Legacy v2 manifest decoded ONLY for automatic migration to v3.
+#[derive(Clone, Debug, Deserialize)]
+struct LegacyManifestV2 {
+    active_generations: BTreeMap<String, u64>,
+    generation_meta: BTreeMap<String, BTreeMap<u64, GenerationMeta>>,
+    erasure_fence: ErasureFence,
+}
+
+/// Legacy v1 single-file catalog decoded ONLY for automatic migration to v3.
 #[derive(Clone, Debug, Deserialize)]
 struct LegacyCatalogV1 {
     active_generations: BTreeMap<String, u64>,
@@ -116,11 +128,120 @@ pub struct SpanSearchHit {
     pub generation: u64,
 }
 
+/// Unambiguous, injective tenant-scoped key preventing cross-tenant `doc_id` collisions.
+pub fn scoped_doc_key(tenant_id: &str, doc_id: &str) -> String {
+    format!("{}:{}:{}", tenant_id.len(), tenant_id, doc_id)
+}
+
+/// Read-only scoped document view bound to a kernel [`ReadView`] (zero `tenant_id` args).
+pub struct ScopedDocumentReader<'a> {
+    store: &'a AtomicDocumentStore,
+    tenant_id: &'a str,
+}
+
+impl<'a> ScopedDocumentReader<'a> {
+    pub fn pin_active(&self, doc_id: &str) -> Option<PinnedRead> {
+        self.store.pin_active(doc_id, self.tenant_id)
+    }
+
+    pub fn read_pinned(&self, doc_id: &str, generation: u64) -> Option<PinnedRead> {
+        self.store.read_pinned(doc_id, self.tenant_id, generation)
+    }
+
+    pub fn is_forgotten(&self, doc_id: &str) -> bool {
+        let skey = scoped_doc_key(self.tenant_id, doc_id);
+        !self.store.manifest.erasure_fence.allow_restore(&skey)
+    }
+
+    pub fn query_spans(
+        &self,
+        query_text: &str,
+        top_k: usize,
+        doc_ids: Option<Vec<String>>,
+    ) -> Vec<SpanSearchHit> {
+        self.store
+            .query_spans(self.tenant_id, query_text, top_k, doc_ids)
+    }
+
+    pub fn list_docs(&self) -> Vec<StagedDocument> {
+        self.store.list_tenant_docs(self.tenant_id)
+    }
+
+    pub fn doc_count(&self) -> usize {
+        let prefix = format!("{}:{}:", self.tenant_id.len(), self.tenant_id);
+        self.store
+            .manifest
+            .active_generations
+            .keys()
+            .filter(|skey| {
+                skey.starts_with(&prefix) && self.store.manifest.erasure_fence.allow_restore(skey)
+            })
+            .count()
+    }
+}
+
+/// Read/write scoped document port bound to a kernel [`WorkspaceHandle`] (zero `tenant_id` args).
+pub struct ScopedDocumentPort<'a> {
+    store: &'a mut AtomicDocumentStore,
+    tenant_id: &'a str,
+}
+
+impl<'a> ScopedDocumentPort<'a> {
+    pub fn publish(
+        &mut self,
+        doc_id: &str,
+        expected_active_gen: Option<u64>,
+        spans: Vec<String>,
+        claims: Vec<String>,
+        inject_fault: Option<PublishFaultPoint>,
+    ) -> Result<u64, String> {
+        self.store.publish_generation(
+            doc_id,
+            self.tenant_id,
+            expected_active_gen,
+            spans,
+            claims,
+            inject_fault,
+        )
+    }
+
+    pub fn forget(&mut self, doc_id: &str) -> Result<bool, String> {
+        self.store.forget_document(doc_id, self.tenant_id)
+    }
+
+    pub fn pin_active(&self, doc_id: &str) -> Option<PinnedRead> {
+        self.store.pin_active(doc_id, self.tenant_id)
+    }
+
+    pub fn read_pinned(&self, doc_id: &str, generation: u64) -> Option<PinnedRead> {
+        self.store.read_pinned(doc_id, self.tenant_id, generation)
+    }
+
+    pub fn is_forgotten(&self, doc_id: &str) -> bool {
+        let skey = scoped_doc_key(self.tenant_id, doc_id);
+        !self.store.manifest.erasure_fence.allow_restore(&skey)
+    }
+
+    pub fn query_spans(
+        &self,
+        query_text: &str,
+        top_k: usize,
+        doc_ids: Option<Vec<String>>,
+    ) -> Vec<SpanSearchHit> {
+        self.store
+            .query_spans(self.tenant_id, query_text, top_k, doc_ids)
+    }
+
+    pub fn list_docs(&self) -> Vec<StagedDocument> {
+        self.store.list_tenant_docs(self.tenant_id)
+    }
+}
+
 /// Out-of-core atomic LargeIO document publisher backed by `NativeHybridSpanIndex` + `ErasureFence`.
 pub struct AtomicDocumentStore {
     manifest_path: PathBuf,
     store_dir: PathBuf,
-    manifest: ManifestV2,
+    manifest: ManifestV3,
     index: NativeHybridSpanIndex,
 }
 
@@ -130,62 +251,42 @@ impl AtomicDocumentStore {
         let store_dir = derive_store_dir(&manifest_path);
         fs::create_dir_all(store_dir.join("gens")).map_err(|e| e.to_string())?;
 
-        let (manifest, migrated_v1) = if manifest_path.exists() {
+        let (manifest, migrated) = if manifest_path.exists() {
             let raw = fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
             let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-            if val.get("format_version").and_then(|v| v.as_u64())
-                == Some(u64::from(MANIFEST_FORMAT_V2))
-            {
-                let m: ManifestV2 = serde_json::from_value(val).map_err(|e| e.to_string())?;
-                (m, false)
-            } else {
-                let legacy: LegacyCatalogV1 =
-                    serde_json::from_value(val).map_err(|e| e.to_string())?;
-                let mut m = ManifestV2 {
-                    format_version: MANIFEST_FORMAT_V2,
-                    active_generations: legacy.active_generations,
-                    generation_meta: BTreeMap::new(),
-                    erasure_fence: legacy.erasure_fence,
-                    index_generation_seq: 1,
-                };
-                for (doc_id, gens) in legacy.generations {
-                    if !m.erasure_fence.allow_restore(&doc_id) {
-                        continue;
-                    }
-                    let doc_entry = m.generation_meta.entry(doc_id.clone()).or_default();
-                    for (gen, doc) in gens {
-                        let rel = gen_rel_path(&doc_id, gen);
-                        write_json_atomic(&store_dir.join(&rel), &doc)?;
-                        doc_entry.insert(
-                            gen,
-                            GenerationMeta {
-                                doc_id: doc.doc_id,
-                                tenant_id: doc.tenant_id,
-                                generation: doc.generation,
-                                span_count: doc.spans.len(),
-                                claim_count: doc.claims.len(),
-                                digest: doc.digest,
-                                rel_path: rel,
-                            },
-                        );
-                    }
+            match val.get("format_version").and_then(|v| v.as_u64()) {
+                Some(v) if v == u64::from(MANIFEST_FORMAT_V3) => {
+                    let m: ManifestV3 = serde_json::from_value(val).map_err(|e| e.to_string())?;
+                    (m, false)
                 }
-                write_json_atomic(&manifest_path, &m)?;
-                (m, true)
+                Some(v) if v == u64::from(MANIFEST_FORMAT_V2) => {
+                    let legacy: LegacyManifestV2 =
+                        serde_json::from_value(val).map_err(|e| e.to_string())?;
+                    let m = migrate_v2_to_v3(&store_dir, legacy)?;
+                    write_json_atomic(&manifest_path, &m)?;
+                    (m, true)
+                }
+                _ => {
+                    let legacy: LegacyCatalogV1 =
+                        serde_json::from_value(val).map_err(|e| e.to_string())?;
+                    let m = migrate_v1_to_v3(&store_dir, legacy)?;
+                    write_json_atomic(&manifest_path, &m)?;
+                    (m, true)
+                }
             }
         } else {
-            (ManifestV2::default(), false)
+            (ManifestV3::default(), false)
         };
 
-        let index =
-            if !migrated_v1 && is_index_snapshot_fresh(&store_dir, manifest.index_generation_seq) {
-                match NativeHybridSpanIndex::load_from_snapshot(&index_path_str(&store_dir)?) {
-                    Ok(idx) => idx,
-                    Err(_) => rebuild_and_save_index(&store_dir, &manifest)?,
-                }
-            } else {
-                rebuild_and_save_index(&store_dir, &manifest)?
-            };
+        let index_file = index_seq_file(&store_dir, manifest.index_generation_seq);
+        let index = if !migrated && index_file.exists() {
+            match NativeHybridSpanIndex::load_from_snapshot(path_to_str(&index_file)?) {
+                Ok(idx) => idx,
+                Err(_) => rebuild_and_save_index(&store_dir, &manifest)?,
+            }
+        } else {
+            rebuild_and_save_index(&store_dir, &manifest)?
+        };
 
         Ok(Self {
             manifest_path,
@@ -193,6 +294,22 @@ impl AtomicDocumentStore {
             manifest,
             index,
         })
+    }
+
+    /// Obtain a zero-`tenant_id` read-only view bound to a verified kernel [`ReadView`].
+    pub fn read_scoped<'a>(&'a self, view: &'a ReadView) -> ScopedDocumentReader<'a> {
+        ScopedDocumentReader {
+            store: self,
+            tenant_id: view.partition().tenant_id(),
+        }
+    }
+
+    /// Obtain a zero-`tenant_id` read/write port bound to a verified kernel [`WorkspaceHandle`].
+    pub fn scoped<'a>(&'a mut self, ws: &'a WorkspaceHandle) -> ScopedDocumentPort<'a> {
+        ScopedDocumentPort {
+            store: self,
+            tenant_id: ws.partition().tenant_id(),
+        }
     }
 
     pub fn store_dir(&self) -> &Path {
@@ -206,19 +323,21 @@ impl AtomicDocumentStore {
     }
 
     pub fn has_fresh_index_snapshot(&self) -> bool {
-        is_index_snapshot_fresh(&self.store_dir, self.manifest.index_generation_seq)
+        index_seq_file(&self.store_dir, self.manifest.index_generation_seq).exists()
     }
 
     pub fn index_doc_count(&self) -> usize {
         self.manifest
             .active_generations
-            .iter()
-            .filter(|(doc_id, _)| self.manifest.erasure_fence.allow_restore(doc_id))
+            .keys()
+            .filter(|skey| self.manifest.erasure_fence.allow_restore(skey))
             .count()
     }
 
-    /// Atomically stage and publish a new immutable document generation (`G03`).
-    /// Updates only the modified document's file and index entries (O(single doc)).
+    /// Atomically stage and publish a new immutable document generation (`G03`, `G15`).
+    /// Writes and fsyncs `index.<next_seq>.hbhs` BEFORE the manifest pointer swap so crashes
+    /// never expose a manifest pointing to a missing/stale index; rolls back the single
+    /// modified document in `self.index` on any write failure.
     pub fn publish_generation(
         &mut self,
         doc_id: &str,
@@ -228,12 +347,13 @@ impl AtomicDocumentStore {
         claims: Vec<String>,
         inject_fault: Option<PublishFaultPoint>,
     ) -> Result<u64, String> {
-        if !self.manifest.erasure_fence.allow_restore(doc_id) {
+        let skey = scoped_doc_key(tenant_id, doc_id);
+        if !self.manifest.erasure_fence.allow_restore(&skey) {
             return Err(format!(
                 "document {doc_id:?} is forgotten (tombstone active)"
             ));
         }
-        let current_gen = self.manifest.active_generations.get(doc_id).copied();
+        let current_gen = self.manifest.active_generations.get(&skey).copied();
         if current_gen != expected_active_gen {
             return Err(format!(
                 "CAS mismatch for {doc_id:?}: expected {expected_active_gen:?}, active {current_gen:?}"
@@ -251,40 +371,47 @@ impl AtomicDocumentStore {
             claims,
             digest: digest.clone(),
         };
-        let rel_path = gen_rel_path(doc_id, next_gen);
+        let rel_path = gen_rel_path(tenant_id, doc_id, next_gen);
         let abs_gen_path = self.store_dir.join(&rel_path);
         write_json_atomic(&abs_gen_path, &staged)?;
 
-        if inject_fault == Some(PublishFaultPoint::SpanStore) {
+        if let Some(fault) = inject_fault {
             let _ = fs::remove_file(&abs_gen_path);
-            return Err("injected SpanStore failure; previous generation preserved".to_string());
-        }
-        if inject_fault == Some(PublishFaultPoint::IndexStore) {
-            let _ = fs::remove_file(&abs_gen_path);
-            return Err("injected IndexStore failure; previous generation preserved".to_string());
-        }
-        if inject_fault == Some(PublishFaultPoint::ClaimStore) {
-            let _ = fs::remove_file(&abs_gen_path);
-            return Err("injected ClaimStore failure; previous generation preserved".to_string());
-        }
-        if inject_fault == Some(PublishFaultPoint::PointerSwap) {
-            let _ = fs::remove_file(&abs_gen_path);
-            return Err("injected PointerSwap failure; previous generation preserved".to_string());
+            return Err(format!(
+                "injected {fault:?} failure; previous generation preserved"
+            ));
         }
 
-        // 2. Commit compact manifest pointer swap FIRST (durable authoritative visibility).
-        let prev_meta = current_gen.and_then(|g| {
-            self.manifest
-                .generation_meta
-                .get(doc_id)
-                .and_then(|m| m.get(&g))
-                .cloned()
-        });
-        let next_seq = self.manifest.index_generation_seq.saturating_add(1);
+        // 2. Load previous active doc (single doc only) for rollback if index/manifest write fails.
+        let prev_doc = current_gen
+            .and_then(|g| {
+                self.manifest
+                    .generation_meta
+                    .get(&skey)
+                    .and_then(|m| m.get(&g))
+            })
+            .and_then(|meta| load_generation(&self.store_dir, meta).ok());
+
+        // 3. Incrementally update the single document in index & persist index.<next_seq>.hbhs FIRST.
+        let prev_seq = self.manifest.index_generation_seq;
+        let next_seq = prev_seq.saturating_add(1);
+        self.index.remove_document(tenant_id, doc_id);
+        index_doc_spans(&mut self.index, &staged);
+        let next_idx_path = index_seq_file(&self.store_dir, next_seq);
+        if let Err(e) = persist_index_snapshot_file(&self.store_dir, &self.index, &next_idx_path) {
+            self.index.remove_document(tenant_id, doc_id);
+            if let Some(ref old) = prev_doc {
+                index_doc_spans(&mut self.index, old);
+            }
+            let _ = fs::remove_file(&abs_gen_path);
+            return Err(e);
+        }
+
+        // 4. Atomically swap compact manifest pointer referencing `next_seq`.
         let mut next_manifest = self.manifest.clone();
         next_manifest
             .generation_meta
-            .entry(doc_id.to_string())
+            .entry(skey.clone())
             .or_default()
             .insert(
                 next_gen,
@@ -298,35 +425,33 @@ impl AtomicDocumentStore {
                     rel_path,
                 },
             );
-        next_manifest
-            .active_generations
-            .insert(doc_id.to_string(), next_gen);
+        next_manifest.active_generations.insert(skey, next_gen);
         next_manifest.index_generation_seq = next_seq;
         if let Err(e) = write_json_atomic(&self.manifest_path, &next_manifest) {
+            self.index.remove_document(tenant_id, doc_id);
+            if let Some(ref old) = prev_doc {
+                index_doc_spans(&mut self.index, old);
+            }
+            let _ = fs::remove_file(&next_idx_path);
             let _ = fs::remove_file(&abs_gen_path);
             return Err(e);
         }
 
-        // 3. Incrementally update only the single changed document in NativeHybridSpanIndex.
-        if let Some(prev) = prev_meta {
-            self.index.remove_document(&prev.tenant_id, doc_id);
-        } else {
-            self.index.remove_document(tenant_id, doc_id);
-        }
-        index_doc_spans(&mut self.index, &staged);
         self.manifest = next_manifest;
-
-        // 4. Persist compressed index snapshot + matching sequence marker.
-        persist_index_snapshot(&self.store_dir, &self.index, next_seq)?;
+        // 5. Best-effort cleanup of superseded index snapshot (manifest already points to next_seq).
+        if prev_seq != next_seq {
+            let _ = fs::remove_file(index_seq_file(&self.store_dir, prev_seq));
+        }
         Ok(next_gen)
     }
 
     /// Pin a reader to the currently active immutable generation (returns `None` if forgotten).
     pub fn pin_active(&self, doc_id: &str, tenant_id: &str) -> Option<PinnedRead> {
-        if !self.manifest.erasure_fence.allow_restore(doc_id) {
+        let skey = scoped_doc_key(tenant_id, doc_id);
+        if !self.manifest.erasure_fence.allow_restore(&skey) {
             return None;
         }
-        let gen = *self.manifest.active_generations.get(doc_id)?;
+        let gen = *self.manifest.active_generations.get(&skey)?;
         self.read_pinned(doc_id, tenant_id, gen)
     }
 
@@ -337,14 +462,11 @@ impl AtomicDocumentStore {
         tenant_id: &str,
         generation: u64,
     ) -> Option<PinnedRead> {
-        if !self.manifest.erasure_fence.allow_restore(doc_id) {
+        let skey = scoped_doc_key(tenant_id, doc_id);
+        if !self.manifest.erasure_fence.allow_restore(&skey) {
             return None;
         }
-        let meta = self
-            .manifest
-            .generation_meta
-            .get(doc_id)?
-            .get(&generation)?;
+        let meta = self.manifest.generation_meta.get(&skey)?.get(&generation)?;
         if meta.tenant_id != tenant_id {
             return None;
         }
@@ -362,52 +484,67 @@ impl AtomicDocumentStore {
         })
     }
 
-    /// Durably forget a document with a tombstone & `ErasureFence` (blocks revival forever)
-    /// and physically purge its generation files from disk (`G25`).
+    /// Durably forget `(tenant_id, doc_id)` with a tenant-scoped tombstone & `ErasureFence`
+    /// and physically purge ONLY that tenant's generation files from disk (`G15`, `G25`).
     pub fn forget_document(&mut self, doc_id: &str, tenant_id: &str) -> Result<bool, String> {
-        let Some(&gen) = self.manifest.active_generations.get(doc_id) else {
+        let skey = scoped_doc_key(tenant_id, doc_id);
+        let Some(&gen) = self.manifest.active_generations.get(&skey) else {
             let mut next = self.manifest.clone();
-            next.erasure_fence.forget(doc_id);
+            next.erasure_fence.forget(&skey);
+            next.forgotten_doc_ids_any_tenant.insert(doc_id.to_string());
             write_json_atomic(&self.manifest_path, &next)?;
             self.manifest = next;
             return Ok(false);
         };
-        let meta_tenant = self
+        let prev_doc = self
             .manifest
             .generation_meta
-            .get(doc_id)
+            .get(&skey)
             .and_then(|m| m.get(&gen))
-            .map(|m| m.tenant_id.clone());
-        if let Some(ref owner) = meta_tenant {
-            if owner != tenant_id {
-                return Err("tenant mismatch on forget_document".to_string());
+            .and_then(|meta| load_generation(&self.store_dir, meta).ok());
+
+        // Persist updated index snapshot BEFORE manifest swap (rollback single doc on error).
+        let prev_seq = self.manifest.index_generation_seq;
+        let next_seq = prev_seq.saturating_add(1);
+        self.index.remove_document(tenant_id, doc_id);
+        let next_idx_path = index_seq_file(&self.store_dir, next_seq);
+        if let Err(e) = persist_index_snapshot_file(&self.store_dir, &self.index, &next_idx_path) {
+            if let Some(ref old) = prev_doc {
+                index_doc_spans(&mut self.index, old);
             }
+            return Err(e);
         }
 
-        // Persist tombstone & remove pointers BEFORE touching index or files.
-        let next_seq = self.manifest.index_generation_seq.saturating_add(1);
         let mut next = self.manifest.clone();
-        next.erasure_fence.forget(doc_id);
-        next.active_generations.remove(doc_id);
-        next.generation_meta.remove(doc_id);
+        next.erasure_fence.forget(&skey);
+        next.forgotten_doc_ids_any_tenant.insert(doc_id.to_string());
+        next.active_generations.remove(&skey);
+        next.generation_meta.remove(&skey);
         next.index_generation_seq = next_seq;
-        write_json_atomic(&self.manifest_path, &next)?;
-
-        // Incrementally drop only this document from the index (zero full rebuild).
-        self.index.remove_document(tenant_id, doc_id);
+        if let Err(e) = write_json_atomic(&self.manifest_path, &next) {
+            if let Some(ref old) = prev_doc {
+                index_doc_spans(&mut self.index, old);
+            }
+            let _ = fs::remove_file(&next_idx_path);
+            return Err(e);
+        }
         self.manifest = next;
-        persist_index_snapshot(&self.store_dir, &self.index, next_seq)?;
+        if prev_seq != next_seq {
+            let _ = fs::remove_file(index_seq_file(&self.store_dir, prev_seq));
+        }
 
-        // Physically unlink all immutable generation files for the forgotten doc.
-        let doc_dir = self.store_dir.join("gens").join(doc_storage_key(doc_id));
+        // Physically unlink all immutable generation files for this `(tenant_id, doc_id)`.
+        let doc_dir = self.store_dir.join("gens").join(doc_storage_key(&skey));
         if doc_dir.exists() {
             let _ = fs::remove_dir_all(&doc_dir);
         }
         Ok(true)
     }
 
+    /// Legacy diagnostic check across any tenant. Production callers MUST use
+    /// `ScopedDocumentReader::is_forgotten` / `ScopedDocumentPort::is_forgotten`.
     pub fn is_forgotten(&self, doc_id: &str) -> bool {
-        !self.manifest.erasure_fence.allow_restore(doc_id)
+        self.manifest.forgotten_doc_ids_any_tenant.contains(doc_id)
     }
 
     /// Hybrid BM25 + dense span query scoped strictly to `tenant_id` over active,
@@ -428,16 +565,17 @@ impl AtomicDocumentStore {
         let mut loaded: BTreeMap<(String, u64), StagedDocument> = BTreeMap::new();
         let mut out = Vec::with_capacity(hits.len());
         for (span_id, doc_id, ordinal, score, _, _, _, _, _, _) in hits {
-            if !self.manifest.erasure_fence.allow_restore(&doc_id) {
+            let skey = scoped_doc_key(tenant_id, &doc_id);
+            if !self.manifest.erasure_fence.allow_restore(&skey) {
                 continue;
             }
-            let Some(&gen) = self.manifest.active_generations.get(&doc_id) else {
+            let Some(&gen) = self.manifest.active_generations.get(&skey) else {
                 continue;
             };
             let Some(meta) = self
                 .manifest
                 .generation_meta
-                .get(&doc_id)
+                .get(&skey)
                 .and_then(|m| m.get(&gen))
             else {
                 continue;
@@ -445,7 +583,7 @@ impl AtomicDocumentStore {
             if meta.tenant_id != tenant_id {
                 continue;
             }
-            let cache_key = (doc_id.clone(), gen);
+            let cache_key = (skey.clone(), gen);
             if !loaded.contains_key(&cache_key) {
                 let Ok(doc) = load_generation(&self.store_dir, meta) else {
                     continue;
@@ -474,15 +612,16 @@ impl AtomicDocumentStore {
 
     /// List all active, non-forgotten document generations owned by `tenant_id`.
     pub fn list_tenant_docs(&self, tenant_id: &str) -> Vec<StagedDocument> {
+        let prefix = format!("{}:{}:", tenant_id.len(), tenant_id);
         let mut out = Vec::new();
-        for (doc_id, &gen) in &self.manifest.active_generations {
-            if !self.manifest.erasure_fence.allow_restore(doc_id) {
+        for (skey, &gen) in &self.manifest.active_generations {
+            if !skey.starts_with(&prefix) || !self.manifest.erasure_fence.allow_restore(skey) {
                 continue;
             }
             if let Some(meta) = self
                 .manifest
                 .generation_meta
-                .get(doc_id)
+                .get(skey)
                 .and_then(|m| m.get(&gen))
             {
                 if meta.tenant_id == tenant_id {
@@ -498,6 +637,77 @@ impl AtomicDocumentStore {
     }
 }
 
+fn migrate_v1_to_v3(store_dir: &Path, legacy: LegacyCatalogV1) -> Result<ManifestV3, String> {
+    let mut m = ManifestV3 {
+        format_version: MANIFEST_FORMAT_V3,
+        index_generation_seq: 1,
+        ..ManifestV3::default()
+    };
+    for (doc_id, gens) in legacy.generations {
+        if !legacy.erasure_fence.allow_restore(&doc_id) {
+            m.forgotten_doc_ids_any_tenant.insert(doc_id);
+            continue;
+        }
+        for (gen, doc) in gens {
+            let skey = scoped_doc_key(&doc.tenant_id, &doc.doc_id);
+            let rel = gen_rel_path(&doc.tenant_id, &doc.doc_id, gen);
+            write_json_atomic(&store_dir.join(&rel), &doc)?;
+            if legacy.active_generations.get(&doc_id).copied() == Some(gen) {
+                m.active_generations.insert(skey.clone(), gen);
+            }
+            m.generation_meta.entry(skey).or_default().insert(
+                gen,
+                GenerationMeta {
+                    doc_id: doc.doc_id,
+                    tenant_id: doc.tenant_id,
+                    generation: doc.generation,
+                    span_count: doc.spans.len(),
+                    claim_count: doc.claims.len(),
+                    digest: doc.digest,
+                    rel_path: rel,
+                },
+            );
+        }
+    }
+    Ok(m)
+}
+
+fn migrate_v2_to_v3(store_dir: &Path, legacy: LegacyManifestV2) -> Result<ManifestV3, String> {
+    let mut m = ManifestV3 {
+        format_version: MANIFEST_FORMAT_V3,
+        index_generation_seq: 1,
+        ..ManifestV3::default()
+    };
+    for (doc_id, gens) in legacy.generation_meta {
+        if !legacy.erasure_fence.allow_restore(&doc_id) {
+            m.forgotten_doc_ids_any_tenant.insert(doc_id);
+            continue;
+        }
+        for (gen, old_meta) in gens {
+            let doc = load_generation(store_dir, &old_meta)?;
+            let skey = scoped_doc_key(&doc.tenant_id, &doc.doc_id);
+            let rel = gen_rel_path(&doc.tenant_id, &doc.doc_id, gen);
+            write_json_atomic(&store_dir.join(&rel), &doc)?;
+            if legacy.active_generations.get(&doc_id).copied() == Some(gen) {
+                m.active_generations.insert(skey.clone(), gen);
+            }
+            m.generation_meta.entry(skey).or_default().insert(
+                gen,
+                GenerationMeta {
+                    doc_id: doc.doc_id,
+                    tenant_id: doc.tenant_id,
+                    generation: doc.generation,
+                    span_count: doc.spans.len(),
+                    claim_count: doc.claims.len(),
+                    digest: doc.digest,
+                    rel_path: rel,
+                },
+            );
+        }
+    }
+    Ok(m)
+}
+
 fn derive_store_dir(manifest_path: &Path) -> PathBuf {
     let mut name = manifest_path
         .file_name()
@@ -510,79 +720,62 @@ fn derive_store_dir(manifest_path: &Path) -> PathBuf {
         .join(name)
 }
 
-fn doc_storage_key(doc_id: &str) -> String {
-    blake3::hash(doc_id.as_bytes()).to_hex().to_string()
+fn doc_storage_key(scoped_key: &str) -> String {
+    blake3::hash(scoped_key.as_bytes()).to_hex().to_string()
 }
 
-fn gen_rel_path(doc_id: &str, generation: u64) -> String {
-    format!("gens/{}/g{generation}.json", doc_storage_key(doc_id))
+fn gen_rel_path(tenant_id: &str, doc_id: &str, generation: u64) -> String {
+    let skey = scoped_doc_key(tenant_id, doc_id);
+    format!("gens/{}/g{generation}.json", doc_storage_key(&skey))
 }
 
-fn index_path(store_dir: &Path) -> PathBuf {
-    store_dir.join("index.hbhs")
+fn index_seq_file(store_dir: &Path, seq: u64) -> PathBuf {
+    store_dir.join(format!("index.{seq}.hbhs"))
 }
 
-fn index_seq_path(store_dir: &Path) -> PathBuf {
-    store_dir.join("index.seq")
-}
-
-fn index_path_str(store_dir: &Path) -> Result<String, String> {
-    index_path(store_dir)
-        .to_str()
-        .map(str::to_string)
+fn path_to_str(path: &Path) -> Result<&str, String> {
+    path.to_str()
         .ok_or_else(|| "non-UTF-8 index snapshot path".to_string())
 }
 
-fn is_index_snapshot_fresh(store_dir: &Path, expected_seq: u64) -> bool {
-    if !index_path(store_dir).exists() {
-        return false;
-    }
-    let Ok(raw) = fs::read_to_string(index_seq_path(store_dir)) else {
-        return false;
-    };
-    raw.trim().parse::<u64>().ok() == Some(expected_seq)
-}
-
-fn persist_index_snapshot(
+fn persist_index_snapshot_file(
     store_dir: &Path,
     index: &NativeHybridSpanIndex,
-    seq: u64,
+    dst: &Path,
 ) -> Result<(), String> {
     let seq_val = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
     let tmp_idx = store_dir.join(format!("index.tmp.{}.{seq_val}", std::process::id()));
-    let tmp_str = tmp_idx
-        .to_str()
-        .ok_or_else(|| "non-UTF-8 temp index path".to_string())?;
-    index.save_snapshot(tmp_str).map_err(|e| e.to_string())?;
+    index
+        .save_snapshot(path_to_str(&tmp_idx)?)
+        .map_err(|e| e.to_string())?;
     sync_file(&tmp_idx)?;
-    fs::rename(&tmp_idx, index_path(store_dir)).map_err(|e| e.to_string())?;
-    write_bytes_atomic(&index_seq_path(store_dir), seq.to_string().as_bytes())?;
+    fs::rename(&tmp_idx, dst).map_err(|e| e.to_string())?;
     sync_parent_dir(store_dir);
     Ok(())
 }
 
 fn rebuild_and_save_index(
     store_dir: &Path,
-    manifest: &ManifestV2,
+    manifest: &ManifestV3,
 ) -> Result<NativeHybridSpanIndex, String> {
     let mut index = NativeHybridSpanIndex::new();
-    for (doc_id, &gen) in &manifest.active_generations {
-        if !manifest.erasure_fence.allow_restore(doc_id) {
+    for (skey, &gen) in &manifest.active_generations {
+        if !manifest.erasure_fence.allow_restore(skey) {
             continue;
         }
-        if let Some(meta) = manifest
-            .generation_meta
-            .get(doc_id)
-            .and_then(|m| m.get(&gen))
-        {
+        if let Some(meta) = manifest.generation_meta.get(skey).and_then(|m| m.get(&gen)) {
             let doc = load_generation(store_dir, meta)?;
             if doc.digest != meta.digest {
-                return Err(format!("digest mismatch for generation {doc_id}@g{gen}"));
+                return Err(format!(
+                    "digest mismatch for generation {}@g{gen}",
+                    doc.doc_id
+                ));
             }
             index_doc_spans(&mut index, &doc);
         }
     }
-    persist_index_snapshot(store_dir, &index, manifest.index_generation_seq)?;
+    let dst = index_seq_file(store_dir, manifest.index_generation_seq);
+    persist_index_snapshot_file(store_dir, &index, &dst)?;
     Ok(index)
 }
 
@@ -683,12 +876,12 @@ mod tests {
     }
 
     #[test]
-    fn out_of_core_manifest_bounded_incremental_updates_and_erasure() {
-        let dir = tmp_dir("ooc");
+    fn out_of_core_manifest_v3_tenant_isolation_and_erasure() {
+        let dir = tmp_dir("ooc_v3");
         let manifest = dir.join("docs.json");
         let mut store = AtomicDocumentStore::open_or_create(&manifest).unwrap();
 
-        let big_span = "sunflower ".repeat(1_000); // ~10 KB span payload
+        let big_span = "sunflower ".repeat(1_000);
         let g1 = store
             .publish_generation(
                 "doc-big",
@@ -706,7 +899,19 @@ mod tests {
         );
         assert!(store.has_fresh_index_snapshot());
 
-        // Second doc + replace doc-big -> g1 stays readable via pin, search hits g2 only.
+        // Same doc_id in another tenant MUST remain completely isolated!
+        let g1_t2 = store
+            .publish_generation(
+                "doc-big",
+                "t2",
+                None,
+                vec!["tenant two exclusive".into()],
+                vec![],
+                None,
+            )
+            .unwrap();
+        assert_eq!(g1_t2, 1);
+
         store
             .publish_generation(
                 "doc-2",
@@ -732,33 +937,53 @@ mod tests {
             store.read_pinned("doc-big", "t1", 1).unwrap().spans,
             vec![big_span]
         );
+        assert_eq!(
+            store.pin_active("doc-big", "t2").unwrap().spans,
+            vec!["tenant two exclusive"]
+        );
         assert!(store.query_spans("t1", "sunflower", 5, None).is_empty());
         assert_eq!(store.query_spans("t1", "lotus", 5, None).len(), 1);
         assert_eq!(store.query_spans("t1", "orchid", 5, None).len(), 1);
+        assert_eq!(store.query_spans("t2", "exclusive", 5, None).len(), 1);
 
-        // Corrupt index snapshot -> reopen detects bad snapshot & rebuilds cleanly from disk.
-        let idx_file = store.store_dir().join("index.hbhs");
+        // Corrupt index.<seq>.hbhs snapshot -> reopen rebuilds cleanly from disk.
+        let idx_file = index_seq_file(store.store_dir(), store.manifest.index_generation_seq);
         fs::write(&idx_file, b"corrupt").unwrap();
         drop(store);
         let mut reopened = AtomicDocumentStore::open_or_create(&manifest).unwrap();
         assert!(reopened.has_fresh_index_snapshot());
         assert_eq!(reopened.query_spans("t1", "lotus", 5, None).len(), 1);
 
-        // Forget physically removes generation files from disk.
-        let doc_dir = reopened
+        // Forget in t1 physically deletes ONLY t1's files; t2 stays untouched and publishable!
+        let t1_key = scoped_doc_key("t1", "doc-big");
+        let t1_dir = reopened
             .store_dir()
             .join("gens")
-            .join(doc_storage_key("doc-big"));
-        assert!(doc_dir.exists());
+            .join(doc_storage_key(&t1_key));
+        assert!(t1_dir.exists());
         assert!(reopened.forget_document("doc-big", "t1").unwrap());
-        assert!(!doc_dir.exists());
+        assert!(!t1_dir.exists());
         assert!(reopened.query_spans("t1", "lotus", 5, None).is_empty());
         assert_eq!(reopened.query_spans("t1", "orchid", 5, None).len(), 1);
+        assert_eq!(reopened.query_spans("t2", "exclusive", 5, None).len(), 1);
+        assert_eq!(
+            reopened
+                .publish_generation(
+                    "doc-big",
+                    "t2",
+                    Some(1),
+                    vec!["tenant two updated".into()],
+                    vec![],
+                    None,
+                )
+                .unwrap(),
+            2
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn legacy_v1_catalog_auto_upgrades_to_v2() {
+    fn legacy_v1_catalog_auto_upgrades_to_v3() {
         let dir = tmp_dir("v1_mig");
         let manifest = dir.join("docs.json");
         let d = compute_doc_digest("d1", "t1", 1, &["legacy span".into()], &["clm".into()]);
@@ -783,10 +1008,10 @@ mod tests {
         let store = AtomicDocumentStore::open_or_create(&manifest).unwrap();
         assert_eq!(store.index_doc_count(), 1);
         assert_eq!(store.query_spans("t1", "legacy", 5, None).len(), 1);
-        let raw_v2: serde_json::Value =
+        let raw_v3: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
-        assert_eq!(raw_v2["format_version"], MANIFEST_FORMAT_V2);
-        assert!(raw_v2.get("generations").is_none());
+        assert_eq!(raw_v3["format_version"], MANIFEST_FORMAT_V3);
+        assert!(raw_v3.get("generations").is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }
