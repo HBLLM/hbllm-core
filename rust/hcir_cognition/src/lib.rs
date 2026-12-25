@@ -36,6 +36,7 @@ pub use planning::{
     SubgoalSpec,
 };
 pub use world::{
-    AbductiveHypothesis, CausalLaw, ClaimEntry, ContradictionPair, Interval, QuantitativeReasoner,
-    Quantity, Rational, ReasoningEngine, SnnCognitiveBridge, SnnStepReport, WorldModel,
+    AbductiveHypothesis, AutonomyCalibrationHistory, CalibrationRecord, CausalLaw, ClaimEntry,
+    ContradictionPair, Interval, QuantitativeReasoner, Quantity, Rational, ReasoningEngine,
+    SnnCognitiveBridge, SnnStepReport, WorldModel,
 };

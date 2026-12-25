@@ -474,3 +474,66 @@ impl SnnCognitiveBridge {
         })
     }
 }
+
+// ── STATE-016 · AutonomyCalibrationHistory (CU-020) ─────────────────────────
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CalibrationRecord {
+    pub domain: String,
+    pub predicted_confidence: f64,
+    pub outcome: bool,
+}
+
+/// Strict typed calibration history rejecting string `"false"`/`"true"` coercion
+/// and non-finite predicted confidences (`STATE-016`, `CU-020`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AutonomyCalibrationHistory {
+    records: BTreeMap<String, Vec<CalibrationRecord>>,
+}
+
+impl AutonomyCalibrationHistory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(
+        &mut self,
+        domain: impl Into<String>,
+        predicted_confidence: f64,
+        outcome: bool,
+    ) -> Result<(), &'static str> {
+        let domain = domain.into();
+        if domain.trim().is_empty() {
+            return Err("domain must be non-empty");
+        }
+        if !predicted_confidence.is_finite() || !(0.0..=1.0).contains(&predicted_confidence) {
+            return Err("predicted_confidence must be finite in [0.0, 1.0]");
+        }
+        self.records
+            .entry(domain.clone())
+            .or_default()
+            .push(CalibrationRecord {
+                domain,
+                predicted_confidence,
+                outcome,
+            });
+        Ok(())
+    }
+
+    /// Parse a raw JSON outcome strictly as a JSON boolean (rejects `"false"`, `1`, `null`).
+    pub fn record_json_outcome(
+        &mut self,
+        domain: impl Into<String>,
+        predicted_confidence: f64,
+        raw_outcome: &serde_json::Value,
+    ) -> Result<(), &'static str> {
+        let outcome = raw_outcome
+            .as_bool()
+            .ok_or("outcome must be a strict boolean; string/numeric coercion forbidden")?;
+        self.record(domain, predicted_confidence, outcome)
+    }
+
+    pub fn records_for(&self, domain: &str) -> &[CalibrationRecord] {
+        self.records.get(domain).map(Vec::as_slice).unwrap_or(&[])
+    }
+}

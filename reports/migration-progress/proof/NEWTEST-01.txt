@@ -1,0 +1,3 @@
+NEW_TEST: 1
+OWNER: hbllm_hcir_vm::effects::DeviceDispatchOwner
+NATIVE_TEST: rust/hcir_node/tests/ledger_closure_acceptance.rs::nt01_revoked_device_scope_ownership_and_durable_ledger

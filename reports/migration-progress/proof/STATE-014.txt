@@ -1,0 +1,4 @@
+WORK_ID: STATE-014
+OWNER: hbllm_node::server::ScopedEmotionState
+EVIDENCE: ScopedEmotionState keys strictly by SessionKey and returns None when unloaded instead of a global neutral default.
+TEST: hbllm_node::tests::ledger_closure_acceptance::state_007_to_016_all_remaining_native_ports_enforced

@@ -1,0 +1,4 @@
+WORK_ID: STATE-012
+OWNER: hbllm_hcir_kernel::tiers::ScopedPreferenceStore
+EVIDENCE: ScopedPreferenceStore keys by exact (Partition, key) preventing a-b/a_b collisions and blocks reserved metadata keys.
+TEST: hbllm_node::tests::ledger_closure_acceptance::state_007_to_016_all_remaining_native_ports_enforced

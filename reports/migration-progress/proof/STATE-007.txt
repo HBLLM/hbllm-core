@@ -1,0 +1,4 @@
+WORK_ID: STATE-007
+OWNER: hbllm_hcir_cognition::learning::DurableReceiptInbox
+EVIDENCE: DurableReceiptInbox + NativeOntologyStore enforce scoped dedup beyond 1,024 receipts and reject anonymous training outcomes.
+TEST: hbllm_node::tests::ledger_closure_acceptance::state_007_to_016_all_remaining_native_ports_enforced

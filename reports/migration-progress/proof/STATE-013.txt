@@ -1,0 +1,4 @@
+WORK_ID: STATE-013
+OWNER: hbllm_hcir_vm::executive::EventBus
+EVIDENCE: EventBus deduplicates event IDs, enforces audience isolation, and clears subscriber queue on revoke.
+TEST: hbllm_node::tests::ledger_closure_acceptance::state_007_to_016_all_remaining_native_ports_enforced

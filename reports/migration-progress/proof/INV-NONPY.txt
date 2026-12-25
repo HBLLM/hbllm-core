@@ -1,0 +1,3 @@
+LEDGER: inventory.tsv (non-Python subset only)
+DISPOSITION: 44 .rs files marked PORTED; 447 docs/config/data/other non-Python assets marked RETAINED.
+HONEST_SCOPE: All 1,537 .py files remain OPEN until M6 (G11) Python retirement.

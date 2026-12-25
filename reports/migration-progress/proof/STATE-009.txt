@@ -1,0 +1,4 @@
+WORK_ID: STATE-009
+OWNER: hbllm_node::server::NodeServerState
+EVIDENCE: NodeServerState isolates tenant/workspace runtimes without a shared global fallback workspace.
+TEST: hbllm_node::tests::ledger_closure_acceptance::state_007_to_016_all_remaining_native_ports_enforced

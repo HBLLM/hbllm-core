@@ -57,7 +57,7 @@ pub use runtime::{AbsenceVerifier, ProjectionTransformer, WorkspaceRuntime};
 pub use store::{DurablePublicationStore, DurableWorkspaceStore, PreparedRecoveryChoice};
 pub use tiers::{
     BrainView, DocumentManifest, DurableEventJournal, JournalEntry, MetadataView,
-    NativeOntologyStore, NativeSpanStore, PersistentGraph, RedirectEntry, SplitMergeEvent,
-    SplitMergeKind, SymbolLifecycle, SymbolRecord, TierKind, TieredWorkspaceStore, VerbatimSpan,
-    WorkingView,
+    NativeOntologyStore, NativeSpanStore, PersistentGraph, PreferenceEntry, RedirectEntry,
+    ScopedPreferenceStore, SplitMergeEvent, SplitMergeKind, SymbolLifecycle, SymbolRecord,
+    TierKind, TieredWorkspaceStore, VerbatimSpan, WorkingView, RESERVED_PREFERENCE_METADATA_KEYS,
 };

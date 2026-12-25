@@ -1005,3 +1005,69 @@ impl NativeOntologyStore {
         &self.state.events
     }
 }
+
+// ── STATE-012 · ScopedPreferenceStore (CU-016) ──────────────────────────────
+
+/// Reserved metadata keys that user preference writes MUST NOT overwrite (`CU-016`).
+pub const RESERVED_PREFERENCE_METADATA_KEYS: &[&str] = &["owner_principal_id", "min_trust_tier"];
+
+/// Single preference entry scoped strictly to `(Partition, exact_key)`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PreferenceEntry {
+    pub partition: Partition,
+    pub key: String,
+    pub value: String,
+    pub metadata: BTreeMap<String, String>,
+    pub revision: u64,
+}
+
+/// Exact-key scoped preference store preventing lossy slug collisions (`a-b` != `a_b`)
+/// and blocking reserved authority metadata overwrites (`STATE-012`, `CU-016`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ScopedPreferenceStore {
+    entries: BTreeMap<(Partition, String), PreferenceEntry>,
+}
+
+impl ScopedPreferenceStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_preference(
+        &mut self,
+        partition: Partition,
+        key: impl Into<String>,
+        value: impl Into<String>,
+        metadata: BTreeMap<String, String>,
+    ) -> Result<PreferenceEntry, KernelError> {
+        let key = key.into();
+        if key.is_empty() {
+            return Err(KernelError::InvalidRoles);
+        }
+        for reserved in RESERVED_PREFERENCE_METADATA_KEYS {
+            if metadata.contains_key(*reserved) {
+                return Err(KernelError::Denied);
+            }
+        }
+        let map_key = (partition.clone(), key.clone());
+        let next_rev = self
+            .entries
+            .get(&map_key)
+            .map(|e| e.revision.checked_add(1).ok_or(KernelError::Exhausted))
+            .transpose()?
+            .unwrap_or(1);
+        let entry = PreferenceEntry {
+            partition,
+            key,
+            value: value.into(),
+            metadata,
+            revision: next_rev,
+        };
+        self.entries.insert(map_key, entry.clone());
+        Ok(entry)
+    }
+
+    pub fn get_preference(&self, partition: &Partition, key: &str) -> Option<&PreferenceEntry> {
+        self.entries.get(&(partition.clone(), key.to_string()))
+    }
+}

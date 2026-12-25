@@ -1,0 +1,3 @@
+NEW_TEST: 4
+OWNER: hbllm_hcir_vm::effects::DeviceDispatchOwner
+NATIVE_TEST: rust/hcir_node/tests/ledger_closure_acceptance.rs::nt04_late_replace_rollback_full_replay_reauth_and_zero_effect_terminal

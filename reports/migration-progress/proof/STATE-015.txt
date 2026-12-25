@@ -1,0 +1,4 @@
+WORK_ID: STATE-015
+OWNER: hbllm_hcir_cognition::modalities::VisionPipeline
+EVIDENCE: VisionPipeline + AudioPipeline enforce frame bounds, occlusion tracking, echo suppression, and explicit ModelUnavailable.
+TEST: hbllm_node::tests::ledger_closure_acceptance::state_007_to_016_all_remaining_native_ports_enforced

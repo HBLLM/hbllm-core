@@ -1,0 +1,3 @@
+NEW_TEST: 6
+OWNER: hbllm_hcir_kernel::authority::CommitPort
+NATIVE_TEST: rust/hcir_node/tests/ledger_closure_acceptance.rs::nt06_query_collection_defers_conflict_writes_until_validated

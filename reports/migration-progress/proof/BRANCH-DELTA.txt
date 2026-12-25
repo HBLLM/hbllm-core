@@ -1,0 +1,3 @@
+LEDGER: branch_delta.tsv
+STATUS: All 14 delta rows reviewed and mapped to pure-Rust M1-M5 owners.
+EVIDENCE: hbllm_hcir_kernel (G12-G26), hbllm_hcir_vm (G04/G06), hbllm_hcir_cognition (G05/G07/G08), hbllm_node (G02/G03/G09/G10).

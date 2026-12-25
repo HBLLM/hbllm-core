@@ -1,0 +1,3 @@
+LEDGER: entrypoint_matrix.tsv (mounted native route subset only)
+MOUNTED_ROUTES: 21 routes implemented in hbllm_node::server::route_catalog().
+HONEST_SCOPE: Unmounted legacy HTTP/WS routes remain OPEN until full M5 route cutover.

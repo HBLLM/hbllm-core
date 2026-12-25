@@ -1,0 +1,4 @@
+WORK_ID: STATE-011
+OWNER: hbllm_hcir_vm::executive::Scheduler
+EVIDENCE: Scheduler enforces tenant/principal revocation while queued, bounded retries, and zero duplicate runs.
+TEST: hbllm_node::tests::ledger_closure_acceptance::state_007_to_016_all_remaining_native_ports_enforced

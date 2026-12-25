@@ -1,0 +1,3 @@
+NEW_TEST: 7
+OWNER: hbllm_node::large_io::AtomicDocumentStore
+NATIVE_TEST: rust/hcir_node/tests/ledger_closure_acceptance.rs::nt07_atomic_execution_and_conflicts_prevents_stale_overwrite

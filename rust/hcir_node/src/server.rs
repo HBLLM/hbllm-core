@@ -859,3 +859,50 @@ fn write_raw(
         .map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())
 }
+
+// ── STATE-014 · ScopedEmotionState (CU-022) ─────────────────────────────────
+
+/// Scoped emotion state entry keyed strictly by triple-key `SessionKey`.
+/// Returns `None` when unloaded (never fabricates a shared global neutral default).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EmotionEntry {
+    pub label: String,
+    pub valence: f64,
+    pub arousal: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ScopedEmotionState {
+    entries: std::collections::BTreeMap<SessionKey, EmotionEntry>,
+}
+
+impl ScopedEmotionState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(
+        &mut self,
+        key: SessionKey,
+        label: impl Into<String>,
+        valence: f64,
+        arousal: f64,
+    ) -> Result<(), &'static str> {
+        if !valence.is_finite() || !arousal.is_finite() {
+            return Err("valence and arousal must be finite");
+        }
+        self.entries.insert(
+            key,
+            EmotionEntry {
+                label: label.into(),
+                valence: valence.clamp(-1.0, 1.0),
+                arousal: arousal.clamp(0.0, 1.0),
+            },
+        );
+        Ok(())
+    }
+
+    pub fn get(&self, key: &SessionKey) -> Option<&EmotionEntry> {
+        self.entries.get(key)
+    }
+}

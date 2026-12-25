@@ -1,0 +1,4 @@
+WORK_ID: STATE-016
+OWNER: hbllm_hcir_cognition::world::AutonomyCalibrationHistory
+EVIDENCE: AutonomyCalibrationHistory enforces strict bool outcomes (rejects string "false" coercion) and finite [0,1] confidence.
+TEST: hbllm_node::tests::ledger_closure_acceptance::state_007_to_016_all_remaining_native_ports_enforced

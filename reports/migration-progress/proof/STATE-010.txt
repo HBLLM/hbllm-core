@@ -1,0 +1,4 @@
+WORK_ID: STATE-010
+OWNER: hbllm_hcir_vm::executive::EventBus
+EVIDENCE: EventBus + StreamSession enforce principal audience scoping and mid-stream revocation termination with Denied.
+TEST: hbllm_node::tests::ledger_closure_acceptance::state_007_to_016_all_remaining_native_ports_enforced

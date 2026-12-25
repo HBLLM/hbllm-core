@@ -1,0 +1,4 @@
+WORK_ID: STATE-008
+OWNER: hbllm_node::auth::AuthService
+EVIDENCE: AuthService enforces triple-key (tenant_id, workspace_id, principal_id) SessionKey, expiry, and revocation.
+TEST: hbllm_node::tests::ledger_closure_acceptance::state_007_to_016_all_remaining_native_ports_enforced

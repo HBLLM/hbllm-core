@@ -1,0 +1,3 @@
+NEW_TEST: 5
+OWNER: hbllm_node::large_io::AtomicDocumentStore
+NATIVE_TEST: rust/hcir_node/tests/ledger_closure_acceptance.rs::nt05_durable_post_commit_derived_work_recovery

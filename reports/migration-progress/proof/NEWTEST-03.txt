@@ -1,0 +1,3 @@
+NEW_TEST: 3
+OWNER: hbllm_hcir_vm::executive::ExecutiveRuntime
+NATIVE_TEST: rust/hcir_node/tests/ledger_closure_acceptance.rs::nt03_recovery_quarantines_uncertain_consolidation_without_losing_run
