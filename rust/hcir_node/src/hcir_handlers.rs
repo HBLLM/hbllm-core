@@ -156,7 +156,10 @@ fn parse_query_params(query: Option<&str>) -> BTreeMap<String, String> {
     out
 }
 
-fn extract_chat_request(payload: &serde_json::Value, fallback_prefix: &str) -> IntegratedRequest {
+pub fn extract_chat_request(
+    payload: &serde_json::Value,
+    fallback_prefix: &str,
+) -> IntegratedRequest {
     if let Ok(full) = serde_json::from_value::<IntegratedRequest>(payload.clone()) {
         return full;
     }
@@ -857,9 +860,31 @@ pub fn dispatch_catalog_http_real(
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
             };
-            match state.device_owner.dispatch(&intent, now_ms, None, &|i| {
-                TransportOutcome::VerifiedEffect(format!("dispatched:{}", i.actuator_id))
-            }) {
+            let transport_opt = state
+                .device_transport
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let dispatch_res = if intent.simulated {
+                state
+                    .device_owner
+                    .dispatch(&intent, now_ms, None, &|_| TransportOutcome::LostAck)
+            } else if let Some(transport) = transport_opt {
+                state
+                    .device_owner
+                    .dispatch(&intent, now_ms, None, &|i| transport(i))
+            } else {
+                return HttpReply::json(
+                    503,
+                    "Service Unavailable",
+                    &serde_json::json!({
+                        "error": "device_transport_unavailable",
+                        "status": "unavailable_provider",
+                        "actuator_id": dev_id,
+                    }),
+                );
+            };
+            match dispatch_res {
                 Ok(rec) => {
                     HttpReply::json(200, "OK", &serde_json::to_value(rec).unwrap_or_default())
                 }

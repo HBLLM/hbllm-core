@@ -33,9 +33,9 @@ pub use migration::{
 pub use network::{FederationEnvelope, FederationNode, LamportClock, SignalingState};
 pub use plugins::{
     adapter_disposition_manifest, AdapterDisposition, AdapterEntry, DeviceWireAck, DeviceWireFrame,
-    DriverHost, JsonLineDeviceTransport, PluginHost,
+    DriverHost, PluginHost,
 };
 pub use server::{
-    route_catalog, ws_decode_text_frame, ws_encode_text_frame, EmotionEntry, NodeServer,
-    NodeServerState, RouteDescriptor, ScopedEmotionState,
+    route_catalog, ws_decode_text_frame, ws_encode_text_frame, DeviceTransportFn, EmotionEntry,
+    NodeServer, NodeServerState, RouteDescriptor, ScopedEmotionState,
 };

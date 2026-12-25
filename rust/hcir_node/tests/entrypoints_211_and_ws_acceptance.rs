@@ -8,7 +8,7 @@
 //! 5. Real pure-Rust handlers work end-to-end: `/v1/large-io/{ingest,query}` BM25 hit,
 //!    `/sync/semantic` -> `/knowledge/path` BFS hit, `/v1/audio/synthesize` WAV output,
 //!    `/v1/chat/completions` durable HCIR receipt, `/mcp` `tools/list` (83 tools) & `tools/call`.
-//! 6. All 8 internal service methods, `JsonLineDeviceTransport`, `MobileRuntimeBridge`,
+//! 6. All 8 internal service methods, `DeviceWireFrame`/`DeviceWireAck`, `MobileRuntimeBridge`,
 //!    `hbllm-node chat` CLI, and all 63 unique SQL table classifications pass.
 
 use std::collections::BTreeSet;
@@ -26,7 +26,7 @@ use hbllm_hcir_vm::{
 use hbllm_node::{
     all_211_entrypoints, classify_sql_table, compute_ws_accept_key, entrypoint_audit_summary,
     match_route_template, ws_decode_text_frame, AtomicDocumentStore, AuthClaims, AuthService,
-    DriverHost, JsonLineDeviceTransport, MobileRuntimeBridge, NodeServer, NodeServerState,
+    DeviceWireAck, DeviceWireFrame, DriverHost, MobileRuntimeBridge, NodeServer, NodeServerState,
     SessionKey, ALL_63_SQL_TABLES,
 };
 
@@ -414,7 +414,28 @@ fn concurrent_http_410_retirements_real_handlers_ws_transport_and_mobile_bridge(
     assert_eq!(dev_res["device_id"], "lamp-1");
     assert_eq!(state.sleep_consolidate(&key_a).unwrap(), 1);
 
-    // 6. JsonLineDeviceTransport through single-owner DriverHost.
+    // Device action fails closed with 503 when no physical transport is registered,
+    // and persists Simulated (zero live send) when simulated=true.
+    let (dc_unavail, dbody_unavail) = http_req_body(
+        addr,
+        "POST",
+        "/v1/devices/lamp-1/action",
+        Some(&token_a),
+        r#"{"on":true}"#,
+    );
+    assert_eq!(dc_unavail, 503, "expected 503 fail-closed: {dbody_unavail}");
+    assert!(dbody_unavail.contains("device_transport_unavailable"));
+    let (dc_sim, dbody_sim) = http_req_body(
+        addr,
+        "POST",
+        "/v1/devices/lamp-1/action",
+        Some(&token_a),
+        r#"{"operation_id":"sim-1","on":true,"simulated":true}"#,
+    );
+    assert_eq!(dc_sim, 200, "expected 200 simulated: {dbody_sim}");
+    assert!(dbody_sim.contains("\"simulated\""));
+
+    // 6. Test-only JSON-line wire frame/ack exchange through single-owner DriverHost.
     let owner = Arc::new(DeviceDispatchOwner::open(dir.join("drv_test.json")).unwrap());
     owner.grant_device("valve-1", "tA::wA::alice", "alice");
     let drv = DriverHost::new(owner);
@@ -429,10 +450,17 @@ fn concurrent_http_410_retirements_real_handlers_ws_transport_and_mobile_bridge(
         deadline_ms: now_ms() + 10_000,
         simulated: false,
     };
-    let transport = JsonLineDeviceTransport::new();
     let (rec, frame) = drv
         .dispatch_json_line(&intent, 1, now_ms(), &|line| {
-            transport.loopback_exchange(line)
+            let f = DeviceWireFrame::decode_line(line)?;
+            DeviceWireAck {
+                sequence: f.sequence,
+                payload_digest: f.payload_digest,
+                accepted: true,
+                device_receipt: format!("test-rcpt:{}:{}", f.actuator_id, f.sequence),
+                error: None,
+            }
+            .encode_line()
         })
         .unwrap();
     assert_eq!(rec.state, EffectLifecycleState::Verified);

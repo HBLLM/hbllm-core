@@ -133,13 +133,6 @@ impl NativePerceptionCore {
         synthesize_text_wav(text, sample_rate, f0_hz, phone_duration_s)
     }
 
-    /// Deterministic 768-D perceptual embedding without requiring Python or ONNX.
-    pub fn embed_image_mock(&self, image_bytes: &[u8]) -> Result<Vec<f32>, String> {
-        crate::vision_engine::VisionEngine::new()
-            .embed(image_bytes)
-            .map_err(|e| e.to_string())
-    }
-
     /// 64-bit perceptual difference hash of encoded image bytes.
     pub fn image_perceptual_hash(&self, image_bytes: &[u8]) -> Result<u64, String> {
         crate::vision_engine::VisionEngine::new()

@@ -20,8 +20,8 @@ use hbllm_hcir_cognition::{
 use hbllm_hcir_kernel::{Host, ScopedPreferenceStore, WorkspaceRuntime};
 use hbllm_hcir_vm::{
     BranchMode, BusEvent, CapabilityOutcome, CognitiveMode, CognitiveStatus, DeviceDispatchOwner,
-    EpistemicSupport, EventBus, NativeCapabilityRegistry, ResponseClaim, ResponsePlan,
-    ScheduledJob, Scheduler, StreamSession,
+    EffectIntent, EpistemicSupport, EventBus, NativeCapabilityRegistry, ResponseClaim,
+    ResponsePlan, ScheduledJob, Scheduler, StreamSession, TransportOutcome,
 };
 use serde::{Deserialize, Serialize};
 
@@ -30,7 +30,7 @@ use crate::entrypoints::{
     all_211_entrypoints, compute_ws_accept_key, entrypoint_audit_summary, find_entrypoint,
     EntrypointDisposition,
 };
-use crate::hcir_handlers::{dispatch_catalog_http_real, InterventionRecord};
+use crate::hcir_handlers::{dispatch_catalog_http_real, extract_chat_request, InterventionRecord};
 use crate::large_io::AtomicDocumentStore;
 use crate::network::FederationNode;
 use crate::plugins::{adapter_disposition_manifest, PluginHost};
@@ -296,6 +296,9 @@ pub fn ws_decode_text_frame(buf: &[u8]) -> Result<String, &'static str> {
 
 // ── Shared Node Server State ────────────────────────────────────────────────
 
+/// Pluggable physical device transport callback registered by the host runtime.
+pub type DeviceTransportFn = Arc<dyn Fn(&EffectIntent) -> TransportOutcome + Send + Sync>;
+
 pub struct NodeServerState {
     pub auth: Mutex<AuthService>,
     pub docs: Mutex<AtomicDocumentStore>,
@@ -319,6 +322,7 @@ pub struct NodeServerState {
     pub interventions: Mutex<BTreeMap<String, InterventionRecord>>,
     pub feedback_gate: Mutex<LearningFeedbackGate>,
     pub device_owner: Arc<DeviceDispatchOwner>,
+    pub device_transport: Mutex<Option<DeviceTransportFn>>,
     seq_counter: AtomicU64,
 }
 
@@ -356,8 +360,18 @@ impl NodeServerState {
             interventions: Mutex::new(BTreeMap::new()),
             feedback_gate: Mutex::new(LearningFeedbackGate::new()),
             device_owner,
+            device_transport: Mutex::new(None),
             seq_counter: AtomicU64::new(1),
         }
+    }
+
+    /// Register a real external device transport for `POST /v1/devices/{device_id}/action`.
+    /// When unset (`None`), non-simulated device actions fail closed with HTTP `503`.
+    pub fn set_device_transport(&self, transport: Option<DeviceTransportFn>) {
+        *self
+            .device_transport
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = transport;
     }
 
     fn next_seq(&self) -> u64 {
@@ -889,40 +903,52 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     )
                 }
             };
-            let revoke_after_first = serde_json::from_slice::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|v| {
-                    v.get("simulate_revoke_after_first")
-                        .and_then(|b| b.as_bool())
-                })
-                .unwrap_or(false);
+            let payload: serde_json::Value = if body.is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::from_slice(&body).unwrap_or_else(|_| serde_json::json!({}))
+            };
+            let req = extract_chat_request(&payload, "stream");
+            let receipt = match state.process_dialogue(&claims.key, &req) {
+                Ok(r) => r,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        409,
+                        "Conflict",
+                        &serde_json::json!({"error": e}),
+                    );
+                }
+            };
             let plan = ResponsePlan::build(
-                "sse-turn",
-                "sse-rcpt",
+                &receipt.turn.idempotency_key,
+                &receipt.turn.receipt_digest,
                 CognitiveStatus::Ok,
                 vec![
                     ResponseClaim {
-                        text: "chunk-1".into(),
+                        text: format!(
+                            "receipt={} rev={}",
+                            receipt.turn.receipt_digest, receipt.turn.revision_after
+                        ),
                         support: EpistemicSupport::Entailed,
                         polarity: "true".into(),
                         unit: None,
-                        citations: vec![],
+                        citations: vec![receipt.integrated_digest.clone()],
                         uncertainty: None,
                     },
                     ResponseClaim {
-                        text: "chunk-2".into(),
+                        text: format!("status={:?}", receipt.turn.action_status),
                         support: EpistemicSupport::Entailed,
                         polarity: "true".into(),
                         unit: None,
-                        citations: vec![],
+                        citations: vec![receipt.turn.receipt_digest.clone()],
                         uncertainty: None,
                     },
                 ],
-                "none",
+                format!("{:?}", receipt.turn.action_status),
             )?;
             let mut session = StreamSession::new(plan);
             let mut out = String::new();
-            let mut idx = 0usize;
             while let Some(chunk) = {
                 let ok = state
                     .auth
@@ -935,14 +961,6 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     "data: {}\n\n",
                     serde_json::to_string(&chunk).unwrap_or_default()
                 ));
-                if idx == 0 && revoke_after_first {
-                    state
-                        .auth
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .revoke_principal(claims.key.clone());
-                }
-                idx += 1;
             }
             write_raw(&mut stream, 200, "OK", "text/event-stream", &out)
         }

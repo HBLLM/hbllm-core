@@ -20,9 +20,10 @@ Architectural Audit Breakdown (enforced in rust/hcir_node/src/entrypoints.rs):
   Returns HTTP 410 Gone after auth check (zero fake 200 OK placeholders).
 
 Companion R4 additions:
-- rust/hcir_node/src/plugins.rs: DeviceWireFrame + JsonLineDeviceTransport via DeviceDispatchOwner.
+- rust/hcir_node/src/plugins.rs: DeviceWireFrame + DeviceWireAck via DeviceDispatchOwner (no production loopback mock).
 - rust/hcir_node/src/ffi_bridge.rs: Handle-safe MobileRuntimeBridge (Flutter/mobile JSON ABI).
 - rust/hcir_node/tests/entrypoints_211_and_ws_acceptance.rs verifies exact 80/28/103 counts,
   410 Gone retirements, 101 WS JSON turn, BM25 search, BFS knowledge path, WAV synth,
-  MCP 83 tools + math.eval, OpenAI-compat durable receipt, JsonLineDeviceTransport, and
+  MCP 83 tools + math.eval, OpenAI-compat durable receipt, fail-closed 503 / simulated device action,
+  DeviceWireFrame/DeviceWireAck exchange, and
   MobileRuntimeBridge end-to-end.

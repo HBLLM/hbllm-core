@@ -1,10 +1,11 @@
-//! Pure-Rust ONNX `VisionEngine` (zero PyO3 / Python dependencies).
+//! Pure-Rust ONNX `VisionEngine` (zero PyO3 / Python dependencies, zero production mocks).
 //!
 //! Moves `ort::session::Session` out of `#[cfg(feature = "python")]` so both the
 //! standalone pure-Rust runtime (`hbllm-node` / `hcir_cognition`) and the thin
-//! PyO3 `PyVisionEngine` wrapper execute the exact same implementation.
+//! PyO3 `PyVisionEngine` wrapper execute the exact same fail-closed implementation.
 
 use std::fmt;
+use std::path::Path;
 use std::sync::Mutex;
 
 use ort::session::Session;
@@ -29,10 +30,9 @@ impl fmt::Display for VisionError {
 
 impl std::error::Error for VisionError {}
 
-/// Pure-Rust ONNX vision encoder supporting deterministic mock mode and dynamic ONNX loading.
+/// Pure-Rust ONNX vision encoder. Fails closed when no ONNX model has been loaded.
 pub struct VisionEngine {
     session: Mutex<Option<Session>>,
-    mock_mode: bool,
 }
 
 impl Default for VisionEngine {
@@ -42,30 +42,33 @@ impl Default for VisionEngine {
 }
 
 impl VisionEngine {
-    /// Construct a new `VisionEngine` in deterministic mock mode until `load_model` is called.
+    /// Construct a new unloaded `VisionEngine`. Call [`Self::load_model`] with a real
+    /// `.onnx` file before invoking [`Self::embed`] or [`Self::caption`].
     pub fn new() -> Self {
         Self {
             session: Mutex::new(None),
-            mock_mode: true,
         }
     }
 
-    pub fn is_mock_mode(&self) -> bool {
-        self.mock_mode
+    /// Returns `true` only when a real ONNX session is loaded.
+    pub fn is_loaded(&self) -> bool {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
-    /// Load an ONNX model from `path`, or reset to deterministic mock mode for `"mock"` / `""`.
+    /// Load a real ONNX model from `path`. Rejects empty, `"mock"`, and nonexistent paths.
     pub fn load_model(&mut self, path: &str) -> Result<(), VisionError> {
-        if path == "mock" || path.is_empty() {
-            self.mock_mode = true;
-            let mut lock = self.session.lock().unwrap_or_else(|e| e.into_inner());
-            *lock = None;
-            return Ok(());
+        let trimmed = path.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("mock") {
+            return Err(VisionError::Runtime(
+                "A real ONNX model path is required; mock mode is disabled.".to_string(),
+            ));
         }
-
-        if !std::path::Path::new(path).exists() {
+        if !Path::new(trimmed).exists() {
             return Err(VisionError::Runtime(format!(
-                "ONNX model file not found: {path}"
+                "ONNX model file not found: {trimmed}"
             )));
         }
 
@@ -73,32 +76,18 @@ impl VisionEngine {
 
         let session = Session::builder()
             .map_err(|e| VisionError::Runtime(format!("Failed to create ONNX builder: {e}")))?
-            .commit_from_file(path)
+            .commit_from_file(trimmed)
             .map_err(|e| {
-                VisionError::Runtime(format!("Failed to load ONNX model from {path}: {e}"))
+                VisionError::Runtime(format!("Failed to load ONNX model from {trimmed}: {e}"))
             })?;
 
         let mut lock = self.session.lock().unwrap_or_else(|e| e.into_inner());
         *lock = Some(session);
-        self.mock_mode = false;
         Ok(())
     }
 
-    /// Compute a 768-D deterministic embedding (mock mode) or run ONNX inference.
+    /// Compute an embedding via the loaded ONNX model. Fails closed if unloaded.
     pub fn embed(&self, image_bytes: &[u8]) -> Result<Vec<f32>, VisionError> {
-        if self.mock_mode {
-            let img = image::load_from_memory(image_bytes)
-                .map_err(|e| VisionError::InvalidImage(format!("Invalid image data: {e}")))?;
-            let hash = perceptual_hash(&img);
-            let mut emb = vec![0.0f32; 768];
-            for (i, val) in emb.iter_mut().enumerate() {
-                let seed = hash.wrapping_add(i as u64);
-                let v = ((seed.wrapping_mul(48271) % 2147483647) as f32) / 2147483647.0;
-                *val = v * 2.0 - 1.0;
-            }
-            return Ok(emb);
-        }
-
         let mut lock = self.session.lock().unwrap_or_else(|e| e.into_inner());
         let session = lock.as_mut().ok_or_else(|| {
             VisionError::Runtime("No ONNX model loaded. Call load_model() first.".to_string())
@@ -126,22 +115,22 @@ impl VisionEngine {
         Ok(output_tensor.1.to_vec())
     }
 
-    /// Generate a perceptual caption string without calling any external LLM.
+    /// Generate a perceptual signature caption only when a real ONNX model is loaded.
     pub fn caption(&self, image_bytes: &[u8]) -> Result<String, VisionError> {
+        if !self.is_loaded() {
+            return Err(VisionError::Runtime(
+                "No ONNX model loaded. Call load_model() first.".to_string(),
+            ));
+        }
         let img = image::load_from_memory(image_bytes)
             .map_err(|e| VisionError::InvalidImage(format!("Invalid image data: {e}")))?;
         let hash = perceptual_hash(&img);
-
-        if self.mock_mode {
-            return Ok(format!("A mock caption of the image (hash: {hash:016x})"));
-        }
-
         Ok(format!(
             "Visual scene processed via ONNX. Perceptual signature: {hash:016x}"
         ))
     }
 
-    /// Compute a 64-bit perceptual difference hash of encoded image bytes.
+    /// Compute a real 64-bit perceptual difference hash of encoded image bytes.
     pub fn frame_hash(&self, image_bytes: &[u8]) -> Result<u64, VisionError> {
         let img = image::load_from_memory(image_bytes)
             .map_err(|e| VisionError::InvalidImage(format!("Invalid image data: {e}")))?;
@@ -166,40 +155,37 @@ mod tests {
     }
 
     #[test]
-    fn vision_engine_pure_rust_mock_embed_caption_hash_and_errors() {
+    fn vision_engine_fails_closed_without_model_and_hashes_real_png() {
         let mut engine = VisionEngine::new();
-        assert!(engine.is_mock_mode());
+        assert!(!engine.is_loaded());
 
         let png = make_test_png();
-        let emb1 = engine.embed(&png).expect("embed png");
-        let emb2 = engine.embed(&png).expect("embed png deterministically");
-        assert_eq!(emb1.len(), 768);
-        assert_eq!(emb1, emb2);
-        assert!(emb1
-            .iter()
-            .all(|v| v.is_finite() && (-1.0..=1.0).contains(v)));
-
-        let h = engine.frame_hash(&png).expect("frame_hash");
-        let cap = engine.caption(&png).expect("caption");
-        assert!(cap.contains(&format!("{h:016x}")));
-
-        assert!(matches!(
-            engine.embed(b"not-an-image"),
-            Err(VisionError::InvalidImage(_))
-        ));
-        assert!(matches!(
-            engine.caption(b"not-an-image"),
-            Err(VisionError::InvalidImage(_))
-        ));
+        // Real perceptual difference hash works without an ONNX model.
+        let h1 = engine.frame_hash(&png).expect("frame_hash");
+        let h2 = engine.frame_hash(&png).expect("frame_hash deterministic");
+        assert_eq!(h1, h2);
         assert!(matches!(
             engine.frame_hash(b"not-an-image"),
             Err(VisionError::InvalidImage(_))
         ));
 
-        // Resetting with "mock" stays in mock mode; missing ONNX file returns Runtime error.
-        engine.load_model("mock").expect("reset mock");
-        assert!(engine.is_mock_mode());
-        let missing = engine.load_model("/nonexistent/model.onnx");
-        assert!(matches!(missing, Err(VisionError::Runtime(_))));
+        // Inference methods fail closed without a real loaded ONNX model.
+        assert!(matches!(engine.embed(&png), Err(VisionError::Runtime(_))));
+        assert!(matches!(engine.caption(&png), Err(VisionError::Runtime(_))));
+
+        // "mock", empty, and missing model paths all fail closed.
+        assert!(matches!(
+            engine.load_model("mock"),
+            Err(VisionError::Runtime(_))
+        ));
+        assert!(matches!(
+            engine.load_model(""),
+            Err(VisionError::Runtime(_))
+        ));
+        assert!(matches!(
+            engine.load_model("/nonexistent/model.onnx"),
+            Err(VisionError::Runtime(_))
+        ));
+        assert!(!engine.is_loaded());
     }
 }

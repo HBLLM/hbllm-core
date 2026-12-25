@@ -174,22 +174,75 @@ fn a05_a06_live_loopback_http_sse_revocation_mcp_admin_and_ws_codec() {
         200
     );
 
-    // SSE mid-stream principal revocation terminates with `denied`!
+    // Real SSE turn streaming executes durable turn and emits verified receipt chunks.
     let (sc, sb) = http_req(
         addr,
         "POST",
         "/v1/turn/stream",
         Some(&user_tok),
-        r#"{"simulate_revoke_after_first":true}"#,
+        r#"{"idempotency_key":"sse-real-1","text":"hello stream"}"#,
     );
     assert_eq!(sc, 200);
-    assert!(sb.contains("chunk-1"));
-    assert!(sb.contains("\"terminal_status\":\"denied\""));
-    assert!(!sb.contains("chunk-2"));
+    assert!(sb.contains("receipt="), "expected real receipt chunk: {sb}");
+    assert!(
+        !sb.contains("chunk-1"),
+        "hardcoded chunk must be removed: {sb}"
+    );
 
-    // Subsequent request with revoked principal fails 401!
+    // Mid-stream revocation terminates StreamSession immediately with `denied`.
+    {
+        use hbllm_hcir_vm::{
+            CognitiveStatus, EpistemicSupport, ResponseClaim, ResponsePlan, StreamSession,
+        };
+        let plan = ResponsePlan::build(
+            "rev-turn",
+            "rev-rcpt",
+            CognitiveStatus::Ok,
+            vec![
+                ResponseClaim {
+                    text: "first".into(),
+                    support: EpistemicSupport::Entailed,
+                    polarity: "true".into(),
+                    unit: None,
+                    citations: vec![],
+                    uncertainty: None,
+                },
+                ResponseClaim {
+                    text: "second".into(),
+                    support: EpistemicSupport::Entailed,
+                    polarity: "true".into(),
+                    unit: None,
+                    citations: vec![],
+                    uncertainty: None,
+                },
+            ],
+            "none",
+        )
+        .unwrap();
+        let mut sess = StreamSession::new(plan);
+        assert!(sess.next_chunk(true).is_some());
+        let denied = sess.next_chunk(false).unwrap();
+        assert_eq!(denied.terminal_status, Some(CognitiveStatus::Denied));
+        assert!(sess.next_chunk(false).is_none());
+    }
+
+    // Admin revocation endpoint revokes the principal immediately!
+    let (rc, _) = http_req(
+        addr,
+        "POST",
+        "/v1/admin/revoke",
+        Some(&admin_tok),
+        r#"{"tenant_id":"t1","workspace_id":"w1","principal_id":"alice"}"#,
+    );
+    assert_eq!(rc, 200);
+
+    // Subsequent requests with revoked principal fail 401!
     assert_eq!(
         http_req(addr, "GET", "/v1/studio/graph", Some(&user_tok), "").0,
+        401
+    );
+    assert_eq!(
+        http_req(addr, "POST", "/v1/turn/stream", Some(&user_tok), "{}").0,
         401
     );
 

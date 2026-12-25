@@ -201,7 +201,7 @@ impl DeviceWireFrame {
     }
 }
 
-/// Verified acknowledgement frame returned by a [`JsonLineDeviceTransport`].
+/// Verified acknowledgement frame paired with a [`DeviceWireFrame`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DeviceWireAck {
     pub sequence: u64,
@@ -221,27 +221,5 @@ impl DeviceWireAck {
 
     pub fn decode_line(line: &str) -> Result<Self, String> {
         serde_json::from_str(line.trim()).map_err(|e| e.to_string())
-    }
-}
-
-/// Pure-Rust JSON-line device transport codec enforcing frame digest verification.
-#[derive(Default)]
-pub struct JsonLineDeviceTransport;
-
-impl JsonLineDeviceTransport {
-    pub fn new() -> Self {
-        Self
-    }
-
-    pub fn loopback_exchange(&self, line: &str) -> Result<String, String> {
-        let frame = DeviceWireFrame::decode_line(line)?;
-        let ack = DeviceWireAck {
-            sequence: frame.sequence,
-            payload_digest: frame.payload_digest,
-            accepted: true,
-            device_receipt: format!("dev-rcpt:{}:{}", frame.actuator_id, frame.sequence),
-            error: None,
-        };
-        ack.encode_line()
     }
 }

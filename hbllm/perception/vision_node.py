@@ -75,20 +75,20 @@ class VisionNode(Node):
         )
 
     def _load_model(self) -> None:
-        # Try loading Rust engine first (fail-closed instead of silent mock in production, MM-026)
+        # Try loading Rust engine first (fail-closed: zero silent mock in production, MM-026)
         try:
             import hbllm_perception_rs  # type: ignore
 
             if self._allow_mock_provider:
-                self.rust_engine = hbllm_perception_rs.VisionEngine()
-                self.rust_engine.load_model("mock")
                 self.change_detector = hbllm_perception_rs.ChangeDetector(threshold=5)
-                logger.info("Initialized Rust-native perception engine (explicit mock mode).")
-                return
-            logger.warning(
-                "hbllm_perception_rs mock vision disabled in production (allow_mock_provider=False); "
-                "continuing without mock engine."
-            )
+                logger.warning(
+                    "Rust VisionEngine mock mode has been removed; supply a real ONNX model or test stub."
+                )
+            else:
+                logger.warning(
+                    "hbllm_perception_rs mock vision disabled in production (allow_mock_provider=False); "
+                    "continuing without mock engine."
+                )
         except ImportError:
             logger.info("hbllm_perception_rs not found. Falling back to PyTorch/transformers.")
         except Exception as e:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+from typing import Any
 
 import pytest
 from PIL import Image
@@ -40,18 +41,36 @@ def make_test_image(color: tuple[int, int, int] = (100, 100, 100)) -> str:
     return buf.getvalue().hex()
 
 
+class _TestVisionEngineStub:
+    """Explicit unit-test double for exercising VisionNode caching without an ONNX file."""
+
+    def __init__(self, real_engine: Any) -> None:
+        self._real = real_engine
+
+    def frame_hash(self, image_bytes: bytes) -> int:
+        return int(self._real.frame_hash(image_bytes))
+
+    def embed(self, image_bytes: bytes) -> list[float]:
+        h = self.frame_hash(image_bytes)
+        return [(((h + i) * 48271) % 2147483647) / 2147483647.0 * 2.0 - 1.0 for i in range(768)]
+
+    def caption(self, image_bytes: bytes) -> str:
+        return f"test-stub:{self.frame_hash(image_bytes):016x}"
+
+
 @skip_no_rust
 @pytest.mark.asyncio
 async def test_vision_node_rust_caching_and_embedding() -> None:
-    """Test VisionNode uses Rust perception engine, change detection caching, and extracts embeddings."""
+    """Test VisionNode uses Rust change detection caching with an explicit test-only engine double."""
+    import hbllm_perception_rs
+
     bus = InProcessBus()
     await bus.start()
 
     node = VisionNode(node_id="test_vision_node", allow_mock_provider=True)
     node._bus = bus
-
-    # Load model (mock mode inside Rust engine)
-    node._load_model()
+    node.rust_engine = _TestVisionEngineStub(hbllm_perception_rs.VisionEngine())
+    node.change_detector = hbllm_perception_rs.ChangeDetector(threshold=5)
     assert node.rust_engine is not None
     assert node.change_detector is not None
 
@@ -104,12 +123,15 @@ async def test_vision_node_rust_caching_and_embedding() -> None:
 @pytest.mark.asyncio
 async def test_vision_node_workspace_thought_projection() -> None:
     """Test handle_workspace_query publishes projected embeddings to blackboard."""
+    import hbllm_perception_rs
+
     bus = InProcessBus()
     await bus.start()
 
     node = VisionNode(node_id="test_vision_node", allow_mock_provider=True)
     node._bus = bus
-    node._load_model()
+    node.rust_engine = _TestVisionEngineStub(hbllm_perception_rs.VisionEngine())
+    node.change_detector = hbllm_perception_rs.ChangeDetector(threshold=5)
 
     published_thoughts = []
 
