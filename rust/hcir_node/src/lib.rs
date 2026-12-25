@@ -5,6 +5,7 @@
 
 pub mod auth;
 pub mod config;
+pub mod entrypoints;
 pub mod large_io;
 pub mod migration;
 pub mod network;
@@ -13,9 +14,14 @@ pub mod server;
 
 pub use auth::{AuthClaims, AuthError, AuthService, OidcClaims, SessionEntry, SessionKey};
 pub use config::NodeConfig;
+pub use entrypoints::{
+    all_211_entrypoints, base64_encode, compute_ws_accept_key, find_entrypoint,
+    match_route_template, sha1_digest, EntrypointDescriptor, ALL_211_ENTRYPOINTS,
+};
 pub use large_io::{AtomicDocumentStore, PinnedRead, PublishFaultPoint, StagedDocument};
 pub use migration::{
-    DataMigrationEngine, LegacySourceRecord, MigratedRecord, MigrationReport, MigrationTargetState,
+    classify_sql_table, DataMigrationEngine, LegacySourceRecord, MigratedRecord, MigrationReport,
+    MigrationTargetState, SqlTableDisposition, ALL_63_SQL_TABLES,
 };
 pub use network::{FederationEnvelope, FederationNode, LamportClock, SignalingState};
 pub use plugins::{

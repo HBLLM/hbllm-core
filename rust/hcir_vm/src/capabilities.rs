@@ -11,7 +11,8 @@
 //! - All `StateWrite`/`ExternalAction`/`LearningPromotion` capabilities are forbidden in `ReadOnly`.
 //! - Every denied or unsupported dispatch guarantees `effects_committed == 0`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +21,7 @@ use crate::abi::{
     CognitiveStatus,
 };
 use crate::verification::{VerificationContext, VerificationPipeline, VerificationStageKind};
+use crate::vm::{SyscallRouter, VmError};
 
 /// Exact ordered list of all 84 capability names in `capability_contract_matrix.tsv`.
 pub const ALL_84_CAPABILITY_NAMES: [&str; 84] = [
@@ -410,6 +412,20 @@ fn execute_native_handler(
                 serde_json::json!({"grade": (a * b).clamp(0.0, 1.0)}),
             ))
         }
+        "math.fuzzy.hedge" => math_fuzzy_hedge(args),
+        "math.fuzzy.compose" => math_fuzzy_compose(args),
+        "math.fuzzy.bipolar" => math_fuzzy_bipolar(args),
+        "math.bayesian_posterior_update" => math_bayesian_posterior_update(args),
+        "math.bellman_risk_backup" => math_bellman_risk_backup(args),
+        "math.set_cardinality" => math_set_cardinality(args),
+        "math.cardinality_propagate" => math_cardinality_propagate(args),
+        "math.connected_components" => math_connected_components(args),
+        "math.geodesic_field" => math_geodesic_field(args),
+        "math.collision_cone" => math_collision_cone(args),
+        "math.symmetry_score" => math_symmetry_score(args),
+        "math.topology_cuts" => math_topology_cuts(args),
+        "math.term_eval" => math_term_eval(args),
+        "math.term_unify" => math_term_unify(args),
         "math.discover" => Ok((
             CognitiveStatus::ProposalOnly,
             0,
@@ -499,4 +515,967 @@ fn execute_native_handler(
             ))
         }
     }
+}
+
+// ── CapabilitySyscallRouter: bridges VM EXECUTE -> 7-stage verified registry ─
+
+/// [`SyscallRouter`] implementation dispatching every VM `Opcode::Execute`
+/// through [`NativeCapabilityRegistry::dispatch`] (compiler + 7-stage verifier).
+pub struct CapabilitySyscallRouter {
+    registry: Arc<NativeCapabilityRegistry>,
+    branch: BranchMode,
+    mode: CognitiveMode,
+    principal: Option<String>,
+    granted_scopes: BTreeSet<String>,
+}
+
+impl CapabilitySyscallRouter {
+    pub fn new(
+        registry: Arc<NativeCapabilityRegistry>,
+        branch: BranchMode,
+        mode: CognitiveMode,
+        principal: Option<String>,
+        granted_scopes: BTreeSet<String>,
+    ) -> Self {
+        Self {
+            registry,
+            branch,
+            mode,
+            principal,
+            granted_scopes,
+        }
+    }
+}
+
+impl SyscallRouter for CapabilitySyscallRouter {
+    fn execute(
+        &self,
+        capability: &str,
+        params: &BTreeMap<String, serde_json::Value>,
+        _ws: &hbllm_hcir_kernel::WorkspaceHandle,
+    ) -> Result<serde_json::Value, VmError> {
+        let mut obj = serde_json::Map::new();
+        for (k, v) in params {
+            if k != "capability" && k != "bind" {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        // Also unwrap nested `params.args` object if caller passed one.
+        let args_val = if let Some(inner) = obj.get("args").and_then(|v| v.as_object()) {
+            serde_json::Value::Object(inner.clone())
+        } else {
+            serde_json::Value::Object(obj)
+        };
+        let outcome = self.registry.dispatch(
+            capability,
+            self.branch,
+            self.mode,
+            self.principal.as_deref(),
+            &self.granted_scopes,
+            &args_val,
+        );
+        match outcome.status {
+            CognitiveStatus::Ok | CognitiveStatus::Accepted | CognitiveStatus::ProposalOnly => {
+                Ok(outcome.payload)
+            }
+            CognitiveStatus::Denied
+            | CognitiveStatus::UnsupportedMode
+            | CognitiveStatus::UnavailableProvider => Err(VmError::SyscallDenied(format!(
+                "{capability}: {:?} ({})",
+                outcome.status,
+                outcome.detail.unwrap_or_default()
+            ))),
+            other => Err(VmError::SyscallFailed(format!(
+                "{capability}: {other:?} ({})",
+                outcome.detail.unwrap_or_default()
+            ))),
+        }
+    }
+}
+
+// ── Deterministic Pure-Rust Math & Fuzzy ALUs (14 additional handlers) ───────
+
+type AluRes = Result<(CognitiveStatus, u64, serde_json::Value), (CognitiveStatus, String)>;
+
+fn inv(msg: impl Into<String>) -> (CognitiveStatus, String) {
+    (CognitiveStatus::InvalidInput, msg.into())
+}
+
+fn require_finite(
+    args: &serde_json::Value,
+    key: &str,
+    default: Option<f64>,
+) -> Result<f64, (CognitiveStatus, String)> {
+    let v = match args.get(key) {
+        Some(x) => x
+            .as_f64()
+            .ok_or_else(|| inv(format!("{key} must be numeric")))?,
+        None => default.ok_or_else(|| inv(format!("missing required numeric field {key}")))?,
+    };
+    if !v.is_finite() {
+        return Err(inv(format!("{key} must be finite")));
+    }
+    Ok(v)
+}
+
+fn math_fuzzy_hedge(args: &serde_json::Value) -> AluRes {
+    let g = require_finite(args, "grade", None)?;
+    if !(0.0..=1.0).contains(&g) {
+        return Err(inv("grade must be in [0.0, 1.0]"));
+    }
+    let hedge = args
+        .get("hedge")
+        .and_then(|v| v.as_str())
+        .unwrap_or("identity");
+    let out = match hedge {
+        "identity" => g,
+        "very" => g * g,
+        "extremely" => g * g * g,
+        "somewhat" | "more_or_less" => g.sqrt(),
+        "slightly" => g.powf(1.5),
+        "not" => 1.0 - g,
+        other => return Err(inv(format!("unsupported hedge {other:?}"))),
+    };
+    Ok((
+        CognitiveStatus::Ok,
+        0,
+        serde_json::json!({"grade": out.clamp(0.0, 1.0), "hedge": hedge}),
+    ))
+}
+
+fn math_fuzzy_compose(args: &serde_json::Value) -> AluRes {
+    let parse_mat = |key: &str| -> Result<Vec<Vec<f64>>, (CognitiveStatus, String)> {
+        let rows = args
+            .get(key)
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| inv(format!("{key} matrix required")))?;
+        if rows.is_empty() || rows.len() > 128 {
+            return Err(inv(format!("{key} row count out of bounds [1..=128]")));
+        }
+        let mut mat = Vec::with_capacity(rows.len());
+        let mut cols = None;
+        for r in rows {
+            let arr = r
+                .as_array()
+                .ok_or_else(|| inv(format!("{key} rows must be arrays")))?;
+            if arr.is_empty() || arr.len() > 128 {
+                return Err(inv(format!("{key} col count out of bounds [1..=128]")));
+            }
+            if cols.is_some_and(|c| c != arr.len()) {
+                return Err(inv(format!("{key} must be rectangular")));
+            }
+            cols = Some(arr.len());
+            let mut row = Vec::with_capacity(arr.len());
+            for x in arr {
+                let f = x
+                    .as_f64()
+                    .ok_or_else(|| inv("matrix element must be numeric"))?;
+                if !f.is_finite() || !(0.0..=1.0).contains(&f) {
+                    return Err(inv("fuzzy matrix entries must be finite in [0.0, 1.0]"));
+                }
+                row.push(f);
+            }
+            mat.push(row);
+        }
+        Ok(mat)
+    };
+    let a = parse_mat("relation_a")?;
+    let b = parse_mat("relation_b")?;
+    let inner = a[0].len();
+    if b.len() != inner {
+        return Err(inv("relation dimension mismatch for composition"));
+    }
+    let mode = args
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("max_min");
+    if mode != "max_min" && mode != "max_prod" {
+        return Err(inv("mode must be max_min or max_prod"));
+    }
+    let n = b[0].len();
+    let mut out = Vec::with_capacity(a.len());
+    for row in &a {
+        let mut orow = vec![0.0f64; n];
+        for (&aik, bk_row) in row.iter().zip(b.iter()) {
+            for (best, &bkj) in orow.iter_mut().zip(bk_row.iter()) {
+                let comb = if mode == "max_prod" {
+                    aik * bkj
+                } else {
+                    aik.min(bkj)
+                };
+                if comb > *best {
+                    *best = comb;
+                }
+            }
+        }
+        out.push(orow);
+    }
+    Ok((
+        CognitiveStatus::Ok,
+        0,
+        serde_json::json!({"matrix": out, "mode": mode}),
+    ))
+}
+
+fn math_fuzzy_bipolar(args: &serde_json::Value) -> AluRes {
+    let pos = require_finite(args, "positive", None)?;
+    let neg = require_finite(args, "negative", None)?;
+    if !(0.0..=1.0).contains(&pos) || !(0.0..=1.0).contains(&neg) {
+        return Err(inv("bipolar degrees must be in [0.0, 1.0]"));
+    }
+    Ok((
+        CognitiveStatus::Ok,
+        0,
+        serde_json::json!({
+            "positive": pos,
+            "negative": neg,
+            "net": pos - neg,
+            "tension": pos.min(neg),
+            "total": (pos + neg).min(1.0),
+            "coherent": (pos + neg) <= 1.0 + 1e-9,
+        }),
+    ))
+}
+
+fn math_bayesian_posterior_update(args: &serde_json::Value) -> AluRes {
+    if let (Some(ps), Some(ls)) = (
+        args.get("priors").and_then(|v| v.as_array()),
+        args.get("likelihoods").and_then(|v| v.as_array()),
+    ) {
+        if ps.is_empty() || ps.len() != ls.len() {
+            return Err(inv(
+                "priors and likelihoods must be non-empty equal-length arrays",
+            ));
+        }
+        let mut unnorm = Vec::with_capacity(ps.len());
+        let mut sum = 0.0f64;
+        for (p, l) in ps.iter().zip(ls.iter()) {
+            let pv = p.as_f64().ok_or_else(|| inv("prior must be numeric"))?;
+            let lv = l
+                .as_f64()
+                .ok_or_else(|| inv("likelihood must be numeric"))?;
+            if !pv.is_finite() || !lv.is_finite() || pv < 0.0 || lv < 0.0 {
+                return Err(inv("priors and likelihoods must be finite non-negative"));
+            }
+            let u = pv * lv;
+            unnorm.push(u);
+            sum += u;
+        }
+        if sum <= 0.0 {
+            return Err(inv("zero Bayes normalization evidence"));
+        }
+        let posteriors: Vec<f64> = unnorm.into_iter().map(|u| u / sum).collect();
+        return Ok((
+            CognitiveStatus::Ok,
+            0,
+            serde_json::json!({"posteriors": posteriors, "evidence": sum}),
+        ));
+    }
+    let prior = require_finite(args, "prior", None)?;
+    let likelihood = require_finite(args, "likelihood", None)?;
+    if !(0.0..=1.0).contains(&prior) || likelihood < 0.0 {
+        return Err(inv("prior must be in [0,1] and likelihood >= 0"));
+    }
+    let fp = require_finite(args, "false_positive", Some((1.0 - likelihood).max(0.0)))?;
+    if fp < 0.0 {
+        return Err(inv("false_positive must be >= 0"));
+    }
+    let num = prior * likelihood;
+    let denom = num + (1.0 - prior) * fp;
+    if denom <= 0.0 {
+        return Err(inv("zero Bayes normalization evidence"));
+    }
+    Ok((
+        CognitiveStatus::Ok,
+        0,
+        serde_json::json!({"posterior": num / denom, "evidence": denom}),
+    ))
+}
+
+fn math_bellman_risk_backup(args: &serde_json::Value) -> AluRes {
+    let vals_arr = args
+        .get("values")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| inv("values array required"))?;
+    if vals_arr.is_empty() {
+        return Err(inv("values must be non-empty"));
+    }
+    let mut vals = Vec::with_capacity(vals_arr.len());
+    for v in vals_arr {
+        let f = v
+            .as_f64()
+            .ok_or_else(|| inv("values entries must be numeric"))?;
+        if !f.is_finite() {
+            return Err(inv("values must be finite"));
+        }
+        vals.push(f);
+    }
+    let n = vals.len();
+    let gamma = require_finite(args, "gamma", Some(0.95))?;
+    if !(0.0..=1.0).contains(&gamma) {
+        return Err(inv("gamma must be in [0.0, 1.0]"));
+    }
+    let risk_aversion = require_finite(args, "risk_aversion", Some(0.0))?;
+    let probs = if let Some(arr) = args.get("transitions").and_then(|v| v.as_array()) {
+        if arr.len() != n {
+            return Err(inv("transitions length must match values"));
+        }
+        let mut p = Vec::with_capacity(n);
+        let mut s = 0.0f64;
+        for x in arr {
+            let f = x
+                .as_f64()
+                .ok_or_else(|| inv("transition prob must be numeric"))?;
+            if !f.is_finite() || f < 0.0 {
+                return Err(inv("transition prob must be finite non-negative"));
+            }
+            p.push(f);
+            s += f;
+        }
+        if s <= 0.0 {
+            return Err(inv("transition probabilities must sum > 0"));
+        }
+        p.into_iter().map(|x| x / s).collect::<Vec<_>>()
+    } else {
+        vec![1.0 / n as f64; n]
+    };
+    let rewards = if let Some(arr) = args.get("rewards").and_then(|v| v.as_array()) {
+        if arr.len() != n {
+            return Err(inv("rewards length must match values"));
+        }
+        let mut r = Vec::with_capacity(n);
+        for x in arr {
+            let f = x.as_f64().ok_or_else(|| inv("reward must be numeric"))?;
+            if !f.is_finite() {
+                return Err(inv("reward must be finite"));
+            }
+            r.push(f);
+        }
+        r
+    } else {
+        vec![0.0; n]
+    };
+    let expected: f64 = probs
+        .iter()
+        .zip(rewards.iter().zip(vals.iter()))
+        .map(|(&p, (&r, &v))| p * (r + gamma * v))
+        .sum();
+    let var: f64 = probs
+        .iter()
+        .zip(rewards.iter().zip(vals.iter()))
+        .map(|(&p, (&r, &v))| {
+            let diff = (r + gamma * v) - expected;
+            p * diff * diff
+        })
+        .sum();
+    let backed_up = expected - risk_aversion * var.sqrt();
+    Ok((
+        CognitiveStatus::Ok,
+        0,
+        serde_json::json!({"backed_up_value": backed_up, "expected": expected, "std_dev": var.sqrt()}),
+    ))
+}
+
+fn math_set_cardinality(args: &serde_json::Value) -> AluRes {
+    let to_set = |arr: &[serde_json::Value]| -> BTreeSet<String> {
+        arr.iter()
+            .map(|v| serde_json::to_string(v).unwrap_or_default())
+            .collect()
+    };
+    if let (Some(a), Some(b)) = (
+        args.get("a").and_then(|v| v.as_array()),
+        args.get("b").and_then(|v| v.as_array()),
+    ) {
+        let sa = to_set(a);
+        let sb = to_set(b);
+        let op = args.get("op").and_then(|v| v.as_str()).unwrap_or("union");
+        let card = match op {
+            "union" => sa.union(&sb).count(),
+            "intersection" => sa.intersection(&sb).count(),
+            "difference" => sa.difference(&sb).count(),
+            other => return Err(inv(format!("unsupported set op {other:?}"))),
+        };
+        return Ok((
+            CognitiveStatus::Ok,
+            0,
+            serde_json::json!({"cardinality": card, "op": op}),
+        ));
+    }
+    let elems = args
+        .get("elements")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| inv("elements array or (a, b) arrays required"))?;
+    Ok((
+        CognitiveStatus::Ok,
+        0,
+        serde_json::json!({"cardinality": to_set(elems).len()}),
+    ))
+}
+
+fn math_cardinality_propagate(args: &serde_json::Value) -> AluRes {
+    let lmin = args
+        .get("lhs_min")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| inv("lhs_min required"))?;
+    let lmax = args
+        .get("lhs_max")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| inv("lhs_max required"))?;
+    let rmin = args
+        .get("rhs_min")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| inv("rhs_min required"))?;
+    let rmax = args
+        .get("rhs_max")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| inv("rhs_max required"))?;
+    if lmin > lmax || rmin > rmax || lmin < 0 || rmin < 0 {
+        return Err(inv("invalid cardinality bounds"));
+    }
+    let op = args.get("op").and_then(|v| v.as_str()).unwrap_or("add");
+    let (min_v, max_v) = match op {
+        "add" => (lmin.saturating_add(rmin), lmax.saturating_add(rmax)),
+        "sub" => ((lmin - rmax).max(0), (lmax - rmin).max(0)),
+        "intersect" => (lmin.max(rmin), lmax.min(rmax)),
+        other => return Err(inv(format!("unsupported propagate op {other:?}"))),
+    };
+    if min_v > max_v {
+        return Err(inv("contradictory empty cardinality interval"));
+    }
+    Ok((
+        CognitiveStatus::Ok,
+        0,
+        serde_json::json!({"min": min_v, "max": max_v, "op": op}),
+    ))
+}
+
+type GraphAdj = (Vec<String>, BTreeMap<String, Vec<String>>);
+
+fn parse_graph_adj(args: &serde_json::Value) -> Result<GraphAdj, (CognitiveStatus, String)> {
+    let mut node_set = BTreeSet::new();
+    if let Some(arr) = args.get("nodes").and_then(|v| v.as_array()) {
+        for n in arr {
+            let s = n.as_str().ok_or_else(|| inv("node ids must be strings"))?;
+            node_set.insert(s.to_string());
+        }
+    }
+    let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if let Some(edges) = args.get("edges").and_then(|v| v.as_array()) {
+        for e in edges {
+            let pair = e
+                .as_array()
+                .ok_or_else(|| inv("edges entries must be [u, v] pairs"))?;
+            if pair.len() != 2 {
+                return Err(inv("edges entries must have length 2"));
+            }
+            let u = pair[0]
+                .as_str()
+                .ok_or_else(|| inv("edge endpoint must be string"))?;
+            let v = pair[1]
+                .as_str()
+                .ok_or_else(|| inv("edge endpoint must be string"))?;
+            node_set.insert(u.to_string());
+            node_set.insert(v.to_string());
+            adj.entry(u.to_string()).or_default().push(v.to_string());
+            adj.entry(v.to_string()).or_default().push(u.to_string());
+        }
+    }
+    for n in &node_set {
+        let list = adj.entry(n.clone()).or_default();
+        list.sort();
+        list.dedup();
+    }
+    Ok((node_set.into_iter().collect(), adj))
+}
+
+fn math_connected_components(args: &serde_json::Value) -> AluRes {
+    let (nodes, adj) = parse_graph_adj(args)?;
+    let mut visited = BTreeSet::new();
+    let mut components = Vec::new();
+    for start in &nodes {
+        if !visited.insert(start.clone()) {
+            continue;
+        }
+        let mut comp = vec![start.clone()];
+        let mut q = VecDeque::new();
+        q.push_back(start.clone());
+        while let Some(u) = q.pop_front() {
+            if let Some(nbrs) = adj.get(&u) {
+                for v in nbrs {
+                    if v != &u && visited.insert(v.clone()) {
+                        comp.push(v.clone());
+                        q.push_back(v.clone());
+                    }
+                }
+            }
+        }
+        comp.sort();
+        components.push(comp);
+    }
+    Ok((
+        CognitiveStatus::Ok,
+        0,
+        serde_json::json!({"components": components, "component_count": components.len()}),
+    ))
+}
+
+fn math_geodesic_field(args: &serde_json::Value) -> AluRes {
+    let h = args
+        .get("height")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| inv("height required"))? as usize;
+    let w = args
+        .get("width")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| inv("width required"))? as usize;
+    if h == 0 || w == 0 || h > 256 || w > 256 {
+        return Err(inv("height and width must be in [1..=256]"));
+    }
+    let mut blocked = vec![false; h * w];
+    if let Some(arr) = args.get("barriers").and_then(|v| v.as_array()) {
+        for b in arr {
+            let p = b.as_array().ok_or_else(|| inv("barrier must be [r, c]"))?;
+            let r = p
+                .first()
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| inv("barrier r"))? as usize;
+            let c = p
+                .get(1)
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| inv("barrier c"))? as usize;
+            if r < h && c < w {
+                blocked[r * w + c] = true;
+            }
+        }
+    }
+    let mut dist = vec![-1i32; h * w];
+    let mut q = VecDeque::new();
+    let goals = args
+        .get("goals")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| inv("goals required"))?;
+    for g in goals {
+        let p = g.as_array().ok_or_else(|| inv("goal must be [r, c]"))?;
+        let r = p
+            .first()
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| inv("goal r"))? as usize;
+        let c = p
+            .get(1)
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| inv("goal c"))? as usize;
+        if r < h && c < w && !blocked[r * w + c] && dist[r * w + c] == -1 {
+            dist[r * w + c] = 0;
+            q.push_back((r, c));
+        }
+    }
+    while let Some((r, c)) = q.pop_front() {
+        let nd = dist[r * w + c] + 1;
+        for (dr, dc) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
+            let nr = r as isize + dr;
+            let nc = c as isize + dc;
+            if nr >= 0 && nr < h as isize && nc >= 0 && nc < w as isize {
+                let idx = nr as usize * w + nc as usize;
+                if !blocked[idx] && dist[idx] == -1 {
+                    dist[idx] = nd;
+                    q.push_back((nr as usize, nc as usize));
+                }
+            }
+        }
+    }
+    let field: Vec<Vec<i32>> = (0..h).map(|r| dist[r * w..(r + 1) * w].to_vec()).collect();
+    Ok((
+        CognitiveStatus::Ok,
+        0,
+        serde_json::json!({"height": h, "width": w, "distances": field}),
+    ))
+}
+
+fn math_collision_cone(args: &serde_json::Value) -> AluRes {
+    let vec2 = |key: &str| -> Result<(f64, f64), (CognitiveStatus, String)> {
+        let arr = args
+            .get(key)
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| inv(format!("{key} [x,y] required")))?;
+        if arr.len() != 2 {
+            return Err(inv(format!("{key} must have length 2")));
+        }
+        let x = arr[0]
+            .as_f64()
+            .ok_or_else(|| inv(format!("{key}[0] numeric")))?;
+        let y = arr[1]
+            .as_f64()
+            .ok_or_else(|| inv(format!("{key}[1] numeric")))?;
+        if !x.is_finite() || !y.is_finite() {
+            return Err(inv(format!("{key} must be finite")));
+        }
+        Ok((x, y))
+    };
+    let (px, py) = vec2("pos")?;
+    let (vx, vy) = vec2("vel")?;
+    let (ox, oy) = vec2("obs_pos")?;
+    let (ovx, ovy) = vec2("obs_vel")?;
+    let rad = require_finite(args, "combined_radius", Some(1.0))?;
+    if rad < 0.0 {
+        return Err(inv("combined_radius must be >= 0"));
+    }
+    let rx = px - ox;
+    let ry = py - oy;
+    let rvx = vx - ovx;
+    let rvy = vy - ovy;
+    let a = rvx * rvx + rvy * rvy;
+    let b = 2.0 * (rx * rvx + ry * rvy);
+    let c = rx * rx + ry * ry - rad * rad;
+    let min_t = if a > 1e-12 {
+        (-b / (2.0 * a)).max(0.0)
+    } else {
+        0.0
+    };
+    let dx = rx + rvx * min_t;
+    let dy = ry + rvy * min_t;
+    let min_distance = (dx * dx + dy * dy).sqrt();
+    let (collision, ttc) = if c <= 0.0 {
+        (true, Some(0.0))
+    } else if a <= 1e-12 {
+        (false, None)
+    } else {
+        let disc = b * b - 4.0 * a * c;
+        if disc < 0.0 {
+            (false, None)
+        } else {
+            let t = (-b - disc.sqrt()) / (2.0 * a);
+            if t >= 0.0 {
+                (true, Some(t))
+            } else {
+                (false, None)
+            }
+        }
+    };
+    Ok((
+        CognitiveStatus::Ok,
+        0,
+        serde_json::json!({"collision": collision, "ttc": ttc, "min_distance": min_distance}),
+    ))
+}
+
+fn math_symmetry_score(args: &serde_json::Value) -> AluRes {
+    let rows = args
+        .get("grid")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| inv("grid required"))?;
+    if rows.is_empty() {
+        return Err(inv("grid must be non-empty"));
+    }
+    let mut g: Vec<Vec<f64>> = Vec::with_capacity(rows.len());
+    let mut cols = None;
+    for r in rows {
+        let arr = r
+            .as_array()
+            .ok_or_else(|| inv("grid rows must be arrays"))?;
+        if arr.is_empty() || cols.is_some_and(|c| c != arr.len()) {
+            return Err(inv("grid must be non-empty rectangular"));
+        }
+        cols = Some(arr.len());
+        let mut rv = Vec::with_capacity(arr.len());
+        for x in arr {
+            let f = x.as_f64().ok_or_else(|| inv("grid cell must be numeric"))?;
+            if !f.is_finite() {
+                return Err(inv("grid cell must be finite"));
+            }
+            rv.push(f);
+        }
+        g.push(rv);
+    }
+    let h = g.len();
+    let w = g[0].len();
+    let total = (h * w) as f64;
+    let mut hm = 0usize;
+    let mut vm = 0usize;
+    let mut rm = 0usize;
+    for r in 0..h {
+        for c in 0..w {
+            if (g[r][c] - g[r][w - 1 - c]).abs() <= 1e-9 {
+                hm += 1;
+            }
+            if (g[r][c] - g[h - 1 - r][c]).abs() <= 1e-9 {
+                vm += 1;
+            }
+            if (g[r][c] - g[h - 1 - r][w - 1 - c]).abs() <= 1e-9 {
+                rm += 1;
+            }
+        }
+    }
+    let h_score = hm as f64 / total;
+    let v_score = vm as f64 / total;
+    let r_score = rm as f64 / total;
+    let best_axis = if h_score >= v_score && h_score >= r_score {
+        "horizontal"
+    } else if v_score >= r_score {
+        "vertical"
+    } else {
+        "rot180"
+    };
+    Ok((
+        CognitiveStatus::Ok,
+        0,
+        serde_json::json!({"horizontal": h_score, "vertical": v_score, "rot180": r_score, "best_axis": best_axis}),
+    ))
+}
+
+fn math_topology_cuts(args: &serde_json::Value) -> AluRes {
+    let (nodes, adj) = parse_graph_adj(args)?;
+    let n = nodes.len();
+    let idx: BTreeMap<&str, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.as_str(), i))
+        .collect();
+    let mut disc = vec![0usize; n];
+    let mut low = vec![0usize; n];
+    let mut parent = vec![usize::MAX; n];
+    let mut is_ap = vec![false; n];
+    let mut bridges: Vec<(String, String)> = Vec::new();
+    let mut timer = 0usize;
+
+    #[allow(clippy::too_many_arguments)]
+    fn dfs(
+        u: usize,
+        nodes: &[String],
+        adj: &BTreeMap<String, Vec<String>>,
+        idx: &BTreeMap<&str, usize>,
+        disc: &mut [usize],
+        low: &mut [usize],
+        parent: &mut [usize],
+        is_ap: &mut [bool],
+        bridges: &mut Vec<(String, String)>,
+        timer: &mut usize,
+    ) {
+        *timer += 1;
+        disc[u] = *timer;
+        low[u] = *timer;
+        let mut children = 0usize;
+        if let Some(nbrs) = adj.get(&nodes[u]) {
+            for vn in nbrs {
+                let v = idx[vn.as_str()];
+                if v == u {
+                    continue;
+                }
+                if disc[v] == 0 {
+                    children += 1;
+                    parent[v] = u;
+                    dfs(v, nodes, adj, idx, disc, low, parent, is_ap, bridges, timer);
+                    low[u] = low[u].min(low[v]);
+                    if parent[u] == usize::MAX && children > 1 {
+                        is_ap[u] = true;
+                    }
+                    if parent[u] != usize::MAX && low[v] >= disc[u] {
+                        is_ap[u] = true;
+                    }
+                    if low[v] > disc[u] {
+                        let (a, b) = if nodes[u] <= nodes[v] {
+                            (nodes[u].clone(), nodes[v].clone())
+                        } else {
+                            (nodes[v].clone(), nodes[u].clone())
+                        };
+                        bridges.push((a, b));
+                    }
+                } else if v != parent[u] {
+                    low[u] = low[u].min(disc[v]);
+                }
+            }
+        }
+    }
+
+    for i in 0..n {
+        if disc[i] == 0 {
+            dfs(
+                i,
+                &nodes,
+                &adj,
+                &idx,
+                &mut disc,
+                &mut low,
+                &mut parent,
+                &mut is_ap,
+                &mut bridges,
+                &mut timer,
+            );
+        }
+    }
+    let articulation_points: Vec<String> = (0..n)
+        .filter(|&i| is_ap[i])
+        .map(|i| nodes[i].clone())
+        .collect();
+    bridges.sort();
+    Ok((
+        CognitiveStatus::Ok,
+        0,
+        serde_json::json!({"articulation_points": articulation_points, "bridges": bridges}),
+    ))
+}
+
+fn eval_term_node(
+    node: &serde_json::Value,
+    env: &BTreeMap<String, f64>,
+    depth: usize,
+) -> Result<f64, (CognitiveStatus, String)> {
+    if depth > 32 {
+        return Err(inv("term_eval max depth exceeded"));
+    }
+    if let Some(f) = node.as_f64() {
+        return if f.is_finite() {
+            Ok(f)
+        } else {
+            Err(inv("non-finite literal"))
+        };
+    }
+    let obj = node
+        .as_object()
+        .ok_or_else(|| inv("term must be number or object"))?;
+    if let Some(lit) = obj.get("lit") {
+        let f = lit.as_f64().ok_or_else(|| inv("lit must be numeric"))?;
+        return if f.is_finite() {
+            Ok(f)
+        } else {
+            Err(inv("non-finite lit"))
+        };
+    }
+    if let Some(v) = obj.get("var").and_then(|x| x.as_str()) {
+        return env
+            .get(v)
+            .copied()
+            .ok_or_else(|| inv(format!("unbound variable {v:?}")));
+    }
+    let op = obj
+        .get("op")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| inv("term object requires lit, var, or op"))?;
+    let args = obj
+        .get("args")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| inv("op term requires args array"))?;
+    let mut vals = Vec::with_capacity(args.len());
+    for a in args {
+        vals.push(eval_term_node(a, env, depth + 1)?);
+    }
+    let res = match op {
+        "add" => vals.into_iter().sum(),
+        "mul" => vals.into_iter().product(),
+        "sub" if vals.len() == 2 => vals[0] - vals[1],
+        "div" if vals.len() == 2 => {
+            if vals[1].abs() <= 1e-15 {
+                return Err(inv("division by zero"));
+            }
+            vals[0] / vals[1]
+        }
+        "pow" if vals.len() == 2 => vals[0].powf(vals[1]),
+        "neg" if vals.len() == 1 => -vals[0],
+        "abs" if vals.len() == 1 => vals[0].abs(),
+        other => return Err(inv(format!("unsupported op or arity for {other:?}"))),
+    };
+    if !res.is_finite() {
+        return Err(inv("term evaluation overflowed to non-finite"));
+    }
+    Ok(res)
+}
+
+fn math_term_eval(args: &serde_json::Value) -> AluRes {
+    let term = args.get("term").ok_or_else(|| inv("term required"))?;
+    let mut env = BTreeMap::new();
+    if let Some(obj) = args.get("env").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            let f = v
+                .as_f64()
+                .ok_or_else(|| inv("env values must be numeric"))?;
+            if !f.is_finite() {
+                return Err(inv("env values must be finite"));
+            }
+            env.insert(k.clone(), f);
+        }
+    }
+    let value = eval_term_node(term, &env, 0)?;
+    Ok((CognitiveStatus::Ok, 0, serde_json::json!({"value": value})))
+}
+
+fn term_apply_sub(
+    t: &serde_json::Value,
+    sub: &BTreeMap<String, serde_json::Value>,
+) -> serde_json::Value {
+    if let Some(v) = t.get("var").and_then(|x| x.as_str()) {
+        if let Some(bound) = sub.get(v) {
+            return term_apply_sub(bound, sub);
+        }
+    }
+    if let (Some(f), Some(args)) = (
+        t.get("fun").and_then(|x| x.as_str()),
+        t.get("args").and_then(|x| x.as_array()),
+    ) {
+        let mapped: Vec<serde_json::Value> = args.iter().map(|a| term_apply_sub(a, sub)).collect();
+        return serde_json::json!({"fun": f, "args": mapped});
+    }
+    t.clone()
+}
+
+fn occurs_in(var: &str, t: &serde_json::Value, sub: &BTreeMap<String, serde_json::Value>) -> bool {
+    let t = term_apply_sub(t, sub);
+    if t.get("var").and_then(|x| x.as_str()) == Some(var) {
+        return true;
+    }
+    if let Some(args) = t.get("args").and_then(|x| x.as_array()) {
+        return args.iter().any(|a| occurs_in(var, a, sub));
+    }
+    false
+}
+
+fn unify_terms(
+    a: &serde_json::Value,
+    b: &serde_json::Value,
+    sub: &mut BTreeMap<String, serde_json::Value>,
+) -> bool {
+    let a = term_apply_sub(a, sub);
+    let b = term_apply_sub(b, sub);
+    if a == b {
+        return true;
+    }
+    if let Some(va) = a.get("var").and_then(|x| x.as_str()) {
+        if occurs_in(va, &b, sub) {
+            return false;
+        }
+        sub.insert(va.to_string(), b);
+        return true;
+    }
+    if let Some(vb) = b.get("var").and_then(|x| x.as_str()) {
+        if occurs_in(vb, &a, sub) {
+            return false;
+        }
+        sub.insert(vb.to_string(), a);
+        return true;
+    }
+    if let (Some(fa), Some(aa), Some(fb), Some(ab)) = (
+        a.get("fun").and_then(|x| x.as_str()),
+        a.get("args").and_then(|x| x.as_array()),
+        b.get("fun").and_then(|x| x.as_str()),
+        b.get("args").and_then(|x| x.as_array()),
+    ) {
+        if fa != fb || aa.len() != ab.len() {
+            return false;
+        }
+        return aa
+            .iter()
+            .zip(ab.iter())
+            .all(|(x, y)| unify_terms(x, y, sub));
+    }
+    false
+}
+
+fn math_term_unify(args: &serde_json::Value) -> AluRes {
+    let lhs = args.get("lhs").ok_or_else(|| inv("lhs term required"))?;
+    let rhs = args.get("rhs").ok_or_else(|| inv("rhs term required"))?;
+    let mut sub = BTreeMap::new();
+    let unified = unify_terms(lhs, rhs, &mut sub);
+    Ok((
+        CognitiveStatus::Ok,
+        0,
+        serde_json::json!({"unified": unified, "substitutions": if unified { serde_json::to_value(sub).unwrap_or_default() } else { serde_json::json!({}) }}),
+    ))
 }

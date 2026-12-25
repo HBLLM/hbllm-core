@@ -177,3 +177,243 @@ fn all_84_capabilities_match_matrix_and_enforce_modes_and_zero_effects_on_deny()
         CognitiveStatus::BudgetExhausted
     );
 }
+
+#[test]
+fn all_18_math_alus_capability_syscall_router_and_hyperedge_unify() {
+    use hbllm_hcir_codec::{Instruction, InstructionStream, Opcode};
+    use hbllm_hcir_kernel::Host;
+    use hbllm_hcir_vm::{CapabilitySyscallRouter, HcirVm, VmConfig};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let reg = Arc::new(NativeCapabilityRegistry::with_all_84());
+    let scopes = all_scopes();
+    let call = |name: &str, args: serde_json::Value| {
+        let out = reg.dispatch(
+            name,
+            BranchMode::Live,
+            CognitiveMode::ReadOnly,
+            Some("alice"),
+            &scopes,
+            &args,
+        );
+        assert!(
+            matches!(
+                out.status,
+                CognitiveStatus::Ok | CognitiveStatus::ProposalOnly
+            ),
+            "{name} failed: {:?}",
+            out
+        );
+        out.payload
+    };
+
+    // Exercise all 18 math.* ALUs with meaningful inputs & exact assertions.
+    assert_eq!(
+        call("math.eval", serde_json::json!({"a": 2.0, "b": 3.5}))["value"],
+        5.5
+    );
+    assert!(
+        (call("math.fuzzy.eval", serde_json::json!({"a": 0.5, "b": 0.8}))["grade"]
+            .as_f64()
+            .unwrap()
+            - 0.4)
+            .abs()
+            < 1e-9
+    );
+    assert!(
+        (call(
+            "math.fuzzy.membership",
+            serde_json::json!({"a": 0.5, "b": 0.6})
+        )["grade"]
+            .as_f64()
+            .unwrap()
+            - 0.3)
+            .abs()
+            < 1e-9
+    );
+    assert!(
+        (call(
+            "math.fuzzy.hedge",
+            serde_json::json!({"grade": 0.5, "hedge": "very"})
+        )["grade"]
+            .as_f64()
+            .unwrap()
+            - 0.25)
+            .abs()
+            < 1e-9
+    );
+    let comp = call(
+        "math.fuzzy.compose",
+        serde_json::json!({"relation_a": [[0.8, 0.2]], "relation_b": [[0.5], [0.9]], "mode": "max_min"}),
+    );
+    assert!((comp["matrix"][0][0].as_f64().unwrap() - 0.5).abs() < 1e-9);
+    let bip = call(
+        "math.fuzzy.bipolar",
+        serde_json::json!({"positive": 0.7, "negative": 0.2}),
+    );
+    assert!((bip["net"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+    assert_eq!(bip["coherent"], true);
+    assert_eq!(
+        call("math.discover", serde_json::json!({}))["proposal"],
+        true
+    );
+    let bayes = call(
+        "math.bayesian_posterior_update",
+        serde_json::json!({"prior": 0.5, "likelihood": 0.9, "false_positive": 0.1}),
+    );
+    assert!((bayes["posterior"].as_f64().unwrap() - 0.9).abs() < 1e-9);
+    let bell = call(
+        "math.bellman_risk_backup",
+        serde_json::json!({"values": [10.0, 0.0], "transitions": [0.5, 0.5], "gamma": 1.0, "risk_aversion": 0.0}),
+    );
+    assert!((bell["backed_up_value"].as_f64().unwrap() - 5.0).abs() < 1e-9);
+    assert_eq!(
+        call(
+            "math.set_cardinality",
+            serde_json::json!({"a": [1, 2], "b": [2, 3], "op": "union"})
+        )["cardinality"],
+        3
+    );
+    let prop = call(
+        "math.cardinality_propagate",
+        serde_json::json!({"lhs_min": 2, "lhs_max": 4, "rhs_min": 1, "rhs_max": 3, "op": "add"}),
+    );
+    assert_eq!(prop["min"], 3);
+    assert_eq!(prop["max"], 7);
+    assert_eq!(
+        call(
+            "math.connected_components",
+            serde_json::json!({"nodes": ["a","b","c"], "edges": [["a","b"]]})
+        )["component_count"],
+        2
+    );
+    let geo = call(
+        "math.geodesic_field",
+        serde_json::json!({"height": 3, "width": 3, "goals": [[0,0]], "barriers": [[0,1]]}),
+    );
+    assert_eq!(geo["distances"][0][0], 0);
+    assert_eq!(geo["distances"][0][1], -1);
+    let cone = call(
+        "math.collision_cone",
+        serde_json::json!({"pos": [0.0,0.0], "vel": [1.0,0.0], "obs_pos": [5.0,0.0], "obs_vel": [0.0,0.0], "combined_radius": 1.0}),
+    );
+    assert_eq!(cone["collision"], true);
+    assert!((cone["ttc"].as_f64().unwrap() - 4.0).abs() < 1e-9);
+    let sym = call(
+        "math.symmetry_score",
+        serde_json::json!({"grid": [[1,2,1],[3,4,3]]}),
+    );
+    assert!((sym["horizontal"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    let cuts = call(
+        "math.topology_cuts",
+        serde_json::json!({"nodes": ["a","b","c"], "edges": [["a","b"],["b","c"]]}),
+    );
+    assert_eq!(cuts["articulation_points"], serde_json::json!(["b"]));
+    let te = call(
+        "math.term_eval",
+        serde_json::json!({"term": {"op": "add", "args": [{"var": "x"}, 5]}, "env": {"x": 2.5}}),
+    );
+    assert!((te["value"].as_f64().unwrap() - 7.5).abs() < 1e-9);
+    let uni = call(
+        "math.term_unify",
+        serde_json::json!({"lhs": {"fun": "f", "args": [{"var": "?x"}, 2]}, "rhs": {"fun": "f", "args": [1, {"var": "?y"}]}}),
+    );
+    assert_eq!(uni["unified"], true);
+    assert_eq!(uni["substitutions"]["?x"], 1);
+    assert_eq!(uni["substitutions"]["?y"], 2);
+    // Occurs-check rejects cyclic unification.
+    let uni_bad = call(
+        "math.term_unify",
+        serde_json::json!({"lhs": {"var": "?x"}, "rhs": {"fun": "f", "args": [{"var": "?x"}]}}),
+    );
+    assert_eq!(uni_bad["unified"], false);
+
+    // CapabilitySyscallRouter wired into HcirVm + hyperedge ASSERT/QUERY/UNIFY across FORK & MERGE.
+    let router = Arc::new(CapabilitySyscallRouter::new(
+        Arc::clone(&reg),
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        Some("alice".into()),
+        scopes,
+    ));
+    let vm = HcirVm::new(router);
+    let host = Host::new();
+    host.set_access("t1", "w1", "alice", true).unwrap();
+    let ws = host.open("t1", "w1", "alice").unwrap();
+
+    let stream = InstructionStream {
+        id: "vm-edge-and-alu".into(),
+        author: "test".into(),
+        description: "capability router + hyperedge fork/merge".into(),
+        instructions: vec![
+            Instruction {
+                id: "1".into(),
+                opcode: Opcode::Execute,
+                params: BTreeMap::from([
+                    ("capability".into(), serde_json::json!("math.eval")),
+                    ("a".into(), serde_json::json!(4.0)),
+                    ("b".into(), serde_json::json!(6.0)),
+                    ("bind".into(), serde_json::json!("$r0")),
+                ]),
+                label: None,
+                cost_estimate: 1,
+            },
+            Instruction {
+                id: "2".into(),
+                opcode: Opcode::Fork,
+                params: BTreeMap::new(),
+                label: None,
+                cost_estimate: 1,
+            },
+            Instruction {
+                id: "3".into(),
+                opcode: Opcode::Assert,
+                params: BTreeMap::from([
+                    ("id".into(), serde_json::json!("he-1")),
+                    ("edge_type".into(), serde_json::json!("opens")),
+                    ("sources".into(), serde_json::json!(["key-a"])),
+                    ("targets".into(), serde_json::json!(["door-b", "latch-c"])),
+                    ("weight".into(), serde_json::json!(0.9)),
+                ]),
+                label: None,
+                cost_estimate: 1,
+            },
+            Instruction {
+                id: "4".into(),
+                opcode: Opcode::Unify,
+                params: BTreeMap::from([
+                    ("edge_type".into(), serde_json::json!("opens")),
+                    ("source".into(), serde_json::json!("key-a")),
+                    ("bind".into(), serde_json::json!("$r1")),
+                ]),
+                label: None,
+                cost_estimate: 1,
+            },
+            Instruction {
+                id: "5".into(),
+                opcode: Opcode::Merge,
+                params: BTreeMap::new(),
+                label: None,
+                cost_estimate: 1,
+            },
+            Instruction {
+                id: "6".into(),
+                opcode: Opcode::Return,
+                params: BTreeMap::from([("yield".into(), serde_json::json!(["$r0", "$r1"]))]),
+                label: None,
+                cost_estimate: 1,
+            },
+        ],
+    };
+    let res = vm
+        .execute(&stream, &host, &ws, &VmConfig::default())
+        .unwrap();
+    assert_eq!(res.yielded["$r0"]["value"], 10.0);
+    assert_eq!(res.yielded["$r1"]["id"], "he-1");
+    assert_eq!(
+        res.yielded["$r1"]["targets"],
+        serde_json::json!(["door-b", "latch-c"])
+    );
+    assert!(ws.read_view().snapshot().unwrap().contains_edge("he-1"));
+}

@@ -190,11 +190,11 @@ docs/architecture/independent-intelligence-evaluation.md,f0e99a3d2f3cbe7eba50a77
 docs/architecture/language-and-reading.md,b6ac67f98f45ba016f27e8380243df3f41776f2a,docs,docs,false,documentation,git_ls_files_inventory,INVENTORIED,,,
 docs/architecture/large-scale-io.md,485a4f379e6facd47f94796dec64d777666f721d,docs,docs,false,documentation,git_ls_files_inventory,INVENTORIED,,,
 docs/architecture/m1-contract.md,8a0027e27cdb0f613dd0f1a2d8ecb43b78949720,docs,architecture,false,architecture documentation,git_ls_files_inventory,INVENTORIED,,,
-docs/architecture/m1-proof-packet.md,cf520d0cbd08ef62fa866fa4e40fa32a8c4318c8,docs,architecture,false,architecture documentation,git_ls_files_inventory,INVENTORIED,,,
+docs/architecture/m1-proof-packet.md,abeb748188dcffd52c0c51fe07b5ac5d395ae90a,docs,architecture,false,architecture documentation,git_ls_files_inventory,INVENTORIED,,,
 docs/architecture/memory-systems.md,b50d6de581ee09cd252c9b44359dd1b7f0bed9e6,docs,docs,false,documentation,git_ls_files_inventory,INVENTORIED,,,
 docs/architecture/message-bus.md,592d97d6a26c2ba68d00bbef453fa2165ea44d4c,docs,docs,false,documentation,git_ls_files_inventory,INVENTORIED,,,
 docs/architecture/multimodal-openworld-api.md,ce21548e374aee0a1d2fc62c27691c32405020ea,docs,docs,false,documentation,git_ls_files_inventory,INVENTORIED,,,
-docs/architecture/native-parity-inventory.md,e72437d6eafd24c88dd46024be18813be84ec301,docs,architecture,false,architecture documentation,git_ls_files_inventory,INVENTORIED,,,
+docs/architecture/native-parity-inventory.md,61da347632e7b9f325b8d19d52bd47cc91e97a6b,docs,architecture,false,architecture documentation,git_ls_files_inventory,INVENTORIED,,,
 docs/architecture/network-resilience.md,939fcce86e77d808e3d8be3edc4853d14fe40b9a,docs,docs,false,documentation,git_ls_files_inventory,INVENTORIED,,,
 docs/architecture/overview.md,3bc614012d9ad2d11ce0e49cbfad3ec08776d0ef,docs,docs,false,documentation,git_ls_files_inventory,INVENTORIED,,,
 docs/architecture/packaging-and-boundaries.md,7584707b010e50be9a65528341eb637e78f9d9a8,docs,docs,false,documentation,git_ls_files_inventory,INVENTORIED,,,
@@ -1528,8 +1528,8 @@ reports/migration-progress/architecture.tsv,e8160ccd3770e0c21aed4042fe51db2b8d98
 reports/migration-progress/branch_delta.tsv,16ef0e3f514f46cb787c2f352dff517757b83b84,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,M0-M5 migration progress ledger/proof
 reports/migration-progress/capability_contract_matrix.tsv,b78a60c7084c30d9f558c060de6e1a74159f85f5,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,M0-M5 migration progress ledger/proof
 reports/migration-progress/dependencies.tsv,6cdab524e849db7373b03c9cb283eae3475f470b,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,M0-M5 migration progress ledger/proof
-reports/migration-progress/discovery.tsv,c9f5c2507662783fbda16cc89b743ff288f7a167,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,M0-M5 migration progress ledger/proof
-reports/migration-progress/entrypoint_matrix.tsv,35dc0f38000ba2ad7bb08426a48596927f1261bc,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,M0-M5 migration progress ledger/proof
+reports/migration-progress/discovery.tsv,9cbd2c9aae6b844eef7df101245efccc10c41227,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,M0-M5 migration progress ledger/proof
+reports/migration-progress/entrypoint_matrix.tsv,2960d7e8f15fcbff42c156c97bac9faa9a6faeaf,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,M0-M5 migration progress ledger/proof
 reports/migration-progress/enum-values.tsv,846d2c7850801e99ed545f75418ce0d034100e3f,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,M0-M5 migration progress ledger/proof
 reports/migration-progress/finding_register.tsv,adad532e2ecae0b1ce9e38c4acef63484df37e14,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,M0-M5 migration progress ledger/proof
 reports/migration-progress/groups.tsv,4efdb3c19cc5f760ec8052fd50becbea28b35660,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,M0-M5 migration progress ledger/proof
@@ -1540,6 +1540,15 @@ reports/migration-progress/new_tests.tsv,85c4d549f1d49949827ad11af384366d3552dad
 reports/migration-progress/proof/A01.txt,6357146b5119d5d75035fbe7b28468c5c5948a6d,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,M0-M5 migration progress ledger/proof
 reports/migration-progress/proof/BRANCH-DELTA.txt,fad5b4e5175b9e10162843adc0730b21c6d44ff3,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,Ledger closure wave
 reports/migration-progress/proof/CAPABILITY-84.txt,751daea6bf2a3a8622c101e42e1b597f0ca3c88a,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,Capability/finding ledger closure
+reports/migration-progress/proof/DISC-DEPS.txt,12f81b935ea2927f497a10905bdaeb4df2f86551,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,M0-M5 migration progress ledger/proof
+reports/migration-progress/proof/DISC-ENUMS.txt,5ea1dbda53e6cf33231f74060ba60f6f2cc46e74,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,M0-M5 migration progress ledger/proof
+reports/migration-progress/proof/DISC-GROUPS.txt,616f0621d92c76dbbbe7acbdbd37c39fd2e3e1b8,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,M0-M5 migration progress ledger/proof
+reports/migration-progress/proof/DISC-LITERALS.txt,9c4d21b8f1f5a93cde8ce387f555962a6fd5e47e,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,M0-M5 migration progress ledger/proof
+reports/migration-progress/proof/DISC-ROUTES.txt,15b6379ca9380197bf1c2413fc2b4fff38f70d9f,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,M0-M5 migration progress ledger/proof
+reports/migration-progress/proof/DISC-SIGNALS.txt,9f99b9b86b7efab63c02634eb082ce30d6a5100b,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,M0-M5 migration progress ledger/proof
+reports/migration-progress/proof/DISC-SQL.txt,cf98b9cf25b1f1497fa9bc27e2a2c4e265864a36,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,M0-M5 migration progress ledger/proof
+reports/migration-progress/proof/DISC-SYMBOLS.txt,06da5b4d641d1a48a202b4ffc3088763de9e8013,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,M0-M5 migration progress ledger/proof
+reports/migration-progress/proof/ENTRYPOINT-211.txt,ef92d7e53d2bc75e8ca87b329bcb6c48006b9ed0,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,M0-M5 migration progress ledger/proof
 reports/migration-progress/proof/ENTRYPOINT-NATIVE.txt,d6058d76e5b4e1df590778ea57b46efdf0760fab,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,Ledger closure wave
 reports/migration-progress/proof/FINDING-AGKI.txt,19d1bcf248513a9f263804cf19ae05d9beefd157,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,Capability/finding ledger closure
 reports/migration-progress/proof/FINDING-CU.txt,08f63b34e10b55203d98c151ad8db65667ccdc6b,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,Capability/finding ledger closure
@@ -1641,7 +1650,7 @@ rust/hcir_codec/scripts/generate_golden.py,3578d692aeb010a8b4a721c78925d0d0dfe93
 rust/hcir_codec/src/ast.rs,7f1fa5464c95c1390d7981b351b63b2f6b36461f,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_codec/src/bin/hcir-codec.rs,9347e91814494bd4d1dd149ea9c95b9b5350bafa,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_codec/src/bytecode.rs,021946a8a2af58843220965db0b3fd481bd620df,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
-rust/hcir_codec/src/hcir_ir.rs,08b51792b53ec9b2c8b1d8a3af7a9d84a10075ab,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 2 M2/R1 tracked addition
+rust/hcir_codec/src/hcir_ir.rs,adc255bac38b4edfbb1cee0e5df19a86ca36ebd5,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 2 M2/R1 tracked addition
 rust/hcir_codec/src/lib.rs,0c3d19edcc0bf85574f6c7adb08e300f6f71db2a,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_codec/src/package.rs,7a3cc7d022502eb9324e4465b52486006734143b,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_codec/src/seed.rs,54c615aefcb38c55dd8ff70869fb301c6019593a,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
@@ -1651,21 +1660,22 @@ rust/hcir_codec/src/value.rs,f83597f9de23e0e6f490537a951d4c7edd5b39e1,rust_sourc
 rust/hcir_codec/tests/fixtures/m2_cross_lang_golden.json,9800ddaf887ca1025062162bf55090baff46110d,test,qa,true,automated Rust test/fixture,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_codec/tests/fixtures/m2_golden.json,8cf205e48c58b23a71fa76d14a44a90b96474998,test,qa,true,automated Rust test/fixture,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_codec/tests/m2_codec_acceptance.rs,93a1fd5fd995223e4848ea1487c95aaf17780b04,test,qa,true,automated Rust test/fixture,git_ls_files_inventory,INVENTORIED,,,
-rust/hcir_codec/tests/wave2_m2_full_acceptance.rs,0167566e3c03e16ab2265f7dd57845bc3132b62a,test,rust_core,false,rust_test,git_ls_files_inventory,INVENTORIED,,,Wave 2 M2/R1 tracked addition
+rust/hcir_codec/tests/wave2_m2_full_acceptance.rs,871f75d10cc5d16e869b6003f2b0eb252e3a24ae,test,rust_core,false,rust_test,git_ls_files_inventory,INVENTORIED,,,Wave 2 M2/R1 tracked addition
 rust/hcir_cognition/Cargo.toml,edcc602b92d811057c3e1fcf6d4e577ce84579a0,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
-rust/hcir_cognition/src/experiments.rs,47477a22e936f1414a0783dcede1be1daeabbd82,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 4 M4/R3 tracked addition
+rust/hcir_cognition/src/cortical.rs,f14dd9accd2a0e934163099f8cea5b784cf57743,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Pure-Rust closure pass tracked addition
+rust/hcir_cognition/src/experiments.rs,9429c20f9040401512cad3ed795e5fbe155dfddf,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 4 M4/R3 tracked addition
 rust/hcir_cognition/src/fuzzy.rs,d9b0672e7c83a21cd44ea2231a22f31862a9f67a,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/src/integrated.rs,159471c764e9509e13875f1c8d0f2ac755951482,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/src/language.rs,354ba97cdd821515de131592a9349c040f5627b3,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 4 M4/R3 tracked addition
 rust/hcir_cognition/src/learning.rs,8e24a97d4a3fb75a414b0332ac0bd38f131259b1,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
-rust/hcir_cognition/src/lib.rs,94dbba411cb5164f761e3beb643dc641f046a262,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_cognition/src/lib.rs,f0c7c496755a9edb502a7ac7a2459abede276b0f,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/src/modalities.rs,c5a71812441a1aedb76b148a33d76d929501bfd9,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 4 M4/R3 tracked addition
 rust/hcir_cognition/src/planning.rs,a23539b9628979c9369c1d9e2531c5c1ddbd40c8,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/src/world.rs,e8c7003653d9e08ea5282663307d0abeed6bb6ed,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 4 M4/R3 tracked addition
 rust/hcir_cognition/tests/m4_integrated_acceptance.rs,c0a09e0dae51e32f3c7ed4f9afc512a462d5ebdf,test,qa,true,automated Rust test/fixture,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/tests/r30_historical_replay.rs,47824379bd21c2f3e46f06fb6b69692dd3fd0571,test,qa,true,automated Rust test/fixture,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/tests/r31_chained_migration_and_receipts.rs,25305cc7acf88b4c94538c23fc57e0449fe8e333,test,qa,true,automated Rust test/fixture,git_ls_files_inventory,INVENTORIED,,,
-rust/hcir_cognition/tests/wave4_m4_full_acceptance.rs,9ae1a717fc4366a87c21d9856016b1772628afdb,test,rust_core,false,rust_test,git_ls_files_inventory,INVENTORIED,,,Wave 4 M4/R3 tracked addition
+rust/hcir_cognition/tests/wave4_m4_full_acceptance.rs,dee7b949f8b140814682998bccc7ff31a64a9e8b,test,rust_core,false,rust_test,git_ls_files_inventory,INVENTORIED,,,Wave 4 M4/R3 tracked addition
 rust/hcir_graph/Cargo.toml,43003a7c56eb09d6b1d6a49e739134600eba5eb3,rust_native,rust,true,native ALU/substrate,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_graph/src/algorithms.rs,1d4eee77155aa82c57900e66047ce32bca2ae860,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_graph/src/chunk.rs,d30cd0e091045eb2a3ce2d08d8396775d15cd9c4,rust_native,rust,true,native ALU/substrate,git_ls_files_inventory,INVENTORIED,,,
@@ -1738,13 +1748,15 @@ rust/hcir_kernel/tests/wave1_m1_v4_gaps.rs,94c62acbca3990f00f1cd6399b34e6e86e8ef
 rust/hcir_node/Cargo.toml,9a5af2f8c46a5decd9a0c1a34f1435aa6a414857,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_node/src/auth.rs,77b33afa9bfa3af6bdc8b11fd4c96b3c6fe7c1eb,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 5 M5/R4 tracked addition
 rust/hcir_node/src/config.rs,b7d6a5098151f6265d6561ddb4af9bba067439ea,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_node/src/entrypoints.rs,21b74b553bad85a7b06d0befcbef881aae0fb22a,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Pure-Rust closure pass tracked addition
 rust/hcir_node/src/large_io.rs,9402d2979bb0348644e2f8f462517baf406b3799,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 5 M5/R4 tracked addition
-rust/hcir_node/src/lib.rs,04f32578d73dfd3d30eb592009e5349f9120a06f,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 5 M5/R4 tracked addition
-rust/hcir_node/src/main.rs,4d3091895df3b80776610fed96ecd1cb67621aea,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
-rust/hcir_node/src/migration.rs,22c2c0669f68f86311d0564bd2f3384403ec8763,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 5 M5/R4 tracked addition
+rust/hcir_node/src/lib.rs,a80ca4c0a021e875533d7cf346f33550c756ed9e,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 5 M5/R4 tracked addition
+rust/hcir_node/src/main.rs,e6aed4a743d19fc48b4bcdfe3607c6fdb7f866c7,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_node/src/migration.rs,ec510f638cabc9e7f25b5e3724cdaec9090fd1ae,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 5 M5/R4 tracked addition
 rust/hcir_node/src/network.rs,b3bfedb56417eed4ef34266d5a29e3e53d2f7f07,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 5 M5/R4 tracked addition
 rust/hcir_node/src/plugins.rs,af1255a3c814fc8bc0c344a820e2ab98da9bc284,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 5 M5/R4 tracked addition
-rust/hcir_node/src/server.rs,c30bdd210376e86347daabbc877ad5f68cd02e93,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 5 M5/R4 tracked addition
+rust/hcir_node/src/server.rs,e292d93e5e959b2494e912c8a71882aa142c8270,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 5 M5/R4 tracked addition
+rust/hcir_node/tests/entrypoints_211_and_ws_acceptance.rs,b5f2a5b76ce3d4dc5cb4a82001b8827707bf4246,test,rust_core,true,rust_native_test,git_ls_files_inventory,INVENTORIED,,rust/hcir_node/tests/entrypoints_211_and_ws_acceptance.rs,Pure-Rust closure pass tracked addition
 rust/hcir_node/tests/finding_register_99_acceptance.rs,0610665f8b806aa8a98dc8941281c530a18d7c8d,test,rust_core,false,rust_test,git_ls_files_inventory,INVENTORIED,,,Capability/finding ledger closure
 rust/hcir_node/tests/ledger_closure_acceptance.rs,0ca0b9415a536afdbbbacab372a3bb47294c0a8c,test,rust_core,false,rust_test,git_ls_files_inventory,INVENTORIED,,,Ledger closure wave
 rust/hcir_node/tests/m5_standalone_node.rs,c24de936e540a1ed130ae45303ea47040ee66262,test,qa,true,automated Rust test/fixture,git_ls_files_inventory,INVENTORIED,,,
@@ -1753,15 +1765,15 @@ rust/hcir_node/tests/r30_node_concurrency_and_compat.rs,6f770a97cb7a86c7a38e3f62
 rust/hcir_node/tests/wave5_m5_full_acceptance.rs,35e6114b492d4124307f7686b8fc53c5fae9d057,test,rust_core,false,rust_test,git_ls_files_inventory,INVENTORIED,,,Wave 5 M5/R4 tracked addition
 rust/hcir_vm/Cargo.toml,1aec38bfbe1fc5d6e3b2600957b038d3fb1376cd,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_vm/src/abi.rs,bdb31b5b31704b3cd53f12ed5995f409cd94b281,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 3 M3/R2 tracked addition
-rust/hcir_vm/src/capabilities.rs,3ae567120a45d82960b7bde31667f1520c10b512,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Capability/finding ledger closure
+rust/hcir_vm/src/capabilities.rs,5f0ec77588f9ee117561d98c65ecabaa47373e91,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Capability/finding ledger closure
 rust/hcir_vm/src/effects.rs,c191eb4fe44ef60465e75fb7a0309b408222948e,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 3 M3/R2 tracked addition
 rust/hcir_vm/src/executive.rs,94e7c16ab4dee1b5a9738fcfeada41316a29a7a0,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 3 M3/R2 tracked addition
-rust/hcir_vm/src/lib.rs,3907f77c518a8740882e8ff2a2cb1cf01c0720fb,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_vm/src/lib.rs,af192019d1e6be5142d21c9474deec7557475f2f,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_vm/src/registers.rs,8abd46a41018b8b80ea744558e0764647ef062b8,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_vm/src/turn.rs,e85f8a80bc316cf1be21365d5b33e89a86872628,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_vm/src/verification.rs,c1a8ae174668029bba966c3a518d5ab2b34431d6,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 3 M3/R2 tracked addition
-rust/hcir_vm/src/vm.rs,150292942317ffa28ef9eeb52ccafbcb4a6375f7,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
-rust/hcir_vm/tests/capability_matrix_84_acceptance.rs,23e988aaf47f4cd6d755fc808fbd278bd62de67a,test,rust_core,false,rust_test,git_ls_files_inventory,INVENTORIED,,,Capability/finding ledger closure
+rust/hcir_vm/src/vm.rs,1e8c11cb94daa67ba7723889e5ea65e46cbd80a6,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_vm/tests/capability_matrix_84_acceptance.rs,6efc11fe961cb250add6bf3d31dba012d747fc0c,test,rust_core,false,rust_test,git_ls_files_inventory,INVENTORIED,,,Capability/finding ledger closure
 rust/hcir_vm/tests/m3_vm_turn_acceptance.rs,c6a13f8d171d9b56ae46fdfb02c518fd800ad9c7,test,qa,true,automated Rust test/fixture,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_vm/tests/wave3_m3_full_acceptance.rs,6b32aaaced6832585a88b2c99217d6cc5cafdfc6,test,rust_core,false,rust_test,git_ls_files_inventory,INVENTORIED,,,Wave 3 M3/R2 tracked addition
 rust/knowledge_graph/Cargo.toml,375195e6ad7cdc82c5d832952216eeab165f54fb,rust_native,rust,true,native ALU/substrate,git_ls_files_inventory,INVENTORIED,,,

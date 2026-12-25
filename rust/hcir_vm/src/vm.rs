@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use hbllm_hcir_codec::{verify_stream, InstructionStream, Opcode, StreamLimits};
-use hbllm_hcir_graph::FastNode;
+use hbllm_hcir_graph::{FastEdge, FastNode};
 use hbllm_hcir_kernel::{Host, KernelError, WorkspaceHandle};
 use serde::{Deserialize, Serialize};
 
@@ -119,6 +119,7 @@ impl Default for VmConfig {
 #[derive(Clone, Debug)]
 enum ForkOp {
     Upsert(FastNode),
+    UpsertEdge(FastEdge),
     Retract(String),
 }
 
@@ -154,6 +155,9 @@ fn build_staged_view(
             match op {
                 ForkOp::Upsert(n) => {
                     view = view.with_node_added(n.clone());
+                }
+                ForkOp::UpsertEdge(e) => {
+                    view = view.with_edge_added(e.clone());
                 }
                 ForkOp::Retract(id) => {
                     if let Some(mut existing) = view.get_node(id).cloned() {
@@ -196,6 +200,68 @@ fn lookup_node_coherent(
         .into_iter()
         .filter(|n| n.lifecycle == "ACTIVE" && props_match(n))
         .collect();
+    matches.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(matches.into_iter().next().cloned())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lookup_edge_coherent(
+    forks: &[ForkFrame],
+    ws: &WorkspaceHandle,
+    edge_id: Option<&str>,
+    edge_type: Option<&str>,
+    source: Option<&str>,
+    target: Option<&str>,
+    min_weight: Option<f64>,
+    regs: &RegisterFile,
+    vars: &BTreeMap<String, serde_json::Value>,
+) -> Result<Option<FastEdge>, VmError> {
+    let view = build_staged_view(forks, ws)?;
+    let src_r = source.map(|s| resolve_token(s, regs, vars));
+    let tgt_r = target.map(|t| resolve_token(t, regs, vars));
+    let matches_filter = |e: &FastEdge| -> bool {
+        if let Some(et) = edge_type {
+            if e.edge_type != et {
+                return false;
+            }
+        }
+        if let Some(ref s) = src_r {
+            if !e.sources.contains(s) {
+                return false;
+            }
+        }
+        if let Some(ref t) = tgt_r {
+            if !e.targets.contains(t) {
+                return false;
+            }
+        }
+        if let Some(mw) = min_weight {
+            if !e.weight.is_finite() || e.weight < mw {
+                return false;
+            }
+        }
+        true
+    };
+    if let Some(eid_raw) = edge_id {
+        let resolved = resolve_token(eid_raw, regs, vars);
+        return Ok(view
+            .get_edge(&resolved)
+            .filter(|e| matches_filter(e))
+            .cloned());
+    }
+    let mut matches: Vec<&FastEdge> = if let Some(ref s) = src_r {
+        view.edges_from(s)
+            .into_iter()
+            .filter(|e| matches_filter(e))
+            .collect()
+    } else if let Some(ref t) = tgt_r {
+        view.edges_to(t)
+            .into_iter()
+            .filter(|e| matches_filter(e))
+            .collect()
+    } else {
+        view.edges.values().filter(|e| matches_filter(e)).collect()
+    };
     matches.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(matches.into_iter().next().cloned())
 }
@@ -290,31 +356,95 @@ impl HcirVm {
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| VmError::InvalidOperand("ASSERT missing 'id'".to_string()))?
                         .to_string();
-                    let node_type = ins
-                        .params
-                        .get("node_type")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("concept")
-                        .to_string();
-                    let mut properties = HashMap::new();
-                    if let Some(obj) = ins.params.get("properties").and_then(|v| v.as_object()) {
-                        for (k, v) in obj {
-                            let s = resolve_str_or_json(v, &regs, &vars);
-                            properties.insert(k.clone(), s);
+                    let is_edge = ins.params.contains_key("edge_type")
+                        || (ins.params.contains_key("sources")
+                            && ins.params.contains_key("targets"));
+                    if is_edge {
+                        let edge_type = ins
+                            .params
+                            .get("edge_type")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| {
+                                VmError::InvalidOperand(
+                                    "edge ASSERT missing 'edge_type'".to_string(),
+                                )
+                            })?
+                            .to_string();
+                        let parse_id_list = |key: &str| -> Result<Vec<String>, VmError> {
+                            let arr = ins.params.get(key).and_then(|v| v.as_array()).ok_or_else(
+                                || {
+                                    VmError::InvalidOperand(format!(
+                                        "edge ASSERT missing '{key}' array"
+                                    ))
+                                },
+                            )?;
+                            Ok(arr
+                                .iter()
+                                .map(|v| resolve_str_or_json(v, &regs, &vars))
+                                .collect())
+                        };
+                        let sources = parse_id_list("sources")?;
+                        let targets = parse_id_list("targets")?;
+                        let weight = ins
+                            .params
+                            .get("weight")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(1.0);
+                        if !weight.is_finite() {
+                            return Err(VmError::InvalidOperand(
+                                "edge ASSERT weight must be finite".to_string(),
+                            ));
                         }
-                    }
-                    let node = FastNode {
-                        id: id.clone(),
-                        node_type,
-                        lifecycle: "ACTIVE".to_string(),
-                        properties,
-                        created_at: 1.0,
-                    };
-                    if let Some(fork) = forks.last_mut() {
-                        fork.staged.push(ForkOp::Upsert(node));
-                        status = "staged_in_fork".to_string();
+                        let mut properties = HashMap::new();
+                        if let Some(obj) = ins.params.get("properties").and_then(|v| v.as_object())
+                        {
+                            for (k, v) in obj {
+                                properties.insert(k.clone(), resolve_str_or_json(v, &regs, &vars));
+                            }
+                        }
+                        let edge = FastEdge {
+                            id: id.clone(),
+                            edge_type,
+                            sources,
+                            targets,
+                            weight,
+                            properties,
+                            created_at: 1.0,
+                        };
+                        if let Some(fork) = forks.last_mut() {
+                            fork.staged.push(ForkOp::UpsertEdge(edge));
+                            status = "staged_edge_in_fork".to_string();
+                        } else {
+                            ws.commit_port().upsert_edge(edge)?;
+                        }
                     } else {
-                        ws.commit_port().upsert_node(node)?;
+                        let node_type = ins
+                            .params
+                            .get("node_type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("concept")
+                            .to_string();
+                        let mut properties = HashMap::new();
+                        if let Some(obj) = ins.params.get("properties").and_then(|v| v.as_object())
+                        {
+                            for (k, v) in obj {
+                                let s = resolve_str_or_json(v, &regs, &vars);
+                                properties.insert(k.clone(), s);
+                            }
+                        }
+                        let node = FastNode {
+                            id: id.clone(),
+                            node_type,
+                            lifecycle: "ACTIVE".to_string(),
+                            properties,
+                            created_at: 1.0,
+                        };
+                        if let Some(fork) = forks.last_mut() {
+                            fork.staged.push(ForkOp::Upsert(node));
+                            status = "staged_in_fork".to_string();
+                        } else {
+                            ws.commit_port().upsert_node(node)?;
+                        }
                     }
                     if let Some(bind) = ins.params.get("bind").and_then(|v| v.as_str()) {
                         regs.set(bind, serde_json::json!(id))?;
@@ -340,29 +470,56 @@ impl HcirVm {
                     }
                 }
                 Opcode::Query | Opcode::Unify => {
-                    let target_id = ins.params.get("id").and_then(|v| v.as_str());
-                    let node_type = ins.params.get("node_type").and_then(|v| v.as_str());
-                    let match_props = ins
-                        .params
-                        .get("match_properties")
-                        .and_then(|v| v.as_object());
-                    let matched = lookup_node_coherent(
-                        &forks,
-                        ws,
-                        target_id,
-                        node_type,
-                        match_props,
-                        &regs,
-                        &vars,
-                    )?
-                    .map(|n| {
-                        serde_json::json!({
-                            "id": n.id,
-                            "node_type": n.node_type,
-                            "lifecycle": n.lifecycle,
-                            "properties": n.properties,
+                    let is_edge_query = ins.params.contains_key("edge_id")
+                        || ins.params.contains_key("edge_type")
+                        || ins.params.contains_key("source");
+                    let matched = if is_edge_query {
+                        lookup_edge_coherent(
+                            &forks,
+                            ws,
+                            ins.params.get("edge_id").and_then(|v| v.as_str()),
+                            ins.params.get("edge_type").and_then(|v| v.as_str()),
+                            ins.params.get("source").and_then(|v| v.as_str()),
+                            ins.params.get("target").and_then(|v| v.as_str()),
+                            ins.params.get("min_weight").and_then(|v| v.as_f64()),
+                            &regs,
+                            &vars,
+                        )?
+                        .map(|e| {
+                            serde_json::json!({
+                                "id": e.id,
+                                "edge_type": e.edge_type,
+                                "sources": e.sources,
+                                "targets": e.targets,
+                                "weight": e.weight,
+                                "properties": e.properties,
+                            })
                         })
-                    });
+                    } else {
+                        let target_id = ins.params.get("id").and_then(|v| v.as_str());
+                        let node_type = ins.params.get("node_type").and_then(|v| v.as_str());
+                        let match_props = ins
+                            .params
+                            .get("match_properties")
+                            .and_then(|v| v.as_object());
+                        lookup_node_coherent(
+                            &forks,
+                            ws,
+                            target_id,
+                            node_type,
+                            match_props,
+                            &regs,
+                            &vars,
+                        )?
+                        .map(|n| {
+                            serde_json::json!({
+                                "id": n.id,
+                                "node_type": n.node_type,
+                                "lifecycle": n.lifecycle,
+                                "properties": n.properties,
+                            })
+                        })
+                    };
                     if let Some(val) = matched {
                         if let Some(bind) = ins.params.get("bind").and_then(|v| v.as_str()) {
                             regs.set(bind, val.clone())?;
@@ -417,6 +574,9 @@ impl HcirVm {
                                     match op {
                                         ForkOp::Upsert(n) => {
                                             *branch = branch.with_node_added(n.clone());
+                                        }
+                                        ForkOp::UpsertEdge(e) => {
+                                            *branch = branch.with_edge_added(e.clone());
                                         }
                                         ForkOp::Retract(id) => {
                                             if let Some(mut existing) = branch.get_node(id).cloned()

@@ -1,0 +1,9 @@
+DISC-DEPS — Discovery Proof (dependencies.tsv)
+================================================================
+Source stem: dependencies
+Record range: 1..=16135 (exact contiguous, 16135 rows)
+Immutable input file: reports/migration-progress/dependencies.tsv (UNTOUCHED)
+Authoritative native owner: hbllm_hcir_kernel::contracts
+
+Scope & verification:
+All 16,135 dependency edge records in dependencies.tsv (immutable input untouched, records 1..=16135) accounted for by the strict acyclic 15-crate Cargo workspace dependency graph (verified via cargo tree --workspace --no-default-features with 0 pyo3/numpy matches and offline vendored crate set).

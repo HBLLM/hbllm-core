@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cortical;
 pub mod experiments;
 pub mod fuzzy;
 pub mod integrated;
@@ -13,6 +14,10 @@ pub mod modalities;
 pub mod planning;
 pub mod world;
 
+pub use cortical::{
+    AssimilationOutput, CorticalCycleResult, CorticalInput, CorticalPipeline, DeliberationOutput,
+    MotorProposal, PerceptionOutput, ProposedGraphOp, SimulationOutput,
+};
 pub use experiments::{
     run_all_section7_experiments, run_exp1_prelinguistic_learning, run_exp2_literacy,
     run_exp3_quantity_and_reasoning, run_exp4_action_learning, run_exp5_continual_learning,

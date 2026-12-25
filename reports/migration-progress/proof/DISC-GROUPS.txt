@@ -1,0 +1,9 @@
+DISC-GROUPS — Discovery Proof (groups.tsv)
+================================================================
+Source stem: groups
+Record range: 1..=105 (exact contiguous, 105 rows)
+Immutable input file: reports/migration-progress/groups.tsv (UNTOUCHED)
+Authoritative native owner: hbllm_node::entrypoints
+
+Scope & verification:
+All 105 functional groups in groups.tsv (immutable input untouched, records 1..=105) mapped to the 15-crate pure-Rust workspace (10 PyO3 cdylib + 5 pure-Rust non-wheel crates: hcir_kernel, hcir_codec, hcir_vm, hcir_cognition, hcir_node).

@@ -174,3 +174,178 @@ impl DataMigrationEngine {
         }
     }
 }
+
+/// Authoritative native disposition for every legacy SQLite/SQL table listed in
+/// `reports/migration-progress/sql-candidates.tsv` (63 unique tables, 85 references).
+/// Zero silent SQLite runtime fallback: every table maps explicitly to a pure-Rust store
+/// or is explicitly quarantined/retired.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SqlTableDisposition {
+    /// Mapped to `hbllm_hcir_kernel` snapshot/journal/meta/index stores.
+    KernelStore,
+    /// Mapped to `hbllm_semantic_search` / `AtomicDocumentStore` span & tombstone stores.
+    SpanIndex,
+    /// Mapped to `hbllm_hcir_kernel::NativeOntologyStore` & evidence/claim stores.
+    OntologyStore,
+    /// Mapped to `hbllm_hcir_codec::LexicalIndex` & transliteration stores.
+    LexiconStore,
+    /// Mapped to `hbllm_node::AuthService` / `PermissionEngine` RBAC stores.
+    AuthStore,
+    /// Mapped to `hbllm_hcir_vm::EffectOperationLedger` / `DeviceDispatchOwner`.
+    EffectLedger,
+    /// Mapped to `hbllm_node::FederationNode` replay ledger.
+    FederationLedger,
+    /// Mapped to `hbllm_hcir_cognition::learning` inbox/outbox/promotion stores.
+    LearningStore,
+    /// Mapped to `hbllm_node::server` scoped preferences/voices/workspaces.
+    ScopedPreferenceStore,
+    /// Legacy KV / quarantine archive converted offline via `DataMigrationEngine`.
+    KvArchiveMigrateOnly,
+    /// Retired legacy table with zero runtime SQLite fallback.
+    RetiredNoFallback,
+    /// Test-only SQL fixture table (not part of production runtime).
+    TestFixtureOnly,
+}
+
+/// Classify a legacy SQL table name from `sql-candidates.tsv` into its authoritative
+/// pure-Rust disposition. Returns `None` for unrecognized tables (fail-closed).
+pub fn classify_sql_table(table: &str) -> Option<SqlTableDisposition> {
+    use SqlTableDisposition::*;
+    match table {
+        // Kernel snapshot, journal, index & schema metadata
+        "active_workspaces" | "audit_trail" | "hcir_edges_index" | "hcir_events" | "hcir_meta"
+        | "hcir_nodes_index" | "hcir_snapshots" | "idx_meta" | "schema_migrations"
+        | "workspaces" => Some(KernelStore),
+
+        // Large-I/O span index, documents, postings & tombstones
+        "hcir_documents"
+        | "hcir_spans"
+        | "hybrid_postings"
+        | "hybrid_spans"
+        | "hybrid_symbol_postings"
+        | "large_io_doc_owners"
+        | "large_io_doc_tombstones" => Some(SpanIndex),
+
+        // Ontology, claims, evidence, concepts & semantic relations
+        "concept_alignments"
+        | "hcir_claim_doc_state"
+        | "hcir_claims"
+        | "hcir_evidence_collections"
+        | "hcir_evidence_conflicts"
+        | "hcir_evidence_executions"
+        | "hypernym_edges"
+        | "ontology_meta"
+        | "ontology_source_support"
+        | "semantic_relations" => Some(OntologyStore),
+
+        // Multilingual lexicon, dictionary & transliteration tables
+        "dictionary" | "lexical_entries" | "lexical_senses" | "surface_forms"
+        | "transliterations" => Some(LexiconStore),
+
+        // Auth, RBAC, tenancy & owner-rule governance
+        "owner_rules" | "permission_audit" | "permission_grants" | "permission_meta"
+        | "role_assignments" | "tenant_parents" | "tenants" => Some(AuthStore),
+
+        // Effect execution, tool usage & task ownership ledgers
+        "effect_operations"
+        | "task_conversation_owners"
+        | "task_proposal_runs"
+        | "tool_logs"
+        | "tool_sequences"
+        | "tool_usage" => Some(EffectLedger),
+
+        // Federation replay ledger
+        "federation_replay_ledger" => Some(FederationLedger),
+
+        // Wake-sleep learning, receipts, option outbox & perception events
+        "learner_consolidated_traces"
+        | "learner_publication_intents"
+        | "learner_revoked_receipts"
+        | "learner_wake_inbox"
+        | "option_learning_outbox"
+        | "option_receipt_dedup"
+        | "perception_events" => Some(LearningStore),
+
+        // Scoped voice preferences/profiles
+        "voice_preferences" | "voice_profiles" => Some(ScopedPreferenceStore),
+
+        // Legacy KV tables migrated offline through DataMigrationEngine
+        "kv_store" | "kv_store_quarantine" | "kv_store_v2" => Some(KvArchiveMigrateOnly),
+
+        // Retired legacy tables (no SQLite fallback)
+        "checkpoints" | "log" | "messages" | "seen_hashes" => Some(RetiredNoFallback),
+
+        // Test-only fixture table
+        "test" => Some(TestFixtureOnly),
+
+        _ => None,
+    }
+}
+
+/// Complete sorted inventory of all 63 unique table names classified by [`classify_sql_table`].
+pub const ALL_63_SQL_TABLES: [&str; 63] = [
+    "active_workspaces",
+    "audit_trail",
+    "checkpoints",
+    "concept_alignments",
+    "dictionary",
+    "effect_operations",
+    "federation_replay_ledger",
+    "hcir_claim_doc_state",
+    "hcir_claims",
+    "hcir_documents",
+    "hcir_edges_index",
+    "hcir_events",
+    "hcir_evidence_collections",
+    "hcir_evidence_conflicts",
+    "hcir_evidence_executions",
+    "hcir_meta",
+    "hcir_nodes_index",
+    "hcir_snapshots",
+    "hcir_spans",
+    "hybrid_postings",
+    "hybrid_spans",
+    "hybrid_symbol_postings",
+    "hypernym_edges",
+    "idx_meta",
+    "kv_store",
+    "kv_store_quarantine",
+    "kv_store_v2",
+    "large_io_doc_owners",
+    "large_io_doc_tombstones",
+    "learner_consolidated_traces",
+    "learner_publication_intents",
+    "learner_revoked_receipts",
+    "learner_wake_inbox",
+    "lexical_entries",
+    "lexical_senses",
+    "log",
+    "messages",
+    "ontology_meta",
+    "ontology_source_support",
+    "option_learning_outbox",
+    "option_receipt_dedup",
+    "owner_rules",
+    "perception_events",
+    "permission_audit",
+    "permission_grants",
+    "permission_meta",
+    "role_assignments",
+    "schema_migrations",
+    "seen_hashes",
+    "semantic_relations",
+    "surface_forms",
+    "task_conversation_owners",
+    "task_proposal_runs",
+    "tenant_parents",
+    "tenants",
+    "test",
+    "tool_logs",
+    "tool_sequences",
+    "tool_usage",
+    "transliterations",
+    "voice_preferences",
+    "voice_profiles",
+    "workspaces",
+];

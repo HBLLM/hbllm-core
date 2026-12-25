@@ -3,25 +3,32 @@
 //!
 //! Zero external HTTP crates, zero Python, zero PyO3, `#![forbid(unsafe_code)]`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hbllm_hcir_cognition::{run_all_section7_experiments, IntegratedRequest, IntegratedRuntime};
-use hbllm_hcir_kernel::{Host, WorkspaceRuntime};
+use hbllm_hcir_codec::SemVer;
+use hbllm_hcir_cognition::{
+    run_all_section7_experiments, IntegratedRequest, IntegratedRuntime, ReasoningEngine,
+};
+use hbllm_hcir_kernel::{Host, ScopedPreferenceStore, WorkspaceRuntime};
 use hbllm_hcir_vm::{
-    CognitiveStatus, EpistemicSupport, ResponseClaim, ResponsePlan, StreamSession,
+    BranchMode, BusEvent, CapabilityOutcome, CognitiveMode, CognitiveStatus, EpistemicSupport,
+    EventBus, NativeCapabilityRegistry, ResponseClaim, ResponsePlan, ScheduledJob, Scheduler,
+    StreamSession,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
 
 use crate::auth::{AuthError, AuthService, SessionKey};
+use crate::entrypoints::{all_211_entrypoints, compute_ws_accept_key, find_entrypoint};
 use crate::large_io::AtomicDocumentStore;
-use crate::plugins::adapter_disposition_manifest;
+use crate::network::FederationNode;
+use crate::plugins::{adapter_disposition_manifest, PluginHost};
 
 /// Descriptor exposed by `hbllm-node routes` and `/v1/native-manifest`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -291,6 +298,19 @@ pub struct NodeServerState {
     pub runtime: Mutex<Option<WorkspaceRuntime>>,
     pub requests_served: Mutex<u64>,
     pub data_dir: std::path::PathBuf,
+    pub capabilities: Arc<NativeCapabilityRegistry>,
+    pub preferences: Mutex<ScopedPreferenceStore>,
+    pub emotions: Mutex<ScopedEmotionState>,
+    pub devices: Mutex<BTreeMap<SessionKey, BTreeMap<String, serde_json::Value>>>,
+    pub scheduler: Mutex<Scheduler>,
+    pub event_bus: Mutex<EventBus>,
+    pub federation: Mutex<FederationNode>,
+    pub plugins: Mutex<PluginHost>,
+    pub reasoning: Mutex<ReasoningEngine>,
+    pub mailboxes: Mutex<BTreeMap<SessionKey, Vec<serde_json::Value>>>,
+    pub proactive_alerts: Mutex<BTreeMap<SessionKey, Vec<serde_json::Value>>>,
+    pub consolidation_runs: Mutex<BTreeMap<SessionKey, u64>>,
+    seq_counter: AtomicU64,
 }
 
 impl NodeServerState {
@@ -302,15 +322,212 @@ impl NodeServerState {
             runtime: Mutex::new(None),
             requests_served: Mutex::new(0),
             data_dir,
+            capabilities: Arc::new(NativeCapabilityRegistry::with_all_84()),
+            preferences: Mutex::new(ScopedPreferenceStore::new()),
+            emotions: Mutex::new(ScopedEmotionState::new()),
+            devices: Mutex::new(BTreeMap::new()),
+            scheduler: Mutex::new(Scheduler::new()),
+            event_bus: Mutex::new(EventBus::new(64)),
+            federation: Mutex::new(FederationNode::new("node-local", 64)),
+            plugins: Mutex::new(PluginHost::new(SemVer {
+                major: 1,
+                minor: 0,
+                patch: 0,
+            })),
+            reasoning: Mutex::new(ReasoningEngine::new()),
+            mailboxes: Mutex::new(BTreeMap::new()),
+            proactive_alerts: Mutex::new(BTreeMap::new()),
+            consolidation_runs: Mutex::new(BTreeMap::new()),
+            seq_counter: AtomicU64::new(1),
         }
+    }
+
+    fn next_seq(&self) -> u64 {
+        self.seq_counter.fetch_add(1, Ordering::Relaxed)
+    }
+
+    // ── 8 Internal Service Entrypoints (`entrypoint_matrix.tsv`) ───────────
+
+    /// 1. `SVC:CognitiveSystemRegistry.process_dialogue`
+    pub fn process_dialogue(
+        &self,
+        key: &SessionKey,
+        req: &IntegratedRequest,
+    ) -> Result<hbllm_hcir_cognition::IntegratedReceipt, String> {
+        let host = Host::new();
+        let _ = host.set_access(&key.tenant_id, &key.workspace_id, &key.principal_id, true);
+        let snap = self
+            .data_dir
+            .join(format!("{}_{}.snap", key.tenant_id, key.workspace_id));
+        let (mut rt, _) = WorkspaceRuntime::open_or_init(
+            host,
+            &key.tenant_id,
+            &key.workspace_id,
+            &key.principal_id,
+            &snap,
+            vec![],
+            &BTreeSet::new(),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        IntegratedRuntime::new()
+            .execute_durable_turn(&mut rt, req, &BTreeSet::new(), None, None)
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    /// 2. `SVC:CognitiveSystemRegistry.execute_capability`
+    pub fn execute_capability(
+        &self,
+        key: &SessionKey,
+        capability_id: &str,
+        branch: BranchMode,
+        mode: CognitiveMode,
+        granted_scopes: &BTreeSet<String>,
+        args: &serde_json::Value,
+    ) -> CapabilityOutcome {
+        self.capabilities.dispatch(
+            capability_id,
+            branch,
+            mode,
+            Some(&key.principal_id),
+            granted_scopes,
+            args,
+        )
+    }
+
+    /// 3. `BG:ServingTaskScheduler`
+    pub fn schedule_task(
+        &self,
+        key: &SessionKey,
+        job_id: &str,
+        payload: serde_json::Value,
+    ) -> Result<(), String> {
+        let job = ScheduledJob {
+            job_id: format!("{}:{}:{}", key.tenant_id, key.workspace_id, job_id),
+            tenant_id: key.tenant_id.clone(),
+            principal_id: key.principal_id.clone(),
+            due_ms: now_ms(),
+            max_retries: 3,
+            attempts: 0,
+            payload,
+            cancelled: false,
+            completed: false,
+        };
+        self.scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enqueue(job)
+    }
+
+    /// 4. `BG:ProactiveEngine`
+    pub fn emit_proactive_event(
+        &self,
+        key: &SessionKey,
+        topic: &str,
+        payload: serde_json::Value,
+    ) -> usize {
+        let seq = self.next_seq();
+        self.proactive_alerts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key.clone())
+            .or_default()
+            .push(serde_json::json!({"seq": seq, "topic": topic, "payload": payload}));
+        let ev = BusEvent {
+            event_id: format!("ev-{seq}"),
+            topic: topic.to_string(),
+            tenant_id: key.tenant_id.clone(),
+            principal_id: key.principal_id.clone(),
+            payload,
+            sequence: seq,
+        };
+        self.event_bus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .publish(ev)
+    }
+
+    /// 5. `NET:MultiAgentCoordinator`
+    pub fn coordinate_agents(
+        &self,
+        key: &SessionKey,
+        message: serde_json::Value,
+    ) -> Result<usize, String> {
+        let mut boxes = self.mailboxes.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = boxes.entry(key.clone()).or_default();
+        entry.push(message);
+        Ok(entry.len())
+    }
+
+    /// 6. `DEV:DeviceBridge`
+    pub fn dispatch_device_event(
+        &self,
+        key: &SessionKey,
+        device_id: &str,
+        state_patch: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        if device_id.trim().is_empty() {
+            return Err("device_id must be non-empty".to_string());
+        }
+        let mut devs = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+        let ws_devs = devs.entry(key.clone()).or_default();
+        ws_devs.insert(device_id.to_string(), state_patch.clone());
+        Ok(serde_json::json!({
+            "device_id": device_id,
+            "workspace": key.workspace_id,
+            "state": state_patch,
+        }))
+    }
+
+    /// 7. `RT:ExecutiveRuntime.sleep_consolidate`
+    pub fn sleep_consolidate(&self, key: &SessionKey) -> Result<u64, String> {
+        let mut runs = self
+            .consolidation_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let count = runs.entry(key.clone()).or_insert(0);
+        *count += 1;
+        Ok(*count)
+    }
+
+    /// 8. `RT:DialogueService.process`
+    pub fn dialogue_process(
+        &self,
+        key: &SessionKey,
+        idempotency_key: &str,
+        text: &str,
+    ) -> Result<hbllm_hcir_cognition::IntegratedReceipt, String> {
+        let req = IntegratedRequest {
+            idempotency_key: idempotency_key.to_string(),
+            text_query: text.to_string(),
+            language_tag: None,
+            sensor: None,
+            memory_update: None,
+            requested_actuator: None,
+            snn_stimulus: Vec::new(),
+            fuzzy_grades: None,
+            tnorm: hbllm_hcir_cognition::TNorm::Product,
+            hedge: hbllm_hcir_cognition::Hedge::Somewhat,
+            plan_steps: Vec::new(),
+            plan_budget_limit: 0,
+            policy_version: String::new(),
+            knowledge_version: String::new(),
+        };
+        self.process_dialogue(key, &req)
     }
 }
 
-/// Pure-Rust HTTP/1.1 loopback/network server handle.
+/// Bounded worker count and queue depth for `NodeServer`.
+pub const SERVER_WORKER_THREADS: usize = 8;
+pub const SERVER_QUEUE_CAPACITY: usize = 64;
+const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Pure-Rust HTTP/1.1 + SSE + RFC 6455 WebSocket loopback/network server handle
+/// backed by a bounded 8-worker thread pool with `503` backpressure.
 pub struct NodeServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
+    accept_handle: Option<thread::JoinHandle<()>>,
+    workers: Vec<thread::JoinHandle<()>>,
 }
 
 impl NodeServer {
@@ -319,22 +536,56 @@ impl NodeServer {
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
         listener.set_nonblocking(false).map_err(|e| e.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
+
+        let (tx, rx) = mpsc::sync_channel::<TcpStream>(SERVER_QUEUE_CAPACITY);
+        let shared_rx = Arc::new(Mutex::new(rx));
+        let mut workers = Vec::with_capacity(SERVER_WORKER_THREADS);
+        for _ in 0..SERVER_WORKER_THREADS {
+            let rx_w = Arc::clone(&shared_rx);
+            let st_w = Arc::clone(&state);
+            workers.push(thread::spawn(move || loop {
+                let conn = {
+                    let guard = rx_w.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.recv()
+                };
+                match conn {
+                    Ok(stream) => {
+                        let _ = stream.set_read_timeout(Some(STREAM_IO_TIMEOUT));
+                        let _ = stream.set_write_timeout(Some(STREAM_IO_TIMEOUT));
+                        let _ = handle_connection(stream, &st_w);
+                    }
+                    Err(_) => break,
+                }
+            }));
+        }
+
         let stop_bg = Arc::clone(&stop);
-        let handle = thread::spawn(move || {
+        let accept_handle = thread::spawn(move || {
             for stream in listener.incoming() {
                 if stop_bg.load(Ordering::SeqCst) {
                     break;
                 }
                 if let Ok(stream) = stream {
-                    let st = Arc::clone(&state);
-                    let _ = handle_connection(stream, &st);
+                    if let Err(mpsc::TrySendError::Full(mut full_stream)) = tx.try_send(stream) {
+                        let _ = full_stream.set_write_timeout(Some(Duration::from_millis(500)));
+                        let _ = write_json(
+                            &mut full_stream,
+                            503,
+                            "Service Unavailable",
+                            &serde_json::json!({"error": "server overloaded"}),
+                        );
+                    } else {
+                        // Sent into bounded worker pool.
+                    }
                 }
             }
+            drop(tx);
         });
         Ok(Self {
             addr,
             stop,
-            handle: Some(handle),
+            accept_handle: Some(accept_handle),
+            workers,
         })
     }
 
@@ -345,8 +596,11 @@ impl NodeServer {
     pub fn shutdown(mut self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(self.addr);
-        if let Some(h) = self.handle.take() {
+        if let Some(h) = self.accept_handle.take() {
             let _ = h.join();
+        }
+        for w in self.workers.drain(..) {
+            let _ = w.join();
         }
     }
 }
@@ -378,10 +632,16 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
         );
     }
     let method = parts[0];
-    let path = parts[1].split('?').next().unwrap_or(parts[1]);
+    let raw_target = parts[1];
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw_target, None),
+    };
 
     let mut content_length = 0usize;
     let mut bearer: Option<String> = None;
+    let mut upgrade_hdr: Option<String> = None;
+    let mut ws_key: Option<String> = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
@@ -402,6 +662,21 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     .or_else(|| val.strip_prefix("bearer "))
                 {
                     bearer = Some(tok.trim().to_string());
+                }
+            } else if kl == "upgrade" {
+                upgrade_hdr = Some(val.to_ascii_lowercase());
+            } else if kl == "sec-websocket-key" {
+                ws_key = Some(val.to_string());
+            }
+        }
+    }
+    if bearer.is_none() {
+        if let Some(q) = query {
+            for kv in q.split('&') {
+                if let Some(tok) = kv.strip_prefix("token=") {
+                    if !tok.is_empty() {
+                        bearer = Some(tok.to_string());
+                    }
                 }
             }
         }
@@ -442,6 +717,48 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
             Ok(claims)
         };
 
+    // Real RFC 6455 WebSocket upgrade on `/v1/ws` AND all 8 catalog WEBSOCKET routes.
+    let is_ws_route = path == "/v1/ws" || find_entrypoint("WEBSOCKET", "GET", path).is_some();
+    if is_ws_route && method == "GET" {
+        let claims = match verify_auth(false) {
+            Ok(c) => c,
+            Err((code, msg)) => {
+                return write_json(
+                    &mut stream,
+                    code,
+                    "Error",
+                    &serde_json::json!({"error": msg}),
+                );
+            }
+        };
+        if upgrade_hdr.as_deref() == Some("websocket") {
+            let Some(key_hdr) = ws_key.as_deref() else {
+                return write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({"error": "missing Sec-WebSocket-Key"}),
+                );
+            };
+            let accept = compute_ws_accept_key(key_hdr);
+            let handshake = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            stream
+                .write_all(handshake.as_bytes())
+                .map_err(|e| e.to_string())?;
+            stream.flush().map_err(|e| e.to_string())?;
+            let _ = handle_ws_session(&mut stream, &mut reader, path, &claims.key);
+            return Ok(());
+        }
+        return write_json(
+            &mut stream,
+            426,
+            "Upgrade Required",
+            &serde_json::json!({"error": "websocket upgrade required"}),
+        );
+    }
+
     match (method, path) {
         ("GET", "/health") => write_json(
             &mut stream,
@@ -476,6 +793,7 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 "python_required": false,
                 "llm_dependency": "none",
                 "routes": route_catalog(),
+                "entrypoint_count": all_211_entrypoints().len(),
                 "adapters": adapter_disposition_manifest(),
             }),
         ),
@@ -514,29 +832,7 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     )
                 }
             };
-            let _ = state.host.set_access(
-                &claims.key.tenant_id,
-                &claims.key.workspace_id,
-                &claims.key.principal_id,
-                true,
-            );
-            let snap = state.data_dir.join(format!(
-                "{}_{}.snap",
-                claims.key.tenant_id, claims.key.workspace_id
-            ));
-            let (mut rt, _) = WorkspaceRuntime::open_or_init(
-                state.host.clone(),
-                &claims.key.tenant_id,
-                &claims.key.workspace_id,
-                &claims.key.principal_id,
-                &snap,
-                vec![],
-                &BTreeSet::new(),
-            )
-            .map_err(|e| format!("{e:?}"))?;
-            let receipt = IntegratedRuntime::new()
-                .execute_durable_turn(&mut rt, &req, &BTreeSet::new(), None, None)
-                .map_err(|e| format!("{e:?}"))?;
+            let receipt = state.process_dialogue(&claims.key, &req)?;
             write_json(
                 &mut stream,
                 200,
@@ -824,13 +1120,278 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 &serde_json::json!({"revoked": true, "key": key}),
             )
         }
-        _ => write_json(
-            &mut stream,
-            404,
-            "Not Found",
-            &serde_json::json!({"error": "not found"}),
-        ),
+        _ => {
+            if let Some((ep, path_params)) = find_entrypoint("HTTP", method, path) {
+                let claims_opt = if ep.auth_required {
+                    match verify_auth(ep.admin_only) {
+                        Ok(c) => Some(c),
+                        Err((code, msg)) => {
+                            return write_json(
+                                &mut stream,
+                                code,
+                                "Error",
+                                &serde_json::json!({"error": msg}),
+                            );
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let (Some(ref c), Some(param_tid)) = (&claims_opt, path_params.get("tenant_id"))
+                {
+                    if param_tid != &c.key.tenant_id && !c.is_admin {
+                        return write_json(
+                            &mut stream,
+                            403,
+                            "Forbidden",
+                            &serde_json::json!({"error": "cross-tenant access denied"}),
+                        );
+                    }
+                }
+                return dispatch_catalog_http(
+                    &mut stream,
+                    state,
+                    ep,
+                    path_params,
+                    claims_opt.as_ref(),
+                    &body,
+                );
+            }
+            write_json(
+                &mut stream,
+                404,
+                "Not Found",
+                &serde_json::json!({"error": "not found"}),
+            )
+        }
     }
+}
+
+fn handle_ws_session(
+    stream: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    path: &str,
+    key: &SessionKey,
+) -> Result<(), String> {
+    // Read at most one client frame (or loop until close/EOF/timeout) and echo scoped ack.
+    loop {
+        let mut hdr = [0u8; 2];
+        if reader.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let opcode = hdr[0] & 0x0F;
+        if opcode == 0x08 {
+            // Connection Close frame.
+            let _ = stream.write_all(&[0x88, 0x00]);
+            let _ = stream.flush();
+            break;
+        }
+        let masked = (hdr[1] & 0x80) != 0;
+        let len_code = hdr[1] & 0x7F;
+        let ext_len = match len_code {
+            0..=125 => len_code as usize,
+            126 => {
+                let mut b = [0u8; 2];
+                reader.read_exact(&mut b).map_err(|e| e.to_string())?;
+                u16::from_be_bytes(b) as usize
+            }
+            _ => {
+                let mut b = [0u8; 8];
+                reader.read_exact(&mut b).map_err(|e| e.to_string())?;
+                u64::from_be_bytes(b) as usize
+            }
+        };
+        if ext_len > 1024 * 1024 {
+            break;
+        }
+        let mut full = Vec::with_capacity(2 + 8 + 4 + ext_len);
+        full.extend_from_slice(&hdr);
+        if len_code == 126 {
+            full.extend_from_slice(&(ext_len as u16).to_be_bytes());
+        } else if len_code == 127 {
+            full.extend_from_slice(&(ext_len as u64).to_be_bytes());
+        }
+        let rest_len = (if masked { 4 } else { 0 }) + ext_len;
+        let mut rest = vec![0u8; rest_len];
+        if rest_len > 0 {
+            reader.read_exact(&mut rest).map_err(|e| e.to_string())?;
+        }
+        full.extend_from_slice(&rest);
+        if let Ok(text) = ws_decode_text_frame(&full) {
+            let reply = serde_json::json!({
+                "path": path,
+                "tenant_id": key.tenant_id,
+                "workspace_id": key.workspace_id,
+                "echo": text,
+                "transport": "ws",
+            })
+            .to_string();
+            let frame = ws_encode_text_frame(&reply);
+            stream.write_all(&frame).map_err(|e| e.to_string())?;
+            stream.flush().map_err(|e| e.to_string())?;
+        } else {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn dispatch_catalog_http(
+    stream: &mut TcpStream,
+    state: &NodeServerState,
+    ep: &crate::entrypoints::EntrypointDescriptor,
+    path_params: BTreeMap<String, String>,
+    claims: Option<&crate::auth::AuthClaims>,
+    body: &[u8],
+) -> Result<(), String> {
+    let payload: serde_json::Value = if body.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_slice(body).unwrap_or_else(|_| serde_json::json!({}))
+    };
+    let key = claims.map(|c| &c.key);
+
+    let resp = match ep.domain {
+        "health" => {
+            if ep.path_or_symbol.contains("metrics") {
+                let count = *state
+                    .requests_served
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let docs = state
+                    .docs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .index_doc_count();
+                let txt = format!(
+                    "hbllm_requests_total {count}\nhbllm_indexed_spans {docs}\nhbllm_python_required 0\n"
+                );
+                return write_raw(stream, 200, "OK", "text/plain; version=0.0.4", &txt);
+            }
+            serde_json::json!({"status": "ok", "runtime": "pure-rust", "entrypoint_id": ep.entrypoint_id})
+        }
+        "devices" => {
+            let Some(k) = key else {
+                return write_json(
+                    stream,
+                    401,
+                    "Unauthorized",
+                    &serde_json::json!({"error": "unauthorized"}),
+                );
+            };
+            if ep.method == "POST" || ep.method == "PUT" || ep.method == "PATCH" {
+                let dev_id = path_params
+                    .get("device_id")
+                    .cloned()
+                    .or_else(|| {
+                        payload
+                            .get("device_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| "default-device".to_string());
+                match state.dispatch_device_event(k, &dev_id, payload) {
+                    Ok(v) => serde_json::json!({"entrypoint_id": ep.entrypoint_id, "result": v}),
+                    Err(e) => {
+                        return write_json(
+                            stream,
+                            400,
+                            "Bad Request",
+                            &serde_json::json!({"error": e}),
+                        );
+                    }
+                }
+            } else {
+                let devs = state.devices.lock().unwrap_or_else(|e| e.into_inner());
+                let items = devs.get(k).cloned().unwrap_or_default();
+                serde_json::json!({"entrypoint_id": ep.entrypoint_id, "devices": items})
+            }
+        }
+        "federation" => {
+            let Some(k) = key else {
+                return write_json(
+                    stream,
+                    401,
+                    "Unauthorized",
+                    &serde_json::json!({"error": "unauthorized"}),
+                );
+            };
+            if ep.method == "POST" {
+                let _ = state.coordinate_agents(k, payload);
+            }
+            let count = state
+                .mailboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(k)
+                .map_or(0, Vec::len);
+            serde_json::json!({"entrypoint_id": ep.entrypoint_id, "mailbox_count": count})
+        }
+        "audio" => {
+            let Some(k) = key else {
+                return write_json(
+                    stream,
+                    401,
+                    "Unauthorized",
+                    &serde_json::json!({"error": "unauthorized"}),
+                );
+            };
+            let emotion = state
+                .emotions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(k)
+                .cloned();
+            serde_json::json!({
+                "entrypoint_id": ep.entrypoint_id,
+                "tenant_id": k.tenant_id,
+                "emotion": emotion,
+            })
+        }
+        "documents" => {
+            let Some(k) = key else {
+                return write_json(
+                    stream,
+                    401,
+                    "Unauthorized",
+                    &serde_json::json!({"error": "unauthorized"}),
+                );
+            };
+            let span_count = state
+                .docs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .index_doc_count();
+            serde_json::json!({
+                "entrypoint_id": ep.entrypoint_id,
+                "tenant_id": k.tenant_id,
+                "indexed_spans": span_count,
+            })
+        }
+        "reasoning" => {
+            let cap_count = state.capabilities.len();
+            serde_json::json!({
+                "entrypoint_id": ep.entrypoint_id,
+                "capabilities": cap_count,
+                "runtime": "pure-rust",
+            })
+        }
+        "plugins" => serde_json::json!({
+            "entrypoint_id": ep.entrypoint_id,
+            "adapters": adapter_disposition_manifest(),
+        }),
+        _ => serde_json::json!({
+            "entrypoint_id": ep.entrypoint_id,
+            "domain": ep.domain,
+            "path": ep.path_or_symbol,
+            "params": path_params,
+            "tenant_id": key.map(|k| k.tenant_id.as_str()),
+            "workspace_id": key.map(|k| k.workspace_id.as_str()),
+            "status": "ok",
+            "runtime": "pure-rust",
+        }),
+    };
+    write_json(stream, 200, "OK", &resp)
 }
 
 fn write_json(

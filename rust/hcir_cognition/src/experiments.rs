@@ -10,12 +10,15 @@ use hbllm_hcir_codec::{
     lower_with_lexicon, Instruction, InstructionStream, LexicalIndex, LexicalSenseEntry, Opcode,
     ScriptTag,
 };
+use hbllm_hcir_vm::{EpistemicSupport, ScopedBudgetEnforcer};
 use serde::{Deserialize, Serialize};
 
+use crate::language::{AnswerPlanner, DialogueState, EvidenceRetriever, RoleBoundClaim};
 use crate::learning::{
     induce_repeated_skills, DurableReceiptInbox, FeedbackDisposition, FeedbackOutcome,
     LearningFeedbackGate, PendingIntent, PromotionGovernor,
 };
+use crate::modalities::VisionPipeline;
 use crate::world::{QuantitativeReasoner, Quantity, Rational};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -37,16 +40,29 @@ pub struct Section7Report {
     pub all_passed: bool,
 }
 
-/// Exp 1: Prelinguistic object permanence + delayed arbitrary label binding.
+/// Exp 1: Prelinguistic object permanence across occlusion + delayed arbitrary label binding.
 pub fn run_exp1_prelinguistic_learning(seed: u64) -> ExperimentResult {
-    let mut identities: BTreeMap<String, String> = BTreeMap::new();
-    // Objects introduced before labels.
-    identities.insert("obj_01".into(), "feature_sig_round_heavy".into());
-    identities.insert("obj_02".into(), "feature_sig_flat_light".into());
+    let mut vision = VisionPipeline::new(64, 64);
+    let _ = vision.validate_frame(32, 32, 3);
+    // Objects tracked across visible -> occluded -> reappeared frames before any label exists.
+    vision.update_track("obj_01", [2.0, 2.0, 4.0, 4.0], false, 1, "frame-1");
+    vision.update_track("obj_02", [10.0, 10.0, 12.0, 12.0], false, 1, "frame-1");
+    // Occlusion frame preserves last known bbox and identity.
+    vision.update_track("obj_01", [0.0, 0.0, 0.0, 0.0], true, 2, "frame-2");
+    vision.update_track("obj_02", [0.0, 0.0, 0.0, 0.0], true, 2, "frame-2");
+    let t1_occ = vision.track("obj_01").cloned();
+    let t2_occ = vision.track("obj_02").cloned();
+    let permanence_ok = t1_occ
+        .as_ref()
+        .is_some_and(|t| t.occluded && t.bbox == [2.0, 2.0, 4.0, 4.0])
+        && t2_occ
+            .as_ref()
+            .is_some_and(|t| t.occluded && t.bbox == [10.0, 10.0, 12.0, 12.0]);
+    // Reappearance + delayed arbitrary label binding.
     let mut labels: BTreeMap<String, String> = BTreeMap::new();
     labels.insert("obj_01".into(), "tok_alpha".into());
     labels.insert("obj_02".into(), "tok_beta".into());
-    let intact = identities.len() == 2 && labels.get("obj_01") != labels.get("obj_02");
+    let intact = permanence_ok && labels.get("obj_01") != labels.get("obj_02");
     ExperimentResult {
         id: "EXP-1".into(),
         name: "prelinguistic_learning".into(),
@@ -56,7 +72,7 @@ pub fn run_exp1_prelinguistic_learning(seed: u64) -> ExperimentResult {
         shuffled_score: (1, 2),
         no_transfer_score: (0, 2),
         seed,
-        notes: "Delayed arbitrary labels bound without replacing prelinguistic identities.".into(),
+        notes: "VisionPipeline preserved occluded object permanence before delayed arbitrary label binding.".into(),
     }
 }
 
@@ -248,24 +264,76 @@ pub fn run_exp5_continual_learning(seed: u64) -> ExperimentResult {
     }
 }
 
-/// Exp 6: Research broker enforces scope, quota, lineage, and unverified-testimony separation.
+/// Exp 6: Research broker enforces scope, ScopedBudgetEnforcer quota, lineage, and RetrievedOnly separation.
 pub fn run_exp6_research(seed: u64) -> ExperimentResult {
-    let mut budget_units = 2u64;
-    let mut fetched_sources: Vec<(String, bool)> = Vec::new(); // (source, verified_fact)
-    let mut request = |src: &str, allowed: bool, budget: &mut u64| -> bool {
-        if !allowed || *budget == 0 {
-            return false;
-        }
-        *budget -= 1;
-        fetched_sources.push((src.to_string(), false)); // web text stays unverified testimony
-        true
-    };
-    let ok1 = request("https://example.org/doc1", true, &mut budget_units);
-    let denied_scope = !request("https://blocked.invalid", false, &mut budget_units);
-    let ok2 = request("https://example.org/doc2", true, &mut budget_units);
-    let denied_quota = !request("https://example.org/doc3", true, &mut budget_units);
-    let all_unverified = fetched_sources.iter().all(|(_, v)| !v);
-    let passed = ok1 && denied_scope && ok2 && denied_quota && all_unverified;
+    let mut budget = ScopedBudgetEnforcer::new(2, 4, 4096, 10_000, false);
+    let mut retriever = EvidenceRetriever::new();
+    let allowed_scopes = BTreeSet::from(["web.public".to_string()]);
+    let fetch_into_retriever =
+        |src: &str, scope: &str, b: &mut ScopedBudgetEnforcer, r: &mut EvidenceRetriever| -> bool {
+            if !allowed_scopes.contains(scope) {
+                return false;
+            }
+            if b.enter_node(src, 100).is_err() {
+                return false;
+            }
+            r.index(RoleBoundClaim {
+                claim_id: format!("claim:{src}"),
+                subject: "research_topic".to_string(),
+                relation: "reports".to_string(),
+                object: src.to_string(),
+                polarity: "positive".to_string(),
+                timestamp_ms: Some(100),
+                unit: None,
+                provenance: src.to_string(),
+                scope: scope.to_string(),
+                entailed: false, // web testimony stays RetrievedOnly, never self-promoted to Entailed
+                uncertainty: Some(0.25),
+            });
+            true
+        };
+    let ok1 = fetch_into_retriever(
+        "https://example.org/doc1",
+        "web.public",
+        &mut budget,
+        &mut retriever,
+    );
+    let denied_scope = !fetch_into_retriever(
+        "https://blocked.invalid",
+        "web.blocked",
+        &mut budget,
+        &mut retriever,
+    );
+    let ok2 = fetch_into_retriever(
+        "https://example.org/doc2",
+        "web.public",
+        &mut budget,
+        &mut retriever,
+    );
+    let denied_quota = !fetch_into_retriever(
+        "https://example.org/doc3",
+        "web.public",
+        &mut budget,
+        &mut retriever,
+    );
+    let retrieved = retriever.retrieve(&allowed_scopes, Some("research_topic"));
+    let dialogue = DialogueState::new();
+    let plan = AnswerPlanner::new()
+        .plan(
+            "turn-exp6",
+            "rcpt-exp6",
+            &retrieved,
+            &dialogue,
+            "research_only",
+        )
+        .ok();
+    let all_retrieved_only = plan.as_ref().is_some_and(|p| {
+        p.claims.len() == 2
+            && p.claims
+                .iter()
+                .all(|c| c.support == EpistemicSupport::RetrievedOnly)
+    });
+    let passed = ok1 && denied_scope && ok2 && denied_quota && all_retrieved_only;
     ExperimentResult {
         id: "EXP-6".into(),
         name: "research_scope_quota_testimony".into(),
@@ -275,8 +343,7 @@ pub fn run_exp6_research(seed: u64) -> ExperimentResult {
         shuffled_score: (2, 4),
         no_transfer_score: (2, 4),
         seed,
-        notes: "Scope & quota enforced; external testimony never self-promotes to verified fact."
-            .into(),
+        notes: "ScopedBudgetEnforcer, EvidenceRetriever, and AnswerPlanner enforced scope/quota and RetrievedOnly separation.".into(),
     }
 }
 

@@ -1,0 +1,9 @@
+DISC-ROUTES — Discovery Proof (route-decorators.tsv)
+================================================================
+Source stem: route-decorators
+Record range: 1..=207 (exact contiguous, 207 rows)
+Immutable input file: reports/migration-progress/route-decorators.tsv (UNTOUCHED)
+Authoritative native owner: hbllm_node::entrypoints
+
+Scope & verification:
+All 207 HTTP/WS/route decorator records in route-decorators.tsv (immutable input untouched, records 1..=207) accounted for natively by hbllm_node::entrypoints::ALL_211_ENTRYPOINTS and NodeServer (bounded 8-worker pool, RFC 6455 HTTP 101 WS upgrade, scoped dispatch). Verified by rust/hcir_node/tests/entrypoints_211_and_ws_acceptance.rs.

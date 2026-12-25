@@ -1,0 +1,28 @@
+ENTRYPOINT-211 — Native Pure-Rust Entrypoint Coverage Proof
+===========================================================
+Authoritative ledger: reports/migration-progress/entrypoint_matrix.tsv (211 rows)
+Immutable columns preserved verbatim; only `native_owner` and `proof` updated.
+
+Implementation owners:
+- rust/hcir_node/src/entrypoints.rs
+  * ALL_211_ENTRYPOINTS: exact static registry matching all 211 entrypoint_id rows:
+    191 HTTP + 8 WEBSOCKET + 3 CLI + 1 MCP + 8 internal service entrypoints.
+  * Pure-Rust FIPS 180-4 SHA-1 + RFC 4648 Base64 + RFC 6455 compute_ws_accept_key.
+  * Path-template matcher match_route_template & two-pass find_entrypoint
+    (literal routes always take precedence over {param} templates).
+- rust/hcir_node/src/server.rs
+  * Bounded 8-worker thread pool (mpsc::sync_channel(64), 5s read/write timeouts,
+    503 Service Unavailable backpressure).
+  * Real RFC 6455 HTTP 101 Switching Protocols WebSocket upgrade + framed text echo
+    across /v1/ws and all 8 catalog WEBSOCKET routes (401 unauth, ?token= or Bearer).
+  * Scoped catalog dispatch for all 191 HTTP routes (auth, admin, cross-tenant 403).
+  * All 8 internal service methods directly on NodeServerState:
+    process_dialogue, execute_capability, schedule_task, emit_proactive_event,
+    coordinate_agents, dispatch_device_event, sleep_consolidate, dialogue_process.
+- rust/hcir_node/src/main.rs
+  * `hbllm-node chat <snapshot_path> <text_query>` plus full CLI subcommand surface.
+
+Regression test:
+- rust/hcir_node/tests/entrypoints_211_and_ws_acceptance.rs
+  (exact 211-row match, RFC 6455 test vector, concurrent HTTP, WS 101 + 401 + echo,
+  all 8 internal service methods, `hbllm-node chat` CLI, cross-tenant 403).

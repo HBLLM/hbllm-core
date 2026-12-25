@@ -568,3 +568,146 @@ fn m2_hcir_codec_cli_inspect_and_quarantine_check() {
     let _ = fs::remove_file(doc_path);
     let _ = fs::remove_file(bundle_path);
 }
+
+#[test]
+fn hcir_document_pure_sexpr_pattern_fuzzy_stream_and_legacy_compat() {
+    use hbllm_hcir_codec::{Instruction, InstructionStream, Opcode};
+
+    let limits = ParseLimits::default();
+
+    // 1. Pattern emits pure S-expression (no embedded JSON braces inside quotes).
+    let pat_doc = HcirDocument::new(HcirBody::Pattern(GraphPattern {
+        nodes: vec![NodePattern {
+            var: "?x".into(),
+            node_type: Some("concept".into()),
+            id: Some("n1".into()),
+            min_confidence: Some(0.5),
+            tags: vec!["phys".into()],
+            attributes: BTreeMap::from([("kind".into(), HcirValue::Str("door".into()))]),
+            fuzzy_memberships: BTreeMap::from([("open".into(), 0.75)]),
+        }],
+        edges: vec![EdgePattern {
+            source: "?x".into(),
+            edge_type: Some("opens".into()),
+            target: "?y".into(),
+            min_weight: Some(1.0),
+            min_semantic_degree: Some(0.6),
+        }],
+    }));
+    let pat_sexpr = encode_hcir_document(&pat_doc, false).expect("encode pure pattern");
+    assert!(
+        pat_sexpr.contains("(nodes (node-pat ") && pat_sexpr.contains("(edges (edge-pat "),
+        "expected pure S-expr graph-pattern, got: {pat_sexpr}"
+    );
+    assert!(
+        !pat_sexpr.contains("{\"nodes\""),
+        "must not embed JSON string in graph-pattern"
+    );
+    assert_eq!(
+        decode_hcir_document(&pat_sexpr, limits, &[]).unwrap(),
+        pat_doc
+    );
+
+    // 2. FuzzyExpr emits pure S-expression (no embedded JSON).
+    let fuzzy_doc = HcirDocument::new(HcirBody::Fuzzy(FuzzyExpr::Or {
+        args: vec![
+            FuzzyExpr::Hedge {
+                hedge: "very".into(),
+                arg: Box::new(FuzzyExpr::Atom {
+                    name: "near".into(),
+                }),
+            },
+            FuzzyExpr::Not {
+                arg: Box::new(FuzzyExpr::Literal { degree: 0.25 }),
+            },
+        ],
+    }));
+    let fuzzy_sexpr = encode_hcir_document(&fuzzy_doc, false).expect("encode pure fuzzy");
+    assert!(
+        fuzzy_sexpr.contains("(fuzzy-expr (or (hedge \"very\" (atom \"near\")) (not (lit 0.25))))"),
+        "unexpected fuzzy S-expr: {fuzzy_sexpr}"
+    );
+    assert_eq!(
+        decode_hcir_document(&fuzzy_sexpr, limits, &[]).unwrap(),
+        fuzzy_doc
+    );
+
+    // 3. InstructionStream emits pure S-expression (including high u64 cost & nested JSON params).
+    let mut params = BTreeMap::new();
+    params.insert("id".into(), serde_json::json!("door-1"));
+    params.insert("arr".into(), serde_json::json!([1, true, null, "දොර"]));
+    params.insert("obj".into(), serde_json::json!({"nested": [2, 3.5]}));
+    params.insert("empty_arr".into(), serde_json::json!([]));
+    params.insert("empty_obj".into(), serde_json::json!({}));
+    let stream_doc = HcirDocument::new(HcirBody::Stream(InstructionStream {
+        id: "s-pure-1".into(),
+        author: "learner".into(),
+        description: "pure sexpr stream".into(),
+        instructions: vec![
+            Instruction {
+                id: "i1".into(),
+                opcode: Opcode::Assert,
+                params,
+                label: Some("start".into()),
+                cost_estimate: u64::MAX,
+            },
+            Instruction {
+                id: "i2".into(),
+                opcode: Opcode::Return,
+                params: BTreeMap::new(),
+                label: None,
+                cost_estimate: 1,
+            },
+        ],
+    }));
+    let stream_sexpr = encode_hcir_document(&stream_doc, true).expect("encode pure stream");
+    assert!(
+        stream_sexpr.contains("(instruction-stream")
+            && stream_sexpr.contains("\"s-pure-1\"")
+            && stream_sexpr.contains("(ins")
+            && stream_sexpr.contains("ASSERT")
+            && stream_sexpr.contains("(u64 \""),
+        "unexpected stream S-expr: {stream_sexpr}"
+    );
+    assert_eq!(
+        decode_hcir_document(&stream_sexpr, limits, &[]).unwrap(),
+        stream_doc
+    );
+
+    // 4. Legacy JSON-string forms remain decodable for full backward compatibility.
+    let HcirBody::Pattern(ref pat) = pat_doc.body else {
+        unreachable!()
+    };
+    let legacy_pat = format!(
+        "(hcir-doc :version 1 (graph-pattern {}))",
+        serde_json::to_string(&serde_json::to_string(pat).unwrap()).unwrap()
+    );
+    assert_eq!(
+        decode_hcir_document(&legacy_pat, limits, &[]).unwrap(),
+        pat_doc
+    );
+
+    let HcirBody::Fuzzy(ref fz) = fuzzy_doc.body else {
+        unreachable!()
+    };
+    let legacy_fz = format!(
+        "(hcir-doc :version 1 (fuzzy-expr {}))",
+        serde_json::to_string(&serde_json::to_string(fz).unwrap()).unwrap()
+    );
+    assert_eq!(
+        decode_hcir_document(&legacy_fz, limits, &[]).unwrap(),
+        fuzzy_doc
+    );
+
+    let HcirBody::Stream(ref st) = stream_doc.body else {
+        unreachable!()
+    };
+    let legacy_st = format!(
+        "(hcir-doc :version 1 (instruction-stream {}))",
+        serde_json::to_string(&serde_json::to_string(st).unwrap()).unwrap()
+    );
+    assert_eq!(
+        decode_hcir_document(&legacy_st, limits, &[]).unwrap(),
+        stream_doc
+    );
+}

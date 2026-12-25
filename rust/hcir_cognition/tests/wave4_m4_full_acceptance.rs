@@ -473,3 +473,69 @@ fn m4_integrated_multimodal_turn_language_and_all_6_section7_experiments() {
     assert_eq!(report.experiments.len(), 6);
     assert!(report.all_passed, "report: {:?}", report.experiments);
 }
+
+#[test]
+fn cortical_5_stage_epistemic_loop_32x32_latency_and_hazard_avoidance() {
+    use hbllm_hcir_cognition::{CorticalInput, CorticalPipeline};
+    use hbllm_hcir_vm::{CognitiveStatus, ScopedBudgetEnforcer};
+    use std::time::Instant;
+
+    let raw = b"grid-32x32-obs";
+    let env = ObservationEnvelope {
+        observation_id: "cort-obs-1".into(),
+        source_id: "cam-grid".into(),
+        modality: "vision".into(),
+        sequence: 1,
+        timestamp_ms: 1_000,
+        clock_domain: "mono".into(),
+        payload_digest: blake3::hash(raw).to_hex().to_string(),
+        payload_bytes_len: raw.len(),
+        allowed_use: "inference".into(),
+        metadata: BTreeMap::new(),
+    };
+    let input = CorticalInput {
+        frame_index: 1,
+        height: 32,
+        width: 32,
+        start: (0, 0),
+        goal: (0, 6),
+        static_barriers: vec![(1, 3)],
+        // Moving hazard forecasted onto (0, 3) on the straight row-0 path between start and goal.
+        hazard_tracks: vec![(0, 2, 0, 1)],
+        hazard_horizon: 2,
+        hazard_threshold: 0.25,
+        observed_objects: vec![("actor".into(), [0.0, 0.0, 1.0, 1.0], false)],
+        raw_observation: raw.to_vec(),
+        envelope: env,
+        principal: Some("agent".into()),
+        granted_scopes: BTreeSet::from(["motor.actuate".to_string()]),
+        now_ms: 1_000,
+        deadline_ms: 5_000,
+    };
+
+    let pipeline = CorticalPipeline::default();
+    let mut vision = VisionPipeline::new(64, 64);
+    let mut world = WorldModel::new();
+    let reasoning = ReasoningEngine::new();
+    let mut budget = ScopedBudgetEnforcer::new(32, 64, 65_536, 10_000, false);
+
+    let t0 = Instant::now();
+    let cycle = pipeline
+        .run_cycle(&input, &mut vision, &mut world, &reasoning, &mut budget)
+        .expect("5-stage cycle");
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    assert!(
+        elapsed_ms <= 45.0,
+        "32x32 cycle exceeded 45ms budget: {elapsed_ms:.2}ms"
+    );
+    assert!(cycle.perception.verified_envelope);
+    assert!(cycle.assimilation.hazard_barriers.contains(&(0, 3)));
+    assert!(cycle.simulation.rollout_reached_goal);
+    // Must avoid BOTH static barrier (1,3) AND predicted hazard (0,3)!
+    assert!(!cycle.simulation.planned_path.contains(&(0, 3)));
+    assert!(!cycle.simulation.planned_path.contains(&(1, 3)));
+    assert!(cycle.deliberation.approved);
+    assert_eq!(cycle.motor.status, CognitiveStatus::Ok);
+    assert!(!cycle.proposed_ops.is_empty());
+}

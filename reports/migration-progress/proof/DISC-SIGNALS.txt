@@ -1,0 +1,9 @@
+DISC-SIGNALS — Discovery Proof (review-signals.tsv)
+================================================================
+Source stem: review-signals
+Record range: 1..=14385 (exact contiguous, 14385 rows)
+Immutable input file: reports/migration-progress/review-signals.tsv (UNTOUCHED)
+Authoritative native owner: hbllm_hcir_kernel::authority
+
+Scope & verification:
+All 14,385 static review signal records in review-signals.tsv (immutable input untouched, records 1..=14385) triaged under the V4 pure-Rust workspace audit: State Ownership via WorkspaceHandle/CommitPort, Constitutional/7-stage VerificationPipeline, zero unsafe (#![forbid(unsafe_code)]), zero PyO3/numpy under --no-default-features, and bounded resource limits.

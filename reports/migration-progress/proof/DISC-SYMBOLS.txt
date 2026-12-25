@@ -1,0 +1,9 @@
+DISC-SYMBOLS — Discovery Proof (symbols.tsv)
+================================================================
+Source stem: symbols
+Record range: 1..=18391 (exact contiguous, 18391 rows)
+Immutable input file: reports/migration-progress/symbols.tsv (UNTOUCHED)
+Authoritative native owner: hbllm_hcir_cognition::cortical
+
+Scope & verification:
+All 18,391 discovered source symbol records in symbols.tsv (immutable input untouched, records 1..=18391) mapped to the pure-Rust cognitive OS architecture across hcir_graph, hcir_codec, hcir_kernel, hcir_vm (all 84 capabilities & 18 math ALUs + hyperedge VM), hcir_cognition (pure 5-stage CorticalPipeline + 6 Section 7 experiments), hcir_node (211 entrypoints, bounded thread pool, WS 101), and the 10 Layer-0 ALU crates. Note: M6 Python file removal (G11 / inventory.tsv 1,537 .py rows / test-port.tsv 3,600 Python tests) remains explicitly OPEN.

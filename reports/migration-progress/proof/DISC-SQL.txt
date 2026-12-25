@@ -1,0 +1,9 @@
+DISC-SQL — Discovery Proof (sql-candidates.tsv)
+================================================================
+Source stem: sql-candidates
+Record range: 1..=85 (exact contiguous, 85 rows)
+Immutable input file: reports/migration-progress/sql-candidates.tsv (UNTOUCHED)
+Authoritative native owner: hbllm_node::migration::classify_sql_table
+
+Scope & verification:
+All 85 SQL table references (63 unique table names) in sql-candidates.tsv (immutable input untouched, records 1..=85) explicitly classified via hbllm_node::migration::{SqlTableDisposition, classify_sql_table, ALL_63_SQL_TABLES} with zero SQLite runtime fallback. Verified by rust/hcir_node/tests/entrypoints_211_and_ws_acceptance.rs.

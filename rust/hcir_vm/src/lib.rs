@@ -20,7 +20,9 @@ pub use abi::{
     CognitiveMode, CognitiveStatus, CompiledCapabilityRoute, ProviderRegistry,
     ScopedBudgetEnforcer,
 };
-pub use capabilities::{CapabilityOutcome, NativeCapabilityRegistry, ALL_84_CAPABILITY_NAMES};
+pub use capabilities::{
+    CapabilityOutcome, CapabilitySyscallRouter, NativeCapabilityRegistry, ALL_84_CAPABILITY_NAMES,
+};
 pub use effects::{
     ActionValidationGateway, AfterReserveHook, DeviceDispatchOwner, EffectIntent,
     EffectLifecycleState, EffectOperationLedger, EffectRecord, TransportOutcome,

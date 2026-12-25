@@ -42,7 +42,8 @@ fn usage() -> &'static str {
   hbllm-node validate-seed <seed.hcir>
   hbllm-node validate-package <manifest.json>
   hbllm-node turn-json <snapshot_path> <request_json_path>
-  hbllm-node turn <snapshot_path> <idempotency_key> <text_query> [memory_node_id]"
+  hbllm-node turn <snapshot_path> <idempotency_key> <text_query> [memory_node_id]
+  hbllm-node chat <snapshot_path> <text_query>"
 }
 
 fn execute_node_turn(
@@ -157,6 +158,28 @@ fn run() -> Result<String, String> {
             let raw = fs::read_to_string(req_path).map_err(|e| e.to_string())?;
             let req: IntegratedRequest = serde_json::from_str(&raw)
                 .map_err(|e| format!("invalid turn request JSON: {e}"))?;
+            execute_node_turn(&cfg, Path::new(snap_s), &req)
+        }
+        "chat" => {
+            let snap_s = args.get(2).ok_or_else(|| usage().to_string())?;
+            let text = args.get(3).ok_or_else(|| usage().to_string())?;
+            let key_hash = blake3::hash(format!("chat:{}", text).as_bytes()).to_hex();
+            let req = IntegratedRequest {
+                idempotency_key: format!("chat:{}", &key_hash[..16]),
+                text_query: text.clone(),
+                language_tag: None,
+                sensor: None,
+                memory_update: None,
+                requested_actuator: None,
+                snn_stimulus: Vec::new(),
+                fuzzy_grades: None,
+                tnorm: TNorm::Product,
+                hedge: Hedge::Somewhat,
+                plan_steps: Vec::new(),
+                plan_budget_limit: 0,
+                policy_version: String::new(),
+                knowledge_version: String::new(),
+            };
             execute_node_turn(&cfg, Path::new(snap_s), &req)
         }
         "turn" => {

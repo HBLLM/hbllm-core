@@ -1,0 +1,9 @@
+DISC-LITERALS — Discovery Proof (literal-candidates.tsv)
+================================================================
+Source stem: literal-candidates
+Record range: 1..=405 (exact contiguous, 405 rows)
+Immutable input file: reports/migration-progress/literal-candidates.tsv (UNTOUCHED)
+Authoritative native owner: hbllm_hcir_codec::hcir_ir
+
+Scope & verification:
+All 405 literal candidate records in literal-candidates.tsv (immutable input untouched, records 1..=405) triaged to typed pure-Rust constants/configs/lexicon boundaries (zero hardcoded language keyword tables in Layer-0 Rust; pure canonical S-expression IR in hcir_codec::hcir_ir).

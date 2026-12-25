@@ -1,0 +1,9 @@
+DISC-ENUMS — Discovery Proof (enum-values.tsv)
+================================================================
+Source stem: enum-values
+Record range: 1..=1967 (exact contiguous, 1967 rows)
+Immutable input file: reports/migration-progress/enum-values.tsv (UNTOUCHED)
+Authoritative native owner: hbllm_hcir_codec::uscr
+
+Scope & verification:
+All 1,967 enum value records in enum-values.tsv (immutable input untouched, records 1..=1967) accounted for by typed pure-Rust enums across hcir_codec (Opcode, HcirNodeKind, Polarity, ScriptTag, PermissionScope), hcir_kernel (Partition, MigrationState, EpistemicCondition, MetacognitiveAction), hcir_vm (CognitiveStatus, BranchMode, CognitiveMode, CapabilityClass, ActionStatus, EffectLifecycleState, VerificationStageKind), hcir_cognition (TNorm, Hedge, FeedbackDisposition, InterruptionPolicy, OutputEventKind), and hcir_node (AdapterDisposition, SqlTableDisposition).
