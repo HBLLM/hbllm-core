@@ -3,9 +3,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hbllm_hcir_codec::{lower_with_lexicon, LexicalIndex, MeaningWithSenses};
+use hbllm_hcir_codec::{
+    lower_with_lexicon, verify_stream, Instruction, InstructionStream, LexicalIndex,
+    MeaningWithSenses, Opcode, StreamLimits,
+};
 use hbllm_hcir_vm::{CognitiveStatus, EpistemicSupport, ResponseClaim, ResponsePlan};
+use hbllm_structure_matcher::{match_relational_schema_with_profile, Pattern, TargetGraph};
 use serde::{Deserialize, Serialize};
+
+use crate::world::WorldModel;
 
 /// Role-bound symbolic claim retaining time, polarity, provenance, and scope.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -155,5 +161,239 @@ impl AnswerPlanner {
             claims,
             action_status,
         )
+    }
+}
+
+// ── Pattern F: 4-Step Unknown Construction Resolution (Zero Keyword Lists) ──
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TemplatePart {
+    Literal { token: String },
+    Slot { name: String },
+}
+
+/// Experience-learned construction template stored in the symbolic mind (zero hardcoded verbs).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ConstructionTemplate {
+    pub id: String,
+    pub language_tag: String,
+    pub parts: Vec<TemplatePart>,
+    pub target_capability: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LearnedConstructionCommit {
+    pub template: ConstructionTemplate,
+    pub skill_stream: InstructionStream,
+    pub resolved_via: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum UnknownResolution {
+    Unified {
+        template_id: String,
+        target_capability: String,
+        bindings: BTreeMap<String, String>,
+    },
+    ResolvedAndLearn {
+        unknown_span: String,
+        bindings: BTreeMap<String, String>,
+        commit: LearnedConstructionCommit,
+    },
+    RequestEvidence {
+        unknown_span: String,
+        partial_bindings: BTreeMap<String, String>,
+    },
+}
+
+/// Language-blind construction grammar implementing `AGENTS.md` Pattern F:
+/// 1. Partial unification binds known slots into `$r0..$rk` & isolates unknown span.
+/// 2. Queries `LexicalIndex` + `EvidenceRetriever` definitions + `hbllm_structure_matcher` analogy.
+/// 3. Falls back to isolated `WorldModel::counterfactual_do` simulation or `RequestEvidence`.
+/// 4. Emits verified `LearnedConstructionCommit` so future utterances unify directly in step 1.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ConstructionGrammar {
+    templates: Vec<ConstructionTemplate>,
+}
+
+impl ConstructionGrammar {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn learn(&mut self, template: ConstructionTemplate) {
+        if !self.templates.iter().any(|t| t.id == template.id) {
+            self.templates.push(template);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.templates.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.templates.is_empty()
+    }
+
+    /// Resolve a token sequence across learned templates using the 4-step Pattern F pipeline.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_4_step(
+        &self,
+        language_tag: &str,
+        tokens: &[&str],
+        lexicon: &LexicalIndex,
+        retriever: &EvidenceRetriever,
+        allowed_scopes: &BTreeSet<String>,
+        analogy: Option<(&Pattern, &TargetGraph)>,
+        world: &WorldModel,
+        sim_facts: &BTreeSet<String>,
+    ) -> UnknownResolution {
+        // Step 1: exact full match over learned constructions.
+        let mut best_partial: Option<(BTreeMap<String, String>, String)> = None;
+        for tmpl in &self.templates {
+            if tmpl.language_tag != language_tag && tmpl.language_tag != "*" {
+                continue;
+            }
+            if tmpl.parts.len() != tokens.len() {
+                continue;
+            }
+            let mut bindings = BTreeMap::new();
+            let mut mismatches = Vec::new();
+            let mut reg_idx = 0usize;
+            for (part, &tok) in tmpl.parts.iter().zip(tokens.iter()) {
+                match part {
+                    TemplatePart::Literal { token } if token == tok => {}
+                    TemplatePart::Literal { .. } => {
+                        mismatches.push(tok.to_string());
+                    }
+                    TemplatePart::Slot { name } => {
+                        bindings.insert(format!("$r{reg_idx}:{name}"), tok.to_string());
+                        reg_idx += 1;
+                    }
+                }
+            }
+            if mismatches.is_empty() {
+                return UnknownResolution::Unified {
+                    template_id: tmpl.id.clone(),
+                    target_capability: tmpl.target_capability.clone(),
+                    bindings,
+                };
+            }
+            if mismatches.len() == 1 && best_partial.is_none() {
+                best_partial = Some((bindings, mismatches.remove(0)));
+            }
+        }
+
+        let (partial_bindings, unknown_span) = best_partial.unwrap_or_else(|| {
+            (
+                BTreeMap::new(),
+                tokens.first().copied().unwrap_or("").to_string(),
+            )
+        });
+        if unknown_span.is_empty() {
+            return UnknownResolution::RequestEvidence {
+                unknown_span,
+                partial_bindings,
+            };
+        }
+
+        // Step 2: Query Lexicon + EvidenceRetriever hypernyms/definitions + structural analogy.
+        let mut resolved_cap: Option<(String, String)> = None;
+        let lex_res = lower_with_lexicon(&unknown_span, Some(language_tag), lexicon);
+        if let Some(sense) = lex_res.token_senses.first().and_then(|s| s.first()) {
+            resolved_cap = Some((sense.symbol_id.clone(), "lexicon_lookup".to_string()));
+        }
+        if resolved_cap.is_none() {
+            let defs = retriever.retrieve(allowed_scopes, Some(&unknown_span));
+            if let Some(claim) = defs.first() {
+                resolved_cap = Some((claim.object.clone(), "evidence_definition".to_string()));
+            }
+        }
+        if resolved_cap.is_none() {
+            if let Some((pat, tgt)) = analogy {
+                if !match_relational_schema_with_profile(pat, tgt, 0.3, "product").is_empty() {
+                    resolved_cap = Some((unknown_span.clone(), "structural_analogy".to_string()));
+                }
+            }
+        }
+
+        // Step 3: Isolated counterfactual simulation fallback; otherwise RequestEvidence.
+        if resolved_cap.is_none() {
+            let (sim_out, applied) = world.counterfactual_do(sim_facts, &unknown_span);
+            if !applied.is_empty() && sim_out.len() >= sim_facts.len() {
+                resolved_cap = Some((unknown_span.clone(), "counterfactual_sim".to_string()));
+            }
+        }
+
+        let Some((target_capability, resolved_via)) = resolved_cap else {
+            return UnknownResolution::RequestEvidence {
+                unknown_span,
+                partial_bindings,
+            };
+        };
+
+        // Step 4: Emit verified LearnedConstructionCommit so future calls unify in Step 1.
+        let parts: Vec<TemplatePart> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, &tok)| {
+                if tok == unknown_span {
+                    TemplatePart::Literal {
+                        token: tok.to_string(),
+                    }
+                } else {
+                    TemplatePart::Slot {
+                        name: format!("arg{i}"),
+                    }
+                }
+            })
+            .collect();
+        let template = ConstructionTemplate {
+            id: format!("cxn:{language_tag}:{unknown_span}"),
+            language_tag: language_tag.to_string(),
+            parts,
+            target_capability: target_capability.clone(),
+        };
+        let skill_stream = InstructionStream {
+            id: format!("skill:{}", template.id),
+            author: "construction_grammar".to_string(),
+            description: format!("learned via {resolved_via}"),
+            instructions: vec![
+                Instruction {
+                    id: "exec".to_string(),
+                    opcode: Opcode::Execute,
+                    params: BTreeMap::from([(
+                        "capability".to_string(),
+                        serde_json::json!(target_capability),
+                    )]),
+                    label: None,
+                    cost_estimate: 1,
+                },
+                Instruction {
+                    id: "ret".to_string(),
+                    opcode: Opcode::Return,
+                    params: BTreeMap::new(),
+                    label: None,
+                    cost_estimate: 0,
+                },
+            ],
+        };
+        if verify_stream(&skill_stream, StreamLimits::default()).is_err() {
+            return UnknownResolution::RequestEvidence {
+                unknown_span,
+                partial_bindings,
+            };
+        }
+        UnknownResolution::ResolvedAndLearn {
+            unknown_span,
+            bindings: partial_bindings,
+            commit: LearnedConstructionCommit {
+                template,
+                skill_stream,
+                resolved_via,
+            },
+        }
     }
 }

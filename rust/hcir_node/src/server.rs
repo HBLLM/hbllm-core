@@ -14,18 +14,23 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hbllm_hcir_codec::SemVer;
 use hbllm_hcir_cognition::{
-    run_all_section7_experiments, IntegratedRequest, IntegratedRuntime, ReasoningEngine,
+    run_all_section7_experiments, IntegratedRequest, IntegratedRuntime, LearningFeedbackGate,
+    ReasoningEngine,
 };
 use hbllm_hcir_kernel::{Host, ScopedPreferenceStore, WorkspaceRuntime};
 use hbllm_hcir_vm::{
-    BranchMode, BusEvent, CapabilityOutcome, CognitiveMode, CognitiveStatus, EpistemicSupport,
-    EventBus, NativeCapabilityRegistry, ResponseClaim, ResponsePlan, ScheduledJob, Scheduler,
-    StreamSession,
+    BranchMode, BusEvent, CapabilityOutcome, CognitiveMode, CognitiveStatus, DeviceDispatchOwner,
+    EpistemicSupport, EventBus, NativeCapabilityRegistry, ResponseClaim, ResponsePlan,
+    ScheduledJob, Scheduler, StreamSession,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{AuthError, AuthService, SessionKey};
-use crate::entrypoints::{all_211_entrypoints, compute_ws_accept_key, find_entrypoint};
+use crate::entrypoints::{
+    all_211_entrypoints, compute_ws_accept_key, entrypoint_audit_summary, find_entrypoint,
+    EntrypointDisposition,
+};
+use crate::hcir_handlers::{dispatch_catalog_http_real, InterventionRecord};
 use crate::large_io::AtomicDocumentStore;
 use crate::network::FederationNode;
 use crate::plugins::{adapter_disposition_manifest, PluginHost};
@@ -310,11 +315,20 @@ pub struct NodeServerState {
     pub mailboxes: Mutex<BTreeMap<SessionKey, Vec<serde_json::Value>>>,
     pub proactive_alerts: Mutex<BTreeMap<SessionKey, Vec<serde_json::Value>>>,
     pub consolidation_runs: Mutex<BTreeMap<SessionKey, u64>>,
+    pub collections: Mutex<BTreeMap<(String, String), BTreeSet<String>>>,
+    pub interventions: Mutex<BTreeMap<String, InterventionRecord>>,
+    pub feedback_gate: Mutex<LearningFeedbackGate>,
+    pub device_owner: Arc<DeviceDispatchOwner>,
     seq_counter: AtomicU64,
 }
 
 impl NodeServerState {
     pub fn new(auth: AuthService, docs: AtomicDocumentStore, data_dir: std::path::PathBuf) -> Self {
+        let ledger_path = data_dir.join("effects.ledger.json");
+        let device_owner = Arc::new(
+            DeviceDispatchOwner::open(&ledger_path)
+                .unwrap_or_else(|e| panic!("failed to open device ledger {ledger_path:?}: {e}")),
+        );
         Self {
             auth: Mutex::new(auth),
             docs: Mutex::new(docs),
@@ -338,6 +352,10 @@ impl NodeServerState {
             mailboxes: Mutex::new(BTreeMap::new()),
             proactive_alerts: Mutex::new(BTreeMap::new()),
             consolidation_runs: Mutex::new(BTreeMap::new()),
+            collections: Mutex::new(BTreeMap::new()),
+            interventions: Mutex::new(BTreeMap::new()),
+            feedback_gate: Mutex::new(LearningFeedbackGate::new()),
+            device_owner,
             seq_counter: AtomicU64::new(1),
         }
     }
@@ -717,8 +735,10 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
             Ok(claims)
         };
 
-    // Real RFC 6455 WebSocket upgrade on `/v1/ws` AND all 8 catalog WEBSOCKET routes.
-    let is_ws_route = path == "/v1/ws" || find_entrypoint("WEBSOCKET", "GET", path).is_some();
+    // Real RFC 6455 WebSocket upgrade on `/v1/ws` and required catalog WS routes;
+    // retired Studio WS routes return HTTP `410 Gone` after auth.
+    let ws_ep = find_entrypoint("WEBSOCKET", "GET", path).map(|(ep, _)| ep);
+    let is_ws_route = path == "/v1/ws" || ws_ep.is_some();
     if is_ws_route && method == "GET" {
         let claims = match verify_auth(false) {
             Ok(c) => c,
@@ -731,6 +751,22 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 );
             }
         };
+        if let Some(ep) = ws_ep {
+            if let EntrypointDisposition::RetiredNonCore { reason } = ep.disposition {
+                return write_json(
+                    &mut stream,
+                    410,
+                    "Gone",
+                    &serde_json::json!({
+                        "error": "endpoint_retired",
+                        "disposition": "retired_non_core",
+                        "entrypoint_id": ep.entrypoint_id,
+                        "path": ep.path_or_symbol,
+                        "reason": reason,
+                    }),
+                );
+            }
+        }
         if upgrade_hdr.as_deref() == Some("websocket") {
             let Some(key_hdr) = ws_key.as_deref() else {
                 return write_json(
@@ -748,7 +784,7 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 .write_all(handshake.as_bytes())
                 .map_err(|e| e.to_string())?;
             stream.flush().map_err(|e| e.to_string())?;
-            let _ = handle_ws_session(&mut stream, &mut reader, path, &claims.key);
+            let _ = handle_ws_session(&mut stream, &mut reader, state, path, &claims.key);
             return Ok(());
         }
         return write_json(
@@ -794,6 +830,7 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 "llm_dependency": "none",
                 "routes": route_catalog(),
                 "entrypoint_count": all_211_entrypoints().len(),
+                "entrypoint_audit": entrypoint_audit_summary(),
                 "adapters": adapter_disposition_manifest(),
             }),
         ),
@@ -909,41 +946,80 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
             }
             write_raw(&mut stream, 200, "OK", "text/event-stream", &out)
         }
-        ("POST", "/v1/chat/completions") => {
-            if let Err((code, msg)) = verify_auth(false) {
-                return write_json(
-                    &mut stream,
-                    code,
-                    "Error",
-                    &serde_json::json!({"error": msg}),
-                );
-            }
-            write_json(
-                &mut stream,
-                200,
-                "OK",
-                &serde_json::json!({
-                    "object": "chat.completion",
-                    "model": "hbllm-hcir-pure-rust",
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "pure-hcir-ok"}, "finish_reason": "stop"}]
-                }),
-            )
-        }
         ("POST", "/mcp") => {
-            if let Err((code, msg)) = verify_auth(false) {
-                return write_json(
-                    &mut stream,
-                    code,
-                    "Error",
-                    &serde_json::json!({"error": msg}),
-                );
-            }
+            let claims = match verify_auth(false) {
+                Ok(c) => c,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
             let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
             let id = req.get("id").cloned().unwrap_or(serde_json::json!(null));
             let rpc_method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
             let result = match rpc_method {
-                "tools/list" => serde_json::json!({"tools": [{"name": "hcir_health"}]}),
-                "tools/call" => serde_json::json!({"status": "ok", "runtime": "pure-rust"}),
+                "initialize" => serde_json::json!({
+                    "protocolVersion": "2024-11-05",
+                    "serverInfo": {"name": "hbllm-node", "version": "0.1.0"},
+                    "capabilities": {"tools": {}},
+                }),
+                "tools/list" => {
+                    let tools: Vec<serde_json::Value> = state
+                        .capabilities
+                        .names()
+                        .into_iter()
+                        .filter(|n| *n != "code.python_ast")
+                        .map(|n| serde_json::json!({"name": n, "description": "Pure-Rust HCIR capability"}))
+                        .collect();
+                    serde_json::json!({"tools": tools, "count": tools.len()})
+                }
+                "tools/call" => {
+                    let params = req.get("params").cloned().unwrap_or_default();
+                    let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    if name.is_empty() || name == "hcir_health" {
+                        serde_json::json!({"status": "ok", "runtime": "pure-rust"})
+                    } else {
+                        let args = params
+                            .get("arguments")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        let scopes: BTreeSet<String> = [
+                            "math.read",
+                            "math.propose",
+                            "kb.read",
+                            "planning.read",
+                            "io.read",
+                            "state.write",
+                        ]
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect();
+                        let mode = if name.starts_with("math.")
+                            || name.starts_with("planning.")
+                            || name.starts_with("knowledge.explain")
+                            || name == "memory.recall"
+                            || name == "agents.list"
+                            || name == "agents.status"
+                        {
+                            CognitiveMode::ReadOnly
+                        } else {
+                            CognitiveMode::Execute
+                        };
+                        let out = state.execute_capability(
+                            &claims.key,
+                            name,
+                            BranchMode::Live,
+                            mode,
+                            &scopes,
+                            &args,
+                        );
+                        serde_json::to_value(out).unwrap_or_default()
+                    }
+                }
                 _ => serde_json::json!({"error": "unknown method"}),
             };
             write_json(
@@ -1065,7 +1141,7 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 &serde_json::json!({"adapters": adapter_disposition_manifest()}),
             )
         }
-        ("GET", "/v1/admin/tenants") | ("GET", "/v1/admin/interventions") => {
+        ("GET", "/v1/admin/tenants") => {
             if let Err((code, msg)) = verify_auth(true) {
                 return write_json(
                     &mut stream,
@@ -1079,6 +1155,29 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 200,
                 "OK",
                 &serde_json::json!({"endpoint": path, "items": []}),
+            )
+        }
+        ("GET", "/v1/admin/interventions") => {
+            if let Err((code, msg)) = verify_auth(true) {
+                return write_json(
+                    &mut stream,
+                    code,
+                    "Error",
+                    &serde_json::json!({"error": msg}),
+                );
+            }
+            let items: Vec<InterventionRecord> = state
+                .interventions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .cloned()
+                .collect();
+            write_json(
+                &mut stream,
+                200,
+                "OK",
+                &serde_json::json!({"endpoint": path, "items": items}),
             )
         }
         ("POST", "/v1/admin/revoke") => {
@@ -1148,13 +1247,21 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                         );
                     }
                 }
-                return dispatch_catalog_http(
-                    &mut stream,
+                let reply = dispatch_catalog_http_real(
                     state,
                     ep,
                     path_params,
+                    query,
                     claims_opt.as_ref(),
                     &body,
+                    now_ms(),
+                );
+                return write_raw(
+                    &mut stream,
+                    reply.code,
+                    reply.reason,
+                    reply.content_type,
+                    &reply.body,
                 );
             }
             write_json(
@@ -1170,10 +1277,10 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
 fn handle_ws_session(
     stream: &mut TcpStream,
     reader: &mut BufReader<TcpStream>,
+    state: &NodeServerState,
     path: &str,
     key: &SessionKey,
 ) -> Result<(), String> {
-    // Read at most one client frame (or loop until close/EOF/timeout) and echo scoped ack.
     loop {
         let mut hdr = [0u8; 2];
         if reader.read_exact(&mut hdr).is_err() {
@@ -1181,7 +1288,6 @@ fn handle_ws_session(
         }
         let opcode = hdr[0] & 0x0F;
         if opcode == 0x08 {
-            // Connection Close frame.
             let _ = stream.write_all(&[0x88, 0x00]);
             let _ = stream.flush();
             break;
@@ -1218,13 +1324,49 @@ fn handle_ws_session(
         }
         full.extend_from_slice(&rest);
         if let Ok(text) = ws_decode_text_frame(&full) {
-            let reply = serde_json::json!({
-                "path": path,
-                "tenant_id": key.tenant_id,
-                "workspace_id": key.workspace_id,
-                "echo": text,
-                "transport": "ws",
-            })
+            let reply = if let Ok(cmd) = serde_json::from_str::<serde_json::Value>(&text) {
+                match cmd.get("op").and_then(|v| v.as_str()) {
+                    Some("turn") => {
+                        let ikey = cmd
+                            .get("idempotency_key")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("ws-turn");
+                        let q = cmd.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                        match state.dialogue_process(key, ikey, q) {
+                            Ok(rcpt) => serde_json::json!({
+                                "path": path,
+                                "op": "turn",
+                                "tenant_id": key.tenant_id,
+                                "workspace_id": key.workspace_id,
+                                "receipt": rcpt,
+                                "transport": "ws",
+                            }),
+                            Err(e) => serde_json::json!({
+                                "path": path,
+                                "op": "turn",
+                                "error": e,
+                                "transport": "ws",
+                            }),
+                        }
+                    }
+                    _ => serde_json::json!({
+                        "path": path,
+                        "op": "pong",
+                        "tenant_id": key.tenant_id,
+                        "workspace_id": key.workspace_id,
+                        "echo": text,
+                        "transport": "ws",
+                    }),
+                }
+            } else {
+                serde_json::json!({
+                    "path": path,
+                    "tenant_id": key.tenant_id,
+                    "workspace_id": key.workspace_id,
+                    "echo": text,
+                    "transport": "ws",
+                })
+            }
             .to_string();
             let frame = ws_encode_text_frame(&reply);
             stream.write_all(&frame).map_err(|e| e.to_string())?;
@@ -1234,164 +1376,6 @@ fn handle_ws_session(
         }
     }
     Ok(())
-}
-
-fn dispatch_catalog_http(
-    stream: &mut TcpStream,
-    state: &NodeServerState,
-    ep: &crate::entrypoints::EntrypointDescriptor,
-    path_params: BTreeMap<String, String>,
-    claims: Option<&crate::auth::AuthClaims>,
-    body: &[u8],
-) -> Result<(), String> {
-    let payload: serde_json::Value = if body.is_empty() {
-        serde_json::json!({})
-    } else {
-        serde_json::from_slice(body).unwrap_or_else(|_| serde_json::json!({}))
-    };
-    let key = claims.map(|c| &c.key);
-
-    let resp = match ep.domain {
-        "health" => {
-            if ep.path_or_symbol.contains("metrics") {
-                let count = *state
-                    .requests_served
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let docs = state
-                    .docs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .index_doc_count();
-                let txt = format!(
-                    "hbllm_requests_total {count}\nhbllm_indexed_spans {docs}\nhbllm_python_required 0\n"
-                );
-                return write_raw(stream, 200, "OK", "text/plain; version=0.0.4", &txt);
-            }
-            serde_json::json!({"status": "ok", "runtime": "pure-rust", "entrypoint_id": ep.entrypoint_id})
-        }
-        "devices" => {
-            let Some(k) = key else {
-                return write_json(
-                    stream,
-                    401,
-                    "Unauthorized",
-                    &serde_json::json!({"error": "unauthorized"}),
-                );
-            };
-            if ep.method == "POST" || ep.method == "PUT" || ep.method == "PATCH" {
-                let dev_id = path_params
-                    .get("device_id")
-                    .cloned()
-                    .or_else(|| {
-                        payload
-                            .get("device_id")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_else(|| "default-device".to_string());
-                match state.dispatch_device_event(k, &dev_id, payload) {
-                    Ok(v) => serde_json::json!({"entrypoint_id": ep.entrypoint_id, "result": v}),
-                    Err(e) => {
-                        return write_json(
-                            stream,
-                            400,
-                            "Bad Request",
-                            &serde_json::json!({"error": e}),
-                        );
-                    }
-                }
-            } else {
-                let devs = state.devices.lock().unwrap_or_else(|e| e.into_inner());
-                let items = devs.get(k).cloned().unwrap_or_default();
-                serde_json::json!({"entrypoint_id": ep.entrypoint_id, "devices": items})
-            }
-        }
-        "federation" => {
-            let Some(k) = key else {
-                return write_json(
-                    stream,
-                    401,
-                    "Unauthorized",
-                    &serde_json::json!({"error": "unauthorized"}),
-                );
-            };
-            if ep.method == "POST" {
-                let _ = state.coordinate_agents(k, payload);
-            }
-            let count = state
-                .mailboxes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(k)
-                .map_or(0, Vec::len);
-            serde_json::json!({"entrypoint_id": ep.entrypoint_id, "mailbox_count": count})
-        }
-        "audio" => {
-            let Some(k) = key else {
-                return write_json(
-                    stream,
-                    401,
-                    "Unauthorized",
-                    &serde_json::json!({"error": "unauthorized"}),
-                );
-            };
-            let emotion = state
-                .emotions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(k)
-                .cloned();
-            serde_json::json!({
-                "entrypoint_id": ep.entrypoint_id,
-                "tenant_id": k.tenant_id,
-                "emotion": emotion,
-            })
-        }
-        "documents" => {
-            let Some(k) = key else {
-                return write_json(
-                    stream,
-                    401,
-                    "Unauthorized",
-                    &serde_json::json!({"error": "unauthorized"}),
-                );
-            };
-            let span_count = state
-                .docs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .index_doc_count();
-            serde_json::json!({
-                "entrypoint_id": ep.entrypoint_id,
-                "tenant_id": k.tenant_id,
-                "indexed_spans": span_count,
-            })
-        }
-        "reasoning" => {
-            let cap_count = state.capabilities.len();
-            serde_json::json!({
-                "entrypoint_id": ep.entrypoint_id,
-                "capabilities": cap_count,
-                "runtime": "pure-rust",
-            })
-        }
-        "plugins" => serde_json::json!({
-            "entrypoint_id": ep.entrypoint_id,
-            "adapters": adapter_disposition_manifest(),
-        }),
-        _ => serde_json::json!({
-            "entrypoint_id": ep.entrypoint_id,
-            "domain": ep.domain,
-            "path": ep.path_or_symbol,
-            "params": path_params,
-            "tenant_id": key.map(|k| k.tenant_id.as_str()),
-            "workspace_id": key.map(|k| k.workspace_id.as_str()),
-            "status": "ok",
-            "runtime": "pure-rust",
-        }),
-    };
-    write_json(stream, 200, "OK", &resp)
 }
 
 fn write_json(

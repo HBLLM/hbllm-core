@@ -60,6 +60,17 @@ pub struct PinnedRead {
     pub digest: String,
 }
 
+/// Ranked span search hit resolved from active, non-forgotten document generations.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpanSearchHit {
+    pub doc_id: String,
+    pub span_id: String,
+    pub ordinal: usize,
+    pub score: f64,
+    pub text: String,
+    pub generation: u64,
+}
+
 /// Atomic LargeIO document publisher backed by `NativeHybridSpanIndex` + `ErasureFence`.
 pub struct AtomicDocumentStore {
     path: PathBuf,
@@ -261,6 +272,74 @@ impl AtomicDocumentStore {
 
     pub fn is_forgotten(&self, doc_id: &str) -> bool {
         !self.catalog.erasure_fence.allow_restore(doc_id)
+    }
+
+    /// Hybrid BM25 + dense span query scoped strictly to `tenant_id` over active,
+    /// non-forgotten document generations.
+    pub fn query_spans(
+        &self,
+        tenant_id: &str,
+        query_text: &str,
+        top_k: usize,
+        doc_ids: Option<Vec<String>>,
+    ) -> Vec<SpanSearchHit> {
+        if query_text.trim().is_empty() || top_k == 0 {
+            return Vec::new();
+        }
+        let hits = self
+            .index
+            .query(tenant_id, query_text, top_k, None, None, doc_ids);
+        let mut out = Vec::with_capacity(hits.len());
+        for (span_id, doc_id, ordinal, score, _, _, _, _, _, _) in hits {
+            if !self.catalog.erasure_fence.allow_restore(&doc_id) {
+                continue;
+            }
+            let Some(&gen) = self.catalog.active_generations.get(&doc_id) else {
+                continue;
+            };
+            let Some(doc) = self
+                .catalog
+                .generations
+                .get(&doc_id)
+                .and_then(|m| m.get(&gen))
+            else {
+                continue;
+            };
+            if doc.tenant_id != tenant_id {
+                continue;
+            }
+            let text = doc.spans.get(ordinal).cloned().unwrap_or_default();
+            out.push(SpanSearchHit {
+                doc_id,
+                span_id,
+                ordinal,
+                score,
+                text,
+                generation: gen,
+            });
+        }
+        out
+    }
+
+    /// List all active, non-forgotten document generations owned by `tenant_id`.
+    pub fn list_tenant_docs(&self, tenant_id: &str) -> Vec<StagedDocument> {
+        let mut out = Vec::new();
+        for (doc_id, &gen) in &self.catalog.active_generations {
+            if !self.catalog.erasure_fence.allow_restore(doc_id) {
+                continue;
+            }
+            if let Some(doc) = self
+                .catalog
+                .generations
+                .get(doc_id)
+                .and_then(|m| m.get(&gen))
+            {
+                if doc.tenant_id == tenant_id {
+                    out.push(doc.clone());
+                }
+            }
+        }
+        out
     }
 }
 

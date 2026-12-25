@@ -539,3 +539,194 @@ fn cortical_5_stage_epistemic_loop_32x32_latency_and_hazard_avoidance() {
     assert_eq!(cycle.motor.status, CognitiveStatus::Ok);
     assert!(!cycle.proposed_ops.is_empty());
 }
+
+#[test]
+fn transition_kb_pattern_d_habenular_ior_subgoal_stack_construction_grammar_and_folding() {
+    use hbllm_hcir_cognition::{
+        fold_trace_with_library, ConstructionGrammar, ConstructionTemplate, HabenularIOR,
+        HypothesisType, SubgoalStack, TemplatePart, TransitionHypothesis, TransitionKnowledgeBase,
+        UnknownResolution,
+    };
+
+    // 1. Pattern D: TransitionKnowledgeBase admits ONLY verified RemoteMechanism non-avatar/non-walkable.
+    let mut kb = TransitionKnowledgeBase::new();
+    kb.avatar_features.insert("feat:self_move".into());
+    kb.walkable_features.insert("feat:floor".into());
+    assert!(!kb.admit_hypothesis(&TransitionHypothesis {
+        hypothesis_type: HypothesisType::LocalTransition,
+        premise_feature: "feat:switch".into(),
+        action: "press".into(),
+        predicted_outcome: "door_open".into(),
+        verified: true,
+    }));
+    assert!(!kb.admit_hypothesis(&TransitionHypothesis {
+        hypothesis_type: HypothesisType::RemoteMechanism,
+        premise_feature: "feat:self_move".into(),
+        action: "step".into(),
+        predicted_outcome: "moved".into(),
+        verified: true,
+    }));
+    assert!(!kb.admit_hypothesis(&TransitionHypothesis {
+        hypothesis_type: HypothesisType::RemoteMechanism,
+        premise_feature: "feat:floor".into(),
+        action: "step".into(),
+        predicted_outcome: "moved".into(),
+        verified: true,
+    }));
+    assert!(kb.admit_hypothesis(&TransitionHypothesis {
+        hypothesis_type: HypothesisType::RemoteMechanism,
+        premise_feature: "feat:switch".into(),
+        action: "press".into(),
+        predicted_outcome: "door_open".into(),
+        verified: true,
+    }));
+    assert_eq!(
+        kb.actuator_features,
+        BTreeSet::from(["feat:switch".to_string()])
+    );
+    kb.observe("s0", "press", "open");
+    assert!(kb.posterior_prob("s0", "press", "open") > 0.5);
+
+    // 2. HabenularIOR suppression + decay & SubgoalStack surprise invalidation.
+    let mut ior = HabenularIOR::new(1.0, 0.5);
+    ior.record_failure("s0", "bump", 1.2);
+    assert!(ior.is_inhibited("s0", "bump"));
+    ior.decay_step();
+    assert!(!ior.is_inhibited("s0", "bump"));
+
+    let mut stack = SubgoalStack::new(8);
+    stack.push("g1").unwrap();
+    stack.push("g2").unwrap();
+    assert_eq!(stack.invalidate_on_surprise(0.1, 0.5), 0);
+    assert_eq!(stack.invalidate_on_surprise(0.8, 0.5), 2);
+    assert!(stack.is_empty());
+
+    // 3. Pattern F: 4-step unknown construction resolution + commit + reuse.
+    let mut grammar = ConstructionGrammar::new();
+    grammar.learn(ConstructionTemplate {
+        id: "cxn:en:open".into(),
+        language_tag: "en".into(),
+        parts: vec![
+            TemplatePart::Literal {
+                token: "open".into(),
+            },
+            TemplatePart::Slot {
+                name: "target".into(),
+            },
+        ],
+        target_capability: "motor.activate".into(),
+    });
+    let mut lex = LexicalIndex::new();
+    lex.insert_sense(LexicalSenseEntry {
+        language_tag: "en".into(),
+        surface_normalized: "unlatch".into(),
+        sense_id: "sense:unlatch".into(),
+        symbol_id: "motor.interact".into(),
+        prior_weight: 1.0,
+    });
+    let ret = EvidenceRetriever::new();
+    let wm = WorldModel::new();
+    let scopes = BTreeSet::new();
+    let facts = BTreeSet::new();
+
+    let r1 = grammar.resolve_4_step(
+        "en",
+        &["unlatch", "gate"],
+        &lex,
+        &ret,
+        &scopes,
+        None,
+        &wm,
+        &facts,
+    );
+    let commit = match r1 {
+        UnknownResolution::ResolvedAndLearn { commit, .. } => commit,
+        other => panic!("expected ResolvedAndLearn, got {other:?}"),
+    };
+    grammar.learn(commit.template);
+    let r2 = grammar.resolve_4_step(
+        "en",
+        &["unlatch", "hatch"],
+        &lex,
+        &ret,
+        &scopes,
+        None,
+        &wm,
+        &facts,
+    );
+    assert!(matches!(
+        r2,
+        UnknownResolution::Unified {
+            target_capability,
+            ..
+        } if target_capability == "motor.interact"
+    ));
+
+    // Unresolvable unknown span returns RequestEvidence.
+    let r3 = grammar.resolve_4_step(
+        "en",
+        &["blorgify", "hatch"],
+        &lex,
+        &ret,
+        &scopes,
+        None,
+        &wm,
+        &facts,
+    );
+    assert!(matches!(r3, UnknownResolution::RequestEvidence { .. }));
+
+    // 4. Bottom-up hierarchical folding (`Opcode::Call`).
+    let mk_trace = |id: &str| InstructionStream {
+        id: id.into(),
+        author: "ep".into(),
+        description: "".into(),
+        instructions: vec![
+            Instruction {
+                id: "1".into(),
+                opcode: Opcode::Query,
+                params: BTreeMap::from([("id".into(), serde_json::json!("x"))]),
+                label: None,
+                cost_estimate: 1,
+            },
+            Instruction {
+                id: "2".into(),
+                opcode: Opcode::Assert,
+                params: BTreeMap::from([("id".into(), serde_json::json!("y"))]),
+                label: None,
+                cost_estimate: 1,
+            },
+            Instruction {
+                id: "3".into(),
+                opcode: Opcode::Return,
+                params: BTreeMap::new(),
+                label: None,
+                cost_estimate: 0,
+            },
+        ],
+    };
+    let cands = induce_repeated_skills(&[mk_trace("t1"), mk_trace("t2")], 2, 2);
+    let qa_cand = cands
+        .iter()
+        .find(|c| {
+            c.stream.instructions.first().map(|i| i.opcode) == Some(Opcode::Query)
+                && c.stream.instructions.get(1).map(|i| i.opcode) == Some(Opcode::Assert)
+        })
+        .expect("Query+Assert candidate induced");
+    let mut gov = PromotionGovernor::new();
+    gov.promote(
+        qa_cand,
+        &CandidatePromotion {
+            candidate_id: qa_cand.skill_id.clone(),
+            base_generation: 1,
+            synthetic_only: false,
+            approved: true,
+        },
+        1,
+        BTreeSet::new(),
+    )
+    .unwrap();
+    let folded = fold_trace_with_library(&mk_trace("big"), &gov).unwrap();
+    assert_eq!(folded.instructions.len(), 2);
+    assert_eq!(folded.instructions[0].opcode, Opcode::Call);
+    assert_eq!(folded.instructions[1].opcode, Opcode::Return);
+}

@@ -15,7 +15,10 @@ pub mod sensory_primitives;
 pub mod speech_features;
 pub mod speech_synth;
 pub mod streaming_vad;
+pub mod vision_engine;
 pub mod visual_features;
+
+pub use vision_engine::{VisionEngine, VisionError};
 
 #[cfg(feature = "python")]
 pub mod python;

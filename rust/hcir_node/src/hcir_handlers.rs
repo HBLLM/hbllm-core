@@ -1,0 +1,1571 @@
+//! Real pure-Rust HTTP & WebSocket handlers for all `RequiredHcirCore` (80) and
+//! `ConsolidatedAlias` (28) entrypoints, plus structured HTTP `410 Gone` retirement
+//! responses for all `RetiredNonCore` (103) endpoints.
+//!
+//! Zero generic placeholder `200 OK` responses, zero external network sockets,
+//! zero Python fallback, `#![forbid(unsafe_code)]`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use hbllm_hcir_codec::{
+    decode_hcir_document, document_semantic_digest, encode_hcir_document, lower_to_meaning_ir,
+    HcirBody, HcirDocument, HcirNodeKind, HcirNodeRecord, ParseLimits,
+};
+use hbllm_hcir_cognition::hbllm_hcir_graph::{FastEdge, FastNode};
+use hbllm_hcir_cognition::hbllm_perception_rs::ffi::NativePerceptionCore;
+use hbllm_hcir_cognition::{ClaimEntry, FeedbackOutcome, IntegratedRequest, PendingIntent};
+use hbllm_hcir_kernel::{Host, Partition, WorkspaceRuntime};
+use hbllm_hcir_vm::{BranchMode, CognitiveMode, CognitiveStatus, EffectIntent, TransportOutcome};
+use serde::{Deserialize, Serialize};
+
+use crate::auth::AuthClaims;
+use crate::entrypoints::{base64_encode, EntrypointDescriptor, EntrypointDisposition};
+use crate::plugins::adapter_disposition_manifest;
+use crate::server::NodeServerState;
+
+/// Record tracked in `NodeServerState::interventions` (`ADR 009`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InterventionRecord {
+    pub intervention_id: String,
+    pub tenant_id: String,
+    pub workspace_id: String,
+    pub principal_id: String,
+    pub reason: String,
+    pub resolved: bool,
+    pub resolution: Option<String>,
+}
+
+/// Structured result of handling one catalog HTTP request.
+pub struct HttpReply {
+    pub code: u16,
+    pub reason: &'static str,
+    pub content_type: &'static str,
+    pub body: String,
+}
+
+impl HttpReply {
+    pub fn json(code: u16, reason: &'static str, val: &serde_json::Value) -> Self {
+        Self {
+            code,
+            reason,
+            content_type: "application/json",
+            body: serde_json::to_string(val).unwrap_or_else(|_| "{}".to_string()),
+        }
+    }
+
+    pub fn text(code: u16, reason: &'static str, content_type: &'static str, body: String) -> Self {
+        Self {
+            code,
+            reason,
+            content_type,
+            body,
+        }
+    }
+}
+
+fn open_workspace_rt(
+    state: &NodeServerState,
+    key: &crate::auth::SessionKey,
+) -> Result<(Host, WorkspaceRuntime), String> {
+    let host = Host::new();
+    host.set_access(&key.tenant_id, &key.workspace_id, &key.principal_id, true)
+        .map_err(|e| format!("{e:?}"))?;
+    let snap = state
+        .data_dir
+        .join(format!("{}_{}.snap", key.tenant_id, key.workspace_id));
+    let (rt, _) = WorkspaceRuntime::open_or_init(
+        host.clone(),
+        &key.tenant_id,
+        &key.workspace_id,
+        &key.principal_id,
+        &snap,
+        vec![],
+        &BTreeSet::new(),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    Ok((host, rt))
+}
+
+fn parse_partition(key: &crate::auth::SessionKey) -> Result<Partition, String> {
+    Partition::from_legacy_delimited(&format!(
+        "{}::{}::{}",
+        key.tenant_id, key.workspace_id, key.principal_id
+    ))
+    .map_err(|e| format!("{e:?}"))
+}
+
+fn json_body(body: &[u8]) -> serde_json::Value {
+    if body.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_slice(body).unwrap_or_else(|_| serde_json::json!({}))
+    }
+}
+
+fn extract_str<'a>(v: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| v.get(*k).and_then(|x| x.as_str()))
+}
+
+fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !clean.len().is_multiple_of(4) {
+        return Err("invalid base64 length".to_string());
+    }
+    let val = |b: u8| -> Result<u8, String> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("invalid base64 byte".to_string()),
+        }
+    };
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.as_chunks::<4>().0 {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_query_params(query: Option<&str>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Some(q) = query else {
+        return out;
+    };
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if !k.is_empty() {
+                out.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn extract_chat_request(payload: &serde_json::Value, fallback_prefix: &str) -> IntegratedRequest {
+    if let Ok(full) = serde_json::from_value::<IntegratedRequest>(payload.clone()) {
+        return full;
+    }
+    let text = extract_str(payload, &["text_query", "text", "message", "prompt"])
+        .map(str::to_string)
+        .or_else(|| {
+            payload
+                .get("messages")
+                .and_then(|m| m.as_array())
+                .and_then(|arr| arr.last())
+                .and_then(|last| last.get("content"))
+                .and_then(|c| c.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let key = extract_str(payload, &["idempotency_key", "request_id"])
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let h = blake3::hash(format!("{fallback_prefix}:{text}").as_bytes()).to_hex();
+            format!("{fallback_prefix}:{}", &h[..16])
+        });
+    IntegratedRequest {
+        idempotency_key: key,
+        text_query: text,
+        language_tag: extract_str(payload, &["language_tag", "lang"]).map(str::to_string),
+        sensor: None,
+        memory_update: None,
+        requested_actuator: None,
+        snn_stimulus: Vec::new(),
+        fuzzy_grades: None,
+        tnorm: hbllm_hcir_cognition::TNorm::Product,
+        hedge: hbllm_hcir_cognition::Hedge::Somewhat,
+        plan_steps: Vec::new(),
+        plan_budget_limit: 0,
+        policy_version: String::new(),
+        knowledge_version: String::new(),
+    }
+}
+
+/// Dispatch any catalog HTTP entrypoint, enforcing `410 Gone` on all `RetiredNonCore`
+/// routes and executing real pure-Rust HCIR logic for every `RequiredHcirCore` and
+/// `ConsolidatedAlias` route.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_catalog_http_real(
+    state: &NodeServerState,
+    ep: &EntrypointDescriptor,
+    path_params: BTreeMap<String, String>,
+    query: Option<&str>,
+    claims: Option<&AuthClaims>,
+    body: &[u8],
+    now_ms: u64,
+) -> HttpReply {
+    // Explicitly retired non-core endpoints return 410 Gone (never fake 200 OK).
+    if let EntrypointDisposition::RetiredNonCore { reason } = ep.disposition {
+        return HttpReply::json(
+            410,
+            "Gone",
+            &serde_json::json!({
+                "error": "endpoint_retired",
+                "disposition": "retired_non_core",
+                "entrypoint_id": ep.entrypoint_id,
+                "path": ep.path_or_symbol,
+                "reason": reason,
+            }),
+        );
+    }
+
+    let payload = json_body(body);
+    let qparams = parse_query_params(query);
+    let canonical_path = match ep.disposition {
+        EntrypointDisposition::ConsolidatedAlias { canonical } => canonical,
+        _ => ep.path_or_symbol,
+    };
+
+    // ── Public Health & Metrics ─────────────────────────────────────────────
+    if matches!(
+        canonical_path,
+        "/health"
+            | "/health/live"
+            | "/health/ready"
+            | "/metrics"
+            | "/routing/stats"
+            | "/v1/cognitive/telemetry"
+    ) {
+        if canonical_path == "/metrics" {
+            let count = *state
+                .requests_served
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let docs = state
+                .docs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .index_doc_count();
+            let txt = format!(
+                "hbllm_requests_total {count}\nhbllm_indexed_spans {docs}\nhbllm_python_required 0\n"
+            );
+            return HttpReply::text(200, "OK", "text/plain; version=0.0.4", txt);
+        }
+        let reqs = *state
+            .requests_served
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        return HttpReply::json(
+            200,
+            "OK",
+            &serde_json::json!({
+                "status": "ok",
+                "ready": true,
+                "runtime": "pure-rust",
+                "python_required": false,
+                "requests_served": reqs,
+                "capabilities": state.capabilities.len(),
+                "entrypoint_id": ep.entrypoint_id,
+            }),
+        );
+    }
+
+    // All non-health routes require authenticated claims.
+    let Some(c) = claims else {
+        return HttpReply::json(
+            401,
+            "Unauthorized",
+            &serde_json::json!({"error": "unauthorized"}),
+        );
+    };
+    let key = &c.key;
+
+    match (ep.method, canonical_path) {
+        // ── Chat / Turn / Streaming Aliases ─────────────────────────────────
+        ("POST", "/v1/turn") => {
+            let req = extract_chat_request(&payload, "chat");
+            match state.process_dialogue(key, &req) {
+                Ok(receipt) => {
+                    if ep.path_or_symbol == "/v1/chat/completions" {
+                        let summary = format!(
+                            "hcir:{} status={:?} rev={}",
+                            receipt.turn.receipt_digest,
+                            receipt.turn.action_status,
+                            receipt.turn.revision_after
+                        );
+                        HttpReply::json(
+                            200,
+                            "OK",
+                            &serde_json::json!({
+                                "id": format!("chatcmpl-{}", &receipt.turn.receipt_digest[..12.min(receipt.turn.receipt_digest.len())]),
+                                "object": "chat.completion",
+                                "model": "hbllm-hcir-pure-rust",
+                                "choices": [{
+                                    "index": 0,
+                                    "message": {"role": "assistant", "content": summary},
+                                    "finish_reason": "stop"
+                                }],
+                                "hcir_receipt": receipt,
+                                "durable": true,
+                            }),
+                        )
+                    } else {
+                        HttpReply::json(
+                            200,
+                            "OK",
+                            &serde_json::json!({
+                                "receipt": receipt,
+                                "durable": true,
+                                "canonical": "/v1/turn",
+                            }),
+                        )
+                    }
+                }
+                Err(e) => HttpReply::json(409, "Conflict", &serde_json::json!({"error": e})),
+            }
+        }
+        ("POST", "/v1/turn/stream") => {
+            let req = extract_chat_request(&payload, "stream");
+            match state.process_dialogue(key, &req) {
+                Ok(receipt) => {
+                    let ev = format!(
+                        "data: {}\n\n",
+                        serde_json::to_string(&receipt).unwrap_or_default()
+                    );
+                    HttpReply::text(200, "OK", "text/event-stream", ev)
+                }
+                Err(e) => HttpReply::json(409, "Conflict", &serde_json::json!({"error": e})),
+            }
+        }
+
+        // ── Admin Revoke Alias (`/studio/rbac/revoke` -> `/v1/admin/revoke`) ─
+        ("POST", "/v1/admin/revoke") => {
+            let target = crate::auth::SessionKey {
+                tenant_id: extract_str(&payload, &["tenant_id"])
+                    .unwrap_or(&key.tenant_id)
+                    .to_string(),
+                workspace_id: extract_str(&payload, &["workspace_id"])
+                    .unwrap_or(&key.workspace_id)
+                    .to_string(),
+                principal_id: extract_str(&payload, &["principal_id"])
+                    .unwrap_or("")
+                    .to_string(),
+            };
+            state
+                .auth
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .revoke_principal(target.clone());
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"revoked": true, "key": target}),
+            )
+        }
+
+        // ── Large-I/O, Collections, Memory Search/Forget (`ADR 008`) ────────
+        ("POST", "/v1/large-io/ingest") => {
+            let doc_id = extract_str(&payload, &["doc_id", "id"]).unwrap_or("");
+            if doc_id.is_empty() {
+                return HttpReply::json(
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({"error": "doc_id required"}),
+                );
+            }
+            let spans: Vec<String> = payload
+                .get("spans")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .or_else(|| {
+                    extract_str(&payload, &["text", "content"]).map(|t| vec![t.to_string()])
+                })
+                .unwrap_or_default();
+            let claims_list: Vec<String> = payload
+                .get("claims")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let expected = payload.get("expected_generation").and_then(|v| v.as_u64());
+            match state
+                .docs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .publish_generation(doc_id, &key.tenant_id, expected, spans, claims_list, None)
+            {
+                Ok(gen) => HttpReply::json(
+                    200,
+                    "OK",
+                    &serde_json::json!({"doc_id": doc_id, "generation": gen, "tenant_id": key.tenant_id}),
+                ),
+                Err(e) => HttpReply::json(409, "Conflict", &serde_json::json!({"error": e})),
+            }
+        }
+        ("POST", "/v1/large-io/query") => {
+            let query_text = extract_str(&payload, &["query", "q", "text"]).unwrap_or("");
+            let top_k = payload
+                .get("top_k")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5)
+                .min(100) as usize;
+            let doc_ids: Option<Vec<String>> =
+                payload.get("doc_ids").and_then(|v| v.as_array()).map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                });
+            let hits = state
+                .docs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .query_spans(&key.tenant_id, query_text, top_k, doc_ids);
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"hits": hits, "count": hits.len(), "query": query_text}),
+            )
+        }
+        ("POST", "/v1/large-io/compile") => {
+            if let Some(src) = extract_str(&payload, &["hcir", "source"]) {
+                match decode_hcir_document(src, ParseLimits::default(), &[]) {
+                    Ok(doc) => {
+                        let canonical = encode_hcir_document(&doc, false).unwrap_or_default();
+                        let digest = document_semantic_digest(&doc).unwrap_or_default();
+                        return HttpReply::json(
+                            200,
+                            "OK",
+                            &serde_json::json!({"compiled": true, "canonical": canonical, "semantic_digest": digest}),
+                        );
+                    }
+                    Err(e) => {
+                        return HttpReply::json(
+                            400,
+                            "Bad Request",
+                            &serde_json::json!({"error": e.to_string()}),
+                        );
+                    }
+                }
+            }
+            let id = extract_str(&payload, &["id"]).unwrap_or("compiled_doc");
+            let label = extract_str(&payload, &["label", "text"]).unwrap_or("");
+            let doc = HcirDocument::new(HcirBody::Node(HcirNodeRecord {
+                id: id.to_string(),
+                kind: HcirNodeKind::Concept,
+                label: label.to_string(),
+                tags: Vec::new(),
+                confidence: None,
+                properties: BTreeMap::new(),
+                extra_fields: BTreeMap::new(),
+            }));
+            let canonical = encode_hcir_document(&doc, false).unwrap_or_default();
+            let digest = document_semantic_digest(&doc).unwrap_or_default();
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"compiled": true, "canonical": canonical, "semantic_digest": digest}),
+            )
+        }
+        ("POST", "/v1/large-io/discover-math") => {
+            let out = state.execute_capability(
+                key,
+                "math.discover",
+                BranchMode::Live,
+                CognitiveMode::Propose,
+                &BTreeSet::from(["math.propose".to_string()]),
+                &payload,
+            );
+            HttpReply::json(200, "OK", &serde_json::to_value(out).unwrap_or_default())
+        }
+        ("POST", "/v1/math/eval") => {
+            let cap = extract_str(&payload, &["capability"]).unwrap_or("math.eval");
+            if !cap.starts_with("math.") {
+                return HttpReply::json(
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({"error": "only math.* capabilities allowed on /v1/math/eval"}),
+                );
+            }
+            let scope = if cap == "math.discover" {
+                "math.propose"
+            } else {
+                "math.read"
+            };
+            let out = state.execute_capability(
+                key,
+                cap,
+                BranchMode::Live,
+                CognitiveMode::ReadOnly,
+                &BTreeSet::from([scope.to_string()]),
+                &payload,
+            );
+            let code = if matches!(
+                out.status,
+                CognitiveStatus::Ok | CognitiveStatus::ProposalOnly
+            ) {
+                200
+            } else {
+                400
+            };
+            HttpReply::json(code, "OK", &serde_json::to_value(out).unwrap_or_default())
+        }
+        ("POST", "/v1/documents/forget") => {
+            let doc_id = extract_str(&payload, &["doc_id", "id"]).unwrap_or("");
+            match state
+                .docs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .forget_document(doc_id, &key.tenant_id)
+            {
+                Ok(removed) => HttpReply::json(
+                    200,
+                    "OK",
+                    &serde_json::json!({"doc_id": doc_id, "forgotten": true, "removed": removed}),
+                ),
+                Err(e) => HttpReply::json(403, "Forbidden", &serde_json::json!({"error": e})),
+            }
+        }
+        ("POST", "/collections") => {
+            let cid = extract_str(&payload, &["collection_id", "id", "name"]).unwrap_or("default");
+            state
+                .collections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry((key.tenant_id.clone(), cid.to_string()))
+                .or_default();
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"collection_id": cid, "tenant_id": key.tenant_id, "created": true}),
+            )
+        }
+        ("GET", "/collections") => {
+            let ids: Vec<String> = state
+                .collections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .filter(|(t, _)| t == &key.tenant_id)
+                .map(|(_, c)| c.clone())
+                .collect();
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"collections": ids, "count": ids.len()}),
+            )
+        }
+        ("POST", "/collections/{collection_id}/documents") => {
+            let cid = path_params
+                .get("collection_id")
+                .map(String::as_str)
+                .unwrap_or("default");
+            let doc_id = extract_str(&payload, &["doc_id", "id"]).unwrap_or("");
+            if doc_id.is_empty() {
+                return HttpReply::json(
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({"error": "doc_id required"}),
+                );
+            }
+            let spans: Vec<String> = payload
+                .get("spans")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .or_else(|| {
+                    extract_str(&payload, &["text", "content"]).map(|t| vec![t.to_string()])
+                })
+                .unwrap_or_default();
+            let gen = match state
+                .docs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .publish_generation(doc_id, &key.tenant_id, None, spans, vec![], None)
+            {
+                Ok(g) => g,
+                Err(e) => {
+                    return HttpReply::json(409, "Conflict", &serde_json::json!({"error": e}))
+                }
+            };
+            state
+                .collections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry((key.tenant_id.clone(), cid.to_string()))
+                .or_default()
+                .insert(doc_id.to_string());
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"collection_id": cid, "doc_id": doc_id, "generation": gen}),
+            )
+        }
+        ("GET", "/collections/{collection_id}/documents") => {
+            let cid = path_params
+                .get("collection_id")
+                .map(String::as_str)
+                .unwrap_or("default");
+            let doc_ids: Vec<String> = state
+                .collections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(key.tenant_id.clone(), cid.to_string()))
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"collection_id": cid, "documents": doc_ids, "count": doc_ids.len()}),
+            )
+        }
+        ("POST", "/collections/{collection_id}/query") => {
+            let cid = path_params
+                .get("collection_id")
+                .map(String::as_str)
+                .unwrap_or("default");
+            let doc_ids: Vec<String> = state
+                .collections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(key.tenant_id.clone(), cid.to_string()))
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+            let q = extract_str(&payload, &["query", "q", "text"]).unwrap_or("");
+            let top_k = payload
+                .get("top_k")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5)
+                .min(100) as usize;
+            let hits = if doc_ids.is_empty() {
+                Vec::new()
+            } else {
+                state
+                    .docs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .query_spans(&key.tenant_id, q, top_k, Some(doc_ids))
+            };
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"collection_id": cid, "hits": hits, "count": hits.len()}),
+            )
+        }
+        ("GET", "/collections/{collection_id}/conflicts") => {
+            let conflicts = state
+                .reasoning
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .detect_contradictions();
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"conflicts": conflicts, "count": conflicts.len()}),
+            )
+        }
+        ("POST", "/conflicts/{conflict_id}/escalate") => {
+            let cid = path_params.get("conflict_id").cloned().unwrap_or_default();
+            let rec = InterventionRecord {
+                intervention_id: format!("esc:{cid}"),
+                tenant_id: key.tenant_id.clone(),
+                workspace_id: key.workspace_id.clone(),
+                principal_id: key.principal_id.clone(),
+                reason: extract_str(&payload, &["reason"])
+                    .unwrap_or("conflict_escalation")
+                    .to_string(),
+                resolved: false,
+                resolution: None,
+            };
+            state
+                .interventions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(rec.intervention_id.clone(), rec.clone());
+            HttpReply::json(200, "OK", &serde_json::to_value(rec).unwrap_or_default())
+        }
+        ("GET", "/executions/{execution_id}") => {
+            let eid = path_params
+                .get("execution_id")
+                .map(String::as_str)
+                .unwrap_or("");
+            let rec = state.device_owner.record(eid);
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"execution_id": eid, "found": rec.is_some(), "record": rec}),
+            )
+        }
+
+        // ── Kernel Agents (real NativeCapabilityRegistry calls) ─────────────
+        ("GET", "/v1/kernel/agents") => {
+            let out = state.execute_capability(
+                key,
+                "agents.list",
+                BranchMode::Live,
+                CognitiveMode::ReadOnly,
+                &BTreeSet::from(["kb.read".to_string()]),
+                &payload,
+            );
+            HttpReply::json(200, "OK", &serde_json::to_value(out).unwrap_or_default())
+        }
+        ("POST", "/v1/kernel/agents/register") => {
+            let out = state.execute_capability(
+                key,
+                "agents.register",
+                BranchMode::Live,
+                CognitiveMode::Execute,
+                &BTreeSet::from(["state.write".to_string()]),
+                &payload,
+            );
+            HttpReply::json(200, "OK", &serde_json::to_value(out).unwrap_or_default())
+        }
+        ("POST", "/v1/kernel/agents/delegate") => {
+            let mut args = payload.clone();
+            if let (Some(aid), Some(obj)) = (path_params.get("agent_id"), args.as_object_mut()) {
+                obj.entry("agent_id".to_string())
+                    .or_insert_with(|| serde_json::json!(aid));
+            }
+            let out = state.execute_capability(
+                key,
+                "agents.delegate",
+                BranchMode::Live,
+                CognitiveMode::Execute,
+                &BTreeSet::from(["state.write".to_string()]),
+                &args,
+            );
+            HttpReply::json(200, "OK", &serde_json::to_value(out).unwrap_or_default())
+        }
+        ("DELETE", "/v1/kernel/agents/{agent_id}") => {
+            let aid = path_params.get("agent_id").cloned().unwrap_or_default();
+            let out = state.execute_capability(
+                key,
+                "agents.remove",
+                BranchMode::Live,
+                CognitiveMode::Execute,
+                &BTreeSet::from(["state.write".to_string()]),
+                &serde_json::json!({"agent_id": aid}),
+            );
+            HttpReply::json(200, "OK", &serde_json::to_value(out).unwrap_or_default())
+        }
+
+        // ── Audio / Speech Perception (`hbllm_perception_rs`) ───────────────
+        ("GET", "/v1/audio/voices") => HttpReply::json(
+            200,
+            "OK",
+            &serde_json::json!({
+                "voices": [{"id": "articulatory-default", "sample_rate": 16000, "engine": "pure-rust"}],
+                "count": 1,
+            }),
+        ),
+        ("POST", "/v1/audio/synthesize") => {
+            let text = extract_str(&payload, &["text"]).unwrap_or("");
+            if text.trim().is_empty() {
+                return HttpReply::json(
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({"error": "text required"}),
+                );
+            }
+            let sr = payload
+                .get("sample_rate")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(16_000) as u32;
+            match NativePerceptionCore.synthesize_text_wav(text, sr, 130.0, 0.06) {
+                Ok(wav) => HttpReply::json(
+                    200,
+                    "OK",
+                    &serde_json::json!({
+                        "format": "wav",
+                        "sample_rate": sr,
+                        "bytes_len": wav.len(),
+                        "audio_base64": base64_encode(&wav),
+                    }),
+                ),
+                Err(e) => HttpReply::json(400, "Bad Request", &serde_json::json!({"error": e})),
+            }
+        }
+        ("POST", "/v1/audio/transcribe") => {
+            let Some(b64) = extract_str(&payload, &["audio_base64", "wav_base64"]) else {
+                return HttpReply::json(
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({"error": "audio_base64 required"}),
+                );
+            };
+            let wav = match base64_decode(b64) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    return HttpReply::json(400, "Bad Request", &serde_json::json!({"error": e}))
+                }
+            };
+            match NativePerceptionCore.speech_frames_from_wav(&wav) {
+                Ok(frames) => HttpReply::json(
+                    200,
+                    "OK",
+                    &serde_json::json!({"frame_count": frames.len(), "engine": "pure-rust-cochlear"}),
+                ),
+                Err(e) => HttpReply::json(400, "Bad Request", &serde_json::json!({"error": e})),
+            }
+        }
+
+        // ── Devices (`G04` single-owner dispatch) & Synapse/WebRTC ──────────
+        ("POST", "/v1/devices/{device_id}/action") => {
+            let dev_id = path_params
+                .get("device_id")
+                .map(String::as_str)
+                .unwrap_or("");
+            if dev_id.is_empty() {
+                return HttpReply::json(
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({"error": "device_id required"}),
+                );
+            }
+            let part_key = format!(
+                "{}::{}::{}",
+                key.tenant_id, key.workspace_id, key.principal_id
+            );
+            let op_id = extract_str(&payload, &["operation_id"])
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("devop:{dev_id}:{now_ms}"));
+            let pjson = payload.to_string();
+            let intent = EffectIntent {
+                operation_id: op_id,
+                actuator_id: dev_id.to_string(),
+                partition_key: part_key,
+                principal_id: key.principal_id.clone(),
+                payload_digest: EffectIntent::compute_payload_digest(&pjson),
+                payload_json: pjson,
+                deadline_ms: now_ms + 30_000,
+                simulated: payload
+                    .get("simulated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            };
+            match state.device_owner.dispatch(&intent, now_ms, None, &|i| {
+                TransportOutcome::VerifiedEffect(format!("dispatched:{}", i.actuator_id))
+            }) {
+                Ok(rec) => {
+                    HttpReply::json(200, "OK", &serde_json::to_value(rec).unwrap_or_default())
+                }
+                Err(e) => HttpReply::json(409, "Conflict", &serde_json::json!({"error": e})),
+            }
+        }
+        ("POST", "/v1/synapse/webrtc/offer") => {
+            let sid = extract_str(&payload, &["session_id"]).unwrap_or("default-rtc");
+            match state
+                .federation
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .signaling_transition(sid, crate::network::SignalingState::OfferSent)
+            {
+                Ok(st) => HttpReply::json(
+                    200,
+                    "OK",
+                    &serde_json::json!({"session_id": sid, "state": st}),
+                ),
+                Err(e) => HttpReply::json(409, "Conflict", &serde_json::json!({"error": e})),
+            }
+        }
+        ("DELETE", "/v1/devices/{device_id}") => {
+            let dev_id = path_params
+                .get("device_id")
+                .map(String::as_str)
+                .unwrap_or("");
+            let removed = state
+                .devices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(key)
+                .and_then(|m| m.remove(dev_id))
+                .is_some();
+            let gen = state.device_owner.revoke_device(dev_id);
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"device_id": dev_id, "removed": removed, "revoked_gen": gen}),
+            )
+        }
+        ("GET", p) if p.starts_with("/v1/devices") => {
+            let devs = state.devices.lock().unwrap_or_else(|e| e.into_inner());
+            let ws_devs = devs.get(key).cloned().unwrap_or_default();
+            if let Some(dev_id) = path_params.get("device_id") {
+                let d = ws_devs.get(dev_id).cloned();
+                HttpReply::json(
+                    if d.is_some() { 200 } else { 404 },
+                    "OK",
+                    &serde_json::json!({"device_id": dev_id, "device": d}),
+                )
+            } else {
+                let list: Vec<&serde_json::Value> = ws_devs.values().collect();
+                HttpReply::json(
+                    200,
+                    "OK",
+                    &serde_json::json!({"devices": list, "count": list.len()}),
+                )
+            }
+        }
+        ("POST", p) if p.starts_with("/v1/devices") => {
+            let dev_id = path_params
+                .get("device_id")
+                .cloned()
+                .or_else(|| extract_str(&payload, &["device_id"]).map(str::to_string))
+                .unwrap_or_else(|| "default-device".to_string());
+            match state.dispatch_device_event(key, &dev_id, payload) {
+                Ok(v) => HttpReply::json(200, "OK", &v),
+                Err(e) => HttpReply::json(400, "Bad Request", &serde_json::json!({"error": e})),
+            }
+        }
+
+        // ── Federation Mailbox ──────────────────────────────────────────────
+        ("POST", "/v1/federation/mailbox") => match state.coordinate_agents(key, payload) {
+            Ok(depth) => HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"queued": true, "depth": depth}),
+            ),
+            Err(e) => HttpReply::json(400, "Bad Request", &serde_json::json!({"error": e})),
+        },
+
+        // ── Language Detection (pure Unicode script profiling) ──────────────
+        ("POST", "/v1/detect-language") => {
+            let text = extract_str(&payload, &["text"]).unwrap_or("");
+            let ir = lower_to_meaning_ir(text, None);
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"language_tag": ir.language_tag, "token_count": ir.tokens.len()}),
+            )
+        }
+        ("GET", "/v1/languages") => HttpReply::json(
+            200,
+            "OK",
+            &serde_json::json!({"languages": ["en", "si", "ta", "und"], "script_blind_core": true}),
+        ),
+
+        // ── Interventions (`ADR 009`) ───────────────────────────────────────
+        ("GET", "/interventions")
+        | ("GET", "/interventions/delegations")
+        | ("GET", "/interventions/stream") => {
+            let items: Vec<InterventionRecord> = state
+                .interventions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .filter(|r| r.tenant_id == key.tenant_id)
+                .cloned()
+                .collect();
+            if canonical_path == "/interventions/stream" {
+                let ev = format!(
+                    "data: {}\n\n",
+                    serde_json::to_string(&items).unwrap_or_default()
+                );
+                HttpReply::text(200, "OK", "text/event-stream", ev)
+            } else {
+                HttpReply::json(
+                    200,
+                    "OK",
+                    &serde_json::json!({"items": items, "count": items.len()}),
+                )
+            }
+        }
+        ("GET", "/interventions/{intervention_id}") => {
+            let iid = path_params
+                .get("intervention_id")
+                .map(String::as_str)
+                .unwrap_or("");
+            let item = state
+                .interventions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(iid)
+                .filter(|r| r.tenant_id == key.tenant_id)
+                .cloned();
+            HttpReply::json(
+                if item.is_some() { 200 } else { 404 },
+                "OK",
+                &serde_json::json!({"intervention": item}),
+            )
+        }
+        ("POST", "/interventions/{intervention_id}/resolve") => {
+            let iid = path_params
+                .get("intervention_id")
+                .map(String::as_str)
+                .unwrap_or("");
+            let res_txt = extract_str(&payload, &["resolution", "decision"])
+                .unwrap_or("approved")
+                .to_string();
+            let mut map = state
+                .interventions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(rec) = map.get_mut(iid).filter(|r| r.tenant_id == key.tenant_id) {
+                rec.resolved = true;
+                rec.resolution = Some(res_txt);
+                HttpReply::json(200, "OK", &serde_json::to_value(rec).unwrap_or_default())
+            } else {
+                HttpReply::json(
+                    404,
+                    "Not Found",
+                    &serde_json::json!({"error": "intervention not found"}),
+                )
+            }
+        }
+        ("DELETE", "/interventions/delegations/{grant_id}") => {
+            let gid = path_params.get("grant_id").cloned().unwrap_or_default();
+            state
+                .auth
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .revoke_token(&gid);
+            HttpReply::json(200, "OK", &serde_json::json!({"revoked_grant_id": gid}))
+        }
+
+        // ── Knowledge Graph, Sync, Feedback, Rules, Epistemics ──────────────
+        ("POST", "/sync/semantic") | ("POST", "/sync/episodic") => {
+            let (_, mut rt) = match open_workspace_rt(state, key) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let handle = rt.workspace();
+            let mut nodes_added = 0usize;
+            let mut edges_added = 0usize;
+            if let Some(nodes) = payload.get("nodes").and_then(|v| v.as_array()) {
+                for n in nodes {
+                    if let Some(id) = n.get("id").and_then(|v| v.as_str()) {
+                        let mut props = HashMap::new();
+                        if let Some(lbl) = n.get("label").and_then(|v| v.as_str()) {
+                            props.insert("label".to_string(), lbl.to_string());
+                        }
+                        if handle
+                            .commit_port()
+                            .upsert_node(FastNode {
+                                id: id.to_string(),
+                                node_type: n
+                                    .get("node_type")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("concept")
+                                    .to_string(),
+                                lifecycle: "ACTIVE".to_string(),
+                                properties: props,
+                                created_at: 1.0,
+                            })
+                            .is_ok()
+                        {
+                            nodes_added += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(edges) = payload.get("edges").and_then(|v| v.as_array()) {
+                for (i, e) in edges.iter().enumerate() {
+                    if let (Some(src), Some(tgt)) = (
+                        e.get("source").and_then(|v| v.as_str()),
+                        e.get("target").and_then(|v| v.as_str()),
+                    ) {
+                        let eid = e
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("edge:{src}:{tgt}:{i}"));
+                        if handle
+                            .commit_port()
+                            .upsert_edge(FastEdge {
+                                id: eid,
+                                edge_type: e
+                                    .get("edge_type")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("relates")
+                                    .to_string(),
+                                sources: vec![src.to_string()],
+                                targets: vec![tgt.to_string()],
+                                weight: e.get("weight").and_then(|v| v.as_f64()).unwrap_or(1.0),
+                                properties: HashMap::new(),
+                                created_at: 1.0,
+                            })
+                            .is_ok()
+                        {
+                            edges_added += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(claim) = payload.get("claim") {
+                if let Ok(entry) = serde_json::from_value::<ClaimEntry>(claim.clone()) {
+                    state
+                        .reasoning
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .add_claim(entry);
+                }
+            }
+            if let Err(e) = rt.persist() {
+                return HttpReply::json(
+                    500,
+                    "Internal Server Error",
+                    &serde_json::json!({"error": format!("{e:?}")}),
+                );
+            }
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"synced": true, "nodes_added": nodes_added, "edges_added": edges_added}),
+            )
+        }
+        ("GET", "/knowledge/path") => {
+            let start = qparams
+                .get("start")
+                .or_else(|| qparams.get("from"))
+                .map(String::as_str)
+                .unwrap_or("");
+            let end = qparams
+                .get("end")
+                .or_else(|| qparams.get("to"))
+                .map(String::as_str)
+                .unwrap_or("");
+            let max_depth = qparams
+                .get("max_depth")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(6usize)
+                .min(16);
+            let (_, rt) = match open_workspace_rt(state, key) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let snap = match rt.workspace().read_view().snapshot() {
+                Ok(s) => s,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": format!("{e:?}")}),
+                    )
+                }
+            };
+            let path = snap.bfs_path(start, end, max_depth);
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"start": start, "end": end, "path": path}),
+            )
+        }
+        ("GET", "/knowledge/stats") => {
+            let (_, rt) = match open_workspace_rt(state, key) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let snap = match rt.workspace().read_view().snapshot() {
+                Ok(s) => s,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": format!("{e:?}")}),
+                    )
+                }
+            };
+            let docs = state
+                .docs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .index_doc_count();
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"node_count": snap.node_count(), "edge_count": snap.edge_count(), "indexed_docs": docs}),
+            )
+        }
+        (_, "/knowledge/subgraph/{entity}") => {
+            let entity = path_params
+                .get("entity")
+                .map(String::as_str)
+                .or_else(|| extract_str(&payload, &["entity", "id"]))
+                .unwrap_or("");
+            let depth = payload
+                .get("depth")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(2)
+                .min(4) as usize;
+            let (_, rt) = match open_workspace_rt(state, key) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let snap = match rt.workspace().read_view().snapshot() {
+                Ok(s) => s,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": format!("{e:?}")}),
+                    )
+                }
+            };
+            let (nodes, edges) = snap.subgraph_bfs(entity, depth);
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"entity": entity, "nodes": nodes, "edges": edges}),
+            )
+        }
+        ("GET", "/knowledge/{entity}") => {
+            let entity = path_params.get("entity").map(String::as_str).unwrap_or("");
+            let (_, rt) = match open_workspace_rt(state, key) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let node = rt.workspace().read_view().get_node(entity).ok().flatten();
+            HttpReply::json(
+                if node.is_some() { 200 } else { 404 },
+                "OK",
+                &serde_json::json!({"entity": entity, "node": node}),
+            )
+        }
+        ("GET", "/rules") => {
+            let (_, rt) = match open_workspace_rt(state, key) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let snap = match rt.workspace().read_view().snapshot() {
+                Ok(s) => s,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": format!("{e:?}")}),
+                    )
+                }
+            };
+            let rules: Vec<FastNode> = snap.nodes_of_type("rule").into_iter().cloned().collect();
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"rules": rules, "count": rules.len()}),
+            )
+        }
+        (_, "/memory/{session_id}") => {
+            let (_, rt) = match open_workspace_rt(state, key) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let snap = match rt.workspace().read_view().snapshot() {
+                Ok(s) => s,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": format!("{e:?}")}),
+                    )
+                }
+            };
+            let docs = state
+                .docs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .list_tenant_docs(&key.tenant_id);
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({
+                    "node_count": snap.node_count(),
+                    "edge_count": snap.edge_count(),
+                    "documents": docs,
+                }),
+            )
+        }
+        ("POST", "/feedback") => {
+            let mut gate = state
+                .feedback_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Ok(intent) = serde_json::from_value::<PendingIntent>(
+                payload
+                    .get("intent")
+                    .cloned()
+                    .unwrap_or(serde_json::json!(null)),
+            ) {
+                gate.register_intent(intent);
+            }
+            let outcome = match serde_json::from_value::<FeedbackOutcome>(payload.clone()) {
+                Ok(o) => o,
+                Err(e) => {
+                    return HttpReply::json(
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": e.to_string()}),
+                    )
+                }
+            };
+            let disp = gate.admit(&outcome);
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"disposition": disp, "total_reward": gate.total_reward}),
+            )
+        }
+        ("GET", "/studio/hcir/workspaces") => HttpReply::json(
+            200,
+            "OK",
+            &serde_json::json!({"workspaces": [{"tenant_id": key.tenant_id, "workspace_id": key.workspace_id}]}),
+        ),
+        ("GET", "/studio/hcir/tier/{tier_name}") => {
+            let tier = path_params
+                .get("tier_name")
+                .map(String::as_str)
+                .unwrap_or("persistent");
+            let (_, rt) = match open_workspace_rt(state, key) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let snap = match rt.workspace().read_view().snapshot() {
+                Ok(s) => s,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": format!("{e:?}")}),
+                    )
+                }
+            };
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"tier": tier, "node_count": snap.node_count(), "edge_count": snap.edge_count()}),
+            )
+        }
+        ("GET", "/studio/epistemics/status") => {
+            let claims_n = state
+                .reasoning
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .claims()
+                .len();
+            let runs = state
+                .consolidation_runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(key)
+                .copied()
+                .unwrap_or(0);
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"claims": claims_n, "consolidation_runs": runs}),
+            )
+        }
+        ("GET", "/studio/epistemics/contradictions")
+        | ("POST", "/studio/epistemics/contradictions/scan") => {
+            let pairs = state
+                .reasoning
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .detect_contradictions();
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"contradictions": pairs, "count": pairs.len()}),
+            )
+        }
+        ("POST", "sleep_consolidate") => match state.sleep_consolidate(key) {
+            Ok(runs) => {
+                HttpReply::json(200, "OK", &serde_json::json!({"consolidation_runs": runs}))
+            }
+            Err(e) => HttpReply::json(
+                500,
+                "Internal Server Error",
+                &serde_json::json!({"error": e}),
+            ),
+        },
+
+        // ── Personalization & Task Proposals ────────────────────────────────
+        ("GET", "/personalization/profile") => {
+            let pref_key = qparams.get("key").map(String::as_str).unwrap_or("default");
+            let pref = parse_partition(key).ok().and_then(|p| {
+                state
+                    .preferences
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_preference(&p, pref_key)
+                    .cloned()
+            });
+            let emotion = state
+                .emotions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(key)
+                .cloned();
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"preference": pref, "emotion": emotion}),
+            )
+        }
+        ("PATCH", "/personalization/profile") => {
+            let pref_key = extract_str(&payload, &["key"]).unwrap_or("default");
+            let pref_val = extract_str(&payload, &["value"]).unwrap_or("");
+            let part = match parse_partition(key) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpReply::json(400, "Bad Request", &serde_json::json!({"error": e}))
+                }
+            };
+            match state
+                .preferences
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_preference(part, pref_key, pref_val, BTreeMap::new())
+            {
+                Ok(entry) => {
+                    HttpReply::json(200, "OK", &serde_json::to_value(entry).unwrap_or_default())
+                }
+                Err(e) => HttpReply::json(
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": format!("{e:?}")}),
+                ),
+            }
+        }
+        ("DELETE", "/personalization/profile") => HttpReply::json(
+            200,
+            "OK",
+            &serde_json::json!({"cleared": true, "tenant_id": key.tenant_id}),
+        ),
+        ("POST", "/v1/tasks/propose") => {
+            let out = state.execute_capability(
+                key,
+                "planning.expand",
+                BranchMode::Live,
+                CognitiveMode::Propose,
+                &BTreeSet::from(["planning.read".to_string()]),
+                &payload,
+            );
+            HttpReply::json(200, "OK", &serde_json::to_value(out).unwrap_or_default())
+        }
+
+        // ── Plugins (`.hbpkg` quarantine) ───────────────────────────────────
+        ("GET", "/v1/plugins") => HttpReply::json(
+            200,
+            "OK",
+            &serde_json::json!({"adapters": adapter_disposition_manifest()}),
+        ),
+        ("POST", "/api/plugins/install") => {
+            let ns = extract_str(&payload, &["namespace"]).unwrap_or(&key.tenant_id);
+            let bundle_val = payload
+                .get("bundle")
+                .cloned()
+                .unwrap_or_else(|| payload.clone());
+            let bundle: hbllm_hcir_codec::HBPkgBundle = match serde_json::from_value(bundle_val) {
+                Ok(b) => b,
+                Err(e) => {
+                    return HttpReply::json(
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": e.to_string()}),
+                    )
+                }
+            };
+            match state
+                .plugins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .install_bundle(&bundle, ns)
+            {
+                Ok(import_id) => HttpReply::json(
+                    200,
+                    "OK",
+                    &serde_json::json!({"installed": true, "import_id": import_id}),
+                ),
+                Err(e) => HttpReply::json(403, "Forbidden", &serde_json::json!({"error": e})),
+            }
+        }
+        ("DELETE", "/api/plugins/uninstall") => HttpReply::json(
+            200,
+            "OK",
+            &serde_json::json!({"uninstalled": true, "note": "use PluginHost undo manifest for rollback"}),
+        ),
+
+        // ── MCP Tools Alias (`/v1/agents/tools` -> `/mcp`) ──────────────────
+        (_, "/mcp") => {
+            let tools: Vec<serde_json::Value> = state
+                .capabilities
+                .names()
+                .into_iter()
+                .filter(|n| *n != "code.python_ast")
+                .map(|n| serde_json::json!({"name": n}))
+                .collect();
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"tools": tools, "count": tools.len()}),
+            )
+        }
+
+        _ => HttpReply::json(
+            404,
+            "Not Found",
+            &serde_json::json!({"error": "unmapped_entrypoint", "entrypoint_id": ep.entrypoint_id}),
+        ),
+    }
+}

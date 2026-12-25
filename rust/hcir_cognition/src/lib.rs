@@ -4,6 +4,9 @@
 
 #![forbid(unsafe_code)]
 
+pub use hbllm_hcir_graph;
+pub use hbllm_perception_rs;
+
 pub mod cortical;
 pub mod experiments;
 pub mod fuzzy;
@@ -16,7 +19,8 @@ pub mod world;
 
 pub use cortical::{
     AssimilationOutput, CorticalCycleResult, CorticalInput, CorticalPipeline, DeliberationOutput,
-    MotorProposal, PerceptionOutput, ProposedGraphOp, SimulationOutput,
+    HabenularIOR, HypothesisType, MotorProposal, PerceptionOutput, ProposedGraphOp,
+    SimulationOutput, SubgoalStack, TransitionHypothesis, TransitionKnowledgeBase,
 };
 pub use experiments::{
     run_all_section7_experiments, run_exp1_prelinguistic_learning, run_exp2_literacy,
@@ -25,11 +29,14 @@ pub use experiments::{
 };
 pub use fuzzy::{apply_hedge, fuzzy_and, fuzzy_or, validate_grade, Hedge, TNorm};
 pub use integrated::{IntegratedError, IntegratedReceipt, IntegratedRequest, IntegratedRuntime};
-pub use language::{AnswerPlanner, DialogueState, EvidenceRetriever, RoleBoundClaim};
+pub use language::{
+    AnswerPlanner, ConstructionGrammar, ConstructionTemplate, DialogueState, EvidenceRetriever,
+    LearnedConstructionCommit, RoleBoundClaim, TemplatePart, UnknownResolution,
+};
 pub use learning::{
-    anti_unify_tokens, induce_repeated_skills, DurableReceiptInbox, FeedbackDisposition,
-    FeedbackOutcome, InducedSkill, LearningFeedbackGate, PendingIntent, PromotedSkill,
-    PromotionGovernor,
+    anti_unify_tokens, fold_trace_with_library, induce_repeated_skills, DurableReceiptInbox,
+    FeedbackDisposition, FeedbackOutcome, InducedSkill, LearningFeedbackGate, PendingIntent,
+    PromotedSkill, PromotionGovernor,
 };
 pub use modalities::{
     AudioError, AudioPipeline, ObservationEnvelope, OcrSpan, OutputEventKind, OutputLifecycleEvent,

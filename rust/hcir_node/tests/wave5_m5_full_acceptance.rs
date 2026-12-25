@@ -165,7 +165,10 @@ fn a05_a06_live_loopback_http_sse_revocation_mcp_admin_and_ws_codec() {
         r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
     );
     assert_eq!(mc, 200);
-    assert!(mb.contains("hcir_health"));
+    assert!(
+        mb.contains("math.eval") && mb.contains("\"count\":83"),
+        "mcp tools/list: {mb}"
+    );
     assert_eq!(
         http_req(addr, "POST", "/v1/chat/completions", Some(&user_tok), "{}").0,
         200

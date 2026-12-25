@@ -421,3 +421,179 @@ impl CorticalPipeline {
         })
     }
 }
+
+// ── Pattern D: TransitionKnowledgeBase, HabenularIOR, & SubgoalStack ────────
+
+/// Causal hypothesis kind enforcing strict actuator isolation (`AGENTS.md` Pattern D).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HypothesisType {
+    LocalTransition,
+    RemoteMechanism,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TransitionHypothesis {
+    pub hypothesis_type: HypothesisType,
+    pub premise_feature: String,
+    pub action: String,
+    pub predicted_outcome: String,
+    pub verified: bool,
+}
+
+/// Domain-agnostic Dirichlet/Laplace transition KB separating avatar/walkable
+/// affordances from verified distal `actuator_features` (`AGENTS.md` Pattern D).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TransitionKnowledgeBase {
+    counts: BTreeMap<(String, String), BTreeMap<String, u64>>,
+    pub avatar_features: BTreeSet<String>,
+    pub walkable_features: BTreeSet<String>,
+    pub actuator_features: BTreeSet<String>,
+}
+
+impl TransitionKnowledgeBase {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn observe(&mut self, state_sig: &str, action: &str, outcome_sig: &str) {
+        let entry = self
+            .counts
+            .entry((state_sig.to_string(), action.to_string()))
+            .or_default();
+        *entry.entry(outcome_sig.to_string()).or_insert(0) += 1;
+    }
+
+    /// Laplace-smoothed posterior probability $P(\text{outcome} \mid s, a)$.
+    pub fn posterior_prob(&self, state_sig: &str, action: &str, outcome_sig: &str) -> f64 {
+        let Some(outcomes) = self
+            .counts
+            .get(&(state_sig.to_string(), action.to_string()))
+        else {
+            return 0.0;
+        };
+        let total: u64 = outcomes.values().sum();
+        let k = outcomes.len().max(1) as f64;
+        let hit = outcomes.get(outcome_sig).copied().unwrap_or(0) as f64;
+        (hit + 1.0) / (total as f64 + k)
+    }
+
+    /// Admit a hypothesis strictly enforcing Pattern D:
+    /// ONLY verified `RemoteMechanism` features that are neither avatar nor walkable
+    /// may enter `actuator_features`.
+    pub fn admit_hypothesis(&mut self, hyp: &TransitionHypothesis) -> bool {
+        if !hyp.verified || hyp.hypothesis_type != HypothesisType::RemoteMechanism {
+            return false;
+        }
+        if self.avatar_features.contains(&hyp.premise_feature)
+            || self.walkable_features.contains(&hyp.premise_feature)
+        {
+            return false;
+        }
+        self.actuator_features.insert(hyp.premise_feature.clone())
+    }
+}
+
+/// Habenular Inhibition of Return (IOR): suppresses failed/surprising `(state, action)` pairs
+/// with per-step exponential decay.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HabenularIOR {
+    penalties: BTreeMap<(String, String), f64>,
+    pub threshold: f64,
+    pub decay_factor: f64,
+}
+
+impl Default for HabenularIOR {
+    fn default() -> Self {
+        Self::new(1.0, 0.85)
+    }
+}
+
+impl HabenularIOR {
+    pub fn new(threshold: f64, decay_factor: f64) -> Self {
+        Self {
+            penalties: BTreeMap::new(),
+            threshold: threshold.max(0.0),
+            decay_factor: decay_factor.clamp(0.0, 1.0),
+        }
+    }
+
+    pub fn record_failure(&mut self, state_sig: &str, action: &str, penalty: f64) {
+        if !penalty.is_finite() || penalty <= 0.0 {
+            return;
+        }
+        let key = (state_sig.to_string(), action.to_string());
+        *self.penalties.entry(key).or_insert(0.0) += penalty;
+    }
+
+    pub fn is_inhibited(&self, state_sig: &str, action: &str) -> bool {
+        self.penalties
+            .get(&(state_sig.to_string(), action.to_string()))
+            .is_some_and(|&p| p >= self.threshold)
+    }
+
+    pub fn decay_step(&mut self) {
+        let factor = self.decay_factor;
+        self.penalties.retain(|_, v| {
+            *v *= factor;
+            *v > 1e-4
+        });
+    }
+}
+
+/// Bounded subgoal stack invalidating stale plans on world surprise / divergence.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubgoalStack {
+    stack: Vec<String>,
+    max_depth: usize,
+}
+
+impl Default for SubgoalStack {
+    fn default() -> Self {
+        Self::new(32)
+    }
+}
+
+impl SubgoalStack {
+    pub fn new(max_depth: usize) -> Self {
+        Self {
+            stack: Vec::new(),
+            max_depth: max_depth.max(1),
+        }
+    }
+
+    pub fn push(&mut self, goal: impl Into<String>) -> Result<(), &'static str> {
+        if self.stack.len() >= self.max_depth {
+            return Err("subgoal stack full");
+        }
+        self.stack.push(goal.into());
+        Ok(())
+    }
+
+    pub fn pop(&mut self) -> Option<String> {
+        self.stack.pop()
+    }
+
+    pub fn peek(&self) -> Option<&str> {
+        self.stack.last().map(String::as_str)
+    }
+
+    pub fn len(&self) -> usize {
+        self.stack.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.stack.is_empty()
+    }
+
+    /// Clear stale queued subgoals whenever `prediction_error >= threshold`.
+    pub fn invalidate_on_surprise(&mut self, prediction_error: f64, threshold: f64) -> usize {
+        if prediction_error.is_finite() && prediction_error >= threshold {
+            let cleared = self.stack.len();
+            self.stack.clear();
+            cleared
+        } else {
+            0
+        }
+    }
+}

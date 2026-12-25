@@ -8,6 +8,7 @@
 
 pub mod abi;
 pub mod capabilities;
+pub mod capability_handlers;
 pub mod effects;
 pub mod executive;
 pub mod registers;

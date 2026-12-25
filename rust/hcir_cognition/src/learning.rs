@@ -322,4 +322,80 @@ impl PromotionGovernor {
     pub fn active_skill(&self, skill_id: &str) -> Option<&PromotedSkill> {
         self.skills.get(skill_id).filter(|s| s.active)
     }
+
+    pub fn active_skills(&self) -> Vec<&PromotedSkill> {
+        self.skills.values().filter(|s| s.active).collect()
+    }
+}
+
+/// Hierarchical bottom-up trace folding (`AGENTS.md` Rule 1.10):
+/// folds contiguous instruction windows matching any active [`PromotedSkill`] body
+/// (excluding trailing `RETURN`) into `Opcode::Call { "skill": skill_id }`.
+/// Returns a statically verified folded [`InstructionStream`].
+pub fn fold_trace_with_library(
+    trace: &InstructionStream,
+    governor: &PromotionGovernor,
+) -> Result<InstructionStream, String> {
+    let mut skills: Vec<(&PromotedSkill, &[Instruction])> = governor
+        .active_skills()
+        .into_iter()
+        .filter_map(|s| {
+            let body = s
+                .stream
+                .instructions
+                .split_last()
+                .filter(|(last, rest)| last.opcode == Opcode::Return && !rest.is_empty())
+                .map(|(_, rest)| rest)?;
+            Some((s, body))
+        })
+        .collect();
+    // Match longest skill body first, then deterministic skill_id order.
+    skills.sort_by(|a, b| {
+        b.1.len()
+            .cmp(&a.1.len())
+            .then_with(|| a.0.skill_id.cmp(&b.0.skill_id))
+    });
+
+    let src = &trace.instructions;
+    let mut folded = Vec::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut call_seq = 0usize;
+    while i < src.len() {
+        let mut matched: Option<(&PromotedSkill, usize)> = None;
+        for &(skill, body) in &skills {
+            if i + body.len() <= src.len()
+                && body
+                    .iter()
+                    .zip(&src[i..i + body.len()])
+                    .all(|(bi, ti)| bi.opcode == ti.opcode && bi.params == ti.params)
+            {
+                matched = Some((skill, body.len()));
+                break;
+            }
+        }
+        if let Some((skill, len)) = matched {
+            folded.push(Instruction {
+                id: format!("fold_call_{call_seq}"),
+                opcode: Opcode::Call,
+                params: BTreeMap::from([("skill".to_string(), serde_json::json!(skill.skill_id))]),
+                label: None,
+                cost_estimate: 1,
+            });
+            call_seq += 1;
+            i += len;
+        } else {
+            folded.push(src[i].clone());
+            i += 1;
+        }
+    }
+
+    let out = InstructionStream {
+        id: format!("{}:folded", trace.id),
+        author: trace.author.clone(),
+        description: trace.description.clone(),
+        instructions: folded,
+    };
+    verify_stream(&out, StreamLimits::default())
+        .map_err(|errs| format!("folded stream failed verification: {errs:?}"))?;
+    Ok(out)
 }

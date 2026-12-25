@@ -6,6 +6,8 @@
 pub mod auth;
 pub mod config;
 pub mod entrypoints;
+pub mod ffi_bridge;
+pub mod hcir_handlers;
 pub mod large_io;
 pub mod migration;
 pub mod network;
@@ -15,17 +17,23 @@ pub mod server;
 pub use auth::{AuthClaims, AuthError, AuthService, OidcClaims, SessionEntry, SessionKey};
 pub use config::NodeConfig;
 pub use entrypoints::{
-    all_211_entrypoints, base64_encode, compute_ws_accept_key, find_entrypoint,
-    match_route_template, sha1_digest, EntrypointDescriptor, ALL_211_ENTRYPOINTS,
+    all_211_entrypoints, base64_encode, compute_ws_accept_key, entrypoint_audit_summary,
+    find_entrypoint, match_route_template, sha1_digest, EntrypointAuditSummary,
+    EntrypointDescriptor, EntrypointDisposition, ALL_211_ENTRYPOINTS,
 };
-pub use large_io::{AtomicDocumentStore, PinnedRead, PublishFaultPoint, StagedDocument};
+pub use ffi_bridge::MobileRuntimeBridge;
+pub use hcir_handlers::{dispatch_catalog_http_real, HttpReply, InterventionRecord};
+pub use large_io::{
+    AtomicDocumentStore, PinnedRead, PublishFaultPoint, SpanSearchHit, StagedDocument,
+};
 pub use migration::{
     classify_sql_table, DataMigrationEngine, LegacySourceRecord, MigratedRecord, MigrationReport,
     MigrationTargetState, SqlTableDisposition, ALL_63_SQL_TABLES,
 };
 pub use network::{FederationEnvelope, FederationNode, LamportClock, SignalingState};
 pub use plugins::{
-    adapter_disposition_manifest, AdapterDisposition, AdapterEntry, DriverHost, PluginHost,
+    adapter_disposition_manifest, AdapterDisposition, AdapterEntry, DeviceWireAck, DeviceWireFrame,
+    DriverHost, JsonLineDeviceTransport, PluginHost,
 };
 pub use server::{
     route_catalog, ws_decode_text_frame, ws_encode_text_frame, EmotionEntry, NodeServer,

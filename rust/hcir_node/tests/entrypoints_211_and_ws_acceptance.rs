@@ -1,11 +1,15 @@
 //! Acceptance tests proving:
-//! 1. All 211 exact `entrypoint_matrix.tsv` rows are registered natively in `hbllm_node`.
-//! 2. Concurrent HTTP traffic runs over the bounded 8-worker thread pool.
-//! 3. Real RFC 6455 HTTP `101 Switching Protocols` WebSocket handshake + framed echo + 401 unauth
-//!    works across `/v1/ws` and all 8 catalog WEBSOCKET routes.
-//! 4. All 8 internal service methods operate on `NodeServerState` with triple-key isolation.
-//! 5. `hbllm-node chat` CLI runs end-to-end against a persisted snapshot.
-//! 6. All 85 rows (63 unique tables) in `sql-candidates.tsv` classify explicitly.
+//! 1. All 211 exact `entrypoint_matrix.tsv` rows are classified into
+//!    `RequiredHcirCore` (80), `ConsolidatedAlias` (28), and `RetiredNonCore` (103).
+//! 2. Retired HTTP & Studio WS routes return HTTP `410 Gone` after auth (zero fake 200 OK).
+//! 3. Concurrent HTTP traffic runs over the bounded 8-worker thread pool.
+//! 4. Real RFC 6455 HTTP `101 Switching Protocols` WebSocket upgrade + JSON `turn` command
+//!    works on required `/v1/chat/ws` (`401` unauth).
+//! 5. Real pure-Rust handlers work end-to-end: `/v1/large-io/{ingest,query}` BM25 hit,
+//!    `/sync/semantic` -> `/knowledge/path` BFS hit, `/v1/audio/synthesize` WAV output,
+//!    `/v1/chat/completions` durable HCIR receipt, `/mcp` `tools/list` (83 tools) & `tools/call`.
+//! 6. All 8 internal service methods, `JsonLineDeviceTransport`, `MobileRuntimeBridge`,
+//!    `hbllm-node chat` CLI, and all 63 unique SQL table classifications pass.
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -15,11 +19,15 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hbllm_hcir_vm::{BranchMode, CognitiveMode, CognitiveStatus};
+use hbllm_hcir_vm::{
+    BranchMode, CognitiveMode, CognitiveStatus, DeviceDispatchOwner, EffectIntent,
+    EffectLifecycleState,
+};
 use hbllm_node::{
-    all_211_entrypoints, classify_sql_table, compute_ws_accept_key, match_route_template,
-    ws_decode_text_frame, AtomicDocumentStore, AuthClaims, AuthService, NodeServer,
-    NodeServerState, SessionKey, ALL_63_SQL_TABLES,
+    all_211_entrypoints, classify_sql_table, compute_ws_accept_key, entrypoint_audit_summary,
+    match_route_template, ws_decode_text_frame, AtomicDocumentStore, AuthClaims, AuthService,
+    DriverHost, JsonLineDeviceTransport, MobileRuntimeBridge, NodeServer, NodeServerState,
+    SessionKey, ALL_63_SQL_TABLES,
 };
 
 fn tmp_dir(label: &str) -> std::path::PathBuf {
@@ -39,19 +47,37 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn http_req(addr: std::net::SocketAddr, method: &str, path: &str, token: Option<&str>) -> String {
+fn http_req_body(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &str,
+) -> (u16, String) {
     let mut s = TcpStream::connect(addr).unwrap();
     let auth = match token {
         Some(t) => format!("Authorization: Bearer {t}\r\n"),
         None => String::new(),
     };
-    let req =
-        format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n\r\n");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
     s.write_all(req.as_bytes()).unwrap();
     s.flush().unwrap();
     let mut resp = String::new();
     s.read_to_string(&mut resp).unwrap();
-    resp
+    let code: u16 = resp
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let rbody = resp
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    (code, rbody)
 }
 
 fn encode_masked_client_text_frame(payload: &str) -> Vec<u8> {
@@ -65,8 +91,38 @@ fn encode_masked_client_text_frame(payload: &str) -> Vec<u8> {
     out
 }
 
+fn read_server_text_frame(reader: &mut BufReader<TcpStream>) -> String {
+    let mut hdr = [0u8; 2];
+    reader.read_exact(&mut hdr).unwrap();
+    let len_code = hdr[1] & 0x7F;
+    let len = match len_code {
+        0..=125 => len_code as usize,
+        126 => {
+            let mut b = [0u8; 2];
+            reader.read_exact(&mut b).unwrap();
+            u16::from_be_bytes(b) as usize
+        }
+        _ => {
+            let mut b = [0u8; 8];
+            reader.read_exact(&mut b).unwrap();
+            u64::from_be_bytes(b) as usize
+        }
+    };
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload).unwrap();
+    let mut full = Vec::with_capacity(2 + 8 + len);
+    full.extend_from_slice(&hdr);
+    if len_code == 126 {
+        full.extend_from_slice(&(len as u16).to_be_bytes());
+    } else if len_code == 127 {
+        full.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    full.extend_from_slice(&payload);
+    ws_decode_text_frame(&full).unwrap()
+}
+
 #[test]
-fn registry_matches_all_211_matrix_rows_and_sql_63_tables() {
+fn registry_matches_all_211_matrix_rows_audit_counts_and_sql_63_tables() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let ep_raw =
         std::fs::read_to_string(root.join("reports/migration-progress/entrypoint_matrix.tsv"))
@@ -80,6 +136,13 @@ fn registry_matches_all_211_matrix_rows_and_sql_63_tables() {
     assert_eq!(reg.len(), 211);
     let reg_ids: BTreeSet<String> = reg.iter().map(|e| e.entrypoint_id.to_string()).collect();
     assert_eq!(reg_ids, matrix_ids);
+
+    // Exact HCIR endpoint audit summary: 80 required + 28 aliases + 103 retired == 211.
+    let audit = entrypoint_audit_summary();
+    assert_eq!(audit.total, 211);
+    assert_eq!(audit.required_core, 80);
+    assert_eq!(audit.consolidated_aliases, 28);
+    assert_eq!(audit.retired_non_core, 103);
 
     // Path template matcher check.
     let bound = match_route_template(
@@ -119,7 +182,7 @@ fn registry_matches_all_211_matrix_rows_and_sql_63_tables() {
 }
 
 #[test]
-fn concurrent_http_real_ws_upgrade_internal_services_and_chat_cli() {
+fn concurrent_http_410_retirements_real_handlers_ws_transport_and_mobile_bridge() {
     let dir = tmp_dir("srv");
     let docs = AtomicDocumentStore::open_or_create(dir.join("docs.json")).unwrap();
     let auth = AuthService::new("test-secret-211");
@@ -149,34 +212,137 @@ fn concurrent_http_real_ws_upgrade_internal_services_and_chat_cli() {
             let path = if i % 2 == 0 {
                 "/health/ready"
             } else {
-                "/studio/voice/config/tA"
+                "/v1/languages"
             };
-            let resp = http_req(addr, "GET", path, Some(&tok));
-            assert!(resp.starts_with("HTTP/1.1 200"), "unexpected resp: {resp}");
+            let (code, _) = http_req_body(addr, "GET", path, Some(&tok), "");
+            assert_eq!(code, 200, "unexpected code for {path}");
         }));
     }
     for h in handles {
         h.join().unwrap();
     }
 
-    // Cross-tenant parameterized route returns 403.
-    let cross = http_req(addr, "GET", "/studio/voice/config/tB", Some(&token_a));
-    assert!(
-        cross.starts_with("HTTP/1.1 403"),
-        "expected 403, got: {cross}"
+    // 2. Retired endpoints return 401 unauth, 403 cross-tenant, and 410 Gone when authorized.
+    assert_eq!(
+        http_req_body(addr, "GET", "/v1/billing/plans", None, "").0,
+        401
+    );
+    let (b_code, b_body) = http_req_body(addr, "GET", "/v1/billing/plans", Some(&token_a), "");
+    assert_eq!(b_code, 410, "billing should be retired: {b_body}");
+    assert!(b_body.contains("retired_non_core"));
+    assert_eq!(
+        http_req_body(addr, "GET", "/widget/hbllm-widget.js", Some(&token_a), "").0,
+        410
+    );
+    assert_eq!(
+        http_req_body(addr, "GET", "/studio/voice/config/tB", Some(&token_a), "").0,
+        403
+    );
+    assert_eq!(
+        http_req_body(addr, "GET", "/studio/voice/config/tA", Some(&token_a), "").0,
+        410
+    );
+    // Retired Studio WS route returns 410 Gone after auth.
+    assert_eq!(
+        http_req_body(addr, "GET", "/studio/canvas/ws", Some(&token_a), "").0,
+        410
     );
 
-    // 2. Real RFC 6455 WS upgrade returns 401 unauth, 101 + framed echo with auth across catalog WS routes.
-    let unauth_ws = http_req(addr, "GET", "/v1/chat/ws", None);
-    assert!(
-        unauth_ws.starts_with("HTTP/1.1 401"),
-        "expected 401, got: {unauth_ws}"
+    // 3. Real pure-Rust HTTP handlers end-to-end.
+    // Large-I/O ingest -> BM25 query hit.
+    let (ic, _) = http_req_body(
+        addr,
+        "POST",
+        "/v1/large-io/ingest",
+        Some(&token_a),
+        r#"{"doc_id":"d1","spans":["valve pressure exceeded threshold"]}"#,
     );
+    assert_eq!(ic, 200);
+    let (qc, qbody) = http_req_body(
+        addr,
+        "POST",
+        "/v1/large-io/query",
+        Some(&token_a),
+        r#"{"query":"valve pressure","top_k":3}"#,
+    );
+    assert_eq!(qc, 200);
+    let qjson: serde_json::Value = serde_json::from_str(&qbody).unwrap();
+    assert!(qjson["count"].as_u64().unwrap() >= 1, "query: {qjson}");
 
+    // Semantic sync -> BFS /knowledge/path hit.
+    let (sc, _) = http_req_body(
+        addr,
+        "POST",
+        "/sync/semantic",
+        Some(&token_a),
+        r#"{"nodes":[{"id":"n1","label":"key"},{"id":"n2","label":"door"}],"edges":[{"source":"n1","target":"n2","edge_type":"opens"}]}"#,
+    );
+    assert_eq!(sc, 200);
+    let (pc, pbody) = http_req_body(
+        addr,
+        "GET",
+        "/knowledge/path?start=n1&end=n2",
+        Some(&token_a),
+        "",
+    );
+    assert_eq!(pc, 200);
+    let pjson: serde_json::Value = serde_json::from_str(&pbody).unwrap();
+    assert_eq!(pjson["path"], serde_json::json!(["n1", "n2"]));
+
+    // Audio synthesize WAV output.
+    let (ac, abody) = http_req_body(
+        addr,
+        "POST",
+        "/v1/audio/synthesize",
+        Some(&token_a),
+        r#"{"text":"valve open","sample_rate":16000}"#,
+    );
+    assert_eq!(ac, 200);
+    let ajson: serde_json::Value = serde_json::from_str(&abody).unwrap();
+    assert!(ajson["bytes_len"].as_u64().unwrap() > 44);
+    assert!(!ajson["audio_base64"].as_str().unwrap().is_empty());
+
+    // OpenAI-compat /v1/chat/completions executes real durable turn & returns hcir_receipt.
+    let (cc, cbody) = http_req_body(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&token_a),
+        r#"{"idempotency_key":"oai-1","messages":[{"role":"user","content":"hello hcir"}]}"#,
+    );
+    assert_eq!(cc, 200);
+    let cjson: serde_json::Value = serde_json::from_str(&cbody).unwrap();
+    assert_eq!(cjson["durable"], true);
+    assert!(cjson["hcir_receipt"]["turn"]["receipt_digest"].is_string());
+
+    // MCP tools/list exposes all 83 active capabilities & tools/call executes math.eval.
+    let (mlc, mlbody) = http_req_body(
+        addr,
+        "POST",
+        "/mcp",
+        Some(&token_a),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+    );
+    assert_eq!(mlc, 200);
+    let mljson: serde_json::Value = serde_json::from_str(&mlbody).unwrap();
+    assert_eq!(mljson["result"]["count"], 83);
+    let (mcc, mcbody) = http_req_body(
+        addr,
+        "POST",
+        "/mcp",
+        Some(&token_a),
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"math.eval","arguments":{"a":7,"b":5}}}"#,
+    );
+    assert_eq!(mcc, 200);
+    let mcjson: serde_json::Value = serde_json::from_str(&mcbody).unwrap();
+    assert_eq!(mcjson["result"]["payload"]["value"], 12.0);
+
+    // 4. Real RFC 6455 WS upgrade returns 401 unauth, 101 + JSON turn & echo on /v1/chat/ws.
+    assert_eq!(http_req_body(addr, "GET", "/v1/chat/ws", None, "").0, 401);
     let mut ws = TcpStream::connect(addr).unwrap();
     let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
     let upgrade = format!(
-        "GET /studio/canvas/ws?token={token_a} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        "GET /v1/chat/ws?token={token_a} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
     );
     ws.write_all(upgrade.as_bytes()).unwrap();
     ws.flush().unwrap();
@@ -194,30 +360,27 @@ fn concurrent_http_real_ws_upgrade_internal_services_and_chat_cli() {
         headers.starts_with("HTTP/1.1 101 Switching Protocols"),
         "headers: {headers}"
     );
-    assert!(
-        headers.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
-        "missing RFC 6455 accept key: {headers}"
-    );
-    let client_frame = encode_masked_client_text_frame("ping-canvas");
-    ws.write_all(&client_frame).unwrap();
+    assert!(headers.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+    ws.write_all(&encode_masked_client_text_frame("ping-chat"))
+        .unwrap();
     ws.flush().unwrap();
-    let mut hdr = [0u8; 2];
-    reader.read_exact(&mut hdr).unwrap();
-    let len = (hdr[1] & 0x7F) as usize;
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).unwrap();
-    let mut full = Vec::with_capacity(2 + len);
-    full.extend_from_slice(&hdr);
-    full.extend_from_slice(&payload);
-    let echoed = ws_decode_text_frame(&full).unwrap();
-    let echoed_json: serde_json::Value = serde_json::from_str(&echoed).unwrap();
-    assert_eq!(echoed_json["echo"], "ping-canvas");
+    let echoed_json: serde_json::Value =
+        serde_json::from_str(&read_server_text_frame(&mut reader)).unwrap();
+    assert_eq!(echoed_json["echo"], "ping-chat");
     assert_eq!(echoed_json["tenant_id"], "tA");
-    // Send close frame.
+
+    let ws_turn = r#"{"op":"turn","idempotency_key":"ws-t1","text":"hi ws"}"#;
+    ws.write_all(&encode_masked_client_text_frame(ws_turn))
+        .unwrap();
+    ws.flush().unwrap();
+    let ws_turn_resp: serde_json::Value =
+        serde_json::from_str(&read_server_text_frame(&mut reader)).unwrap();
+    assert_eq!(ws_turn_resp["op"], "turn");
+    assert!(ws_turn_resp["receipt"]["turn"]["receipt_digest"].is_string());
     let _ = ws.write_all(&[0x88, 0x80, 0, 0, 0, 0]);
     drop(ws);
 
-    // 3. Exercise all 8 internal service methods directly on NodeServerState.
+    // 5. All 8 internal service methods directly on NodeServerState.
     let d1 = state
         .dialogue_process(&key_a, "int-dlg-1", "hello")
         .unwrap();
@@ -251,9 +414,66 @@ fn concurrent_http_real_ws_upgrade_internal_services_and_chat_cli() {
     assert_eq!(dev_res["device_id"], "lamp-1");
     assert_eq!(state.sleep_consolidate(&key_a).unwrap(), 1);
 
+    // 6. JsonLineDeviceTransport through single-owner DriverHost.
+    let owner = Arc::new(DeviceDispatchOwner::open(dir.join("drv_test.json")).unwrap());
+    owner.grant_device("valve-1", "tA::wA::alice", "alice");
+    let drv = DriverHost::new(owner);
+    let pjson = r#"{"open":true}"#.to_string();
+    let intent = EffectIntent {
+        operation_id: "op-jl-1".into(),
+        actuator_id: "valve-1".into(),
+        partition_key: "tA::wA::alice".into(),
+        principal_id: "alice".into(),
+        payload_digest: EffectIntent::compute_payload_digest(&pjson),
+        payload_json: pjson,
+        deadline_ms: now_ms() + 10_000,
+        simulated: false,
+    };
+    let transport = JsonLineDeviceTransport::new();
+    let (rec, frame) = drv
+        .dispatch_json_line(&intent, 1, now_ms(), &|line| {
+            transport.loopback_exchange(line)
+        })
+        .unwrap();
+    assert_eq!(rec.state, EffectLifecycleState::Verified);
+    assert_eq!(frame.sequence, 1);
+
+    // 7. Handle-safe MobileRuntimeBridge (Flutter/mobile JSON ABI).
+    let bridge = MobileRuntimeBridge::new(Arc::clone(&state));
+    let opened: serde_json::Value = serde_json::from_str(
+        &bridge.open_session_json(r#"{"tenant_id":"tM","workspace_id":"wM","principal_id":"bob"}"#),
+    )
+    .unwrap();
+    assert_eq!(opened["ok"], true);
+    let h = opened["handle"].as_u64().unwrap();
+    let ing: serde_json::Value = serde_json::from_str(&bridge.ingest_document_json(&format!(
+        r#"{{"handle":{h},"doc_id":"m-doc","spans":["mobile turbine manual"]}}"#
+    )))
+    .unwrap();
+    assert_eq!(ing["ok"], true);
+    let qry: serde_json::Value = serde_json::from_str(
+        &bridge.query_knowledge_json(&format!(r#"{{"handle":{h},"query":"turbine","top_k":3}}"#)),
+    )
+    .unwrap();
+    assert_eq!(qry["ok"], true);
+    assert_eq!(qry["count"], 1);
+    let mt: serde_json::Value = serde_json::from_str(&bridge.execute_turn_json(&format!(
+        r#"{{"handle":{h},"idempotency_key":"mob-1","text":"status"}}"#
+    )))
+    .unwrap();
+    assert_eq!(mt["ok"], true);
+    let closed: serde_json::Value =
+        serde_json::from_str(&bridge.close_session_json(&format!(r#"{{"handle":{h}}}"#))).unwrap();
+    assert_eq!(closed["closed"], true);
+    let after_close: serde_json::Value = serde_json::from_str(
+        &bridge.query_knowledge_json(&format!(r#"{{"handle":{h},"query":"turbine"}}"#)),
+    )
+    .unwrap();
+    assert_eq!(after_close["ok"], false);
+
     srv.shutdown();
 
-    // 4. `hbllm-node chat <snapshot_path> <text_query>` CLI.
+    // 8. `hbllm-node chat <snapshot_path> <text_query>` CLI.
     let bin = env!("CARGO_BIN_EXE_hbllm-node");
     let snap = dir.join("cli_chat.snap");
     let out = Command::new(bin)

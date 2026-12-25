@@ -20,6 +20,7 @@ use crate::abi::{
     BranchMode, CapabilityClass, CapabilityCompiler, CapabilityManifest, CognitiveMode,
     CognitiveStatus,
 };
+use crate::capability_handlers::{execute_non_math_handler, CapabilityRuntimeState};
 use crate::verification::{VerificationContext, VerificationPipeline, VerificationStageKind};
 use crate::vm::{SyscallRouter, VmError};
 
@@ -128,6 +129,7 @@ pub struct NativeCapabilityRegistry {
     manifests: BTreeMap<String, CapabilityManifest>,
     compiler: CapabilityCompiler,
     verifier: VerificationPipeline,
+    runtime_state: CapabilityRuntimeState,
 }
 
 impl NativeCapabilityRegistry {
@@ -140,6 +142,7 @@ impl NativeCapabilityRegistry {
             manifests,
             compiler: CapabilityCompiler::new("1"),
             verifier: VerificationPipeline::new(),
+            runtime_state: CapabilityRuntimeState::new(),
         }
     }
 
@@ -169,6 +172,30 @@ impl NativeCapabilityRegistry {
         principal: Option<&str>,
         granted_scopes: &BTreeSet<String>,
         args: &serde_json::Value,
+    ) -> CapabilityOutcome {
+        self.dispatch_with_workspace(
+            capability_id,
+            branch,
+            mode,
+            principal,
+            granted_scopes,
+            args,
+            None,
+        )
+    }
+
+    /// Compile, 7-stage verify, and execute a capability request with an optional
+    /// authoritative [`hbllm_hcir_kernel::WorkspaceHandle`] for graph-backed operations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_with_workspace(
+        &self,
+        capability_id: &str,
+        branch: BranchMode,
+        mode: CognitiveMode,
+        principal: Option<&str>,
+        granted_scopes: &BTreeSet<String>,
+        args: &serde_json::Value,
+        ws: Option<&hbllm_hcir_kernel::WorkspaceHandle>,
     ) -> CapabilityOutcome {
         let Some(manifest) = self.manifests.get(capability_id) else {
             return CapabilityOutcome {
@@ -241,7 +268,14 @@ impl NativeCapabilityRegistry {
         };
 
         // 3. Execute pure-Rust handler with fail-closed validation on missing/invalid inputs.
-        match execute_native_handler(capability_id, route.class, args) {
+        match execute_native_handler(
+            capability_id,
+            route.class,
+            principal,
+            args,
+            &self.runtime_state,
+            ws,
+        ) {
             Ok((status, effects_committed, payload)) => CapabilityOutcome {
                 capability_id: capability_id.to_string(),
                 status,
@@ -379,7 +413,10 @@ fn build_manifest(name: &str) -> CapabilityManifest {
 fn execute_native_handler(
     name: &str,
     class: CapabilityClass,
+    principal: Option<&str>,
     args: &serde_json::Value,
+    runtime_state: &CapabilityRuntimeState,
+    ws: Option<&hbllm_hcir_kernel::WorkspaceHandle>,
 ) -> Result<(CognitiveStatus, u64, serde_json::Value), (CognitiveStatus, String)> {
     match name {
         "math.eval" => {
@@ -494,26 +531,7 @@ fn execute_native_handler(
                 serde_json::json!({"capability": name, "status": "ok"}),
             ))
         }
-        _ => {
-            let status = match class {
-                CapabilityClass::Proposal => CognitiveStatus::ProposalOnly,
-                CapabilityClass::ExternalAction | CapabilityClass::StateWrite => {
-                    CognitiveStatus::Accepted
-                }
-                _ => CognitiveStatus::Ok,
-            };
-            let effects = u64::from(matches!(
-                class,
-                CapabilityClass::StateWrite
-                    | CapabilityClass::ExternalAction
-                    | CapabilityClass::LearningPromotion
-            ));
-            Ok((
-                status,
-                effects,
-                serde_json::json!({"capability": name, "native": true}),
-            ))
-        }
+        _ => execute_non_math_handler(name, class, principal, args, runtime_state, ws),
     }
 }
 
@@ -552,7 +570,7 @@ impl SyscallRouter for CapabilitySyscallRouter {
         &self,
         capability: &str,
         params: &BTreeMap<String, serde_json::Value>,
-        _ws: &hbllm_hcir_kernel::WorkspaceHandle,
+        ws: &hbllm_hcir_kernel::WorkspaceHandle,
     ) -> Result<serde_json::Value, VmError> {
         let mut obj = serde_json::Map::new();
         for (k, v) in params {
@@ -566,13 +584,14 @@ impl SyscallRouter for CapabilitySyscallRouter {
         } else {
             serde_json::Value::Object(obj)
         };
-        let outcome = self.registry.dispatch(
+        let outcome = self.registry.dispatch_with_workspace(
             capability,
             self.branch,
             self.mode,
             self.principal.as_deref(),
             &self.granted_scopes,
             &args_val,
+            Some(ws),
         );
         match outcome.status {
             CognitiveStatus::Ok | CognitiveStatus::Accepted | CognitiveStatus::ProposalOnly => {

@@ -120,4 +120,128 @@ impl DriverHost {
     ) -> Result<EffectRecord, String> {
         self.owner.dispatch(intent, now_ms, None, transport)
     }
+
+    /// Dispatch a framed JSON-line device command strictly through [`DeviceDispatchOwner`],
+    /// returning the serialized [`DeviceWireFrame`] and verified [`EffectRecord`].
+    pub fn dispatch_json_line(
+        &self,
+        intent: &EffectIntent,
+        sequence: u64,
+        now_ms: u64,
+        transport: &dyn Fn(&str) -> Result<String, String>,
+    ) -> Result<(EffectRecord, DeviceWireFrame), String> {
+        let frame = DeviceWireFrame::from_intent(intent, sequence)?;
+        let encoded = frame.encode_line()?;
+        let rec = self
+            .owner
+            .dispatch(intent, now_ms, None, &|_| match transport(&encoded) {
+                Ok(ack_line) => match DeviceWireAck::decode_line(&ack_line) {
+                    Ok(ack)
+                        if ack.sequence == sequence
+                            && ack.payload_digest == frame.payload_digest =>
+                    {
+                        if ack.accepted {
+                            TransportOutcome::VerifiedEffect(ack.device_receipt)
+                        } else {
+                            TransportOutcome::Failed(
+                                ack.error.unwrap_or_else(|| "device rejected frame".into()),
+                            )
+                        }
+                    }
+                    Ok(_) | Err(_) => TransportOutcome::LostAck,
+                },
+                Err(reason) => TransportOutcome::Failed(reason),
+            })?;
+        Ok((rec, frame))
+    }
+}
+
+/// Integrity-checked JSON-line wire frame for external hardware/IoT transports (`R4`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DeviceWireFrame {
+    pub sequence: u64,
+    pub operation_id: String,
+    pub actuator_id: String,
+    pub partition_key: String,
+    pub principal_id: String,
+    pub payload_digest: String,
+    pub payload_json: String,
+}
+
+impl DeviceWireFrame {
+    pub fn from_intent(intent: &EffectIntent, sequence: u64) -> Result<Self, String> {
+        let actual = EffectIntent::compute_payload_digest(&intent.payload_json);
+        if actual != intent.payload_digest {
+            return Err("intent payload digest mismatch".to_string());
+        }
+        Ok(Self {
+            sequence,
+            operation_id: intent.operation_id.clone(),
+            actuator_id: intent.actuator_id.clone(),
+            partition_key: intent.partition_key.clone(),
+            principal_id: intent.principal_id.clone(),
+            payload_digest: intent.payload_digest.clone(),
+            payload_json: intent.payload_json.clone(),
+        })
+    }
+
+    pub fn encode_line(&self) -> Result<String, String> {
+        let mut s = serde_json::to_string(self).map_err(|e| e.to_string())?;
+        s.push('\n');
+        Ok(s)
+    }
+
+    pub fn decode_line(line: &str) -> Result<Self, String> {
+        let frame: Self = serde_json::from_str(line.trim()).map_err(|e| e.to_string())?;
+        let actual = EffectIntent::compute_payload_digest(&frame.payload_json);
+        if actual != frame.payload_digest {
+            return Err("device wire frame payload digest mismatch".to_string());
+        }
+        Ok(frame)
+    }
+}
+
+/// Verified acknowledgement frame returned by a [`JsonLineDeviceTransport`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DeviceWireAck {
+    pub sequence: u64,
+    pub payload_digest: String,
+    pub accepted: bool,
+    pub device_receipt: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl DeviceWireAck {
+    pub fn encode_line(&self) -> Result<String, String> {
+        let mut s = serde_json::to_string(self).map_err(|e| e.to_string())?;
+        s.push('\n');
+        Ok(s)
+    }
+
+    pub fn decode_line(line: &str) -> Result<Self, String> {
+        serde_json::from_str(line.trim()).map_err(|e| e.to_string())
+    }
+}
+
+/// Pure-Rust JSON-line device transport codec enforcing frame digest verification.
+#[derive(Default)]
+pub struct JsonLineDeviceTransport;
+
+impl JsonLineDeviceTransport {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn loopback_exchange(&self, line: &str) -> Result<String, String> {
+        let frame = DeviceWireFrame::decode_line(line)?;
+        let ack = DeviceWireAck {
+            sequence: frame.sequence,
+            payload_digest: frame.payload_digest,
+            accepted: true,
+            device_receipt: format!("dev-rcpt:{}:{}", frame.actuator_id, frame.sequence),
+            error: None,
+        };
+        ack.encode_line()
+    }
 }

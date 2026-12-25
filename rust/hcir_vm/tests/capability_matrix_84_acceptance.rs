@@ -417,3 +417,215 @@ fn all_18_math_alus_capability_syscall_router_and_hyperedge_unify() {
     );
     assert!(ws.read_view().snapshot().unwrap().contains_edge("he-1"));
 }
+
+#[test]
+fn non_math_active_capabilities_sandbox_workspace_world_multimodal_agents_and_modalities() {
+    use hbllm_hcir_kernel::Host;
+    use std::sync::Arc;
+
+    let reg = Arc::new(NativeCapabilityRegistry::with_all_84());
+    let scopes = all_scopes();
+    let host = Host::new();
+    host.set_access("t1", "w1", "alice", true).unwrap();
+    let ws = host.open("t1", "w1", "alice").unwrap();
+
+    // 1. Sandboxed fs.read rejects path traversal & absolute escape without sandbox_root.
+    let esc = reg.dispatch(
+        "fs.read",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({"path": "../secret.txt"}),
+    );
+    assert_eq!(esc.status, CognitiveStatus::Denied);
+    assert_eq!(esc.effects_committed, 0);
+
+    // Sandbox read inside temp dir works; escaping temp dir via .. is Denied.
+    let tmp = std::env::temp_dir().join(format!("hbllm_cap_fs_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("ok.txt"), "hello sandbox").unwrap();
+    let ok_read = reg.dispatch(
+        "fs.read",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({"sandbox_root": tmp.to_str().unwrap(), "path": "ok.txt"}),
+    );
+    assert_eq!(ok_read.status, CognitiveStatus::Ok);
+    assert_eq!(ok_read.payload["content"], "hello sandbox");
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // Shell command denied on execution.sandbox_run; pure sum allowed.
+    assert_eq!(
+        reg.dispatch(
+            "execution.sandbox_run",
+            BranchMode::Live,
+            CognitiveMode::ReadOnly,
+            Some("alice"),
+            &scopes,
+            &serde_json::json!({"command": "ls"}),
+        )
+        .status,
+        CognitiveStatus::Denied
+    );
+    let sb = reg.dispatch(
+        "execution.sandbox_run",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({"expr": "10+20+12"}),
+    );
+    assert_eq!(sb.payload["result"], 42);
+
+    // Offline web allowlist keeps epistemic_support = retrieved_only.
+    let web_bad = reg.dispatch(
+        "web.fetch",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({"url": "https://blocked.test/x", "allowed_domains": ["ok.test"]}),
+    );
+    assert_eq!(web_bad.status, CognitiveStatus::Denied);
+    let web_ok = reg.dispatch(
+        "web.fetch",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({"url": "https://ok.test/doc", "allowed_domains": ["ok.test"], "offline_corpus": ["fact?"]}),
+    );
+    assert_eq!(web_ok.payload["epistemic_support"], "retrieved_only");
+    assert_eq!(web_ok.payload["external_socket_used"], false);
+
+    // 2. Workspace-backed memory.store/recall/forget & knowledge.ingest/explain.
+    let st = reg.dispatch_with_workspace(
+        "memory.store",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({"id": "m1", "label": "door", "value": "oak"}),
+        Some(&ws),
+    );
+    assert_eq!(st.payload["graph_committed"], true);
+    let rc = reg.dispatch_with_workspace(
+        "memory.recall",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({"id": "m1"}),
+        Some(&ws),
+    );
+    assert_eq!(rc.payload["found"], true);
+    let ing = reg.dispatch_with_workspace(
+        "knowledge.ingest",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({"id": "k1", "edges": [{"source": "a", "target": "b", "edge_type": "causes"}]}),
+        Some(&ws),
+    );
+    assert_eq!(ing.payload["edges"], 1);
+    let exp = reg.dispatch_with_workspace(
+        "knowledge.explain",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({"start": "a", "target": "b"}),
+        Some(&ws),
+    );
+    assert_eq!(exp.payload["path"], serde_json::json!(["a", "b"]));
+    let fg = reg.dispatch_with_workspace(
+        "memory.forget",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({"id": "m1"}),
+        Some(&ws),
+    );
+    assert_eq!(fg.payload["forgotten"], true);
+
+    // 3. World odometry, predictive coding, skill synthesis.
+    let odom = reg.dispatch(
+        "world.path_integrate_odometry",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({"x": 0.0, "y": 0.0, "theta": 0.0, "deltas": [{"ds": 2.0, "dtheta": 0.0}]}),
+    );
+    assert!((odom.payload["x"].as_f64().unwrap() - 2.0).abs() < 1e-9);
+    let pc = reg.dispatch(
+        "world.predictive_coding_cycle",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({"predicted": 1.0, "observed": 3.0, "precision": 1.0, "learning_rate": 1.0}),
+    );
+    assert!((pc.payload["updated_prediction"].as_f64().unwrap() - 2.0).abs() < 1e-9);
+    let syn = reg.dispatch(
+        "world.synthesize_skills",
+        BranchMode::Live,
+        CognitiveMode::Learn,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({"skill_id": "s_test", "actions": ["motor.navigate"]}),
+    );
+    assert_eq!(syn.payload["verified"], true);
+    assert_eq!(syn.payload["auto_activated"], false);
+
+    // 4. Multimodal correlation, agents lifecycle, canvas patch/project.
+    let corr = reg.dispatch(
+        "multimodal.correlate_scene",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({"visual_vec": [1.0, 0.0], "audio_vec": [1.0, 0.0]}),
+    );
+    assert!((corr.payload["cosine_correlation"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    reg.dispatch(
+        "agents.register",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({"agent_id": "ag1", "role": "planner"}),
+    );
+    let ags = reg.dispatch(
+        "agents.list",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({}),
+    );
+    assert_eq!(ags.payload["count"], 1);
+    reg.dispatch(
+        "canvas.emit_patch",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({"patch": {"shape": "circle"}}),
+    );
+    let proj = reg.dispatch(
+        "canvas.project_graph",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({}),
+    );
+    assert_eq!(proj.payload["count"], 1);
+}
