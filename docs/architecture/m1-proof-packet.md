@@ -1,6 +1,36 @@
 # V4 M0/M1 Rust Migration Proof Packet
 
-> **Current Summary (Session 31 — Bounded M1 Final Acceptance, layered on `90dac35ffc9aaac7798478fe44214b64bff3ec5e`):**
+> **Current Summary (Session 32 — M1 Contract Freeze & Repository Cleanup, layered on `b6b21afc7b0cb4dab9a27a8e5576c3ad4fc7b4d0`):**
+> - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
+> - **Stable Contract Document:** [`docs/architecture/m1-contract.md`](m1-contract.md) (17-section M1 freeze contract)
+> - **Milestone Decisions (Separate from repository-wide release readiness):**
+>   - **M1:** **`CONTRACT FROZEN CANDIDATE — ACCEPTED`** (`PRODUCTION_VERIFIED` local; remote Linux CI triggered on push; `R32-01`–`R32-05` complete)
+>   - **M2–M5:** **`FOUNDATION VERIFIED`** *(not complete)* — partial/not-implemented items remain explicitly tracked in [`native-parity-inventory.md`](native-parity-inventory.md)
+>   - **M6:** **`NOT_IMPLEMENTED`** (not started)
+> - **Verified Totals (Local):**
+>   - `cargo fmt --all -- --check` & `git diff --check`: clean
+>   - `cargo clippy --workspace --no-default-features --all-targets -- -D warnings`: **0 warnings** (all **15 crates**)
+>   - `cargo clippy -p hbllm_hcir_kernel --no-default-features --features failpoints --all-targets -- -D warnings`: **0 warnings**
+>   - `cargo test --workspace --no-default-features`: **249/249 passed, 0 failed** (`+1` `session32_idempotency.rs` over Session 31 `248`)
+>   - `cargo test -p hbllm_hcir_kernel --no-default-features --features failpoints`: **105/105 passed, 0 failed** (`+1` over Session 31 `104`)
+>   - `cargo test -p hbllm_node --no-default-features --features failpoints --test r29_10_node_crash_recovery`: **1/1 passed** (genuine `SIGABRT`)
+>   - `cargo test -p hbllm_semantic_search --no-default-features --features test-hooks`: **17/17 passed**
+>   - `cargo build --workspace --no-default-features` & PyO3 tree check: **pass / 0 PyO3 matches**
+>   - Python architecture & ABI (`test_deployment_configs.py`, `test_rust_abi_version.py`, `test_rust_native_equivalence.py`): **17/17 passed**
+>   - Python perception tests (`tests/unit/perception/`): **262/262 passed**
+>   - CU coverage ledger (`scripts/verify_cu_coverage.py` & `test_e22_coverage_verifier_integrity_and_iiec_confidence_kind`): verified cleanly against final committed `HEAD` (see commit output)
+>
+> **Session 32 Results (`R32-01`–`R32-05`):**
+> - **`R32-01` (Idempotent unchanged persistence, `store.rs`):** Added `SnapshotLogicalView` / `logical_snapshot_digest` comparing all authoritative persisted fields *excluding* `parent_digest` and `lineage_digests`, plus `ValidatedSnapshot::was_migrated`. Already current-format unchanged saves return `(graph_hash, existing_digest)` with zero disk rewrite, zero digest change, zero lineage growth (>256× verified), and zero false peer conflict. Historical format upgrades still physically rewrite cleanly; corrupted/missing files fail closed. Verified by `session32_idempotency::r32_01_idempotent_unchanged_persistence_matrix` (`R32-01A`–`I`).
+> - **`R32-02` (CU audit ledger reconciliation):** Synchronized `reports/audit/CU_FILE_COVERAGE_LEDGER.csv` strictly from committed `git ls-tree -r HEAD` (updated stale blob SHAs preserving all existing statuses/findings/notes; added missing tracked files truthfully as `INVENTORIED`; retained `SELF` for the ledger itself). Zero verifier weakening.
+> - **`R32-03` (Native packaging contract, `test_deployment_configs.py`):** Rewrote `test_la15` to classify workspace crates dynamically via `cargo metadata --no-deps --format-version 1` (`10` `cdylib` Python extension wheels == exact `Dockerfile` wheel list == `NativeAccelerationRegistry`; non-`cdylib` pure-Rust crates have zero `pyo3` normal deps and are excluded from wheels; standalone `hbllm_node` binary verified). Zero hardcoded total workspace crate count.
+> - **`R32-04` (Pillow CVE-2026-137940):** Verified via NIST NVD / Cloudflare / TuxCare that `CVE-2026-137940` (`ImageMath` `DIV_I`/`MOD_I` `INT32_MIN / -1` overflow in `src/_imagingmath.c`, CVSS ~5.7 Medium) is officially fixed in **`Pillow 13.1.0`**. Updated `pyproject.toml:33` from `"Pillow>=13.0.0"` to `"Pillow>=13.1.0"`. Offline local `.venv` still has `Pillow 12.2.0` (upgrade online or in CI; `tests/unit/perception/` passes `262/262`).
+> - **`R32-05` (M1 Contract Freeze):** Authored [`docs/architecture/m1-contract.md`](m1-contract.md) documenting all 17 frozen contract sections (incl. 256-entry lineage window, 10,000-record hard replay ceiling, incomplete historical receipts, admin recovery boundaries, and schema evolution rules).
+> - **Local vs Remote:** `docker` is not installed locally; remote Linux CI executes wheel build, `pip-audit`, and full test suite on push.
+>
+> ---
+>
+> **Prior Session 31 Summary (Bounded M1 Final Acceptance, layered on `90dac35ffc9aaac7798478fe44214b64bff3ec5e`):**
 > - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
 > - **Milestone Decisions (Separate):**
 >   - **M1:** **`READY FOR CONTRACT FREEZE`** (`PRODUCTION_VERIFIED` local; remote Linux CI triggered on push; all four `R31-01`–`R31-04` findings resolved & verified)

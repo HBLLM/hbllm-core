@@ -1059,11 +1059,56 @@ pub(crate) fn mark_recovery_uncertain(
     write_recovery_record(&paths, &rec, false)
 }
 
+/// Borrowed view over ALL authoritative persisted snapshot fields EXCLUDING
+/// ancestry bookkeeping (`parent_digest`, `lineage_digests`), used to detect
+/// logically unchanged saves of already current-format snapshots (`R32-01`).
+#[derive(Serialize)]
+struct SnapshotLogicalView<'a> {
+    schema_version: &'a str,
+    codec_version: &'a str,
+    storage_version: &'a str,
+    capability_abi_version: &'a str,
+    owner_partition: &'a Partition,
+    tx_revision: u64,
+    graph_canonical_hash: &'a str,
+    optional_extensions: &'a BTreeMap<String, String>,
+    required_features: &'a BTreeSet<String>,
+    node_owners: &'a BTreeMap<String, BTreeSet<NodeOwner>>,
+    node_contributions: &'a BTreeMap<String, Vec<(NodeOwner, NodeContribution)>>,
+    replay_records: &'a BTreeMap<String, DurableReplayRecord>,
+    graph: &'a PersistedGraph,
+    publication: &'a PublicationLedger,
+}
+
+fn logical_snapshot_digest(body: &SnapshotBody) -> Result<String, KernelError> {
+    let view = SnapshotLogicalView {
+        schema_version: &body.schema_version,
+        codec_version: &body.codec_version,
+        storage_version: &body.storage_version,
+        capability_abi_version: &body.capability_abi_version,
+        owner_partition: &body.owner_partition,
+        tx_revision: body.tx_revision,
+        graph_canonical_hash: &body.graph_canonical_hash,
+        optional_extensions: &body.optional_extensions,
+        required_features: &body.required_features,
+        node_owners: &body.node_owners,
+        node_contributions: &body.node_contributions,
+        replay_records: &body.replay_records,
+        graph: &body.graph,
+        publication: &body.publication,
+    };
+    let bytes = serde_json::to_vec(&view).map_err(|e| KernelError::Codec(e.to_string()))?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
+}
+
 struct ValidatedSnapshot {
     snap: PersistedSnapshot,
     graph: GraphState,
     graph_hash: String,
     node_contributions: BTreeMap<String, BTreeMap<NodeOwner, NodeContribution>>,
+    /// `true` when any historical format migration (S27 `turn_receipt:*`, S28 5-field
+    /// replay records, S29 `legacy_turn_v0`, or pre-S19 publication ledger) ran (`R32-01`).
+    was_migrated: bool,
 }
 
 /// Shared integrity, schema, ownership, and graph-hash validator used by
@@ -1076,7 +1121,9 @@ fn validate_snapshot_bytes(
     expected_partition: &Partition,
     supported_features: &BTreeSet<String>,
 ) -> Result<ValidatedSnapshot, KernelError> {
+    let mut was_migrated = false;
     let mut snap: PersistedSnapshot = if is_session28_replay_schema(bytes)? {
+        was_migrated = true;
         let s28: PersistedSnapshotV28 =
             serde_json::from_slice(bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
         // Ownership check BEFORE integrity/schema checks (`M1-21-01`).
@@ -1219,6 +1266,7 @@ fn validate_snapshot_bytes(
             }
             let inferred_kind = infer_historical_receipt_kind(&rec.response_json)?;
             rec.receipt_kind = inferred_kind.to_string();
+            was_migrated = true;
         }
     }
     // 2. Strictly validate every kernel-owned durable replay record using typed contract (`R31-03`).
@@ -1235,6 +1283,7 @@ fn validate_snapshot_bytes(
         .cloned()
         .collect();
     for ext_key in legacy_keys {
+        was_migrated = true;
         let Some(raw) = snap.body.optional_extensions.remove(&ext_key) else {
             continue;
         };
@@ -1322,7 +1371,14 @@ fn validate_snapshot_bytes(
 
     // Migrate pre-Session-19 pending_by_kind/visible_by_kind/pending_deletions_by_kind
     // losslessly into Session 19's `pending_obligations` and `materialized_targets`.
+    let pub_before = serde_json::to_vec(&snap.body.publication)
+        .map_err(|e| KernelError::Codec(e.to_string()))?;
     snap.body.publication.migrate_legacy_entries();
+    let pub_after = serde_json::to_vec(&snap.body.publication)
+        .map_err(|e| KernelError::Codec(e.to_string()))?;
+    if pub_before != pub_after {
+        was_migrated = true;
+    }
 
     let node_contributions: BTreeMap<String, BTreeMap<NodeOwner, NodeContribution>> = snap
         .body
@@ -1336,6 +1392,7 @@ fn validate_snapshot_bytes(
         graph,
         graph_hash,
         node_contributions,
+        was_migrated,
     })
 }
 
@@ -1524,37 +1581,43 @@ impl DurableWorkspaceStore {
         ensure_no_unresolved_recovery(path, &paths, &ws.partition_clone())?;
 
         // Distinguish NotFound from permission/metadata/corruption errors (`M1-21-01`).
-        let (previous_revision, mut next_lineage, next_parent) = match fs::read(path) {
-            Ok(bytes) => {
-                let expected = expected_disk_digest.ok_or(KernelError::StaleRevision)?;
-                let existing = validate_snapshot_bytes(
-                    &bytes,
-                    &ws.partition_clone(),
-                    &capture.required_features,
-                )?;
-                if existing.snap.payload_digest != expected {
-                    return Err(KernelError::StaleRevision);
+        let (previous_revision, mut next_lineage, next_parent, existing_for_idempotency) =
+            match fs::read(path) {
+                Ok(bytes) => {
+                    let expected = expected_disk_digest.ok_or(KernelError::StaleRevision)?;
+                    let existing = validate_snapshot_bytes(
+                        &bytes,
+                        &ws.partition_clone(),
+                        &capture.required_features,
+                    )?;
+                    if existing.snap.payload_digest != expected {
+                        return Err(KernelError::StaleRevision);
+                    }
+                    let mut chain = existing.snap.body.lineage_digests.clone();
+                    chain.push(expected.to_string());
+                    if chain.len() > LINEAGE_HISTORY_WINDOW {
+                        let excess = chain.len() - LINEAGE_HISTORY_WINDOW;
+                        chain.drain(0..excess);
+                    }
+                    (
+                        Some(existing.snap.body.tx_revision),
+                        chain,
+                        Some(expected.to_string()),
+                        Some((
+                            existing.was_migrated,
+                            logical_snapshot_digest(&existing.snap.body)?,
+                            existing.snap.payload_digest,
+                        )),
+                    )
                 }
-                let mut chain = existing.snap.body.lineage_digests;
-                chain.push(expected.to_string());
-                if chain.len() > LINEAGE_HISTORY_WINDOW {
-                    let excess = chain.len() - LINEAGE_HISTORY_WINDOW;
-                    chain.drain(0..excess);
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if expected_disk_digest.is_some() {
+                        return Err(KernelError::StaleRevision);
+                    }
+                    (None, Vec::new(), None, None)
                 }
-                (
-                    Some(existing.snap.body.tx_revision),
-                    chain,
-                    Some(expected.to_string()),
-                )
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if expected_disk_digest.is_some() {
-                    return Err(KernelError::StaleRevision);
-                }
-                (None, Vec::new(), None)
-            }
-            Err(e) => return Err(KernelError::Io(e.to_string())),
-        };
+                Err(e) => return Err(KernelError::Io(e.to_string())),
+            };
         if next_lineage.len() > LINEAGE_HISTORY_WINDOW {
             let excess = next_lineage.len() - LINEAGE_HISTORY_WINDOW;
             next_lineage.drain(0..excess);
@@ -1618,6 +1681,16 @@ impl DurableWorkspaceStore {
             graph: PersistedGraph { nodes, edges },
             publication: capture.publication,
         };
+        // R32-01: Idempotent unchanged save short-circuit!
+        // If disk already holds a verified, current-format (non-migrated) snapshot whose
+        // complete authoritative logical state (excluding ancestry bookkeeping) matches
+        // `body`, return the existing verified `(graph_hash, payload_digest)` with zero
+        // disk rewrite, zero digest change, zero lineage growth, and zero peer conflict.
+        if let Some((was_migrated, existing_logical, existing_digest)) = existing_for_idempotency {
+            if !was_migrated && logical_snapshot_digest(&body)? == existing_logical {
+                return Ok((graph_canonical_hash, existing_digest));
+            }
+        }
         let payload_digest = digest_body(&body)?;
         let snap = PersistedSnapshot {
             body,
