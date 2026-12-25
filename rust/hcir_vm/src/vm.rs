@@ -172,19 +172,29 @@ fn lookup_node_coherent(
     ws: &WorkspaceHandle,
     target_id: Option<&str>,
     node_type: Option<&str>,
+    match_props: Option<&serde_json::Map<String, serde_json::Value>>,
     regs: &RegisterFile,
     vars: &BTreeMap<String, serde_json::Value>,
 ) -> Result<Option<FastNode>, VmError> {
     let view = build_staged_view(forks, ws)?;
+    let props_match = |n: &FastNode| -> bool {
+        let Some(mp) = match_props else {
+            return true;
+        };
+        mp.iter().all(|(k, expected)| {
+            let exp_s = resolve_str_or_json(expected, regs, vars);
+            n.properties.get(k).is_some_and(|v| v == &exp_s)
+        })
+    };
     if let Some(id_raw) = target_id {
         let resolved = resolve_token(id_raw, regs, vars);
-        return Ok(view.get_node(&resolved).cloned());
+        return Ok(view.get_node(&resolved).filter(|n| props_match(n)).cloned());
     }
     let nt = node_type.unwrap_or("concept");
     let mut matches: Vec<&FastNode> = view
         .nodes_of_type(nt)
         .into_iter()
-        .filter(|n| n.lifecycle == "ACTIVE")
+        .filter(|n| n.lifecycle == "ACTIVE" && props_match(n))
         .collect();
     matches.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(matches.into_iter().next().cloned())
@@ -332,8 +342,18 @@ impl HcirVm {
                 Opcode::Query | Opcode::Unify => {
                     let target_id = ins.params.get("id").and_then(|v| v.as_str());
                     let node_type = ins.params.get("node_type").and_then(|v| v.as_str());
+                    let match_props = ins
+                        .params
+                        .get("match_properties")
+                        .and_then(|v| v.as_object());
                     let matched = lookup_node_coherent(
-                        &forks, ws, target_id, node_type, &regs, &vars,
+                        &forks,
+                        ws,
+                        target_id,
+                        node_type,
+                        match_props,
+                        &regs,
+                        &vars,
                     )?
                     .map(|n| {
                         serde_json::json!({
@@ -426,9 +446,23 @@ impl HcirVm {
                     status = "rolled_back".to_string();
                 }
                 Opcode::Branch => {
-                    let cond_ok = match ins.params.get("if_bound").and_then(|v| v.as_str()) {
-                        Some(slot) => regs.is_bound(slot)?,
-                        None => true,
+                    let cond_ok = if let (Some(slot), Some(min_deg)) = (
+                        ins.params.get("degree_slot").and_then(|v| v.as_str()),
+                        ins.params.get("min_degree").and_then(|v| v.as_f64()),
+                    ) {
+                        if !min_deg.is_finite() || !(0.0..=1.0).contains(&min_deg) {
+                            return Err(VmError::InvalidOperand(
+                                "BRANCH min_degree must be finite in [0.0, 1.0]".to_string(),
+                            ));
+                        }
+                        regs.get(slot)?
+                            .and_then(|v| v.as_f64())
+                            .is_some_and(|d| d.is_finite() && d >= min_deg)
+                    } else {
+                        match ins.params.get("if_bound").and_then(|v| v.as_str()) {
+                            Some(slot) => regs.is_bound(slot)?,
+                            None => true,
+                        }
                     };
                     let key = if cond_ok {
                         if ins.params.contains_key("then_label") {

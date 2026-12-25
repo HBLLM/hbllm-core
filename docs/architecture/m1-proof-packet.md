@@ -1,6 +1,22 @@
 # V4 M0/M1 Rust Migration Proof Packet
 
-> **Current Summary (Wave 2 — M2 / R1 Complete, `G01` / `G25` / `G26` Wired, layered on `55e4ab07e84dbd6e5401a38f7aea805e97e89d8a`):**
+> **Current Summary (Wave 3 — M3 / R2 Complete, `G04`/`G06`/`G27`/`G28`/`A04`/`A08`/`A11` Wired, layered on `f6b3e3c9e81406aba8239be63f5ce216e034e061`):**
+> - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
+> - **Milestone Status (Wave 3):**
+>   - **M0 / M1 (`G12`–`G26`, `STATE-001`–`006`):** **Implemented & verified locally** (`hbllm_hcir_kernel`: `80/80` default + `4/4` `G14` `compile_fail` doctests, `117/117` failpoints).
+>   - **M2 / R1 (`G01`):** **Implemented & verified locally** (`hbllm_hcir_codec`: `14/14` tests).
+>   - **M3 / R2 (`G04`, `G06`, `G27`, `G28`, `A04`, `A08`, `A11`):** **Implemented & verified locally** (`hbllm_hcir_vm`: `11/11` tests; 16-status ABI + `BranchMode`/`CognitiveMode` + `CapabilityCompiler`, exact 7-stage verification pipeline, single-owner `DeviceDispatchOwner`/`ActionValidationGateway`/`EffectOperationLedger`, `EventBus`/`Scheduler`/`ExecutiveRuntime`, verified `ResponsePlan`/`StreamSession`, `UNIFY` property matching, fuzzy `BRANCH` alpha-cut).
+>   - **M4 / M5:** Queued next (Waves 4 & 5). **M6:** `NOT_IMPLEMENTED`.
+> - **Verified Totals (Local Wave 3):**
+>   - `cargo fmt --all -- --check` & `git diff --check`: clean
+>   - `cargo clippy -p hbllm_hcir_vm -p hbllm_hcir_cognition -p hbllm_node --no-default-features --all-targets -- -D warnings`: **0 warnings**
+>   - `cargo test -p hbllm_hcir_vm -p hbllm_hcir_cognition -p hbllm_node --no-default-features`: **21/21 passed** (`+5` `wave3_m3_full_acceptance.rs`; workspace total **271/271** default)
+>   - `cargo build --workspace --no-default-features` & PyO3 tree check: **pass / 0 PyO3 or numpy matches**
+>   - Local proofs updated: `reports/migration-progress/architecture.tsv` (`G04`, `G06`, `G27`, `G28`) + `proof/{G04,G06,G27,G28}.txt` (`20/30` gates closed).
+>
+> ---
+>
+> **Prior Summary (Wave 2 — M2 / R1 Complete, `G01` / `G25` / `G26` Wired, layered on `55e4ab07e84dbd6e5401a38f7aea805e97e89d8a`):**
 > - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
 > - **Milestone Status (Wave 2):**
 >   - **M0 / M1 (`G12`–`G24`, `STATE-001`–`006`, plus wired `G25`/`G26`):** **Implemented & verified locally** (`hbllm_hcir_kernel`: `80/80` default + `4/4` `G14` `compile_fail` doctests, `117/117` failpoints).
