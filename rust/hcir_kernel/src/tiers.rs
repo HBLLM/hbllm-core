@@ -1070,4 +1070,15 @@ impl ScopedPreferenceStore {
     pub fn get_preference(&self, partition: &Partition, key: &str) -> Option<&PreferenceEntry> {
         self.entries.get(&(partition.clone(), key.to_string()))
     }
+
+    pub fn export_entries(&self) -> Vec<(Partition, String, PreferenceEntry)> {
+        self.entries
+            .iter()
+            .map(|((p, k), v)| (p.clone(), k.clone(), v.clone()))
+            .collect()
+    }
+
+    pub fn import_entries(&mut self, rows: Vec<(Partition, String, PreferenceEntry)>) {
+        self.entries = rows.into_iter().map(|(p, k, v)| ((p, k), v)).collect();
+    }
 }

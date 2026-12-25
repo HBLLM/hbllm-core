@@ -1,7 +1,7 @@
 # Pure-Rust standalone HBLLM node image (ZERO Python in builder or runtime).
 # Root `Dockerfile` remains untouched for transitional PyO3 wheel compatibility.
 
-FROM rust:1.85-slim-bookworm AS builder
+FROM rust:1.88-slim-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY rust/ ./rust/

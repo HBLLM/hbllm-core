@@ -14,9 +14,10 @@ pub mod network;
 pub mod plugins;
 pub mod server;
 pub mod sqlite_reader;
+pub mod state_persist;
 
 pub use auth::{AuthClaims, AuthError, AuthService, OidcClaims, SessionEntry, SessionKey};
-pub use config::NodeConfig;
+pub use config::{parse_deployment_profile, resolve_auth_secret, NodeConfig};
 pub use entrypoints::{
     all_211_entrypoints, base64_encode, compute_ws_accept_key, entrypoint_audit_summary,
     find_entrypoint, match_route_template, sha1_digest, EntrypointAuditSummary,
@@ -38,8 +39,9 @@ pub use plugins::{
     DriverHost, PluginHost,
 };
 pub use server::{
-    route_catalog, ws_decode_text_frame, ws_encode_text_frame, DeviceTransportFn, EmotionEntry,
-    NodeServer, NodeServerState, RouteDescriptor, ScopedEmotionState,
+    route_catalog, workspace_snapshot_path, ws_decode_text_frame, ws_encode_text_frame,
+    DeviceTransportFn, EmotionEntry, NodeServer, NodeServerState, RouteDescriptor,
+    ScopedEmotionState,
 };
 pub use sqlite_reader::{
     parse_create_table_columns, SqliteDatabaseSnapshot, SqliteReader, SqliteRow, SqliteTableDump,

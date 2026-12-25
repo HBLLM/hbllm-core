@@ -153,7 +153,7 @@ pub struct AbductiveHypothesis {
 /// Reasoning runtime preserving contradictions without erasing either claim,
 /// invoking native `hbllm_structure_matcher` for relational analogy, and wiring
 /// `G30` metacognitive action selection.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ReasoningEngine {
     claims: BTreeMap<String, ClaimEntry>,
 }

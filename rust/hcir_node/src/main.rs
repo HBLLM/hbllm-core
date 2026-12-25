@@ -21,8 +21,9 @@ use hbllm_hcir_cognition::{run_all_section7_experiments, IntegratedRequest, Inte
 use hbllm_hcir_kernel::{Host, LegacyAliasMap, WorkspaceRuntime};
 use hbllm_hcir_vm::MemoryUpdate;
 use hbllm_node::{
-    route_catalog, AtomicDocumentStore, AuthService, DataMigrationEngine, LegacySourceRecord,
-    MigrationTargetState, NodeConfig, NodeServer, NodeServerState,
+    resolve_auth_secret, route_catalog, AtomicDocumentStore, AuthClaims, AuthService,
+    DataMigrationEngine, LegacySourceRecord, MigrationTargetState, NodeConfig, NodeServer,
+    NodeServerState, SessionKey,
 };
 
 fn usage() -> &'static str {
@@ -34,6 +35,7 @@ fn usage() -> &'static str {
   hbllm-node experiments
   hbllm-node bench-native
   hbllm-node serve <bind_addr> <data_dir>
+  hbllm-node mint-token <data_dir> <tenant> <workspace> <principal> [admin] [ttl_secs]
   hbllm-node migrate <source_json> <target_json>
   hbllm-node inspect-sqlite <sqlite_db_path>
   hbllm-node migrate-sqlite <sqlite_db_path> <target_json> [default_tenant] [default_workspace]
@@ -124,7 +126,8 @@ fn run() -> Result<String, String> {
                 "hbllm_structure_matcher",
                 "hbllm_concept_extract",
                 "hbllm_data_tools_rs",
-                "hbllm_tokenizer_rs"
+                "hbllm_tokenizer_rs",
+                "hbllm_node"
             ],
             "unsafe_code": "forbidden",
             "python_required": false,
@@ -277,12 +280,70 @@ fn run() -> Result<String, String> {
             fs::write(dst_path, bytes).map_err(|e| e.to_string())?;
             serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
         }
+        "mint-token" => {
+            let data_dir = PathBuf::from(args.get(2).ok_or_else(|| usage().to_string())?);
+            let tenant_id = args.get(3).ok_or_else(|| usage().to_string())?.clone();
+            let workspace_id = args.get(4).ok_or_else(|| usage().to_string())?.clone();
+            let principal_id = args.get(5).ok_or_else(|| usage().to_string())?.clone();
+            let is_admin = args.get(6).is_some_and(|s| s == "admin" || s == "true");
+            let ttl_secs: u64 = args
+                .get(7)
+                .map(|s| {
+                    s.parse::<u64>()
+                        .map_err(|e| format!("invalid ttl_secs: {e}"))
+                })
+                .transpose()?
+                .unwrap_or(3_600);
+            let env_secret = env::var("HBLLM_AUTH_SECRET").ok();
+            let secret = resolve_auth_secret(cfg.profile, env_secret.as_deref(), &data_dir)?;
+            let mut auth = AuthService::new(&secret);
+            let auth_path = data_dir.join("auth_state.json");
+            auth.load_and_merge_state(&auth_path)?;
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let expires_at_ms = now_ms.saturating_add(ttl_secs.saturating_mul(1_000));
+            let key = SessionKey {
+                tenant_id,
+                workspace_id,
+                principal_id,
+            };
+            let token_id = blake3::hash(
+                format!(
+                    "{}:{}:{}:{}",
+                    key.tenant_id, key.workspace_id, key.principal_id, now_ms
+                )
+                .as_bytes(),
+            )
+            .to_hex()
+            .to_string();
+            let session_id = format!("sess-{}", &token_id[..16]);
+            auth.open_session(session_id, key.clone(), expires_at_ms);
+            let token = auth
+                .mint_bearer(&AuthClaims {
+                    token_id,
+                    key,
+                    is_admin,
+                    scopes: BTreeSet::new(),
+                    expires_at_ms,
+                })
+                .map_err(|e| format!("mint_bearer failed: {e:?}"))?;
+            auth.save_state_to_file(&auth_path)?;
+            serde_json::to_string_pretty(&serde_json::json!({
+                "token": token,
+                "expires_at_ms": expires_at_ms,
+                "is_admin": is_admin,
+                "profile": cfg.profile,
+            }))
+            .map_err(|e| e.to_string())
+        }
         "serve" => {
             let bind_addr = args.get(2).ok_or_else(|| usage().to_string())?;
             let data_dir = PathBuf::from(args.get(3).ok_or_else(|| usage().to_string())?);
             fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
-            let secret =
-                env::var("HBLLM_AUTH_SECRET").unwrap_or_else(|_| "dev-local-secret".to_string());
+            let env_secret = env::var("HBLLM_AUTH_SECRET").ok();
+            let secret = resolve_auth_secret(cfg.profile, env_secret.as_deref(), &data_dir)?;
             let docs = AtomicDocumentStore::open_or_create(data_dir.join("documents.json"))?;
             let state = Arc::new(NodeServerState::new(
                 AuthService::new(&secret),

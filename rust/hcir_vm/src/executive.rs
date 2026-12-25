@@ -123,6 +123,7 @@ pub struct ScheduledJob {
 }
 
 /// Deterministic scoped job scheduler with revoke-while-queued and bounded retries.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Scheduler {
     jobs: BTreeMap<String, ScheduledJob>,
     executed_ids: BTreeSet<String>,

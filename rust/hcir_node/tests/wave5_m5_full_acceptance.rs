@@ -597,3 +597,302 @@ fn g09_pure_rust_sqlite_wal_reader_overflow_and_idempotent_migration() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn priority_1_2_hardening_restart_persistence_and_real_studio_admin_reads() {
+    use hbllm_hcir_codec::{Instruction, InstructionStream, Opcode};
+    use hbllm_hcir_cognition::induce_repeated_skills;
+    use hbllm_hcir_kernel::{CandidatePromotion, DeploymentProfile, Partition};
+    use hbllm_node::{resolve_auth_secret, workspace_snapshot_path};
+
+    let dir = tmp_dir("p12");
+
+    // 1. Unambiguous snapshot paths (no underscore collision).
+    let p1 = workspace_snapshot_path(&dir, "a_b", "c");
+    let p2 = workspace_snapshot_path(&dir, "a", "b_c");
+    assert_ne!(p1, p2);
+    assert_eq!(p1.parent(), Some(dir.as_path()));
+
+    // 2. Fail-closed auth secret resolution across deployment profiles.
+    assert!(resolve_auth_secret(DeploymentProfile::Cloud, None, &dir).is_err());
+    assert!(resolve_auth_secret(DeploymentProfile::SingleOrg, Some("too-short"), &dir).is_err());
+    assert!(resolve_auth_secret(DeploymentProfile::Local, Some("dev-local-secret"), &dir).is_err());
+    let local_s1 = resolve_auth_secret(DeploymentProfile::Local, None, &dir).unwrap();
+    let local_s2 = resolve_auth_secret(DeploymentProfile::Local, None, &dir).unwrap();
+    assert_eq!(local_s1, local_s2);
+    assert!(local_s1.len() >= 64);
+
+    // 3. Spin up server with real persisted state mutations.
+    let secret = "test-strong-secret-0123456789abcdef";
+    let mut auth = AuthService::new(secret);
+    let future_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 600_000;
+    let alice = SessionKey {
+        tenant_id: "t_alpha".into(),
+        workspace_id: "w_main".into(),
+        principal_id: "alice".into(),
+    };
+    let bob = SessionKey {
+        tenant_id: "t_alpha".into(),
+        workspace_id: "w_main".into(),
+        principal_id: "bob".into(),
+    };
+    let admin = SessionKey {
+        tenant_id: "t_alpha".into(),
+        workspace_id: "w_main".into(),
+        principal_id: "root".into(),
+    };
+    auth.open_session("s-alice".into(), alice.clone(), future_ms);
+    auth.open_session("s-bob".into(), bob.clone(), future_ms);
+    let alice_tok = auth
+        .mint_bearer(&AuthClaims {
+            token_id: "tok-a".into(),
+            key: alice.clone(),
+            is_admin: false,
+            scopes: BTreeSet::new(),
+            expires_at_ms: future_ms,
+        })
+        .unwrap();
+    let bob_tok = auth
+        .mint_bearer(&AuthClaims {
+            token_id: "tok-b".into(),
+            key: bob.clone(),
+            is_admin: false,
+            scopes: BTreeSet::new(),
+            expires_at_ms: future_ms,
+        })
+        .unwrap();
+    let admin_tok = auth
+        .mint_bearer(&AuthClaims {
+            token_id: "tok-admin".into(),
+            key: admin,
+            is_admin: true,
+            scopes: BTreeSet::new(),
+            expires_at_ms: future_ms,
+        })
+        .unwrap();
+
+    let docs = AtomicDocumentStore::open_or_create(dir.join("docs.json")).unwrap();
+    let state = Arc::new(NodeServerState::new(auth, docs, dir.clone()));
+    let server = NodeServer::bind("127.0.0.1:0", Arc::clone(&state)).unwrap();
+    let addr = server.local_addr();
+
+    // Malformed JSON -> strict HTTP 400 (no unwrap_or_default).
+    for (path, tok) in [
+        ("/v1/turn/stream", &alice_tok),
+        ("/v1/documents", &alice_tok),
+        ("/v1/documents/forget", &alice_tok),
+        ("/v1/admin/revoke", &admin_tok),
+        ("/mcp", &alice_tok),
+    ] {
+        let (code, _) = http_req(addr, "POST", path, Some(tok), "{not-json");
+        assert_eq!(code, 400, "expected 400 for malformed JSON on {path}");
+    }
+
+    // Mutate real workspace, doc, skill, receipt inbox, prefs, emotions, devices, alerts, consolidation.
+    let turn_body = serde_json::json!({
+        "idempotency_key": "p12-k1",
+        "text_query": "store valve fact",
+        "language_tag": "en",
+        "sensor": null,
+        "memory_update": {"node_id": "n-valve", "label": "open"},
+        "requested_actuator": null
+    })
+    .to_string();
+    assert_eq!(
+        http_req(addr, "POST", "/v1/turn", Some(&alice_tok), &turn_body).0,
+        200
+    );
+    assert_eq!(
+        http_req(
+            addr,
+            "POST",
+            "/v1/documents",
+            Some(&alice_tok),
+            r#"{"doc_id":"doc-p12","spans":["real doc span"]}"#,
+        )
+        .0,
+        200
+    );
+    assert_eq!(state.sleep_consolidate(&alice).unwrap(), 1);
+    state.emit_proactive_event(&alice, "sys.check", serde_json::json!({"ok": true}));
+    state
+        .dispatch_device_event(&alice, "pump-1", serde_json::json!({"on": true}))
+        .unwrap();
+    let part = Partition::from_legacy_delimited("t_alpha::w_main::alice").unwrap();
+    state
+        .preferences
+        .lock()
+        .unwrap()
+        .set_preference(part.clone(), "theme", "calm", BTreeMap::new())
+        .unwrap();
+    state
+        .emotions
+        .lock()
+        .unwrap()
+        .set(alice.clone(), "focused", 0.5, 0.3)
+        .unwrap();
+    state
+        .receipt_inbox
+        .lock()
+        .unwrap()
+        .submit("rcpt-p12", 0, "sensor-x")
+        .unwrap();
+    let mk = |id: &str| InstructionStream {
+        id: id.into(),
+        author: "sim".into(),
+        description: "".into(),
+        instructions: vec![
+            Instruction {
+                id: "1".into(),
+                opcode: Opcode::Query,
+                params: BTreeMap::new(),
+                label: None,
+                cost_estimate: 1,
+            },
+            Instruction {
+                id: "2".into(),
+                opcode: Opcode::Assert,
+                params: BTreeMap::new(),
+                label: None,
+                cost_estimate: 1,
+            },
+        ],
+    };
+    let cands = induce_repeated_skills(&[mk("t1"), mk("t2")], 2, 2);
+    state
+        .promotion_governor
+        .lock()
+        .unwrap()
+        .promote(
+            &cands[0],
+            &CandidatePromotion {
+                candidate_id: cands[0].skill_id.clone(),
+                base_generation: 1,
+                synthetic_only: false,
+                approved: true,
+            },
+            1,
+            BTreeSet::new(),
+        )
+        .unwrap();
+    state.persist_state().unwrap();
+
+    // Real Studio & Admin reads reflect actual data (no empty stubs!).
+    let (gc, gb) = http_req(addr, "GET", "/v1/studio/graph", Some(&alice_tok), "");
+    assert_eq!(gc, 200);
+    let gv: serde_json::Value = serde_json::from_str(&gb).unwrap();
+    assert!(gv["graph"]["node_count"].as_u64().unwrap() >= 1);
+    assert_eq!(gv["graph"]["doc_count"], 1);
+    assert!(gv["graph"]["revision"].as_u64().unwrap() >= 1);
+
+    let (_, sb) = http_req(addr, "GET", "/v1/studio/skills", Some(&alice_tok), "");
+    let sv: serde_json::Value = serde_json::from_str(&sb).unwrap();
+    assert_eq!(sv["count"], 1);
+
+    let (_, nb) = http_req(addr, "GET", "/v1/studio/snn", Some(&alice_tok), "");
+    let nv: serde_json::Value = serde_json::from_str(&nb).unwrap();
+    assert_eq!(nv["telemetry"]["consolidation_runs"], 1);
+    assert_eq!(nv["telemetry"]["receipt_inbox_seen"], 1);
+
+    let (_, tb) = http_req(addr, "GET", "/v1/studio/traces", Some(&alice_tok), "");
+    let tv: serde_json::Value = serde_json::from_str(&tb).unwrap();
+    assert!(tv["count"].as_u64().unwrap() >= 1);
+
+    let (_, ab) = http_req(addr, "GET", "/v1/admin/tenants", Some(&admin_tok), "");
+    let av: serde_json::Value = serde_json::from_str(&ab).unwrap();
+    assert_eq!(av["count"], 1);
+    assert_eq!(av["items"][0]["tenant_id"], "t_alpha");
+
+    // Revoke Bob -> persisted to auth_state.json!
+    let (rc, _) = http_req(
+        addr,
+        "POST",
+        "/v1/admin/revoke",
+        Some(&admin_tok),
+        r#"{"tenant_id":"t_alpha","workspace_id":"w_main","principal_id":"bob"}"#,
+    );
+    assert_eq!(rc, 200);
+    drop(server);
+    drop(state);
+
+    // 4. Restart with brand-new NodeServerState & fresh AuthService -> ALL state & revocation survive!
+    let docs2 = AtomicDocumentStore::open_or_create(dir.join("docs.json")).unwrap();
+    let state2 = Arc::new(NodeServerState::new(
+        AuthService::new(secret),
+        docs2,
+        dir.clone(),
+    ));
+    let server2 = NodeServer::bind("127.0.0.1:0", Arc::clone(&state2)).unwrap();
+    let addr2 = server2.local_addr();
+
+    assert_eq!(
+        http_req(addr2, "GET", "/v1/studio/graph", Some(&bob_tok), "").0,
+        401,
+        "revoked principal must stay revoked after restart"
+    );
+    let (_, sb2) = http_req(addr2, "GET", "/v1/studio/skills", Some(&alice_tok), "");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&sb2).unwrap()["count"],
+        1
+    );
+    let (_, nb2) = http_req(addr2, "GET", "/v1/studio/snn", Some(&alice_tok), "");
+    let nv2: serde_json::Value = serde_json::from_str(&nb2).unwrap();
+    assert_eq!(nv2["telemetry"]["consolidation_runs"], 1);
+    assert_eq!(nv2["telemetry"]["receipt_inbox_seen"], 1);
+    assert_eq!(
+        state2
+            .preferences
+            .lock()
+            .unwrap()
+            .get_preference(&part, "theme")
+            .unwrap()
+            .value,
+        "calm"
+    );
+    assert_eq!(
+        state2.emotions.lock().unwrap().get(&alice).unwrap().label,
+        "focused"
+    );
+    assert!(state2
+        .devices
+        .lock()
+        .unwrap()
+        .get(&alice)
+        .unwrap()
+        .contains_key("pump-1"));
+
+    // 5. CLI diagnostics lists all 15 crates & mint-token issues a working bearer token.
+    let bin = env!("CARGO_BIN_EXE_hbllm-node");
+    let diag = Command::new(bin).arg("diagnostics").output().unwrap();
+    assert!(diag.status.success());
+    let dv: serde_json::Value = serde_json::from_slice(&diag.stdout).unwrap();
+    let crates = dv["crates"].as_array().unwrap();
+    assert_eq!(crates.len(), 15);
+    assert!(crates.iter().any(|c| c.as_str() == Some("hbllm_node")));
+
+    let mint_dir = dir.join("cli_mint");
+    let minted = Command::new(bin)
+        .args([
+            "mint-token",
+            mint_dir.to_str().unwrap(),
+            "t_cli",
+            "w_cli",
+            "op",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        minted.status.success(),
+        "mint-token failed: {}",
+        String::from_utf8_lossy(&minted.stderr)
+    );
+    let mv: serde_json::Value = serde_json::from_slice(&minted.stdout).unwrap();
+    assert!(mv["token"].as_str().unwrap().contains('.'));
+    assert!(mint_dir.join("auth_state.json").exists());
+    assert!(mint_dir.join(".local_auth_secret").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

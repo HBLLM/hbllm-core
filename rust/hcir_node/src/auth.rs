@@ -74,6 +74,14 @@ pub struct SessionEntry {
     pub expires_at_ms: u64,
 }
 
+/// Persistent auth revocation & session snapshot (zero raw secret persisted).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PersistedAuthState {
+    revoked_tokens: BTreeSet<String>,
+    revoked_principals: Vec<SessionKey>,
+    sessions: Vec<SessionEntry>,
+}
+
 /// Keyed BLAKE3 token authority & triple-key `(tenant, workspace, principal)` session registry.
 pub struct AuthService {
     mac_key: [u8; 32],
@@ -183,6 +191,54 @@ impl AuthService {
         } else {
             Err(AuthError::Forbidden)
         }
+    }
+
+    pub fn active_sessions(&self) -> Vec<SessionEntry> {
+        self.sessions.values().cloned().collect()
+    }
+
+    pub fn revoked_token_count(&self) -> usize {
+        self.revoked_tokens.len()
+    }
+
+    pub fn revoked_principal_count(&self) -> usize {
+        self.revoked_principals.len()
+    }
+
+    /// Atomically persist revocations & session metadata (never stores raw MAC secret).
+    pub fn save_state_to_file(&self, path: &std::path::Path) -> Result<(), String> {
+        let snap = PersistedAuthState {
+            revoked_tokens: self.revoked_tokens.clone(),
+            revoked_principals: self.revoked_principals.iter().cloned().collect(),
+            sessions: self.sessions.values().cloned().collect(),
+        };
+        crate::state_persist::write_json_atomic(path, &snap)
+    }
+
+    /// Load persisted revocations & sessions, merging revocations monotonically so a
+    /// restarted process can never revive a previously revoked token or principal.
+    pub fn load_and_merge_state(&mut self, path: &std::path::Path) -> Result<(), String> {
+        if !path.exists() {
+            return Ok(());
+        }
+        let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let snap: PersistedAuthState = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        for tid in snap.revoked_tokens {
+            self.revoked_tokens.insert(tid);
+        }
+        for p in snap.revoked_principals {
+            self.revoked_principals.insert(p.clone());
+            if let Some(s) = self.sessions.get_mut(&p) {
+                s.active = false;
+            }
+        }
+        for mut s in snap.sessions {
+            if self.revoked_principals.contains(&s.key) {
+                s.active = false;
+            }
+            self.sessions.entry(s.key.clone()).or_insert(s);
+        }
+        Ok(())
     }
 }
 

@@ -14,8 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hbllm_hcir_codec::SemVer;
 use hbllm_hcir_cognition::{
-    run_all_section7_experiments, IntegratedRequest, IntegratedRuntime, LearningFeedbackGate,
-    ReasoningEngine,
+    run_all_section7_experiments, DurableReceiptInbox, IntegratedRequest, IntegratedRuntime,
+    LearningFeedbackGate, PromotionGovernor, ReasoningEngine,
 };
 use hbllm_hcir_kernel::{Host, ScopedPreferenceStore, WorkspaceRuntime};
 use hbllm_hcir_vm::{
@@ -34,6 +34,42 @@ use crate::hcir_handlers::{dispatch_catalog_http_real, extract_chat_request, Int
 use crate::large_io::AtomicDocumentStore;
 use crate::network::FederationNode;
 use crate::plugins::{adapter_disposition_manifest, PluginHost};
+use crate::state_persist::{read_json_optional, write_json_atomic, NodeStateSnapshot};
+
+/// Unambiguous, collision-free snapshot path for `(tenant_id, workspace_id)`.
+/// Length-prefixes both fields before BLAKE3 hashing so `(a_b, c)` and `(a, b_c)`
+/// or path-traversal strings can never collide or escape `data_dir`.
+pub fn workspace_snapshot_path(
+    data_dir: &std::path::Path,
+    tenant_id: &str,
+    workspace_id: &str,
+) -> std::path::PathBuf {
+    let input = format!(
+        "{}:{}:{}:{}",
+        tenant_id.len(),
+        tenant_id,
+        workspace_id.len(),
+        workspace_id
+    );
+    let digest = blake3::hash(input.as_bytes()).to_hex();
+    data_dir.join(format!("ws_{}.snap", &digest[..32]))
+}
+
+fn parse_json_object(body: &[u8], allow_empty: bool) -> Result<serde_json::Value, &'static str> {
+    if body.is_empty() {
+        return if allow_empty {
+            Ok(serde_json::json!({}))
+        } else {
+            Err("request body must be valid JSON")
+        };
+    }
+    let val: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| "malformed JSON request body")?;
+    if !val.is_object() {
+        return Err("JSON body must be an object");
+    }
+    Ok(val)
+}
 
 /// Descriptor exposed by `hbllm-node routes` and `/v1/native-manifest`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -321,13 +357,33 @@ pub struct NodeServerState {
     pub collections: Mutex<BTreeMap<(String, String), BTreeSet<String>>>,
     pub interventions: Mutex<BTreeMap<String, InterventionRecord>>,
     pub feedback_gate: Mutex<LearningFeedbackGate>,
+    pub receipt_inbox: Mutex<DurableReceiptInbox>,
+    pub promotion_governor: Mutex<PromotionGovernor>,
+    pub known_workspaces: Mutex<BTreeSet<(String, String)>>,
     pub device_owner: Arc<DeviceDispatchOwner>,
     pub device_transport: Mutex<Option<DeviceTransportFn>>,
     seq_counter: AtomicU64,
 }
 
 impl NodeServerState {
-    pub fn new(auth: AuthService, docs: AtomicDocumentStore, data_dir: std::path::PathBuf) -> Self {
+    pub fn new(
+        mut auth: AuthService,
+        docs: AtomicDocumentStore,
+        data_dir: std::path::PathBuf,
+    ) -> Self {
+        let _ = std::fs::create_dir_all(&data_dir);
+        let auth_path = data_dir.join("auth_state.json");
+        let _ = auth.load_and_merge_state(&auth_path);
+        let state_path = data_dir.join("node_state.json");
+        let persisted = read_json_optional::<NodeStateSnapshot>(&state_path)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let mut prefs = ScopedPreferenceStore::new();
+        prefs.import_entries(persisted.preferences);
+        let mut emos = ScopedEmotionState::new();
+        emos.import_entries(persisted.emotions);
+
         let ledger_path = data_dir.join("effects.ledger.json");
         let device_owner = Arc::new(
             DeviceDispatchOwner::open(&ledger_path)
@@ -338,13 +394,13 @@ impl NodeServerState {
             docs: Mutex::new(docs),
             host: Host::new(),
             runtime: Mutex::new(None),
-            requests_served: Mutex::new(0),
+            requests_served: Mutex::new(persisted.requests_served),
             data_dir,
             capabilities: Arc::new(NativeCapabilityRegistry::with_all_84()),
-            preferences: Mutex::new(ScopedPreferenceStore::new()),
-            emotions: Mutex::new(ScopedEmotionState::new()),
-            devices: Mutex::new(BTreeMap::new()),
-            scheduler: Mutex::new(Scheduler::new()),
+            preferences: Mutex::new(prefs),
+            emotions: Mutex::new(emos),
+            devices: Mutex::new(persisted.devices.into_iter().collect()),
+            scheduler: Mutex::new(persisted.scheduler),
             event_bus: Mutex::new(EventBus::new(64)),
             federation: Mutex::new(FederationNode::new("node-local", 64)),
             plugins: Mutex::new(PluginHost::new(SemVer {
@@ -352,17 +408,121 @@ impl NodeServerState {
                 minor: 0,
                 patch: 0,
             })),
-            reasoning: Mutex::new(ReasoningEngine::new()),
-            mailboxes: Mutex::new(BTreeMap::new()),
-            proactive_alerts: Mutex::new(BTreeMap::new()),
-            consolidation_runs: Mutex::new(BTreeMap::new()),
-            collections: Mutex::new(BTreeMap::new()),
-            interventions: Mutex::new(BTreeMap::new()),
-            feedback_gate: Mutex::new(LearningFeedbackGate::new()),
+            reasoning: Mutex::new(persisted.reasoning),
+            mailboxes: Mutex::new(persisted.mailboxes.into_iter().collect()),
+            proactive_alerts: Mutex::new(persisted.proactive_alerts.into_iter().collect()),
+            consolidation_runs: Mutex::new(persisted.consolidation_runs.into_iter().collect()),
+            collections: Mutex::new(persisted.collections.into_iter().collect()),
+            interventions: Mutex::new(persisted.interventions),
+            feedback_gate: Mutex::new(persisted.feedback_gate),
+            receipt_inbox: Mutex::new(persisted.receipt_inbox),
+            promotion_governor: Mutex::new(persisted.promotion_governor),
+            known_workspaces: Mutex::new(persisted.known_workspaces.into_iter().collect()),
             device_owner,
             device_transport: Mutex::new(None),
             seq_counter: AtomicU64::new(1),
         }
+    }
+
+    /// Atomically persist all auxiliary `NodeServerState` stores to `<data_dir>/node_state.json`.
+    pub fn persist_state(&self) -> Result<(), String> {
+        let snap = NodeStateSnapshot {
+            requests_served: *self
+                .requests_served
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            known_workspaces: self
+                .known_workspaces
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .cloned()
+                .collect(),
+            preferences: self
+                .preferences
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .export_entries(),
+            emotions: self
+                .emotions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .export_entries(),
+            devices: self
+                .devices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            scheduler: self
+                .scheduler
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            reasoning: self
+                .reasoning
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            mailboxes: self
+                .mailboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            proactive_alerts: self
+                .proactive_alerts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            consolidation_runs: self
+                .consolidation_runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            collections: self
+                .collections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            interventions: self
+                .interventions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            feedback_gate: self
+                .feedback_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            receipt_inbox: self
+                .receipt_inbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            promotion_governor: self
+                .promotion_governor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        };
+        write_json_atomic(&self.data_dir.join("node_state.json"), &snap)
+    }
+
+    /// Atomically persist auth revocations & session metadata to `<data_dir>/auth_state.json`.
+    pub fn persist_auth(&self) -> Result<(), String> {
+        self.auth
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .save_state_to_file(&self.data_dir.join("auth_state.json"))
     }
 
     /// Register a real external device transport for `POST /v1/devices/{device_id}/action`.
@@ -387,10 +547,9 @@ impl NodeServerState {
         req: &IntegratedRequest,
     ) -> Result<hbllm_hcir_cognition::IntegratedReceipt, String> {
         let host = Host::new();
-        let _ = host.set_access(&key.tenant_id, &key.workspace_id, &key.principal_id, true);
-        let snap = self
-            .data_dir
-            .join(format!("{}_{}.snap", key.tenant_id, key.workspace_id));
+        host.set_access(&key.tenant_id, &key.workspace_id, &key.principal_id, true)
+            .map_err(|e| format!("{e:?}"))?;
+        let snap = workspace_snapshot_path(&self.data_dir, &key.tenant_id, &key.workspace_id);
         let (mut rt, _) = WorkspaceRuntime::open_or_init(
             host,
             &key.tenant_id,
@@ -401,9 +560,15 @@ impl NodeServerState {
             &BTreeSet::new(),
         )
         .map_err(|e| format!("{e:?}"))?;
-        IntegratedRuntime::new()
+        let receipt = IntegratedRuntime::new()
             .execute_durable_turn(&mut rt, req, &BTreeSet::new(), None, None)
-            .map_err(|e| format!("{e:?}"))
+            .map_err(|e| format!("{e:?}"))?;
+        self.known_workspaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((key.tenant_id.clone(), key.workspace_id.clone()));
+        self.persist_state()?;
+        Ok(receipt)
     }
 
     /// 2. `SVC:CognitiveSystemRegistry.execute_capability`
@@ -444,10 +609,15 @@ impl NodeServerState {
             cancelled: false,
             completed: false,
         };
-        self.scheduler
+        let res = self
+            .scheduler
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .enqueue(job)
+            .enqueue(job);
+        if res.is_ok() {
+            self.persist_state()?;
+        }
+        res
     }
 
     /// 4. `BG:ProactiveEngine`
@@ -472,10 +642,13 @@ impl NodeServerState {
             payload,
             sequence: seq,
         };
-        self.event_bus
+        let count = self
+            .event_bus
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .publish(ev)
+            .publish(ev);
+        let _ = self.persist_state();
+        count
     }
 
     /// 5. `NET:MultiAgentCoordinator`
@@ -484,10 +657,14 @@ impl NodeServerState {
         key: &SessionKey,
         message: serde_json::Value,
     ) -> Result<usize, String> {
-        let mut boxes = self.mailboxes.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = boxes.entry(key.clone()).or_default();
-        entry.push(message);
-        Ok(entry.len())
+        let len = {
+            let mut boxes = self.mailboxes.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = boxes.entry(key.clone()).or_default();
+            entry.push(message);
+            entry.len()
+        };
+        self.persist_state()?;
+        Ok(len)
     }
 
     /// 6. `DEV:DeviceBridge`
@@ -500,9 +677,12 @@ impl NodeServerState {
         if device_id.trim().is_empty() {
             return Err("device_id must be non-empty".to_string());
         }
-        let mut devs = self.devices.lock().unwrap_or_else(|e| e.into_inner());
-        let ws_devs = devs.entry(key.clone()).or_default();
-        ws_devs.insert(device_id.to_string(), state_patch.clone());
+        {
+            let mut devs = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+            let ws_devs = devs.entry(key.clone()).or_default();
+            ws_devs.insert(device_id.to_string(), state_patch.clone());
+        }
+        self.persist_state()?;
         Ok(serde_json::json!({
             "device_id": device_id,
             "workspace": key.workspace_id,
@@ -512,13 +692,17 @@ impl NodeServerState {
 
     /// 7. `RT:ExecutiveRuntime.sleep_consolidate`
     pub fn sleep_consolidate(&self, key: &SessionKey) -> Result<u64, String> {
-        let mut runs = self
-            .consolidation_runs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let count = runs.entry(key.clone()).or_insert(0);
-        *count += 1;
-        Ok(*count)
+        let next_val = {
+            let mut runs = self
+                .consolidation_runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let count = runs.entry(key.clone()).or_insert(0);
+            *count += 1;
+            *count
+        };
+        self.persist_state()?;
+        Ok(next_val)
     }
 
     /// 8. `RT:DialogueService.process`
@@ -892,10 +1076,16 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     )
                 }
             };
-            let payload: serde_json::Value = if body.is_empty() {
-                serde_json::json!({})
-            } else {
-                serde_json::from_slice(&body).unwrap_or_else(|_| serde_json::json!({}))
+            let payload = match parse_json_object(&body, true) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
             };
             let req = extract_chat_request(&payload, "stream");
             let receipt = match state.process_dialogue(&claims.key, &req) {
@@ -965,7 +1155,17 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     );
                 }
             };
-            let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let req = match parse_json_object(&body, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
             let id = req.get("id").cloned().unwrap_or(serde_json::json!(null));
             let rpc_method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
             let result = match rpc_method {
@@ -1048,7 +1248,17 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     )
                 }
             };
-            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let v = match parse_json_object(&body, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
             let doc_id = v.get("doc_id").and_then(|x| x.as_str()).unwrap_or("");
             let spans: Vec<String> = v
                 .get("spans")
@@ -1091,7 +1301,17 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     )
                 }
             };
-            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let v = match parse_json_object(&body, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
             let doc_id = v.get("doc_id").and_then(|x| x.as_str()).unwrap_or("");
             match state
                 .docs
@@ -1113,10 +1333,80 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 ),
             }
         }
-        ("GET", "/v1/studio/graph")
-        | ("GET", "/v1/studio/skills")
-        | ("GET", "/v1/studio/snn")
-        | ("GET", "/v1/studio/traces") => {
+        ("GET", "/v1/studio/graph") => {
+            let claims = match verify_auth(false) {
+                Ok(c) => c,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let snap = workspace_snapshot_path(
+                &state.data_dir,
+                &claims.key.tenant_id,
+                &claims.key.workspace_id,
+            );
+            let doc_count = state
+                .docs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .list_tenant_docs(&claims.key.tenant_id)
+                .len();
+            let (node_count, edge_count, revision) = if snap.exists() {
+                let h = Host::new();
+                if h.set_access(
+                    &claims.key.tenant_id,
+                    &claims.key.workspace_id,
+                    &claims.key.principal_id,
+                    true,
+                )
+                .is_ok()
+                {
+                    match WorkspaceRuntime::open_or_init(
+                        h.clone(),
+                        &claims.key.tenant_id,
+                        &claims.key.workspace_id,
+                        &claims.key.principal_id,
+                        &snap,
+                        vec![],
+                        &BTreeSet::new(),
+                    ) {
+                        Ok((rt, _)) => {
+                            let ws = rt.workspace();
+                            let rv = ws.read_view();
+                            let n = rv.node_count().unwrap_or(0);
+                            let e = rv.edge_count().unwrap_or(0);
+                            let r = h.tx_revision(ws).unwrap_or(0);
+                            (n, e, r)
+                        }
+                        Err(_) => (0, 0, 0),
+                    }
+                } else {
+                    (0, 0, 0)
+                }
+            } else {
+                (0, 0, 0)
+            };
+            let summary = serde_json::json!({
+                "tenant_id": claims.key.tenant_id,
+                "workspace_id": claims.key.workspace_id,
+                "node_count": node_count,
+                "edge_count": edge_count,
+                "revision": revision,
+                "doc_count": doc_count,
+            });
+            write_json(
+                &mut stream,
+                200,
+                "OK",
+                &serde_json::json!({"endpoint": path, "graph": summary, "items": [summary]}),
+            )
+        }
+        ("GET", "/v1/studio/skills") => {
             if let Err((code, msg)) = verify_auth(false) {
                 return write_json(
                     &mut stream,
@@ -1125,11 +1415,125 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     &serde_json::json!({"error": msg}),
                 );
             }
+            let gov = state
+                .promotion_governor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let items: Vec<serde_json::Value> = gov
+                .active_skills()
+                .into_iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "skill_id": s.skill_id,
+                        "base_generation": s.base_generation,
+                        "active": s.active,
+                        "negative_evidence_count": s.negative_evidence_count,
+                        "dependencies": s.dependencies,
+                    })
+                })
+                .collect();
             write_json(
                 &mut stream,
                 200,
                 "OK",
-                &serde_json::json!({"endpoint": path, "items": []}),
+                &serde_json::json!({"endpoint": path, "count": items.len(), "items": items}),
+            )
+        }
+        ("GET", "/v1/studio/snn") => {
+            let claims = match verify_auth(false) {
+                Ok(c) => c,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let reqs = *state
+                .requests_served
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let gate = state
+                .feedback_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let inbox_seen = state
+                .receipt_inbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .seen_count();
+            let consolidations = state
+                .consolidation_runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&claims.key)
+                .copied()
+                .unwrap_or(0);
+            let telemetry = serde_json::json!({
+                "requests_served": reqs,
+                "total_reward": gate.total_reward,
+                "rule_updates": gate.rule_updates,
+                "promotion_count": gate.promotion_count,
+                "diagnostic_observations": gate.diagnostic_observations,
+                "receipt_inbox_seen": inbox_seen,
+                "consolidation_runs": consolidations,
+            });
+            write_json(
+                &mut stream,
+                200,
+                "OK",
+                &serde_json::json!({"endpoint": path, "telemetry": telemetry, "items": [telemetry]}),
+            )
+        }
+        ("GET", "/v1/studio/traces") => {
+            let claims = match verify_auth(false) {
+                Ok(c) => c,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let alerts = state
+                .proactive_alerts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&claims.key)
+                .cloned()
+                .unwrap_or_default();
+            let mailbox_count = state
+                .mailboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&claims.key)
+                .map_or(0, Vec::len);
+            let interventions: Vec<InterventionRecord> = state
+                .interventions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .filter(|r| r.tenant_id == claims.key.tenant_id)
+                .cloned()
+                .collect();
+            let mut items = alerts;
+            for iv in interventions {
+                items.push(serde_json::to_value(iv).unwrap_or_default());
+            }
+            write_json(
+                &mut stream,
+                200,
+                "OK",
+                &serde_json::json!({
+                    "endpoint": path,
+                    "mailbox_count": mailbox_count,
+                    "count": items.len(),
+                    "items": items
+                }),
             )
         }
         ("GET", "/v1/plugins") => {
@@ -1157,11 +1561,68 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     &serde_json::json!({"error": msg}),
                 );
             }
+            let mut map: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
+            for s in state
+                .auth
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_sessions()
+            {
+                let entry = map.entry(s.key.tenant_id).or_default();
+                entry.0.insert(s.key.workspace_id);
+                entry.1.insert(s.key.principal_id);
+            }
+            for (t, w) in state
+                .known_workspaces
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+            {
+                map.entry(t.clone()).or_default().0.insert(w.clone());
+            }
+            for k in state
+                .devices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+            {
+                let entry = map.entry(k.tenant_id.clone()).or_default();
+                entry.0.insert(k.workspace_id.clone());
+                entry.1.insert(k.principal_id.clone());
+            }
+            for (t, _) in state
+                .collections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+            {
+                map.entry(t.clone()).or_default();
+            }
+            for iv in state
+                .interventions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+            {
+                let entry = map.entry(iv.tenant_id.clone()).or_default();
+                entry.0.insert(iv.workspace_id.clone());
+                entry.1.insert(iv.principal_id.clone());
+            }
+            let items: Vec<serde_json::Value> = map
+                .into_iter()
+                .map(|(tenant_id, (workspaces, principals))| {
+                    serde_json::json!({
+                        "tenant_id": tenant_id,
+                        "workspaces": workspaces,
+                        "principals": principals,
+                    })
+                })
+                .collect();
             write_json(
                 &mut stream,
                 200,
                 "OK",
-                &serde_json::json!({"endpoint": path, "items": []}),
+                &serde_json::json!({"endpoint": path, "count": items.len(), "items": items}),
             )
         }
         ("GET", "/v1/admin/interventions") => {
@@ -1196,7 +1657,17 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     &serde_json::json!({"error": msg}),
                 );
             }
-            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let v = match parse_json_object(&body, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
             let key = SessionKey {
                 tenant_id: v
                     .get("tenant_id")
@@ -1219,6 +1690,7 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .revoke_principal(key.clone());
+            state.persist_auth()?;
             write_json(
                 &mut stream,
                 200,
@@ -1263,6 +1735,10 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     &body,
                     now_ms(),
                 );
+                if method != "GET" && method != "HEAD" && (200..300).contains(&reply.code) {
+                    let _ = state.persist_state();
+                    let _ = state.persist_auth();
+                }
                 return write_raw(
                     &mut stream,
                     reply.code,
@@ -1456,5 +1932,16 @@ impl ScopedEmotionState {
 
     pub fn get(&self, key: &SessionKey) -> Option<&EmotionEntry> {
         self.entries.get(key)
+    }
+
+    pub fn export_entries(&self) -> Vec<(SessionKey, EmotionEntry)> {
+        self.entries
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    pub fn import_entries(&mut self, rows: Vec<(SessionKey, EmotionEntry)>) {
+        self.entries = rows.into_iter().collect();
     }
 }

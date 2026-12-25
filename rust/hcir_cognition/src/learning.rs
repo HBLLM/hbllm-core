@@ -125,7 +125,7 @@ pub enum FeedbackDisposition {
 /// Strictly enforces `G05`: requires explicit `intent_id`, `operation_id`,
 /// `device_generation`, `bridge_present`, matching source, and verified evidence.
 /// Unverified/mismatched/delayed outcomes stay diagnostic with ZERO reward/rule/promotion updates.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LearningFeedbackGate {
     pending: BTreeMap<String, PendingIntent>,
     seen_receipts: BTreeSet<String>,
@@ -264,7 +264,7 @@ pub struct PromotedSkill {
 }
 
 /// Generation-gated skill promotion registry enforcing `G29` & `A09`.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PromotionGovernor {
     skills: BTreeMap<String, PromotedSkill>,
 }

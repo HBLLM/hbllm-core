@@ -70,9 +70,8 @@ fn open_workspace_rt(
     let host = Host::new();
     host.set_access(&key.tenant_id, &key.workspace_id, &key.principal_id, true)
         .map_err(|e| format!("{e:?}"))?;
-    let snap = state
-        .data_dir
-        .join(format!("{}_{}.snap", key.tenant_id, key.workspace_id));
+    let snap =
+        crate::server::workspace_snapshot_path(&state.data_dir, &key.tenant_id, &key.workspace_id);
     let (rt, _) = WorkspaceRuntime::open_or_init(
         host.clone(),
         &key.tenant_id,
