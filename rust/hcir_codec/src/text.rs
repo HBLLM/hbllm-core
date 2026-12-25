@@ -179,3 +179,120 @@ pub fn lower_to_meaning_ir(text: &str, language_tag: Option<&str>) -> MeaningIr 
         dominant_script,
     }
 }
+
+/// Declarative per-language profile (zero hardcoded grammar/word lists in Rust control flow).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LanguageProfile {
+    pub language_tag: String,
+    pub script: ScriptTag,
+    pub preserve_combining_marks: bool,
+    pub fold_ascii_case: bool,
+    pub right_to_left: bool,
+}
+
+impl LanguageProfile {
+    /// Generic script-agnostic fallback profile for unseen languages/scripts.
+    pub fn for_language(tag: &str, script: ScriptTag) -> Self {
+        let rtl = matches!(tag, "ar" | "he" | "fa" | "ur");
+        Self {
+            language_tag: tag.to_string(),
+            script,
+            preserve_combining_marks: true,
+            fold_ascii_case: matches!(script, ScriptTag::Latin),
+            right_to_left: rtl,
+        }
+    }
+}
+
+/// Single learned lexical sense binding a surface form to a language-neutral `sense_id`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LexicalSenseEntry {
+    pub language_tag: String,
+    pub surface_normalized: String,
+    pub sense_id: String,
+    pub symbol_id: String,
+    #[serde(default = "default_sense_weight")]
+    pub prior_weight: f64,
+}
+
+fn default_sense_weight() -> f64 {
+    1.0
+}
+
+/// Pure-data multilingual lexical index supporting homonyms (preserves ALL candidate senses).
+///
+/// Indexes strictly by `(language_tag, normalized_surface)` — zero English pivoting.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LexicalIndex {
+    entries: BTreeMap<(String, String), Vec<LexicalSenseEntry>>,
+    profiles: BTreeMap<String, LanguageProfile>,
+}
+
+impl LexicalIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_profile(&mut self, profile: LanguageProfile) {
+        self.profiles.insert(profile.language_tag.clone(), profile);
+    }
+
+    pub fn profile(&self, language_tag: &str) -> Option<&LanguageProfile> {
+        self.profiles.get(language_tag)
+    }
+
+    pub fn insert_sense(&mut self, entry: LexicalSenseEntry) {
+        let key = (entry.language_tag.clone(), entry.surface_normalized.clone());
+        self.entries.entry(key).or_default().push(entry);
+    }
+
+    /// Return ALL candidate senses for `(language_tag, surface)` (never drops homonyms).
+    pub fn lookup_senses(&self, language_tag: &str, surface: &str) -> &[LexicalSenseEntry] {
+        let norm = normalize_token_preserve_unicode(surface);
+        self.entries
+            .get(&(language_tag.to_string(), norm))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+}
+
+/// `MeaningIr` paired with per-token candidate senses and language profile (zero English pivot).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MeaningWithSenses {
+    pub ir: MeaningIr,
+    pub profile: LanguageProfile,
+    /// Ordered candidate senses aligned 1:1 with `ir.tokens`.
+    pub token_senses: Vec<Vec<LexicalSenseEntry>>,
+}
+
+/// Lower raw multilingual text using a learned `LexicalIndex`, preserving ALL homonym senses
+/// and original UTF-8 byte spans for English, Sinhala, Tamil, and unseen scripts.
+pub fn lower_with_lexicon(
+    text: &str,
+    language_tag: Option<&str>,
+    lexicon: &LexicalIndex,
+) -> MeaningWithSenses {
+    let ir = lower_to_meaning_ir(text, language_tag);
+    let profile = lexicon
+        .profile(&ir.language_tag)
+        .cloned()
+        .unwrap_or_else(|| LanguageProfile::for_language(&ir.language_tag, ir.dominant_script));
+    let token_senses = ir
+        .tokens
+        .iter()
+        .map(|tok| {
+            if tok.is_word {
+                lexicon
+                    .lookup_senses(&ir.language_tag, &tok.surface)
+                    .to_vec()
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    MeaningWithSenses {
+        ir,
+        profile,
+        token_senses,
+    }
+}

@@ -1,0 +1,570 @@
+//! Wave 2 (M2 / R1) full acceptance tests covering:
+//! 1. All 9 USCR canonical record types + cardinality/duplicate/finite/temporal invariants (`G01`).
+//! 2. Typed `HcirDocument` S-expression bijection, multiline formatting, feature rejection,
+//!    optional extension preservation, and exact vs semantic BLAKE3 digests (`G01`).
+//! 3. `.hbpkg` quarantine checks, symbol remapping, dry-run conflicts, commit, undo, and export.
+//! 4. Multilingual lexical index preserving ALL homonym senses for English, Sinhala, Tamil,
+//!    and unseen scripts without English pivoting.
+//! 5. Standalone `hcir-codec` CLI `inspect` and `quarantine-check` subcommands.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use hbllm_hcir_codec::{
+    decode_hcir_document, document_exact_digest, document_semantic_digest, encode_hcir_document,
+    format_hcir_multiline, lower_with_lexicon, parse_sexprs, snode_semantic_digest,
+    uscr_canonical_digest, validate_proposition_against_relation, ContinuousValue, EdgePattern,
+    EpisodeRecord, EvidenceDerivation, FuzzyExpr, GoalAndPlan, GraphPattern, HBPkgBundle,
+    HBPkgManifest, HcirBody, HcirDocument, HcirEdgeRecord, HcirNodeKind, HcirNodeRecord, HcirValue,
+    LanguageProfile, LexicalIndex, LexicalSenseEntry, NodePattern, PackageStore, ParseLimits,
+    PermissionScope, Polarity, Proposition, QuarantineLimits, RelationDef, RoleSpec,
+    RuleOrProcedure, ScriptTag, SemVer, SurfaceForm, UscrSense, UscrSymbol, HCIR_DOCUMENT_VERSION,
+};
+
+fn temp_file(label: &str, contents: &str) -> std::path::PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("hbllm_wave2_{label}_{nanos}"));
+    fs::write(&path, contents).expect("write temp file");
+    path
+}
+
+#[test]
+fn g01_uscr_9_record_types_and_validation_invariants() {
+    let sym = UscrSymbol {
+        symbol_id: "sym:door".into(),
+        kind: "object".into(),
+        tags: vec!["physical".into()],
+        extensions: BTreeMap::new(),
+    };
+    let sense = UscrSense {
+        sense_id: "sense:door.entry".into(),
+        symbol_id: sym.symbol_id.clone(),
+        gloss: "movable barrier".into(),
+        domain: Some("spatial".into()),
+        extensions: BTreeMap::new(),
+    };
+    let sf_si = SurfaceForm {
+        form_id: "sf:si:1".into(),
+        sense_id: sense.sense_id.clone(),
+        language_tag: "si".into(),
+        surface: "දොර".into(),
+        script: Some("Sinhala".into()),
+        extensions: BTreeMap::new(),
+    };
+    let rel = RelationDef {
+        relation_id: "rel:transfers".into(),
+        roles: vec![
+            RoleSpec {
+                name: "agent".into(),
+                min_cardinality: 1,
+                max_cardinality: Some(1),
+                value_kind: Some("symbol".into()),
+            },
+            RoleSpec {
+                name: "theme".into(),
+                min_cardinality: 1,
+                max_cardinality: Some(3),
+                value_kind: None,
+            },
+        ],
+        symmetric: false,
+        transitive: false,
+        extensions: BTreeMap::new(),
+    };
+    let prop = Proposition {
+        proposition_id: "prop:1".into(),
+        relation_id: rel.relation_id.clone(),
+        role_args: vec![
+            ("agent".into(), HcirValue::Sym("sym:alice".into())),
+            ("theme".into(), HcirValue::Sym("sym:key".into())),
+            ("theme".into(), HcirValue::Sym("sym:note".into())),
+        ],
+        polarity: Polarity::True,
+        uncertainty: Some(0.1),
+        valid_from_ms: Some(100),
+        valid_until_ms: Some(200),
+        evidence_ids: vec!["ev:1".into()],
+        extensions: BTreeMap::new(),
+    };
+    validate_proposition_against_relation(&prop, &rel).expect("valid repeated theme roles");
+    assert_eq!(prop.role_args.len(), 3);
+    assert_eq!(prop.role_args[1].1, HcirValue::Sym("sym:key".into()));
+    assert_eq!(prop.role_args[2].1, HcirValue::Sym("sym:note".into()));
+
+    // Duplicate single-cardinality role must fail BEFORE map collapse.
+    let mut dup_agent = prop.clone();
+    dup_agent
+        .role_args
+        .push(("agent".into(), HcirValue::Sym("sym:bob".into())));
+    assert!(validate_proposition_against_relation(&dup_agent, &rel).is_err());
+
+    // Unknown role rejected.
+    let mut unknown_role = prop.clone();
+    unknown_role
+        .role_args
+        .push(("instrument".into(), HcirValue::Sym("sym:wrench".into())));
+    assert!(validate_proposition_against_relation(&unknown_role, &rel).is_err());
+
+    // Below min cardinality rejected.
+    let mut missing_theme = prop.clone();
+    missing_theme.role_args.retain(|(role, _)| role != "theme");
+    assert!(validate_proposition_against_relation(&missing_theme, &rel).is_err());
+
+    // Non-finite uncertainty & inverted time interval rejected.
+    let mut bad_u = prop.clone();
+    bad_u.uncertainty = Some(f64::NAN);
+    assert!(validate_proposition_against_relation(&bad_u, &rel).is_err());
+
+    let mut inverted = prop.clone();
+    inverted.valid_from_ms = Some(500);
+    inverted.valid_until_ms = Some(200);
+    assert!(validate_proposition_against_relation(&inverted, &rel).is_err());
+
+    // ContinuousValue: None != Some(0.0), NaN/Inf rejected.
+    let cv_none = ContinuousValue {
+        value_id: "cv:1".into(),
+        dimension: "mass".into(),
+        scalar: None,
+        unit: Some("kg".into()),
+        variance: None,
+        interval: None,
+        extensions: BTreeMap::new(),
+    };
+    let cv_zero = ContinuousValue {
+        scalar: Some(0.0),
+        ..cv_none.clone()
+    };
+    cv_none.validate().expect("none valid");
+    cv_zero.validate().expect("zero valid");
+    assert_ne!(cv_none, cv_zero);
+    assert_ne!(
+        uscr_canonical_digest(&cv_none).unwrap(),
+        uscr_canonical_digest(&cv_zero).unwrap()
+    );
+    let cv_nan = ContinuousValue {
+        scalar: Some(f64::NAN),
+        ..cv_none.clone()
+    };
+    assert!(cv_nan.validate().is_err());
+    let cv_inf = ContinuousValue {
+        scalar: Some(f64::INFINITY),
+        ..cv_none.clone()
+    };
+    assert!(cv_inf.validate().is_err());
+
+    // Remaining record types: EpisodeRecord, RuleOrProcedure, GoalAndPlan, EvidenceDerivation.
+    let episode = EpisodeRecord {
+        episode_id: "ep:1".into(),
+        timestamp_ms: 150,
+        modality: "vision".into(),
+        participant_symbols: vec![sym.symbol_id.clone()],
+        proposition_ids: vec![prop.proposition_id.clone()],
+        continuous_values: vec![cv_zero],
+        source_span_digest: Some(uscr_canonical_digest(&sf_si).unwrap()),
+        extensions: BTreeMap::new(),
+    };
+    let rule_exec = RuleOrProcedure {
+        rule_id: "r:1".into(),
+        name: "open_door".into(),
+        descriptive_only: false,
+        revoked: false,
+        preconditions: vec!["unlocked".into()],
+        effects: vec!["open".into()],
+        bytecode_digest: Some("abcd".into()),
+        required_scopes: vec!["motor".into()],
+        extensions: BTreeMap::new(),
+    };
+    assert!(rule_exec.can_authorize_privileged_execution());
+    let rule_desc = RuleOrProcedure {
+        descriptive_only: true,
+        ..rule_exec.clone()
+    };
+    assert!(!rule_desc.can_authorize_privileged_execution());
+    let rule_revoked = RuleOrProcedure {
+        revoked: true,
+        ..rule_exec.clone()
+    };
+    assert!(!rule_revoked.can_authorize_privileged_execution());
+
+    let goal = GoalAndPlan {
+        goal_id: "g:1".into(),
+        objective_symbol: "sym:enter".into(),
+        priority: 0.8,
+        plan_steps: vec!["r:1".into()],
+        status: "active".into(),
+        extensions: BTreeMap::new(),
+    };
+    let deriv = EvidenceDerivation {
+        evidence_id: "ev:1".into(),
+        conclusion_id: prop.proposition_id.clone(),
+        premise_ids: vec!["ep:1".into()],
+        rule_id: Some(rule_exec.rule_id.clone()),
+        confidence: Some(0.95),
+        origin: "observed".into(),
+        extensions: BTreeMap::new(),
+    };
+
+    // Deterministic canonical digests across all 9+1 types.
+    for digest in [
+        uscr_canonical_digest(&sym).unwrap(),
+        uscr_canonical_digest(&sense).unwrap(),
+        uscr_canonical_digest(&sf_si).unwrap(),
+        uscr_canonical_digest(&rel).unwrap(),
+        uscr_canonical_digest(&prop).unwrap(),
+        uscr_canonical_digest(&episode).unwrap(),
+        uscr_canonical_digest(&rule_exec).unwrap(),
+        uscr_canonical_digest(&goal).unwrap(),
+        uscr_canonical_digest(&deriv).unwrap(),
+    ] {
+        assert_eq!(digest.len(), 64);
+    }
+}
+
+#[test]
+fn g01_typed_hcir_document_bijection_multiline_features_and_extensions() {
+    let mut props = BTreeMap::new();
+    props.insert("script_hint".into(), HcirValue::Str("Sinhala".into()));
+    props.insert("weight".into(), HcirValue::Float(2.5));
+
+    let mut extra = BTreeMap::new();
+    extra.insert("future_node_meta".into(), serde_json::json!({"v": 99}));
+
+    let mut doc_exts = BTreeMap::new();
+    doc_exts.insert(
+        "studio_layout".into(),
+        serde_json::json!({"x": 12, "y": 34}),
+    );
+
+    let node_doc = HcirDocument {
+        version: HCIR_DOCUMENT_VERSION,
+        required_features: vec!["typed_nodes_v1".into()],
+        optional_extensions: doc_exts.clone(),
+        body: HcirBody::Node(HcirNodeRecord {
+            id: "concept-door-si".into(),
+            kind: HcirNodeKind::Concept,
+            label: "දොර අරින්න".into(),
+            tags: vec!["affordance".into(), "physical".into()],
+            confidence: Some(0.92),
+            properties: props,
+            extra_fields: extra,
+        }),
+    };
+
+    let compact = encode_hcir_document(&node_doc, false).expect("encode compact");
+    let pretty = encode_hcir_document(&node_doc, true).expect("encode multiline");
+    assert!(
+        pretty.contains('\n'),
+        "multiline form expected for long doc"
+    );
+
+    // Formatting changes exact digest, NOT semantic digest.
+    assert_ne!(
+        document_exact_digest(&compact),
+        document_exact_digest(&pretty)
+    );
+
+    let limits = ParseLimits::default();
+    let decoded_compact =
+        decode_hcir_document(&compact, limits, &["typed_nodes_v1"]).expect("decode compact");
+    let decoded_pretty =
+        decode_hcir_document(&pretty, limits, &["typed_nodes_v1"]).expect("decode pretty");
+    assert_eq!(decoded_compact, node_doc);
+    assert_eq!(decoded_pretty, node_doc);
+    assert_eq!(
+        decoded_pretty.optional_extensions.get("studio_layout"),
+        doc_exts.get("studio_layout")
+    );
+    assert_eq!(
+        document_semantic_digest(&decoded_compact).unwrap(),
+        document_semantic_digest(&decoded_pretty).unwrap()
+    );
+
+    // Unknown required_features rejected.
+    assert!(decode_hcir_document(&compact, limits, &[]).is_err());
+
+    // Unsupported version rejected.
+    let bad_ver = compact.replace(":version 1", ":version 99");
+    assert!(decode_hcir_document(&bad_ver, limits, &["typed_nodes_v1"]).is_err());
+
+    // Edge, Pattern, and FuzzyExpr round-trips.
+    let edge_doc = HcirDocument::new(HcirBody::Edge(HcirEdgeRecord {
+        id: "edge-1".into(),
+        edge_type: "opens".into(),
+        sources: vec!["n1".into()],
+        targets: vec!["n2".into()],
+        weight: 1.5,
+        properties: BTreeMap::new(),
+    }));
+    let edge_s = encode_hcir_document(&edge_doc, false).unwrap();
+    assert_eq!(
+        decode_hcir_document(&edge_s, limits, &[]).unwrap(),
+        edge_doc
+    );
+
+    let pat_doc = HcirDocument::new(HcirBody::Pattern(GraphPattern {
+        nodes: vec![NodePattern {
+            var: "?x".into(),
+            node_type: Some("concept".into()),
+            id: None,
+            min_confidence: Some(0.5),
+            tags: vec!["t".into()],
+            attributes: BTreeMap::new(),
+            fuzzy_memberships: BTreeMap::new(),
+        }],
+        edges: vec![EdgePattern {
+            source: "?x".into(),
+            edge_type: Some("is_a".into()),
+            target: "?y".into(),
+            min_weight: None,
+            min_semantic_degree: None,
+        }],
+    }));
+    let pat_s = encode_hcir_document(&pat_doc, false).unwrap();
+    assert_eq!(decode_hcir_document(&pat_s, limits, &[]).unwrap(), pat_doc);
+
+    let fuzzy_doc = HcirDocument::new(HcirBody::Fuzzy(FuzzyExpr::And {
+        args: vec![
+            FuzzyExpr::Atom {
+                name: "near".into(),
+            },
+            FuzzyExpr::Literal { degree: 0.75 },
+        ],
+    }));
+    let fuzzy_s = encode_hcir_document(&fuzzy_doc, false).unwrap();
+    assert_eq!(
+        decode_hcir_document(&fuzzy_s, limits, &[]).unwrap(),
+        fuzzy_doc
+    );
+
+    // Multiline formatter preserves SNode semantic digest directly.
+    let ast = parse_sexprs(&compact, limits).unwrap();
+    let multi = format_hcir_multiline(&ast[0], 40).unwrap();
+    let reparsed = parse_sexprs(&multi, limits).unwrap();
+    assert_eq!(
+        snode_semantic_digest(&ast[0]).unwrap(),
+        snode_semantic_digest(&reparsed[0]).unwrap()
+    );
+}
+
+#[test]
+fn m2_hbpkg_quarantine_remap_dry_run_commit_undo_and_export() {
+    let mut store = PackageStore::new();
+    let host_abi = SemVer {
+        major: 1,
+        minor: 2,
+        patch: 0,
+    };
+    let limits = QuarantineLimits::default();
+
+    let mut files = BTreeMap::new();
+    files.insert("skills/greet.hcir".into(), "(skill \"greet\")".into());
+    let mut symbol_map = BTreeMap::new();
+    symbol_map.insert("local_greet".into(), "greet".into());
+
+    let safe_bundle = HBPkgBundle {
+        manifest: HBPkgManifest {
+            name: "safe_pkg".into(),
+            version: "1.0.0".into(),
+            min_abi_version: "1.0.0".into(),
+            description: "learned skill pack".into(),
+            capabilities: Vec::new(),
+            permissions: vec![PermissionScope::ReadKnowledge],
+            dependencies: BTreeMap::new(),
+            asset_dirs: vec!["skills".into()],
+            optional_extensions: BTreeMap::new(),
+            required_features: Vec::new(),
+            extra_fields: BTreeMap::new(),
+        },
+        files,
+        symbol_map,
+        optional_extensions: BTreeMap::new(),
+    };
+
+    // Privileged scope denied when learned_skills_only = true.
+    let mut priv_bundle = safe_bundle.clone();
+    priv_bundle
+        .manifest
+        .permissions
+        .push(PermissionScope::Shell);
+    assert!(store
+        .verify_in_quarantine(&priv_bundle, host_abi, &[], &limits)
+        .is_err());
+
+    // Traversal path denied in bundle files.
+    let mut trav_bundle = safe_bundle.clone();
+    trav_bundle
+        .files
+        .insert("../escape.hcir".into(), "bad".into());
+    assert!(store
+        .verify_in_quarantine(&trav_bundle, host_abi, &[], &limits)
+        .is_err());
+
+    // Dry-run succeeds with remapped symbols and zero mutations.
+    let dry = store
+        .dry_run_import(&safe_bundle, "ns1", host_abi, &[], &limits)
+        .expect("dry run");
+    assert!(dry.quarantine_passed);
+    assert_eq!(
+        dry.remapped_symbols.get("local_greet").map(String::as_str),
+        Some("ns1::greet")
+    );
+    assert!(store.files().is_empty());
+
+    // Commit + deterministic export.
+    let undo = store
+        .commit_import(&safe_bundle, "ns1", host_abi, &[], &limits)
+        .expect("commit");
+    assert!(store.files().contains_key("ns1/skills/greet.hcir"));
+    assert_eq!(
+        store.symbols().get("ns1::greet").map(String::as_str),
+        Some("local_greet")
+    );
+    let exported = store
+        .export_bundle("safe_pkg", "ns1")
+        .expect("export bundle");
+    assert_eq!(exported.files, safe_bundle.files);
+    assert_eq!(exported.symbol_map, safe_bundle.symbol_map);
+
+    // Re-running dry-run detects file collision conflict.
+    let dry_dup = store
+        .dry_run_import(&safe_bundle, "ns1", host_abi, &[], &limits)
+        .expect("dry run dup");
+    assert!(!dry_dup.quarantine_passed);
+    assert!(dry_dup.conflicts.iter().any(|c| c.kind == "file_exists"));
+
+    // Undo restores store completely clean.
+    store.undo_import(&undo).expect("undo");
+    assert!(store.files().is_empty());
+    assert!(store.symbols().is_empty());
+    assert!(store.installed_packages().is_empty());
+}
+
+#[test]
+fn m2_multilingual_lexicon_preserves_homonyms_without_english_pivot() {
+    let mut lex = LexicalIndex::new();
+    lex.register_profile(LanguageProfile::for_language("en", ScriptTag::Latin));
+    lex.register_profile(LanguageProfile::for_language("si", ScriptTag::Sinhala));
+    lex.register_profile(LanguageProfile::for_language("ta", ScriptTag::Tamil));
+
+    // Homonym in English: "bank" -> two distinct senses preserved.
+    lex.insert_sense(LexicalSenseEntry {
+        language_tag: "en".into(),
+        surface_normalized: "bank".into(),
+        sense_id: "sense:bank.river".into(),
+        symbol_id: "sym:riverbank".into(),
+        prior_weight: 0.4,
+    });
+    lex.insert_sense(LexicalSenseEntry {
+        language_tag: "en".into(),
+        surface_normalized: "bank".into(),
+        sense_id: "sense:bank.finance".into(),
+        symbol_id: "sym:bank_inst".into(),
+        prior_weight: 0.6,
+    });
+    // Direct Sinhala & Tamil entries (zero English pivot).
+    lex.insert_sense(LexicalSenseEntry {
+        language_tag: "si".into(),
+        surface_normalized: "දොර".into(),
+        sense_id: "sense:door.entry".into(),
+        symbol_id: "sym:door".into(),
+        prior_weight: 1.0,
+    });
+    lex.insert_sense(LexicalSenseEntry {
+        language_tag: "ta".into(),
+        surface_normalized: "கதவு".into(),
+        sense_id: "sense:door.entry".into(),
+        symbol_id: "sym:door".into(),
+        prior_weight: 1.0,
+    });
+
+    let en = lower_with_lexicon("bank", Some("en"), &lex);
+    assert_eq!(en.token_senses[0].len(), 2);
+
+    let si = lower_with_lexicon("දොර", None, &lex);
+    assert_eq!(si.ir.language_tag, "si");
+    assert_eq!(si.token_senses[0].len(), 1);
+    assert_eq!(si.token_senses[0][0].symbol_id, "sym:door");
+
+    let ta = lower_with_lexicon("கதவு", None, &lex);
+    assert_eq!(ta.ir.language_tag, "ta");
+    assert_eq!(ta.token_senses[0].len(), 1);
+    assert_eq!(ta.token_senses[0][0].symbol_id, "sym:door");
+
+    // Unseen script falls back gracefully with zero panics or English pivot.
+    let unseen = lower_with_lexicon("こんにちは", None, &lex);
+    assert_eq!(unseen.ir.language_tag, "und");
+    assert!(!unseen.ir.tokens.is_empty());
+    assert!(unseen.token_senses[0].is_empty());
+}
+
+#[test]
+fn m2_hcir_codec_cli_inspect_and_quarantine_check() {
+    let bin = env!("CARGO_BIN_EXE_hcir-codec");
+
+    let doc = HcirDocument::new(HcirBody::Node(HcirNodeRecord {
+        id: "cli-node-1".into(),
+        kind: HcirNodeKind::Concept,
+        label: "கதவு".into(),
+        tags: vec!["cli".into()],
+        confidence: Some(0.85),
+        properties: BTreeMap::new(),
+        extra_fields: BTreeMap::new(),
+    }));
+    let encoded = encode_hcir_document(&doc, true).unwrap();
+    let doc_path = temp_file("doc.hcir", &encoded);
+
+    let out = Command::new(bin)
+        .args(["inspect", doc_path.to_str().unwrap()])
+        .output()
+        .expect("run inspect");
+    assert!(
+        out.status.success(),
+        "inspect failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let inspected: serde_json::Value = serde_json::from_slice(&out.stdout).expect("inspect JSON");
+    assert_eq!(inspected["version"], 1);
+    assert_eq!(
+        inspected["semantic_digest"].as_str(),
+        Some(document_semantic_digest(&doc).unwrap().as_str())
+    );
+
+    let bundle = HBPkgBundle {
+        manifest: HBPkgManifest {
+            name: "cli_pkg".into(),
+            version: "1.0.0".into(),
+            min_abi_version: "1.0.0".into(),
+            description: "cli test".into(),
+            capabilities: Vec::new(),
+            permissions: vec![PermissionScope::ReadKnowledge],
+            dependencies: BTreeMap::new(),
+            asset_dirs: vec!["skills".into()],
+            optional_extensions: BTreeMap::new(),
+            required_features: Vec::new(),
+            extra_fields: BTreeMap::new(),
+        },
+        files: BTreeMap::new(),
+        symbol_map: BTreeMap::new(),
+        optional_extensions: BTreeMap::new(),
+    };
+    let bundle_path = temp_file("bundle.json", &serde_json::to_string(&bundle).unwrap());
+    let qout = Command::new(bin)
+        .args(["quarantine-check", bundle_path.to_str().unwrap(), "1.0.0"])
+        .output()
+        .expect("run quarantine-check");
+    assert!(
+        qout.status.success(),
+        "quarantine-check failed: {}",
+        String::from_utf8_lossy(&qout.stderr)
+    );
+    let qjson: serde_json::Value = serde_json::from_slice(&qout.stdout).expect("quarantine JSON");
+    assert_eq!(qjson["quarantine_passed"], true);
+
+    let _ = fs::remove_file(doc_path);
+    let _ = fs::remove_file(bundle_path);
+}

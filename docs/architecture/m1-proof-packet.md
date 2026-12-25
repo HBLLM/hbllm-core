@@ -1,6 +1,41 @@
 # V4 M0/M1 Rust Migration Proof Packet
 
-> **Current Summary (Wave 1 — M0 & Remaining M1 V4 Gaps Closed, layered on `ff28fc27b9d6c680ff0858cf3546dc792e42e0bf`):**
+> **Current Summary (Wave 2 — M2 / R1 Complete, `G01` / `G25` / `G26` Wired, layered on `55e4ab07e84dbd6e5401a38f7aea805e97e89d8a`):**
+> - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
+> - **Milestone Status (Wave 2):**
+>   - **M0 / M1 (`G12`–`G24`, `STATE-001`–`006`, plus wired `G25`/`G26`):** **Implemented & verified locally** (`hbllm_hcir_kernel`: `80/80` default + `4/4` `G14` `compile_fail` doctests, `117/117` failpoints).
+>   - **M2 / R1 (`G01`):** **Implemented & verified locally** (`hbllm_hcir_codec`: `14/14` tests; `#![forbid(unsafe_code)]`; 9 USCR canonical types + `EvidenceDerivation`, typed `HcirDocument` bijection & multiline formatter, `.hbpkg` quarantine/remap/dry-run/commit/undo/export, multilingual `LexicalIndex` homonym preservation without English pivot, `hcir-codec inspect` & `quarantine-check`, regenerated Python-derived golden vectors `10` samples / `9` canonical cases).
+>   - **M3–M5:** Remaining waves queued next (7-stage verifier/16-status ABI/effects/ResponsePlan, 9 cognitive workstreams + UDCL + 6 Section 7 experiments, Axum/SSE/WS/MCP/network/drivers/plugins/ops).
+>   - **M6:** `NOT_IMPLEMENTED` (not started).
+> - **Verified Totals (Local Wave 2):**
+>   - `cargo fmt --all -- --check` & `git diff --check`: clean
+>   - `cargo clippy --workspace --no-default-features --all-targets -- -D warnings`: **0 warnings** (all **15 crates**)
+>   - `cargo clippy -p hbllm_hcir_kernel --no-default-features --features failpoints --all-targets -- -D warnings`: **0 warnings**
+>   - `cargo test --workspace --no-default-features`: **266/266 passed, 0 failed** (`+6` over Wave 1 `260`: `+5` `wave2_m2_full_acceptance.rs`, `+1` `g25_g26_wired_retention_quarantine_and_bootstrap_negative_scan`)
+>   - `cargo test --doc -p hbllm_hcir_kernel --no-default-features`: **4/4 `compile_fail` doctests passed**
+>   - `cargo test -p hbllm_hcir_kernel --no-default-features --features failpoints`: **117/117 passed, 0 failed** (`+1` over Wave 1 `116`)
+>   - `cargo test -p hbllm_node --no-default-features --features failpoints --test r29_10_node_crash_recovery`: **1/1 passed**
+>   - `cargo test -p hbllm_semantic_search --no-default-features --features test-hooks`: **17/17 passed**
+>   - `cargo build --workspace --no-default-features` & PyO3 tree check: **pass / 0 PyO3 matches**
+>   - `hbllm-migration-check HBLLM_Rust_Migration/audit reports/migration-progress --table acceptance_cases`: `mismatched: 0 unresolved: 0`
+>   - Python architecture & ABI (`test_deployment_configs.py`, `test_rust_abi_version.py`, `test_rust_native_equivalence.py`): **17/17 passed**
+> - **Wave 2 Additions:**
+>   - `rust/hcir_codec/src/value.rs`: Derived `Serialize, Deserialize` on `HcirValue`.
+>   - `rust/hcir_codec/src/uscr.rs`: 9 canonical USCR types (`UscrSymbol`, `UscrSense`, `SurfaceForm`, `RelationDef`, `Proposition`, `ContinuousValue`, `EpisodeRecord`, `RuleOrProcedure`, `GoalAndPlan`) + `EvidenceDerivation`, `Polarity`, `RoleSpec`, `validate_proposition_against_relation`, `uscr_canonical_digest`.
+>   - `rust/hcir_codec/src/hcir_ir.rs`: Typed `HcirDocument` bijection (`NodePattern`, `EdgePattern`, `GraphPattern`, `FuzzyExpr`, `HcirNodeRecord`, `HcirEdgeRecord`, `HcirBody`), `encode_hcir_document`, `decode_hcir_document`, `format_hcir_multiline`, `document_exact_digest`, `document_semantic_digest`.
+>   - `rust/hcir_codec/src/package.rs`: `QuarantineLimits`, `HBPkgBundle`, `ImportConflict`, `DryRunReport`, `UndoManifest`, `PackageStore` (`verify_in_quarantine`, `dry_run_import`, `commit_import`, `undo_import`, `export_bundle`).
+>   - `rust/hcir_codec/src/text.rs`: `LanguageProfile`, `LexicalSenseEntry`, `LexicalIndex`, `MeaningWithSenses`, `lower_with_lexicon`.
+>   - `rust/hcir_codec/src/lib.rs`: Added `#![forbid(unsafe_code)]` and Wave 2 re-exports.
+>   - `rust/hcir_codec/src/bin/hcir-codec.rs`: Added `inspect` and `quarantine-check` subcommands.
+>   - `rust/hcir_codec/scripts/generate_golden.py` & `tests/fixtures/m2_cross_lang_golden.json`: Added typed `ConceptNode` and `HCIREdge` canonical golden cases.
+>   - `rust/hcir_codec/tests/wave2_m2_full_acceptance.rs`: 5 acceptance tests.
+>   - `rust/hcir_kernel/src/contracts.rs` & `lib.rs`: Wired `RetentionRegistry`/`ExpirationAction`/`RetentionPolicy` (`G25`) and `BootstrapAsset`/`BootstrapManifest`/`scan_bootstrap_manifest` (`G26`).
+>   - `rust/hcir_kernel/tests/g25_g30_contracts.rs`: Added `g25_g26_wired_retention_quarantine_and_bootstrap_negative_scan`.
+>   - Local proofs updated in `reports/migration-progress/architecture.tsv` (`G01`, `G25`, `G26`) and `proof/{G01,G25,G26}.txt`.
+>
+> ---
+>
+> **Prior Summary (Wave 1 — M0 & Remaining M1 V4 Gaps Closed, layered on `ff28fc27b9d6c680ff0858cf3546dc792e42e0bf`):**
 > - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
 > - **Milestone Status (Wave 1):**
 >   - **M0 / M1 (`G12`–`G24`, `STATE-001`–`006`):** **Implemented & verified locally** (`hbllm_hcir_kernel`: `79/79` default + `4/4` `G14` `compile_fail` doctests, `116/116` failpoints). Native `hbllm-migration-check` reports `acceptance_cases mismatched: 0 unresolved: 0`.

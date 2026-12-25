@@ -268,3 +268,413 @@ impl HBPkgManifest {
         Ok(blake3::hash(&bytes).to_hex().to_string())
     }
 }
+
+/// Hard resource & security limits enforced during `.hbpkg` quarantine verification.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct QuarantineLimits {
+    pub max_bundle_bytes: usize,
+    pub max_files: usize,
+    pub max_file_bytes: usize,
+    pub max_total_uncompressed_bytes: usize,
+    /// When `true`, any privileged/executable permission scope is denied.
+    pub learned_skills_only: bool,
+}
+
+impl Default for QuarantineLimits {
+    fn default() -> Self {
+        Self {
+            max_bundle_bytes: 16 * 1024 * 1024,
+            max_files: 512,
+            max_file_bytes: 4 * 1024 * 1024,
+            max_total_uncompressed_bytes: 32 * 1024 * 1024,
+            learned_skills_only: true,
+        }
+    }
+}
+
+fn is_privileged_scope(scope: PermissionScope) -> bool {
+    matches!(
+        scope,
+        PermissionScope::ExecuteCode
+            | PermissionScope::Shell
+            | PermissionScope::ProcessSpawn
+            | PermissionScope::WriteFiles
+            | PermissionScope::ReadHome
+            | PermissionScope::Environment
+            | PermissionScope::Internet
+            | PermissionScope::Webhook
+            | PermissionScope::InvokeLlm
+            | PermissionScope::SpawnAgent
+            | PermissionScope::ModifyGoals
+            | PermissionScope::ModifySkills
+            | PermissionScope::Gpio
+            | PermissionScope::Mqtt
+    )
+}
+
+/// Self-contained `.hbpkg` archive bundle (manifest + relative file contents + symbol map).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HBPkgBundle {
+    pub manifest: HBPkgManifest,
+    /// Mapping from safe relative subpath -> UTF-8 payload content.
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
+    /// Package-local symbol IDs mapped into target namespace IDs during import.
+    #[serde(default)]
+    pub symbol_map: BTreeMap<String, String>,
+    #[serde(default)]
+    pub optional_extensions: BTreeMap<String, serde_json::Value>,
+}
+
+/// Detected conflict during quarantine dry-run import.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ImportConflict {
+    pub kind: String,
+    pub key: String,
+    pub reason: String,
+}
+
+/// Non-mutating dry-run verification report before committing an import.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DryRunReport {
+    pub package_name: String,
+    pub version: String,
+    pub bundle_digest: String,
+    pub remapped_symbols: BTreeMap<String, String>,
+    pub files_to_install: Vec<String>,
+    pub conflicts: Vec<ImportConflict>,
+    pub quarantine_passed: bool,
+}
+
+/// Reversible undo manifest captured atomically on `commit_import`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UndoManifest {
+    pub import_id: String,
+    pub package_name: String,
+    pub installed_files: Vec<String>,
+    pub previous_files: BTreeMap<String, Option<String>>,
+    pub installed_symbols: Vec<String>,
+    pub previous_symbols: BTreeMap<String, Option<String>>,
+}
+
+/// Pure-Rust in-memory `.hbpkg` store supporting quarantine checks, symbol remapping,
+/// dry-run import, atomic commit, reversible undo, and deterministic bundle export.
+#[derive(Clone, Debug, Default)]
+pub struct PackageStore {
+    installed_packages: BTreeMap<String, HBPkgManifest>,
+    files: BTreeMap<String, String>,
+    symbols: BTreeMap<String, String>,
+    import_seq: u64,
+}
+
+impl PackageStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn files(&self) -> &BTreeMap<String, String> {
+        &self.files
+    }
+
+    pub fn symbols(&self) -> &BTreeMap<String, String> {
+        &self.symbols
+    }
+
+    pub fn installed_packages(&self) -> &BTreeMap<String, HBPkgManifest> {
+        &self.installed_packages
+    }
+
+    /// Validate a bundle in quarantine without mutating store state.
+    pub fn verify_in_quarantine(
+        &self,
+        bundle: &HBPkgBundle,
+        host_abi: SemVer,
+        supported_features: &[&str],
+        limits: &QuarantineLimits,
+    ) -> Result<String, ParseError> {
+        bundle.manifest.validate(host_abi, supported_features)?;
+
+        let serialized =
+            serde_json::to_vec(bundle).map_err(|e| ParseError::new(e.to_string(), 0, 0))?;
+        if serialized.len() > limits.max_bundle_bytes {
+            return Err(ParseError::new(
+                format!(
+                    "Bundle size {} exceeds max_bundle_bytes {}",
+                    serialized.len(),
+                    limits.max_bundle_bytes
+                ),
+                0,
+                0,
+            ));
+        }
+
+        if limits.learned_skills_only {
+            for scope in &bundle.manifest.permissions {
+                if is_privileged_scope(*scope) {
+                    return Err(ParseError::new(
+                        format!(
+                            "Privileged permission scope {scope:?} denied in learned_skills_only quarantine"
+                        ),
+                        0,
+                        0,
+                    ));
+                }
+            }
+        }
+
+        if bundle.files.len() > limits.max_files {
+            return Err(ParseError::new(
+                format!(
+                    "File count {} exceeds max_files {}",
+                    bundle.files.len(),
+                    limits.max_files
+                ),
+                0,
+                0,
+            ));
+        }
+
+        let mut total_bytes = 0usize;
+        for (path, content) in &bundle.files {
+            if !is_safe_relative_subpath(path) {
+                return Err(ParseError::new(
+                    format!("Unsafe bundle file path {path:?}"),
+                    0,
+                    0,
+                ));
+            }
+            if content.len() > limits.max_file_bytes {
+                return Err(ParseError::new(
+                    format!(
+                        "File {path:?} size {} exceeds max_file_bytes {}",
+                        content.len(),
+                        limits.max_file_bytes
+                    ),
+                    0,
+                    0,
+                ));
+            }
+            total_bytes = total_bytes.saturating_add(content.len());
+            if total_bytes > limits.max_total_uncompressed_bytes {
+                return Err(ParseError::new(
+                    format!(
+                        "Total uncompressed size {total_bytes} exceeds limit {}",
+                        limits.max_total_uncompressed_bytes
+                    ),
+                    0,
+                    0,
+                ));
+            }
+        }
+
+        Ok(blake3::hash(&serialized).to_hex().to_string())
+    }
+
+    /// Perform a non-mutating dry-run import, computing symbol remappings and conflicts.
+    pub fn dry_run_import(
+        &self,
+        bundle: &HBPkgBundle,
+        namespace_prefix: &str,
+        host_abi: SemVer,
+        supported_features: &[&str],
+        limits: &QuarantineLimits,
+    ) -> Result<DryRunReport, ParseError> {
+        let bundle_digest =
+            self.verify_in_quarantine(bundle, host_abi, supported_features, limits)?;
+        let mut conflicts = Vec::new();
+        let mut remapped_symbols = BTreeMap::new();
+
+        for (local_sym, target_sym) in &bundle.symbol_map {
+            let remapped = if namespace_prefix.is_empty() {
+                target_sym.clone()
+            } else {
+                format!("{namespace_prefix}::{target_sym}")
+            };
+            if let Some(existing) = self.symbols.get(&remapped) {
+                if existing != local_sym {
+                    conflicts.push(ImportConflict {
+                        kind: "symbol_collision".to_string(),
+                        key: remapped.clone(),
+                        reason: format!("Already mapped to {existing:?}"),
+                    });
+                }
+            }
+            remapped_symbols.insert(local_sym.clone(), remapped);
+        }
+
+        let mut files_to_install = Vec::with_capacity(bundle.files.len());
+        for path in bundle.files.keys() {
+            let namespaced = if namespace_prefix.is_empty() {
+                path.clone()
+            } else {
+                format!("{namespace_prefix}/{path}")
+            };
+            if !is_safe_relative_subpath(&namespaced) {
+                return Err(ParseError::new(
+                    format!("Unsafe remapped path {namespaced:?}"),
+                    0,
+                    0,
+                ));
+            }
+            if self.files.contains_key(&namespaced) {
+                conflicts.push(ImportConflict {
+                    kind: "file_exists".to_string(),
+                    key: namespaced.clone(),
+                    reason: "File already exists in store".to_string(),
+                });
+            }
+            files_to_install.push(namespaced);
+        }
+
+        Ok(DryRunReport {
+            package_name: bundle.manifest.name.clone(),
+            version: bundle.manifest.version.clone(),
+            bundle_digest,
+            remapped_symbols,
+            files_to_install,
+            quarantine_passed: conflicts.is_empty(),
+            conflicts,
+        })
+    }
+
+    /// Commit a validated bundle atomically, returning an `UndoManifest` for reversal.
+    pub fn commit_import(
+        &mut self,
+        bundle: &HBPkgBundle,
+        namespace_prefix: &str,
+        host_abi: SemVer,
+        supported_features: &[&str],
+        limits: &QuarantineLimits,
+    ) -> Result<UndoManifest, ParseError> {
+        let report = self.dry_run_import(
+            bundle,
+            namespace_prefix,
+            host_abi,
+            supported_features,
+            limits,
+        )?;
+        if !report.conflicts.is_empty() {
+            return Err(ParseError::new(
+                format!(
+                    "Cannot commit import {:?}: {} conflict(s) detected",
+                    bundle.manifest.name,
+                    report.conflicts.len()
+                ),
+                0,
+                0,
+            ));
+        }
+
+        self.import_seq += 1;
+        let import_id = format!("import-{}-{}", bundle.manifest.name, self.import_seq);
+
+        let mut previous_files = BTreeMap::new();
+        let mut installed_files = Vec::new();
+        for (path, content) in &bundle.files {
+            let namespaced = if namespace_prefix.is_empty() {
+                path.clone()
+            } else {
+                format!("{namespace_prefix}/{path}")
+            };
+            previous_files.insert(namespaced.clone(), self.files.get(&namespaced).cloned());
+            self.files.insert(namespaced.clone(), content.clone());
+            installed_files.push(namespaced);
+        }
+
+        let mut previous_symbols = BTreeMap::new();
+        let mut installed_symbols = Vec::new();
+        for (local_sym, remapped) in &report.remapped_symbols {
+            previous_symbols.insert(remapped.clone(), self.symbols.get(remapped).cloned());
+            self.symbols.insert(remapped.clone(), local_sym.clone());
+            installed_symbols.push(remapped.clone());
+        }
+
+        self.installed_packages
+            .insert(bundle.manifest.name.clone(), bundle.manifest.clone());
+
+        Ok(UndoManifest {
+            import_id,
+            package_name: bundle.manifest.name.clone(),
+            installed_files,
+            previous_files,
+            installed_symbols,
+            previous_symbols,
+        })
+    }
+
+    /// Reverse a previously committed import using its `UndoManifest`.
+    pub fn undo_import(&mut self, undo: &UndoManifest) -> Result<(), ParseError> {
+        for path in &undo.installed_files {
+            match undo.previous_files.get(path) {
+                Some(Some(prev)) => {
+                    self.files.insert(path.clone(), prev.clone());
+                }
+                _ => {
+                    self.files.remove(path);
+                }
+            }
+        }
+        for sym in &undo.installed_symbols {
+            match undo.previous_symbols.get(sym) {
+                Some(Some(prev)) => {
+                    self.symbols.insert(sym.clone(), prev.clone());
+                }
+                _ => {
+                    self.symbols.remove(sym);
+                }
+            }
+        }
+        self.installed_packages.remove(&undo.package_name);
+        Ok(())
+    }
+
+    /// Deterministically export an installed package into an `HBPkgBundle`.
+    pub fn export_bundle(
+        &self,
+        package_name: &str,
+        namespace_prefix: &str,
+    ) -> Result<HBPkgBundle, ParseError> {
+        let manifest = self
+            .installed_packages
+            .get(package_name)
+            .cloned()
+            .ok_or_else(|| {
+                ParseError::new(format!("Package {package_name:?} is not installed"), 0, 0)
+            })?;
+
+        let file_prefix = if namespace_prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{namespace_prefix}/")
+        };
+        let mut files = BTreeMap::new();
+        for (k, v) in &self.files {
+            if file_prefix.is_empty() {
+                files.insert(k.clone(), v.clone());
+            } else if let Some(rel) = k.strip_prefix(&file_prefix) {
+                files.insert(rel.to_string(), v.clone());
+            }
+        }
+
+        let sym_prefix = if namespace_prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{namespace_prefix}::")
+        };
+        let mut symbol_map = BTreeMap::new();
+        for (remapped, local_sym) in &self.symbols {
+            if sym_prefix.is_empty() {
+                symbol_map.insert(local_sym.clone(), remapped.clone());
+            } else if let Some(rel) = remapped.strip_prefix(&sym_prefix) {
+                symbol_map.insert(local_sym.clone(), rel.to_string());
+            }
+        }
+
+        Ok(HBPkgBundle {
+            manifest,
+            files,
+            symbol_map,
+            optional_extensions: BTreeMap::new(),
+        })
+    }
+}

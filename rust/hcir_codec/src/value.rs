@@ -3,12 +3,14 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::ast::{
     format_float, is_valid_var, ParseError, SNode, Span, FORBIDDEN_LISP_HEADS, REGISTER_NAMES,
 };
 
 /// Lossless typed value corresponding to untyped `.hcir` payloads.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum HcirValue {
     Nil,
     Bool(bool),

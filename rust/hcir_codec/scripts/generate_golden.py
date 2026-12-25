@@ -88,6 +88,16 @@ def main() -> None:
             "(atoms nil true false 0 -42 9223372036854775807 -9223372036854775808)",
         ),
         ("escaped_strings", r'(str "line1\n\"q\"\\s\t")'),
+        (
+            "typed_concept_node_record",
+            '(hcir-doc :version 1 (concept-node "c-si-1" :label "දොර" :confidence 0.9 '
+            ':tags ("door" "affordance") (props ("weight" 2.5))))',
+        ),
+        (
+            "typed_hcir_edge_record",
+            '(hcir-doc :version 1 (edge-record "e-ta-1" :type "opens" '
+            ':sources ("n1") :targets ("n2") :weight 1.25 (props ("lang" "ta"))))',
+        ),
     ]
     canonical_cases: list[dict[str, str]] = []
     for name, expr in raw_cases:
@@ -145,10 +155,9 @@ def main() -> None:
         "sexpr_roundtrip": canonical_cases[0]["input"],
         "expected_canonical": canonical_cases[0]["expected_canonical"],
         "unsupported_parity_notes": [
-            "Multiline pretty-printing (>88 columns / _MULTILINE_HEADS) is Python-only; "
-            "Rust `format_canonical` emits single-line canonical forms.",
+            "Typed HCIR document round-trip and multiline formatting are implemented in Rust `hcir_ir`.",
             "Arbitrary-precision Python integers outside signed 64-bit range are rejected by Rust i64 AST.",
-            "Typed HCIRNode/YAML seed emission parity remains pending in M2 follow-on wave.",
+            "YAML seed emission parity remains outside the M2 pure-Rust offline codec boundary.",
         ],
     }
     dest = Path(__file__).resolve().parents[1] / "tests/fixtures/m2_cross_lang_golden.json"

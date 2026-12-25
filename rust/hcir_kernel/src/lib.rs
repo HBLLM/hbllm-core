@@ -29,9 +29,11 @@ pub use authority::{
     RECEIPT_SCHEMA_VERSION, RESERVED_REPLAY_EXT_PREFIX, VM_TURN_RECEIPT_KIND,
 };
 pub use contracts::{
-    select_metacognitive_action, validate_bootstrap_asset, validate_promotion, BootstrapProfile,
-    CandidatePromotion, ComputeProvider, CpuReferenceProvider, EpistemicCondition, ErasureFence,
-    ExecutionBudget, MetacognitiveAction, OriginTag, ProviderError, RetentionClass,
+    scan_bootstrap_manifest, select_metacognitive_action, validate_bootstrap_asset,
+    validate_promotion, BootstrapAsset, BootstrapManifest, BootstrapProfile, CandidatePromotion,
+    ComputeProvider, CpuReferenceProvider, EpistemicCondition, ErasureFence, ExecutionBudget,
+    ExpirationAction, MetacognitiveAction, OriginTag, ProviderError, RetentionClass,
+    RetentionPolicy, RetentionRegistry,
 };
 pub use delegation::{
     verify_legacy_tenant_matches, DelegatedScope, DelegationAuthority, DelegationToken,

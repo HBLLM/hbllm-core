@@ -44,6 +44,88 @@ impl ErasureFence {
     }
 }
 
+/// Action taken when a retention window expires (distinct semantics: cache eviction != forgetting).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ExpirationAction {
+    Retain,
+    EvictCache,
+    Tombstone,
+    ForgetErase,
+}
+
+/// Per-class retention policy governing lifecycle and backup restoration rules.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RetentionPolicy {
+    pub class: RetentionClass,
+    pub max_age_ms: Option<u64>,
+    pub expiration_action: ExpirationAction,
+    pub allow_backup_restore_after_forget: bool,
+}
+
+/// Wired G25 registry separating transient cache eviction from durable forgetting
+/// and tracking quarantined derived models/indexes.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RetentionRegistry {
+    policies: Vec<RetentionPolicy>,
+    evicted_cache_ids: BTreeSet<String>,
+    erasure_fence: ErasureFence,
+    quarantined_models: BTreeSet<String>,
+}
+
+impl RetentionRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_policy(&mut self, policy: RetentionPolicy) {
+        self.policies.retain(|p| p.class != policy.class);
+        self.policies.push(policy);
+    }
+
+    pub fn policy_for(&self, class: RetentionClass) -> Option<&RetentionPolicy> {
+        self.policies.iter().find(|p| p.class == class)
+    }
+
+    /// Evict a derived cache entry WITHOUT forgetting or erasing its underlying record.
+    pub fn evict_cache(&mut self, cache_id: impl Into<String>) {
+        self.evicted_cache_ids.insert(cache_id.into());
+    }
+
+    pub fn is_cache_evicted(&self, cache_id: &str) -> bool {
+        self.evicted_cache_ids.contains(cache_id)
+    }
+
+    /// Durably forget a record and quarantine any derived model tainted by it.
+    pub fn forget_record(&mut self, record_id: impl Into<String>, dependent_models: &[&str]) {
+        self.erasure_fence.forget(record_id);
+        for model_id in dependent_models {
+            self.quarantined_models.insert((*model_id).to_string());
+        }
+    }
+
+    pub fn is_forgotten(&self, record_id: &str) -> bool {
+        self.erasure_fence.is_erased(record_id)
+    }
+
+    pub fn quarantined_models(&self) -> &BTreeSet<String> {
+        &self.quarantined_models
+    }
+
+    pub fn is_model_quarantined(&self, model_id: &str) -> bool {
+        self.quarantined_models.contains(model_id)
+    }
+
+    /// A forgotten record cannot be resurrected from backup, even if its cache was only evicted.
+    pub fn can_restore_from_backup(&self, record_id: &str) -> bool {
+        self.erasure_fence.allow_restore(record_id)
+    }
+
+    /// Cache-evicted records remain eligible for backup restore unless also forgotten.
+    pub fn erasure_fence(&self) -> &ErasureFence {
+        &self.erasure_fence
+    }
+}
+
 // ── G26 · Bootstrap profiles & origin attribution ───────────────────────────
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -73,6 +155,52 @@ pub fn validate_bootstrap_asset(
         (BootstrapProfile::Educated, _) => Err(KernelError::Denied),
         (BootstrapProfile::Experienced, _) => Ok(()),
     }
+}
+
+/// Asset descriptor inspected during G26 bootstrap negative scanning.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BootstrapAsset {
+    pub asset_id: String,
+    pub origin: OriginTag,
+    #[serde(default)]
+    pub target_mapping_leak: bool,
+    #[serde(default)]
+    pub prior_checkpoint_lineage: Option<String>,
+}
+
+/// Complete manifest scanned prior to initializing a runtime under a `BootstrapProfile`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BootstrapManifest {
+    pub profile: BootstrapProfile,
+    #[serde(default)]
+    pub assets: Vec<BootstrapAsset>,
+    #[serde(default)]
+    pub prior_checkpoint_lineage: Option<String>,
+}
+
+/// Negative scanner enforcing G26 bootstrap purity invariants:
+/// - Rejects any asset flagged with `target_mapping_leak`.
+/// - `Developmental`: only `OriginTag::Mechanism` allowed.
+/// - `Educated`: only `OriginTag::Mechanism | OriginTag::Imported` allowed.
+/// - `Experienced`: requires a non-empty `prior_checkpoint_lineage`.
+pub fn scan_bootstrap_manifest(manifest: &BootstrapManifest) -> Result<(), KernelError> {
+    if manifest.profile == BootstrapProfile::Experienced {
+        let lineage = manifest
+            .prior_checkpoint_lineage
+            .as_deref()
+            .unwrap_or("")
+            .trim();
+        if lineage.is_empty() {
+            return Err(KernelError::Denied);
+        }
+    }
+    for asset in &manifest.assets {
+        if asset.target_mapping_leak {
+            return Err(KernelError::Denied);
+        }
+        validate_bootstrap_asset(manifest.profile, asset.origin)?;
+    }
+    Ok(())
 }
 
 // ── G27 · Compute provider contract ─────────────────────────────────────────

@@ -79,6 +79,18 @@
       "expected_python_pretty": "(str \"line1\\n\\\"q\\\"\\\\s\\t\")"
     },
     {
+      "name": "typed_concept_node_record",
+      "input": "(hcir-doc :version 1 (concept-node \"c-si-1\" :label \"දොර\" :confidence 0.9 :tags (\"door\" \"affordance\") (props (\"weight\" 2.5))))",
+      "expected_canonical": "(hcir-doc :version 1 (concept-node \"c-si-1\" :label \"දොර\" :confidence 0.9 :tags (\"door\" \"affordance\") (props (\"weight\" 2.5))))",
+      "expected_python_pretty": "(hcir-doc\n  :version 1\n  (concept-node \"c-si-1\"\n    :label \"දොර\"\n    :confidence 0.9\n    :tags (\"door\" \"affordance\")\n    (props (\"weight\" 2.5))))"
+    },
+    {
+      "name": "typed_hcir_edge_record",
+      "input": "(hcir-doc :version 1 (edge-record \"e-ta-1\" :type \"opens\" :sources (\"n1\") :targets (\"n2\") :weight 1.25 (props (\"lang\" \"ta\"))))",
+      "expected_canonical": "(hcir-doc :version 1 (edge-record \"e-ta-1\" :type \"opens\" :sources (\"n1\") :targets (\"n2\") :weight 1.25 (props (\"lang\" \"ta\"))))",
+      "expected_python_pretty": "(hcir-doc\n  :version 1\n  (edge-record \"e-ta-1\"\n    :type \"opens\"\n    :sources (\"n1\")\n    :targets (\"n2\")\n    :weight 1.25\n    (props (\"lang\" \"ta\"))))"
+    },
+    {
       "name": "encoded_list",
       "input": "(list 1 \"two\" true nil 0.0)",
       "expected_canonical": "(list 1 \"two\" true nil 0.0)",
@@ -118,8 +130,8 @@
   "sexpr_roundtrip": "(concept \"c1\" :label \"දොර අරින්න\" :weight -0.0)",
   "expected_canonical": "(concept \"c1\" :label \"දොර අරින්න\" :weight 0.0)",
   "unsupported_parity_notes": [
-    "Multiline pretty-printing (>88 columns / _MULTILINE_HEADS) is Python-only; Rust `format_canonical` emits single-line canonical forms.",
+    "Typed HCIR document round-trip and multiline formatting are implemented in Rust `hcir_ir`.",
     "Arbitrary-precision Python integers outside signed 64-bit range are rejected by Rust i64 AST.",
-    "Typed HCIRNode/YAML seed emission parity remains pending in M2 follow-on wave."
+    "YAML seed emission parity remains outside the M2 pure-Rust offline codec boundary."
   ]
 }

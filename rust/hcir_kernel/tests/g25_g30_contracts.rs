@@ -1,9 +1,11 @@
 //! Native contract tests for V4 gates G25–G30.
 
 use hbllm_hcir_kernel::{
-    select_metacognitive_action, validate_bootstrap_asset, validate_promotion, BootstrapProfile,
-    CandidatePromotion, ComputeProvider, CpuReferenceProvider, EpistemicCondition, ErasureFence,
-    ExecutionBudget, KernelError, MetacognitiveAction, OriginTag, ProviderError, RetentionClass,
+    scan_bootstrap_manifest, select_metacognitive_action, validate_bootstrap_asset,
+    validate_promotion, BootstrapAsset, BootstrapManifest, BootstrapProfile, CandidatePromotion,
+    ComputeProvider, CpuReferenceProvider, EpistemicCondition, ErasureFence, ExecutionBudget,
+    ExpirationAction, KernelError, MetacognitiveAction, OriginTag, ProviderError, RetentionClass,
+    RetentionPolicy, RetentionRegistry,
 };
 
 #[test]
@@ -129,4 +131,131 @@ fn g30_metacognitive_actions_stay_distinct() {
         select_metacognitive_action(EpistemicCondition::LowConfidence),
         MetacognitiveAction::Clarify
     );
+}
+
+#[test]
+fn g25_g26_wired_retention_quarantine_and_bootstrap_negative_scan() {
+    let mut reg = RetentionRegistry::new();
+    reg.register_policy(RetentionPolicy {
+        class: RetentionClass::DerivedCache,
+        max_age_ms: Some(60_000),
+        expiration_action: ExpirationAction::EvictCache,
+        allow_backup_restore_after_forget: true,
+    });
+    reg.register_policy(RetentionPolicy {
+        class: RetentionClass::DurableClaim,
+        max_age_ms: None,
+        expiration_action: ExpirationAction::ForgetErase,
+        allow_backup_restore_after_forget: false,
+    });
+    assert_eq!(
+        reg.policy_for(RetentionClass::DerivedCache)
+            .unwrap()
+            .expiration_action,
+        ExpirationAction::EvictCache
+    );
+
+    // Cache eviction MUST NOT forget record or block backup restore.
+    reg.evict_cache("rec-cache-only");
+    assert!(reg.is_cache_evicted("rec-cache-only"));
+    assert!(!reg.is_forgotten("rec-cache-only"));
+    assert!(reg.can_restore_from_backup("rec-cache-only"));
+
+    // Forgetting quarantines dependent models and blocks backup resurrection.
+    reg.forget_record("rec-forgotten", &["model:index-v1", "model:rerank-v2"]);
+    assert!(reg.is_forgotten("rec-forgotten"));
+    assert!(!reg.can_restore_from_backup("rec-forgotten"));
+    assert!(reg.is_model_quarantined("model:index-v1"));
+    assert!(reg.is_model_quarantined("model:rerank-v2"));
+    assert!(!reg.is_model_quarantined("model:clean"));
+
+    // G26 bootstrap negative scan: Developmental rejects target leaks and non-Mechanism origins.
+    let dev_ok = BootstrapManifest {
+        profile: BootstrapProfile::Developmental,
+        assets: vec![BootstrapAsset {
+            asset_id: "seed:spelke".into(),
+            origin: OriginTag::Mechanism,
+            target_mapping_leak: false,
+            prior_checkpoint_lineage: None,
+        }],
+        prior_checkpoint_lineage: None,
+    };
+    assert_eq!(scan_bootstrap_manifest(&dev_ok), Ok(()));
+
+    let dev_leak = BootstrapManifest {
+        assets: vec![BootstrapAsset {
+            asset_id: "seed:leak".into(),
+            origin: OriginTag::Mechanism,
+            target_mapping_leak: true,
+            prior_checkpoint_lineage: None,
+        }],
+        ..dev_ok.clone()
+    };
+    assert_eq!(scan_bootstrap_manifest(&dev_leak), Err(KernelError::Denied));
+
+    let dev_imported = BootstrapManifest {
+        assets: vec![BootstrapAsset {
+            asset_id: "seed:dict".into(),
+            origin: OriginTag::Imported,
+            target_mapping_leak: false,
+            prior_checkpoint_lineage: None,
+        }],
+        ..dev_ok
+    };
+    assert_eq!(
+        scan_bootstrap_manifest(&dev_imported),
+        Err(KernelError::Denied)
+    );
+
+    // Educated permits Mechanism + Imported, rejects Observed/Learned.
+    let edu_ok = BootstrapManifest {
+        profile: BootstrapProfile::Educated,
+        assets: vec![
+            BootstrapAsset {
+                asset_id: "seed:core".into(),
+                origin: OriginTag::Mechanism,
+                target_mapping_leak: false,
+                prior_checkpoint_lineage: None,
+            },
+            BootstrapAsset {
+                asset_id: "pkg:lex".into(),
+                origin: OriginTag::Imported,
+                target_mapping_leak: false,
+                prior_checkpoint_lineage: None,
+            },
+        ],
+        prior_checkpoint_lineage: None,
+    };
+    assert_eq!(scan_bootstrap_manifest(&edu_ok), Ok(()));
+    let edu_bad = BootstrapManifest {
+        assets: vec![BootstrapAsset {
+            asset_id: "ep:obs".into(),
+            origin: OriginTag::Observed,
+            target_mapping_leak: false,
+            prior_checkpoint_lineage: None,
+        }],
+        ..edu_ok
+    };
+    assert_eq!(scan_bootstrap_manifest(&edu_bad), Err(KernelError::Denied));
+
+    // Experienced requires non-empty prior_checkpoint_lineage.
+    let exp_missing = BootstrapManifest {
+        profile: BootstrapProfile::Experienced,
+        assets: vec![BootstrapAsset {
+            asset_id: "skill:learned".into(),
+            origin: OriginTag::Learned,
+            target_mapping_leak: false,
+            prior_checkpoint_lineage: None,
+        }],
+        prior_checkpoint_lineage: None,
+    };
+    assert_eq!(
+        scan_bootstrap_manifest(&exp_missing),
+        Err(KernelError::Denied)
+    );
+    let exp_ok = BootstrapManifest {
+        prior_checkpoint_lineage: Some("blake3:0123456789abcdef".into()),
+        ..exp_missing
+    };
+    assert_eq!(scan_bootstrap_manifest(&exp_ok), Ok(()));
 }

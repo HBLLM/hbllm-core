@@ -1,11 +1,16 @@
 //! Pure-Rust M2/R1 codec, digest, ISA v2 bytecode verifier, multilingual span
-//! tokenizer, seed-bundle validator, and `.hbpkg` manifest codec (zero Python/PyO3).
+//! tokenizer, USCR canonical records, typed `.hcir` IR bijection, seed-bundle
+//! validator, and `.hbpkg` manifest/quarantine codec (zero Python/PyO3).
+
+#![forbid(unsafe_code)]
 
 pub mod ast;
 pub mod bytecode;
+pub mod hcir_ir;
 pub mod package;
 pub mod seed;
 pub mod text;
+pub mod uscr;
 pub mod value;
 
 pub use ast::{
@@ -15,13 +20,26 @@ pub use ast::{
 pub use bytecode::{
     verify_stream, Instruction, InstructionStream, Opcode, StreamLimits, VerifyError,
 };
+pub use hcir_ir::{
+    decode_hcir_document, document_exact_digest, document_semantic_digest, encode_hcir_document,
+    format_hcir_multiline, EdgePattern, FuzzyExpr, GraphPattern, HcirBody, HcirDocument,
+    HcirEdgeRecord, HcirNodeKind, HcirNodeRecord, NodePattern, DEFAULT_MAX_WIDTH,
+    HCIR_DOCUMENT_VERSION,
+};
 pub use package::{
     is_safe_package_name, is_safe_relative_subpath, is_safe_version, CapabilityDeclaration,
-    HBPkgManifest, PermissionScope, SemVer,
+    DryRunReport, HBPkgBundle, HBPkgManifest, ImportConflict, PackageStore, PermissionScope,
+    QuarantineLimits, SemVer, UndoManifest,
 };
 pub use seed::{validate_seed_bundle, SeedSummary};
 pub use text::{
-    lower_to_meaning_ir, normalize_token_preserve_unicode, tokenize_with_spans, MeaningIr,
-    ScriptTag, TextSpanToken,
+    lower_to_meaning_ir, lower_with_lexicon, normalize_token_preserve_unicode, tokenize_with_spans,
+    LanguageProfile, LexicalIndex, LexicalSenseEntry, MeaningIr, MeaningWithSenses, ScriptTag,
+    TextSpanToken,
+};
+pub use uscr::{
+    uscr_canonical_digest, validate_proposition_against_relation, ContinuousValue, EpisodeRecord,
+    EvidenceDerivation, GoalAndPlan, Polarity, Proposition, RelationDef, RoleSpec, RuleOrProcedure,
+    SurfaceForm, UscrSense, UscrSymbol,
 };
 pub use value::{exact_bytes_digest, snode_semantic_digest, HcirValue};
