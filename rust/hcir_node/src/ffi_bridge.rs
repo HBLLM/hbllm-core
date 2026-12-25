@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use hbllm_hcir_cognition::{Hedge, IntegratedRequest, TNorm};
+use hbllm_hcir_cognition::IntegratedRequest;
 use hbllm_hcir_vm::MemoryUpdate;
 use serde::{Deserialize, Serialize};
 
@@ -133,21 +133,11 @@ impl MobileRuntimeBridge {
         let ireq = IntegratedRequest {
             idempotency_key: req.idempotency_key,
             text_query: req.text.clone(),
-            language_tag: None,
-            sensor: None,
             memory_update: req.memory_node_id.map(|node_id| MemoryUpdate {
                 node_id,
                 label: req.text,
             }),
-            requested_actuator: None,
-            snn_stimulus: Vec::new(),
-            fuzzy_grades: None,
-            tnorm: TNorm::Product,
-            hedge: Hedge::Somewhat,
-            plan_steps: Vec::new(),
-            plan_budget_limit: 0,
-            policy_version: String::new(),
-            knowledge_version: String::new(),
+            ..IntegratedRequest::default()
         };
         match self.state.process_dialogue(&key, &ireq) {
             Ok(receipt) => serde_json::json!({"ok": true, "receipt": receipt}).to_string(),

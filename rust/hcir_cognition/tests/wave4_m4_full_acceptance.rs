@@ -461,6 +461,7 @@ fn m4_integrated_multimodal_turn_language_and_all_6_section7_experiments() {
         plan_budget_limit: 5,
         policy_version: "p1".into(),
         knowledge_version: "k1".into(),
+        ..IntegratedRequest::default()
     };
     let rcpt = rt
         .execute_turn(&host, &ws, &req, &BTreeSet::from(["online".into()]), None)
@@ -729,4 +730,242 @@ fn transition_kb_pattern_d_habenular_ior_subgoal_stack_construction_grammar_and_
     assert_eq!(folded.instructions.len(), 2);
     assert_eq!(folded.instructions[0].opcode, Opcode::Call);
     assert_eq!(folded.instructions[1].opcode, Opcode::Return);
+}
+
+#[test]
+fn integrated_runtime_fuses_all_m4_subsystems_atomically_and_replays_cleanly() {
+    use hbllm_hcir_cognition::{
+        CorticalInput, IntegratedAudioInput, IntegratedEvidenceInput, IntegratedQuantityCheck,
+        IntegratedVisionInput,
+    };
+    use hbllm_hcir_kernel::{
+        validate_typed_receipt_payload, WorkspaceRuntime, INTEGRATED_TURN_RECEIPT_KIND,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = std::env::temp_dir().join(format!(
+        "hbllm_fused_turn_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let snap = dir.join("fused.snap");
+
+    let raw_obs = b"fused-camera-frame-bytes".to_vec();
+    let env = ObservationEnvelope {
+        observation_id: "obs-fused-1".into(),
+        source_id: "cam-1".into(),
+        modality: "vision".into(),
+        sequence: 1,
+        timestamp_ms: 1_000,
+        clock_domain: "mono".into(),
+        payload_digest: blake3::hash(&raw_obs).to_hex().to_string(),
+        payload_bytes_len: raw_obs.len(),
+        allowed_use: "epistemic".into(),
+        metadata: BTreeMap::new(),
+    };
+    let req = IntegratedRequest {
+        idempotency_key: "fused-k1".into(),
+        text_query: "දොර අරින්න".into(),
+        language_tag: Some("si".into()),
+        sensor: Some(SensorObservation {
+            sensor_id: "p1".into(),
+            value: 23.0,
+            unit: "kPa".into(),
+        }),
+        memory_update: Some(MemoryUpdate {
+            node_id: "mem:fused".into(),
+            label: "valve_state".into(),
+        }),
+        requested_actuator: Some("valve.open".into()),
+        snn_stimulus: vec![0.4, 1.5, 2.0],
+        fuzzy_grades: Some((0.8, 0.5)),
+        plan_steps: vec![PlanStep {
+            id: "check".into(),
+            capability: "sensor.read".into(),
+            depends_on: vec![],
+            preconditions: vec!["online".into()],
+            cost: 1,
+        }],
+        plan_budget_limit: 5,
+        policy_version: "p1".into(),
+        knowledge_version: "k1".into(),
+        vision_input: Some(IntegratedVisionInput {
+            max_width: 64,
+            max_height: 64,
+            frame_width: 32,
+            frame_height: 32,
+            channels: 3,
+            frame_index: 1,
+            frame_digest: "f-1".into(),
+            tracks: vec![("obj_1".into(), [1.0, 2.0, 3.0, 4.0], false)],
+        }),
+        audio_input: Some(IntegratedAudioInput {
+            model_available: true,
+            sample_rate_hz: 16_000,
+            channels: 1,
+            utterance_id: "utt-1".into(),
+            speaker_id: "speaker-self".into(),
+            text: "echoed phrase".into(),
+            is_final: true,
+            self_output_history: vec!["echoed phrase".into()],
+        }),
+        sensor_pair: Some((
+            SensorSample {
+                sample_id: "s0".into(),
+                sensor_id: "temp-1".into(),
+                value: Some(20.0),
+                timestamp_ms: 1_000,
+                unit: "C".into(),
+                reference_frame: "room".into(),
+                calibration_rev: 1,
+                uncertainty: 0.1,
+            },
+            SensorSample {
+                sample_id: "s1".into(),
+                sensor_id: "temp-1".into(),
+                value: Some(23.0),
+                timestamp_ms: 3_000,
+                unit: "C".into(),
+                reference_frame: "room".into(),
+                calibration_rev: 1,
+                uncertainty: 0.1,
+            },
+        )),
+        quantity_check: Some(IntegratedQuantityCheck {
+            lhs: Quantity {
+                value: 150.0,
+                unit: "kPa".into(),
+                entity_id: "valve-1".into(),
+                attribute: "pressure".into(),
+                epistemic_confidence: 0.9,
+                fuzzy_grade: None,
+            },
+            rhs: Quantity {
+                value: 150_000.0,
+                unit: "Pa".into(),
+                entity_id: "valve-1".into(),
+                attribute: "pressure".into(),
+                epistemic_confidence: 0.9,
+                fuzzy_grade: None,
+            },
+            tolerance: 1e-6,
+        }),
+        evidence_input: Some(IntegratedEvidenceInput {
+            claims: vec![RoleBoundClaim {
+                claim_id: "c1".into(),
+                subject: "valve-1".into(),
+                relation: "pressure".into(),
+                object: "150 kPa".into(),
+                polarity: "positive".into(),
+                timestamp_ms: Some(1_000),
+                unit: Some("kPa".into()),
+                provenance: "doc:manual".into(),
+                scope: "ws.read".into(),
+                entailed: false,
+                uncertainty: Some(0.05),
+            }],
+            allowed_scopes: BTreeSet::from(["ws.read".into()]),
+            subject: Some("valve-1".into()),
+            corrections: BTreeMap::from([("c1".into(), "corrected 150 kPa".into())]),
+        }),
+        cortical_input: Some(CorticalInput {
+            frame_index: 1,
+            height: 8,
+            width: 8,
+            start: (0, 0),
+            goal: (2, 2),
+            static_barriers: vec![(1, 0)],
+            hazard_tracks: vec![],
+            hazard_horizon: 2,
+            hazard_threshold: 0.5,
+            observed_objects: vec![("obj_1".into(), [1.0, 2.0, 3.0, 4.0], false)],
+            raw_observation: raw_obs,
+            envelope: env,
+            principal: Some("alice".into()),
+            granted_scopes: BTreeSet::from(["state.write".into()]),
+            now_ms: 1_000,
+            deadline_ms: 10_000,
+        }),
+        ..IntegratedRequest::default()
+    };
+
+    let facts = BTreeSet::from(["online".to_string()]);
+    let eval_count = AtomicUsize::new(0);
+    let host1 = Host::new();
+    host1.set_access("t1", "w1", "alice", true).unwrap();
+    let (mut rt1, _) =
+        WorkspaceRuntime::open_or_init(host1, "t1", "w1", "alice", &snap, vec![], &BTreeSet::new())
+            .unwrap();
+    let ir = IntegratedRuntime::new();
+    let receipt = ir
+        .execute_durable_turn_with_observer(
+            &mut rt1,
+            &req,
+            &facts,
+            None,
+            None,
+            Some(&|| {
+                eval_count.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .unwrap();
+    assert_eq!(eval_count.load(Ordering::SeqCst), 1);
+    let fused = receipt.fused.as_ref().expect("fused summary present");
+    assert_eq!(fused.vision_tracked_objects, 1);
+    assert_eq!(fused.audio_transcript_corroborated, Some(false)); // self-echo filtered!
+    assert!((fused.sensor_delta.unwrap() - 3.0).abs() < 1e-9);
+    assert!((fused.sensor_rate_per_sec.unwrap() - 1.5).abs() < 1e-9);
+    assert_eq!(fused.quantitative_conflict, Some(false));
+    assert!(fused.response_plan_digest.is_some());
+    assert!(fused.cortical_proposed_ops >= 1);
+
+    // Kernel receipt contract validates the full fused payload cleanly.
+    let rjson = serde_json::to_string(&receipt).unwrap();
+    validate_typed_receipt_payload(
+        INTEGRATED_TURN_RECEIPT_KIND,
+        &rjson,
+        &receipt.turn.idempotency_key,
+        &receipt.turn.payload_digest,
+        receipt.turn.revision_after,
+    )
+    .unwrap();
+
+    // Malformed fused.sensor_delta fails validation strictly.
+    let mut bad: serde_json::Value = serde_json::from_str(&rjson).unwrap();
+    bad["fused"]["response_plan_digest"] = serde_json::json!("");
+    assert!(validate_typed_receipt_payload(
+        INTEGRATED_TURN_RECEIPT_KIND,
+        &bad.to_string(),
+        &receipt.turn.idempotency_key,
+        &receipt.turn.payload_digest,
+        receipt.turn.revision_after,
+    )
+    .is_err());
+
+    // Cold reopen + durable replay skips cognitive evaluation completely!
+    drop(rt1);
+    let host2 = Host::new();
+    host2.set_access("t1", "w1", "alice", true).unwrap();
+    let (mut rt2, _) =
+        WorkspaceRuntime::open_or_init(host2, "t1", "w1", "alice", &snap, vec![], &BTreeSet::new())
+            .unwrap();
+    let replay = ir
+        .execute_durable_turn_with_observer(
+            &mut rt2,
+            &req,
+            &facts,
+            None,
+            None,
+            Some(&|| {
+                eval_count.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .unwrap();
+    assert!(replay.turn.replayed);
+    assert_eq!(eval_count.load(Ordering::SeqCst), 1);
+    assert_eq!(replay.integrated_digest, receipt.integrated_digest);
+    let _ = std::fs::remove_dir_all(&dir);
 }

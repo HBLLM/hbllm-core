@@ -185,6 +185,7 @@ fn r27_14_integrated_request_identity_mismatch_and_multimodal_turn() {
         plan_budget_limit: 10,
         policy_version: "p1".to_string(),
         knowledge_version: "k1".to_string(),
+        ..IntegratedRequest::default()
     };
     let mut facts = BTreeSet::new();
     facts.insert("calibrated".to_string());

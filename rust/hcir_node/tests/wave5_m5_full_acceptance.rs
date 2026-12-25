@@ -466,3 +466,134 @@ fn g02_g10_standalone_cli_federation_narrowing_and_plugin_quarantine() {
     };
     assert!(ph.install_bundle(&bad_bundle, "ns").is_err());
 }
+
+#[test]
+fn g09_pure_rust_sqlite_wal_reader_overflow_and_idempotent_migration() {
+    let dir = tmp_dir("sqlite_g09");
+    let db_path = dir.join("legacy.db");
+    let big_body = "overflow-span-".repeat(400); // > 5 KB triggers SQLite overflow page chain!
+    let sql = format!(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE hcir_documents (doc_id TEXT PRIMARY KEY, tenant_id TEXT, workspace_id TEXT, body TEXT);
+         CREATE TABLE hcir_claims (id TEXT PRIMARY KEY, tenant_id TEXT, claim_text TEXT);
+         CREATE TABLE large_io_doc_tombstones (doc_id TEXT PRIMARY KEY, tenant_id TEXT);
+         CREATE TABLE kv_store (key TEXT PRIMARY KEY, value TEXT);
+         CREATE TABLE checkpoints (id TEXT PRIMARY KEY, data TEXT);
+         CREATE TABLE custom_unknown_table (id TEXT PRIMARY KEY, note TEXT);
+         INSERT INTO hcir_documents VALUES ('d1', 't1', 'w1', '{big_body}');
+         INSERT INTO hcir_claims VALUES ('c1', 't1', 'pressure is 150 kPa');
+         INSERT INTO large_io_doc_tombstones VALUES ('d_erased', 't1');
+         INSERT INTO kv_store VALUES ('k1', 'v1');
+         INSERT INTO checkpoints VALUES ('chk1', 'retired');
+         INSERT INTO custom_unknown_table VALUES ('u1', 'keep-out');"
+    );
+    let status = Command::new("sqlite3")
+        .arg(&db_path)
+        .arg(&sql)
+        .status()
+        .expect("sqlite3 fixture creation");
+    assert!(status.success());
+
+    // Build a valid SQLite WAL containing 1 committed frame (valid page 1)
+    // followed by 1 uncommitted frame (poisoned 0xAA page 1, db_size_after_commit == 0).
+    // If uncommitted frames were applied, page 1 would be overwritten with 0xAA and fail.
+    let db_bytes = std::fs::read(&db_path).unwrap();
+    let raw_ps = u16::from_be_bytes([db_bytes[16], db_bytes[17]]);
+    let ps = if raw_ps == 1 { 65_536 } else { raw_ps as usize };
+    let file_pages = (db_bytes.len() / ps) as u32;
+    let wal_path = dir.join("legacy.db-wal");
+    let step = |buf: &[u8], mut a: u32, mut b: u32| -> (u32, u32) {
+        let mut i = 0;
+        while i + 8 <= buf.len() {
+            let w0 = u32::from_le_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]);
+            let w1 = u32::from_le_bytes([buf[i + 4], buf[i + 5], buf[i + 6], buf[i + 7]]);
+            a = a.wrapping_add(w0).wrapping_add(b);
+            b = b.wrapping_add(w1).wrapping_add(a);
+            i += 8;
+        }
+        (a, b)
+    };
+    let (salt1, salt2) = (0x1122_3344u32, 0x5566_7788u32);
+    let mut whdr = [0u8; 32];
+    whdr[0..4].copy_from_slice(&0x377f_0682u32.to_be_bytes());
+    whdr[4..8].copy_from_slice(&3_007_000u32.to_be_bytes());
+    whdr[8..12].copy_from_slice(&(ps as u32).to_be_bytes());
+    whdr[16..20].copy_from_slice(&salt1.to_be_bytes());
+    whdr[20..24].copy_from_slice(&salt2.to_be_bytes());
+    let (mut s1, mut s2) = step(&whdr[0..24], 0, 0);
+    whdr[24..28].copy_from_slice(&s1.to_be_bytes());
+    whdr[28..32].copy_from_slice(&s2.to_be_bytes());
+    let poisoned_page = vec![0xAAu8; ps];
+    let mut wal = Vec::with_capacity(32 + 2 * (24 + ps));
+    wal.extend_from_slice(&whdr);
+    for (db_size_after, page_bytes) in [(file_pages, &db_bytes[..ps]), (0u32, &poisoned_page[..])] {
+        let mut fhdr = [0u8; 24];
+        fhdr[0..4].copy_from_slice(&1u32.to_be_bytes());
+        fhdr[4..8].copy_from_slice(&db_size_after.to_be_bytes());
+        fhdr[8..12].copy_from_slice(&salt1.to_be_bytes());
+        fhdr[12..16].copy_from_slice(&salt2.to_be_bytes());
+        (s1, s2) = step(&fhdr[0..8], s1, s2);
+        (s1, s2) = step(page_bytes, s1, s2);
+        fhdr[16..20].copy_from_slice(&s1.to_be_bytes());
+        fhdr[20..24].copy_from_slice(&s2.to_be_bytes());
+        wal.extend_from_slice(&fhdr);
+        wal.extend_from_slice(page_bytes);
+    }
+    std::fs::write(&wal_path, wal).unwrap();
+
+    let engine = DataMigrationEngine::new();
+    let inv = engine.inspect_sqlite(&db_path).unwrap();
+    assert_eq!(inv.len(), 6);
+
+    let mut aliases = LegacyAliasMap::new();
+    let mut target = MigrationTargetState::default();
+    let r1 = engine
+        .migrate_sqlite(
+            &db_path,
+            "fallback_t",
+            "fallback_w",
+            &mut aliases,
+            &mut target,
+            5,
+        )
+        .unwrap();
+    assert_eq!(r1.unknown_tables, vec!["custom_unknown_table"]);
+    assert_eq!(r1.skipped_retired_or_test_tables, vec!["checkpoints"]);
+    assert_eq!(r1.migration.writes_performed, 4); // docs + claims + tombstones + kv_store
+    assert_eq!(r1.migration.quarantined_count, 0);
+    let doc_rec = target
+        .records
+        .values()
+        .find(|r| r.legacy_id == "hcir_documents:d1")
+        .expect("migrated overflow doc");
+    assert!(doc_rec.payload.contains(&big_body));
+    assert_eq!(r1.committed_wal_frames, 1);
+    assert_eq!(r1.ignored_uncommitted_wal_frames, 1);
+
+    // Second pass is 100% idempotent (zero extra writes, identical digest).
+    let r2 = engine
+        .migrate_sqlite(
+            &db_path,
+            "fallback_t",
+            "fallback_w",
+            &mut aliases,
+            &mut target,
+            5,
+        )
+        .unwrap();
+    assert_eq!(r2.migration.writes_performed, 0);
+    assert_eq!(r2.migration.target_digest, r1.migration.target_digest);
+
+    // CLI inspect-sqlite works standalone with zero Python.
+    let bin = env!("CARGO_BIN_EXE_hbllm-node");
+    let out = Command::new(bin)
+        .args(["inspect-sqlite", db_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "inspect-sqlite failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

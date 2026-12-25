@@ -43,7 +43,7 @@ pub struct MotorProposal {
 }
 
 /// Immutable sensory input bundle for one epistemic cycle.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CorticalInput {
     pub frame_index: u64,
     pub height: usize,

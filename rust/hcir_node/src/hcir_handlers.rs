@@ -185,17 +185,7 @@ pub fn extract_chat_request(
         idempotency_key: key,
         text_query: text,
         language_tag: extract_str(payload, &["language_tag", "lang"]).map(str::to_string),
-        sensor: None,
-        memory_update: None,
-        requested_actuator: None,
-        snn_stimulus: Vec::new(),
-        fuzzy_grades: None,
-        tnorm: hbllm_hcir_cognition::TNorm::Product,
-        hedge: hbllm_hcir_cognition::Hedge::Somewhat,
-        plan_steps: Vec::new(),
-        plan_budget_limit: 0,
-        policy_version: String::new(),
-        knowledge_version: String::new(),
+        ..IntegratedRequest::default()
     }
 }
 

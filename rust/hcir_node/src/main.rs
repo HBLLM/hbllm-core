@@ -17,9 +17,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use hbllm_hcir_codec::{validate_seed_bundle, HBPkgManifest, ParseLimits, SemVer};
-use hbllm_hcir_cognition::{
-    run_all_section7_experiments, Hedge, IntegratedRequest, IntegratedRuntime, TNorm,
-};
+use hbllm_hcir_cognition::{run_all_section7_experiments, IntegratedRequest, IntegratedRuntime};
 use hbllm_hcir_kernel::{Host, LegacyAliasMap, WorkspaceRuntime};
 use hbllm_hcir_vm::MemoryUpdate;
 use hbllm_node::{
@@ -37,6 +35,8 @@ fn usage() -> &'static str {
   hbllm-node bench-native
   hbllm-node serve <bind_addr> <data_dir>
   hbllm-node migrate <source_json> <target_json>
+  hbllm-node inspect-sqlite <sqlite_db_path>
+  hbllm-node migrate-sqlite <sqlite_db_path> <target_json> [default_tenant] [default_workspace]
   hbllm-node backup <src_path> <backup_path>
   hbllm-node restore <backup_path> <dst_path> [expected_digest]
   hbllm-node validate-seed <seed.hcir>
@@ -167,18 +167,7 @@ fn run() -> Result<String, String> {
             let req = IntegratedRequest {
                 idempotency_key: format!("chat:{}", &key_hash[..16]),
                 text_query: text.clone(),
-                language_tag: None,
-                sensor: None,
-                memory_update: None,
-                requested_actuator: None,
-                snn_stimulus: Vec::new(),
-                fuzzy_grades: None,
-                tnorm: TNorm::Product,
-                hedge: Hedge::Somewhat,
-                plan_steps: Vec::new(),
-                plan_budget_limit: 0,
-                policy_version: String::new(),
-                knowledge_version: String::new(),
+                ..IntegratedRequest::default()
             };
             execute_node_turn(&cfg, Path::new(snap_s), &req)
         }
@@ -190,21 +179,11 @@ fn run() -> Result<String, String> {
             let req = IntegratedRequest {
                 idempotency_key: key.clone(),
                 text_query: text.clone(),
-                language_tag: None,
-                sensor: None,
                 memory_update: mem_id.map(|node_id| MemoryUpdate {
                     node_id,
                     label: text.clone(),
                 }),
-                requested_actuator: None,
-                snn_stimulus: Vec::new(),
-                fuzzy_grades: None,
-                tnorm: TNorm::Product,
-                hedge: Hedge::Somewhat,
-                plan_steps: Vec::new(),
-                plan_budget_limit: 0,
-                policy_version: String::new(),
-                knowledge_version: String::new(),
+                ..IntegratedRequest::default()
             };
             execute_node_turn(&cfg, Path::new(snap_s), &req)
         }
@@ -264,6 +243,36 @@ fn run() -> Result<String, String> {
                 &mut target,
                 1,
             );
+            let bytes = serde_json::to_vec_pretty(&target).map_err(|e| e.to_string())?;
+            fs::write(dst_path, bytes).map_err(|e| e.to_string())?;
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
+        }
+        "inspect-sqlite" => {
+            let db_path = args.get(2).ok_or_else(|| usage().to_string())?;
+            let inv = DataMigrationEngine::new().inspect_sqlite(Path::new(db_path))?;
+            serde_json::to_string_pretty(&inv).map_err(|e| e.to_string())
+        }
+        "migrate-sqlite" => {
+            let db_path = args.get(2).ok_or_else(|| usage().to_string())?;
+            let dst = args.get(3).ok_or_else(|| usage().to_string())?;
+            let default_tenant = args.get(4).map(String::as_str).unwrap_or(&cfg.tenant_id);
+            let default_ws = args.get(5).map(String::as_str).unwrap_or(&cfg.workspace_id);
+            let dst_path = Path::new(dst);
+            let mut target: MigrationTargetState = if dst_path.exists() {
+                let t = fs::read_to_string(dst_path).map_err(|e| e.to_string())?;
+                serde_json::from_str(&t).map_err(|e| e.to_string())?
+            } else {
+                MigrationTargetState::default()
+            };
+            let mut aliases = LegacyAliasMap::new();
+            let report = DataMigrationEngine::new().migrate_sqlite(
+                Path::new(db_path),
+                default_tenant,
+                default_ws,
+                &mut aliases,
+                &mut target,
+                1,
+            )?;
             let bytes = serde_json::to_vec_pretty(&target).map_err(|e| e.to_string())?;
             fs::write(dst_path, bytes).map_err(|e| e.to_string())?;
             serde_json::to_string_pretty(&report).map_err(|e| e.to_string())

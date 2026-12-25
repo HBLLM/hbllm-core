@@ -13,6 +13,7 @@ pub mod migration;
 pub mod network;
 pub mod plugins;
 pub mod server;
+pub mod sqlite_reader;
 
 pub use auth::{AuthClaims, AuthError, AuthService, OidcClaims, SessionEntry, SessionKey};
 pub use config::NodeConfig;
@@ -28,7 +29,8 @@ pub use large_io::{
 };
 pub use migration::{
     classify_sql_table, DataMigrationEngine, LegacySourceRecord, MigratedRecord, MigrationReport,
-    MigrationTargetState, SqlTableDisposition, ALL_63_SQL_TABLES,
+    MigrationTargetState, SqlTableDisposition, SqliteMigrationReport, SqliteTableInventory,
+    ALL_63_SQL_TABLES,
 };
 pub use network::{FederationEnvelope, FederationNode, LamportClock, SignalingState};
 pub use plugins::{
@@ -38,4 +40,8 @@ pub use plugins::{
 pub use server::{
     route_catalog, ws_decode_text_frame, ws_encode_text_frame, DeviceTransportFn, EmotionEntry,
     NodeServer, NodeServerState, RouteDescriptor, ScopedEmotionState,
+};
+pub use sqlite_reader::{
+    parse_create_table_columns, SqliteDatabaseSnapshot, SqliteReader, SqliteRow, SqliteTableDump,
+    SqliteValue,
 };

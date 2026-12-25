@@ -84,6 +84,7 @@ fn int_req(key: &str, node_id: &str, label: &str, kv: &str) -> IntegratedRequest
         plan_budget_limit: 0,
         policy_version: "p1".to_string(),
         knowledge_version: kv.to_string(),
+        ..IntegratedRequest::default()
     }
 }
 
@@ -316,6 +317,7 @@ fn r31_03_cross_layer_typed_receipt_roundtrip() {
         plan_budget_limit: 0,
         policy_version: "p1".to_string(),
         knowledge_version: "k1".to_string(),
+        ..IntegratedRequest::default()
     };
     let irec = ir
         .execute_durable_turn(&mut rt, &req_int, &BTreeSet::new(), None, None)

@@ -531,18 +531,7 @@ impl NodeServerState {
         let req = IntegratedRequest {
             idempotency_key: idempotency_key.to_string(),
             text_query: text.to_string(),
-            language_tag: None,
-            sensor: None,
-            memory_update: None,
-            requested_actuator: None,
-            snn_stimulus: Vec::new(),
-            fuzzy_grades: None,
-            tnorm: hbllm_hcir_cognition::TNorm::Product,
-            hedge: hbllm_hcir_cognition::Hedge::Somewhat,
-            plan_steps: Vec::new(),
-            plan_budget_limit: 0,
-            policy_version: String::new(),
-            knowledge_version: String::new(),
+            ..IntegratedRequest::default()
         };
         self.process_dialogue(key, &req)
     }

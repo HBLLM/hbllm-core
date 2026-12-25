@@ -151,6 +151,47 @@ impl VmTurnReceiptPayload {
     }
 }
 
+/// Optional fused M4 subsystem receipt summary validated alongside `integrated_turn`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiptFusedSummary {
+    pub vision_tracked_objects: usize,
+    pub audio_transcript_corroborated: Option<bool>,
+    pub sensor_delta: Option<f64>,
+    pub sensor_rate_per_sec: Option<f64>,
+    pub quantitative_conflict: Option<bool>,
+    pub response_plan_digest: Option<String>,
+    pub cortical_approved: Option<bool>,
+    pub cortical_proposed_ops: usize,
+}
+
+impl ReceiptFusedSummary {
+    pub fn validate(&self) -> Result<(), KernelError> {
+        if let Some(d) = self.sensor_delta {
+            if !d.is_finite() {
+                return Err(KernelError::InvalidReceipt(
+                    "fused.sensor_delta must be finite".to_string(),
+                ));
+            }
+        }
+        if let Some(r) = self.sensor_rate_per_sec {
+            if !r.is_finite() {
+                return Err(KernelError::InvalidReceipt(
+                    "fused.sensor_rate_per_sec must be finite".to_string(),
+                ));
+            }
+        }
+        if let Some(ref dig) = self.response_plan_digest {
+            if dig.is_empty() {
+                return Err(KernelError::InvalidReceipt(
+                    "fused.response_plan_digest must be non-empty when present".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Typed `integrated_turn` response contract matching `hbllm_hcir_cognition::IntegratedReceipt` 1:1.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -161,6 +202,8 @@ pub struct IntegratedTurnReceiptPayload {
     pub plan_order: Vec<String>,
     pub plan_total_cost: u64,
     pub integrated_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fused: Option<ReceiptFusedSummary>,
 }
 
 impl IntegratedTurnReceiptPayload {
@@ -183,6 +226,9 @@ impl IntegratedTurnReceiptPayload {
             return Err(KernelError::InvalidReceipt(
                 "integrated_digest must be non-empty".to_string(),
             ));
+        }
+        if let Some(ref fused) = self.fused {
+            fused.validate()?;
         }
         Ok(())
     }

@@ -15,6 +15,8 @@ use std::path::Path;
 use hbllm_hcir_kernel::{LegacyAliasMap, Partition, SymbolId};
 use serde::{Deserialize, Serialize};
 
+use crate::sqlite_reader::SqliteReader;
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LegacySourceRecord {
     pub legacy_id: String,
@@ -48,6 +50,25 @@ pub struct MigrationReport {
     pub quarantined_count: usize,
     pub writes_performed: usize,
     pub target_digest: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SqliteTableInventory {
+    pub table: String,
+    pub row_count: usize,
+    pub columns: Vec<String>,
+    pub disposition: Option<SqlTableDisposition>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SqliteMigrationReport {
+    pub page_size: usize,
+    pub committed_wal_frames: usize,
+    pub ignored_uncommitted_wal_frames: usize,
+    pub table_inventory: Vec<SqliteTableInventory>,
+    pub unknown_tables: Vec<String>,
+    pub skipped_retired_or_test_tables: Vec<String>,
+    pub migration: MigrationReport,
 }
 
 #[derive(Default)]
@@ -172,6 +193,120 @@ impl DataMigrationEngine {
             writes_performed: writes,
             target_digest: blake3::hash(&target_bytes).to_hex().to_string(),
         }
+    }
+
+    /// Inspect a legacy SQLite format-3 database (including committed-only `-wal` frames)
+    /// and classify every user table against [`classify_sql_table`] (`G09`).
+    pub fn inspect_sqlite(&self, db_path: &Path) -> Result<Vec<SqliteTableInventory>, String> {
+        let reader = SqliteReader::open(db_path)?;
+        let snap = reader.read_all_tables()?;
+        Ok(snap
+            .tables
+            .into_iter()
+            .map(|t| SqliteTableInventory {
+                disposition: classify_sql_table(&t.name),
+                table: t.name,
+                row_count: t.rows.len(),
+                columns: t.columns,
+            })
+            .collect())
+    }
+
+    /// Read a legacy SQLite format-3 database (+ committed-only `-wal` frames) purely in Rust
+    /// and migrate active records idempotently through [`Self::run_isolated_migration`].
+    ///
+    /// - Preserves explicit `tenant_id` / `workspace_id` columns whenever present, otherwise uses
+    ///   the caller's explicit fallback scope (never guesses across mixed tenants).
+    /// - Classifies every table via [`classify_sql_table`]; retired/test-fixture tables are skipped
+    ///   explicitly and unknown tables are reported in `unknown_tables` without silent import.
+    /// - Running twice yields `migration.writes_performed == 0` with identical `target_digest`.
+    pub fn migrate_sqlite(
+        &self,
+        db_path: &Path,
+        default_tenant_id: &str,
+        default_workspace_id: &str,
+        aliases: &mut LegacyAliasMap,
+        target: &mut MigrationTargetState,
+        watermark: u64,
+    ) -> Result<SqliteMigrationReport, String> {
+        if default_tenant_id.trim().is_empty() || default_workspace_id.trim().is_empty() {
+            return Err("default_tenant_id and default_workspace_id must be non-empty".to_string());
+        }
+        let reader = SqliteReader::open(db_path)?;
+        let snap = reader.read_all_tables()?;
+        let mut table_inventory = Vec::with_capacity(snap.tables.len());
+        let mut unknown_tables = Vec::new();
+        let mut skipped_retired_or_test_tables = Vec::new();
+        let mut records = Vec::new();
+
+        for table in snap.tables {
+            let disp = classify_sql_table(&table.name);
+            table_inventory.push(SqliteTableInventory {
+                table: table.name.clone(),
+                row_count: table.rows.len(),
+                columns: table.columns.clone(),
+                disposition: disp,
+            });
+            match disp {
+                None => {
+                    unknown_tables.push(table.name);
+                    continue;
+                }
+                Some(SqlTableDisposition::RetiredNoFallback)
+                | Some(SqlTableDisposition::TestFixtureOnly) => {
+                    skipped_retired_or_test_tables.push(table.name);
+                    continue;
+                }
+                Some(_) => {}
+            }
+            for row in table.rows {
+                let tenant_id = row
+                    .values
+                    .get("tenant_id")
+                    .and_then(|v| v.as_text())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(default_tenant_id)
+                    .to_string();
+                let workspace_id = row
+                    .values
+                    .get("workspace_id")
+                    .and_then(|v| v.as_text())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(default_workspace_id)
+                    .to_string();
+                let row_key = row
+                    .values
+                    .get("id")
+                    .or_else(|| row.values.get("doc_id"))
+                    .or_else(|| row.values.get("concept_id"))
+                    .or_else(|| row.values.get("key"))
+                    .or_else(|| row.values.get("node_id"))
+                    .map(|v| v.to_lossless_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("rowid:{}", row.rowid));
+                let legacy_id = format!("{}:{}", table.name, row_key);
+                let payload = serde_json::to_string(&row.values)
+                    .map_err(|e| format!("serialize sqlite row {legacy_id}: {e}"))?;
+                records.push(LegacySourceRecord {
+                    legacy_id,
+                    tenant_id,
+                    workspace_id,
+                    kind: table.name.clone(),
+                    payload,
+                });
+            }
+        }
+
+        let migration = self.run_isolated_migration(&records, aliases, target, watermark);
+        Ok(SqliteMigrationReport {
+            page_size: snap.page_size,
+            committed_wal_frames: snap.committed_wal_frames,
+            ignored_uncommitted_wal_frames: snap.ignored_uncommitted_wal_frames,
+            table_inventory,
+            unknown_tables,
+            skipped_retired_or_test_tables,
+            migration,
+        })
     }
 }
 

@@ -50,7 +50,7 @@ pub use publication::{
 };
 pub use receipt::{
     validate_typed_receipt_payload, IntegratedTurnReceiptPayload, ReceiptActionStatus,
-    ReceiptMeaning, ReceiptScriptTag, ReceiptToken, VmTurnReceiptPayload,
+    ReceiptFusedSummary, ReceiptMeaning, ReceiptScriptTag, ReceiptToken, VmTurnReceiptPayload,
     LEGACY_TURN_V0_RECEIPT_KIND,
 };
 pub use runtime::{AbsenceVerifier, ProjectionTransformer, WorkspaceRuntime};

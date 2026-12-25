@@ -28,7 +28,11 @@ pub use experiments::{
     run_exp6_research, ExperimentResult, Section7Report,
 };
 pub use fuzzy::{apply_hedge, fuzzy_and, fuzzy_or, validate_grade, Hedge, TNorm};
-pub use integrated::{IntegratedError, IntegratedReceipt, IntegratedRequest, IntegratedRuntime};
+pub use hbllm_hcir_kernel::ReceiptFusedSummary;
+pub use integrated::{
+    IntegratedAudioInput, IntegratedError, IntegratedEvidenceInput, IntegratedQuantityCheck,
+    IntegratedReceipt, IntegratedRequest, IntegratedRuntime, IntegratedVisionInput,
+};
 pub use language::{
     AnswerPlanner, ConstructionGrammar, ConstructionTemplate, DialogueState, EvidenceRetriever,
     LearnedConstructionCommit, RoleBoundClaim, TemplatePart, UnknownResolution,

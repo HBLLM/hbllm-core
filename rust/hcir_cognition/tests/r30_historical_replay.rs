@@ -77,6 +77,7 @@ fn int_req(key: &str, node_id: &str, label: &str, kv: &str) -> IntegratedRequest
         plan_budget_limit: 0,
         policy_version: "p1".to_string(),
         knowledge_version: kv.to_string(),
+        ..IntegratedRequest::default()
     }
 }
 
