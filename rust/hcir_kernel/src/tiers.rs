@@ -1,0 +1,1007 @@
+//! `STATE-001`–`STATE-006` and `G21`: Tiered workspace views, hash-chained durable
+//! event journal, partition-scoped span store with tombstone/erasure fencing, and
+//! ontology store supporting reversible symbol split/merge redirects.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use hbllm_hcir_graph::{FastNode, GraphState};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+
+use crate::authority::{Host, KernelError, Partition, WorkspaceHandle};
+use crate::contracts::ErasureFence;
+use crate::ontology::{EvidenceId, SupportSnapshot, SymbolId};
+
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn write_atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<(), KernelError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| KernelError::Io(e.to_string()))?;
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| KernelError::Codec(e.to_string()))?;
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("store"),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| KernelError::Io(e.to_string()))?;
+        f.write_all(&bytes)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                KernelError::Io(e.to_string())
+            })?;
+    }
+    fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        KernelError::Io(e.to_string())
+    })?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+    }
+    Ok(())
+}
+
+// ── STATE-001..004 · Tiered workspace views ─────────────────────────────────
+
+/// Logical retention tier within a scoped workspace (`STATE-001`–`STATE-004`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum TierKind {
+    Working,
+    Brain,
+    Persistent,
+    Meta,
+}
+
+/// Narrow read-only port over [`TierKind::Working`] (`STATE-001`). Zero mutation methods.
+pub struct WorkingView<'a> {
+    host: &'a Host,
+    ws: &'a WorkspaceHandle,
+    store: &'a TieredWorkspaceStore,
+}
+
+impl<'a> WorkingView<'a> {
+    pub fn get_node(&self, id: &str) -> Result<Option<FastNode>, KernelError> {
+        self.store
+            .get_in_tier(self.host, self.ws, TierKind::Working, id)
+    }
+
+    pub fn node_ids(&self) -> Result<Vec<String>, KernelError> {
+        self.store
+            .list_in_tier(self.host, self.ws, TierKind::Working)
+    }
+}
+
+/// Narrow read-only port over [`TierKind::Brain`] (`STATE-002`). Zero mutation methods.
+pub struct BrainView<'a> {
+    host: &'a Host,
+    ws: &'a WorkspaceHandle,
+    store: &'a TieredWorkspaceStore,
+}
+
+impl<'a> BrainView<'a> {
+    pub fn get_node(&self, id: &str) -> Result<Option<FastNode>, KernelError> {
+        self.store
+            .get_in_tier(self.host, self.ws, TierKind::Brain, id)
+    }
+
+    pub fn node_ids(&self) -> Result<Vec<String>, KernelError> {
+        self.store.list_in_tier(self.host, self.ws, TierKind::Brain)
+    }
+}
+
+/// Narrow read-only port over [`TierKind::Persistent`] (`STATE-003`). Zero mutation methods.
+pub struct PersistentGraph<'a> {
+    host: &'a Host,
+    ws: &'a WorkspaceHandle,
+    store: &'a TieredWorkspaceStore,
+}
+
+impl<'a> PersistentGraph<'a> {
+    pub fn get_node(&self, id: &str) -> Result<Option<FastNode>, KernelError> {
+        self.store
+            .get_in_tier(self.host, self.ws, TierKind::Persistent, id)
+    }
+
+    pub fn node_ids(&self) -> Result<Vec<String>, KernelError> {
+        self.store
+            .list_in_tier(self.host, self.ws, TierKind::Persistent)
+    }
+}
+
+/// Narrow read-only port over [`TierKind::Meta`] (`STATE-004`). Zero mutation methods.
+pub struct MetadataView<'a> {
+    host: &'a Host,
+    ws: &'a WorkspaceHandle,
+    store: &'a TieredWorkspaceStore,
+}
+
+impl<'a> MetadataView<'a> {
+    pub fn get_node(&self, id: &str) -> Result<Option<FastNode>, KernelError> {
+        self.store
+            .get_in_tier(self.host, self.ws, TierKind::Meta, id)
+    }
+
+    pub fn node_ids(&self) -> Result<Vec<String>, KernelError> {
+        self.store.list_in_tier(self.host, self.ws, TierKind::Meta)
+    }
+}
+
+/// Partition-scoped tier index overlaying the single authoritative `Host` graph.
+/// Never duplicates graph node payloads or introduces a second transaction owner.
+#[derive(Default)]
+pub struct TieredWorkspaceStore {
+    memberships: Mutex<BTreeMap<(Partition, String), TierKind>>,
+}
+
+impl TieredWorkspaceStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Upsert a node into `Host`'s graph and tag it with `tier` under `ws`'s partition.
+    pub fn upsert_in_tier(
+        &self,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        tier: TierKind,
+        node: FastNode,
+    ) -> Result<u64, KernelError> {
+        host.check_handle_live(ws)?;
+        let node_id = node.id.clone();
+        ws.commit_port().upsert_node(node)?;
+        let mut map = self.memberships.lock();
+        map.insert((ws.partition_clone(), node_id), tier);
+        host.tx_revision(ws)
+    }
+
+    /// Drop all `Working`-tier nodes on rollback while preserving `Brain`,
+    /// `Persistent`, and `Meta` nodes (`STATE-001`–`STATE-004`).
+    pub fn discard_working(&self, host: &Host, ws: &WorkspaceHandle) -> Result<usize, KernelError> {
+        host.check_handle_live(ws)?;
+        let part = ws.partition_clone();
+        let to_drop: Vec<String> = {
+            let map = self.memberships.lock();
+            map.iter()
+                .filter_map(|((p, id), t)| {
+                    if *p == part && *t == TierKind::Working {
+                        Some(id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        if to_drop.is_empty() {
+            return Ok(0);
+        }
+        let rev = host.tx_revision(ws)?;
+        let drop_set: BTreeSet<&str> = to_drop.iter().map(String::as_str).collect();
+        ws.commit_port()
+            .in_branch_if_revision(rev, |g: &mut GraphState| {
+                let mut next = GraphState::new();
+                for id in g.nodes.keys() {
+                    if !drop_set.contains(id.as_str()) {
+                        if let Some(n) = g.get_node(id) {
+                            next = next.with_node_added(n.clone());
+                        }
+                    }
+                }
+                for eid in g.edges.keys() {
+                    if let Some(e) = g.get_edge(eid) {
+                        let touches_dropped = e
+                            .sources
+                            .iter()
+                            .chain(e.targets.iter())
+                            .any(|ep| drop_set.contains(ep.as_str()));
+                        if !touches_dropped {
+                            next = next.with_edge_added(e.clone());
+                        }
+                    }
+                }
+                *g = next;
+                Ok(())
+            })?;
+        let mut map = self.memberships.lock();
+        for id in &to_drop {
+            map.remove(&(part.clone(), id.clone()));
+        }
+        Ok(to_drop.len())
+    }
+
+    pub fn working_view<'a>(&'a self, host: &'a Host, ws: &'a WorkspaceHandle) -> WorkingView<'a> {
+        WorkingView {
+            host,
+            ws,
+            store: self,
+        }
+    }
+
+    pub fn brain_view<'a>(&'a self, host: &'a Host, ws: &'a WorkspaceHandle) -> BrainView<'a> {
+        BrainView {
+            host,
+            ws,
+            store: self,
+        }
+    }
+
+    pub fn persistent_graph<'a>(
+        &'a self,
+        host: &'a Host,
+        ws: &'a WorkspaceHandle,
+    ) -> PersistentGraph<'a> {
+        PersistentGraph {
+            host,
+            ws,
+            store: self,
+        }
+    }
+
+    pub fn metadata_view<'a>(
+        &'a self,
+        host: &'a Host,
+        ws: &'a WorkspaceHandle,
+    ) -> MetadataView<'a> {
+        MetadataView {
+            host,
+            ws,
+            store: self,
+        }
+    }
+
+    fn get_in_tier(
+        &self,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        tier: TierKind,
+        id: &str,
+    ) -> Result<Option<FastNode>, KernelError> {
+        host.check_handle_live(ws)?;
+        let part = ws.partition_clone();
+        let belongs = self
+            .memberships
+            .lock()
+            .get(&(part, id.to_string()))
+            .copied()
+            == Some(tier);
+        if !belongs {
+            return Ok(None);
+        }
+        ws.read_view().get_node(id)
+    }
+
+    fn list_in_tier(
+        &self,
+        host: &Host,
+        ws: &WorkspaceHandle,
+        tier: TierKind,
+    ) -> Result<Vec<String>, KernelError> {
+        host.check_handle_live(ws)?;
+        let part = ws.partition_clone();
+        let map = self.memberships.lock();
+        Ok(map
+            .iter()
+            .filter_map(|((p, id), t)| {
+                if *p == part && *t == tier {
+                    Some(id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect())
+    }
+}
+
+// ── Append-only hash-chained durable event journal ──────────────────────────
+
+/// Single hash-chained durable journal entry bound to a [`Partition`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct JournalEntry {
+    pub partition: Partition,
+    pub seq: u64,
+    pub parent_revision: u64,
+    pub op_kind: String,
+    pub payload_json: String,
+    pub prev_digest: String,
+    pub entry_digest: String,
+}
+
+impl JournalEntry {
+    fn compute_digest(
+        partition: &Partition,
+        seq: u64,
+        parent_revision: u64,
+        op_kind: &str,
+        payload_json: &str,
+        prev_digest: &str,
+    ) -> String {
+        let mut h = blake3::Hasher::new();
+        let cid = partition.canonical_id();
+        for s in [cid.as_str(), op_kind, payload_json, prev_digest] {
+            h.update(&(s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        h.update(&seq.to_le_bytes());
+        h.update(&parent_revision.to_le_bytes());
+        h.finalize().to_hex().to_string()
+    }
+}
+
+const JOURNAL_GENESIS_DIGEST: &str = "GENESIS";
+
+/// Append-only, `fsync`-backed, BLAKE3 hash-chained event journal.
+pub struct DurableEventJournal {
+    path: PathBuf,
+    partition: Partition,
+    next_seq: u64,
+    last_digest: String,
+}
+
+impl DurableEventJournal {
+    pub fn open(path: impl Into<PathBuf>, partition: Partition) -> Result<Self, KernelError> {
+        let path = path.into();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| KernelError::Io(e.to_string()))?;
+            }
+        }
+        let entries = if path.exists() {
+            Self::load_verified(&path, &partition)?
+        } else {
+            Vec::new()
+        };
+        let (next_seq, last_digest) = match entries.last() {
+            Some(last) => (
+                last.seq.checked_add(1).ok_or(KernelError::Exhausted)?,
+                last.entry_digest.clone(),
+            ),
+            None => (1, JOURNAL_GENESIS_DIGEST.to_string()),
+        };
+        Ok(Self {
+            path,
+            partition,
+            next_seq,
+            last_digest,
+        })
+    }
+
+    pub fn append(
+        &mut self,
+        parent_revision: u64,
+        op_kind: impl Into<String>,
+        payload_json: impl Into<String>,
+    ) -> Result<JournalEntry, KernelError> {
+        let op_kind = op_kind.into();
+        let payload_json = payload_json.into();
+        if op_kind.is_empty() {
+            return Err(KernelError::InvalidRoles);
+        }
+        let seq = self.next_seq;
+        let prev_digest = self.last_digest.clone();
+        let entry_digest = JournalEntry::compute_digest(
+            &self.partition,
+            seq,
+            parent_revision,
+            &op_kind,
+            &payload_json,
+            &prev_digest,
+        );
+        let entry = JournalEntry {
+            partition: self.partition.clone(),
+            seq,
+            parent_revision,
+            op_kind,
+            payload_json,
+            prev_digest,
+            entry_digest: entry_digest.clone(),
+        };
+        let mut line = serde_json::to_vec(&entry).map_err(|e| KernelError::Codec(e.to_string()))?;
+        line.push(b'\n');
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|e| KernelError::Io(e.to_string()))?;
+        f.write_all(&line)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| KernelError::Io(e.to_string()))?;
+        self.next_seq = seq.checked_add(1).ok_or(KernelError::Exhausted)?;
+        self.last_digest = entry_digest;
+        Ok(entry)
+    }
+
+    /// Read and verify every entry's partition ownership, sequence monotonicity,
+    /// and hash-chain integrity.
+    pub fn load_verified(
+        path: &Path,
+        expected_partition: &Partition,
+    ) -> Result<Vec<JournalEntry>, KernelError> {
+        let raw = fs::read_to_string(path).map_err(|e| KernelError::Io(e.to_string()))?;
+        let mut out = Vec::new();
+        let mut expected_seq = 1u64;
+        let mut expected_prev = JOURNAL_GENESIS_DIGEST.to_string();
+        for line in raw.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let entry: JournalEntry =
+                serde_json::from_str(line).map_err(|e| KernelError::Codec(e.to_string()))?;
+            if entry.partition != *expected_partition {
+                return Err(KernelError::Denied);
+            }
+            if entry.seq != expected_seq {
+                return Err(KernelError::Conflict);
+            }
+            if entry.prev_digest != expected_prev {
+                return Err(KernelError::Conflict);
+            }
+            let recomputed = JournalEntry::compute_digest(
+                &entry.partition,
+                entry.seq,
+                entry.parent_revision,
+                &entry.op_kind,
+                &entry.payload_json,
+                &entry.prev_digest,
+            );
+            if entry.entry_digest != recomputed {
+                return Err(KernelError::Conflict);
+            }
+            expected_prev = entry.entry_digest.clone();
+            expected_seq = expected_seq.checked_add(1).ok_or(KernelError::Exhausted)?;
+            out.push(entry);
+        }
+        Ok(out)
+    }
+}
+
+// ── STATE-005 · Partition-scoped native span store ──────────────────────────
+
+/// Immutable versioned document manifest (`STATE-005`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DocumentManifest {
+    pub doc_id: String,
+    pub owner_partition: Partition,
+    pub revision: u64,
+    pub content_digest: String,
+    pub span_ids: Vec<String>,
+    pub tombstoned: bool,
+}
+
+/// Verbatim source text span bound to a document manifest (`STATE-005`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VerbatimSpan {
+    pub span_id: String,
+    pub doc_id: String,
+    pub owner_partition: Partition,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub text: String,
+    pub span_digest: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct SpanStoreState {
+    manifests: BTreeMap<String, DocumentManifest>,
+    spans: BTreeMap<String, VerbatimSpan>,
+    erasure_fence: ErasureFence,
+}
+
+/// Durable, partition-scoped span store enforcing ACL filtering before lookup,
+/// revision immutability, atomic tombstones, and erasure-fence restoration blocks.
+pub struct NativeSpanStore {
+    path: PathBuf,
+    state: SpanStoreState,
+}
+
+impl NativeSpanStore {
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, KernelError> {
+        let path = path.into();
+        let state = if path.exists() {
+            let bytes = fs::read(&path).map_err(|e| KernelError::Io(e.to_string()))?;
+            serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?
+        } else {
+            SpanStoreState::default()
+        };
+        Ok(Self { path, state })
+    }
+
+    fn persist(&self) -> Result<(), KernelError> {
+        write_atomic_json(&self.path, &self.state)
+    }
+
+    fn scoped_key(partition: &Partition, doc_id: &str) -> String {
+        format!("{}::{}", partition.canonical_id(), doc_id)
+    }
+
+    /// Put an immutable document revision and its verbatim spans atomically.
+    /// Rejects erased documents (`Denied`), stale revisions (`StaleRevision`),
+    /// and conflicting same-revision overwrites (`Conflict`).
+    pub fn put_document(
+        &mut self,
+        partition: &Partition,
+        doc_id: &str,
+        revision: u64,
+        raw_spans: &[(String, usize, usize, String)],
+    ) -> Result<DocumentManifest, KernelError> {
+        if doc_id.is_empty() {
+            return Err(KernelError::InvalidRoles);
+        }
+        let key = Self::scoped_key(partition, doc_id);
+        if !self.state.erasure_fence.allow_restore(&key) {
+            return Err(KernelError::Denied);
+        }
+
+        let mut h = blake3::Hasher::new();
+        let mut span_ids = Vec::with_capacity(raw_spans.len());
+        let mut new_spans = Vec::with_capacity(raw_spans.len());
+        for (sid, bstart, bend, text) in raw_spans {
+            if sid.is_empty() || bstart > bend {
+                return Err(KernelError::InvalidRoles);
+            }
+            let sdigest = blake3::hash(text.as_bytes()).to_hex().to_string();
+            h.update(sdigest.as_bytes());
+            span_ids.push(sid.clone());
+            new_spans.push(VerbatimSpan {
+                span_id: sid.clone(),
+                doc_id: doc_id.to_string(),
+                owner_partition: partition.clone(),
+                byte_start: *bstart,
+                byte_end: *bend,
+                text: text.clone(),
+                span_digest: sdigest,
+            });
+        }
+        let content_digest = h.finalize().to_hex().to_string();
+
+        if let Some(existing) = self.state.manifests.get(&key) {
+            if existing.owner_partition != *partition {
+                return Err(KernelError::Denied);
+            }
+            if revision < existing.revision {
+                return Err(KernelError::StaleRevision);
+            }
+            if revision == existing.revision {
+                return if !existing.tombstoned && existing.content_digest == content_digest {
+                    Ok(existing.clone())
+                } else {
+                    Err(KernelError::Conflict)
+                };
+            }
+        }
+
+        let manifest = DocumentManifest {
+            doc_id: doc_id.to_string(),
+            owner_partition: partition.clone(),
+            revision,
+            content_digest,
+            span_ids,
+            tombstoned: false,
+        };
+        for span in new_spans {
+            let skey = format!("{key}::{}", span.span_id);
+            self.state.spans.insert(skey, span);
+        }
+        self.state.manifests.insert(key, manifest.clone());
+        self.persist()?;
+        Ok(manifest)
+    }
+
+    /// Atomically tombstone `doc_id` and record it in the durable [`ErasureFence`].
+    pub fn tombstone_document(
+        &mut self,
+        partition: &Partition,
+        doc_id: &str,
+        revision: u64,
+    ) -> Result<(), KernelError> {
+        let key = Self::scoped_key(partition, doc_id);
+        let manifest = self
+            .state
+            .manifests
+            .get_mut(&key)
+            .ok_or(KernelError::Denied)?;
+        if manifest.owner_partition != *partition {
+            return Err(KernelError::Denied);
+        }
+        if revision < manifest.revision {
+            return Err(KernelError::StaleRevision);
+        }
+        manifest.revision = revision;
+        manifest.tombstoned = true;
+        manifest.span_ids.clear();
+        self.state.erasure_fence.forget(key.clone());
+        let prefix = format!("{key}::");
+        self.state.spans.retain(|k, _| !k.starts_with(&prefix));
+        self.persist()
+    }
+
+    /// Fetch non-tombstoned spans matching `needle`, strictly filtering by `partition` first.
+    pub fn search_spans(&self, partition: &Partition, needle: &str) -> Vec<VerbatimSpan> {
+        let active_keys: BTreeSet<&str> = self
+            .state
+            .manifests
+            .iter()
+            .filter_map(|(k, m)| {
+                if m.owner_partition == *partition && !m.tombstoned {
+                    Some(k.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        self.state
+            .spans
+            .iter()
+            .filter_map(|(skey, span)| {
+                if span.owner_partition != *partition {
+                    return None;
+                }
+                let doc_key = Self::scoped_key(partition, &span.doc_id);
+                if !active_keys.contains(doc_key.as_str()) {
+                    return None;
+                }
+                if !self.state.erasure_fence.allow_restore(&doc_key) {
+                    return None;
+                }
+                if skey.starts_with(&format!("{doc_key}::")) && span.text.contains(needle) {
+                    Some(span.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Attempt to restore a backed-up manifest; blocked by [`ErasureFence`] if erased.
+    pub fn restore_manifest_checked(
+        &mut self,
+        partition: &Partition,
+        manifest: DocumentManifest,
+        spans: Vec<VerbatimSpan>,
+    ) -> Result<(), KernelError> {
+        if manifest.owner_partition != *partition {
+            return Err(KernelError::Denied);
+        }
+        let key = Self::scoped_key(partition, &manifest.doc_id);
+        if !self.state.erasure_fence.allow_restore(&key) {
+            return Err(KernelError::Denied);
+        }
+        for span in spans {
+            if span.owner_partition != *partition || span.doc_id != manifest.doc_id {
+                return Err(KernelError::Denied);
+            }
+            let skey = format!("{key}::{}", span.span_id);
+            self.state.spans.insert(skey, span);
+        }
+        self.state.manifests.insert(key, manifest);
+        self.persist()
+    }
+
+    pub fn get_manifest(&self, partition: &Partition, doc_id: &str) -> Option<&DocumentManifest> {
+        let key = Self::scoped_key(partition, doc_id);
+        self.state
+            .manifests
+            .get(&key)
+            .filter(|m| m.owner_partition == *partition)
+    }
+}
+
+// ── STATE-006 & G21 · Ontology store with reversible split/merge redirects ──
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SymbolLifecycle {
+    Active,
+    Split,
+    Merged,
+    Retired,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RedirectEntry {
+    pub partition: Partition,
+    pub target: SymbolId,
+    pub event_id: String,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SymbolRecord {
+    pub id: SymbolId,
+    pub namespace: String,
+    pub kind: String,
+    pub revision: u64,
+    pub lifecycle: SymbolLifecycle,
+    pub redirects: Vec<RedirectEntry>,
+    pub support: SupportSnapshot,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SplitMergeKind {
+    Split,
+    Merge,
+    Reverse,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SplitMergeEvent {
+    pub event_id: String,
+    pub partition: Partition,
+    pub kind: SplitMergeKind,
+    pub sources: Vec<SymbolId>,
+    pub targets: Vec<SymbolId>,
+    pub evidence: EvidenceId,
+    pub reversed_by: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct OntologyStoreState {
+    symbols: BTreeMap<String, SymbolRecord>,
+    events: Vec<SplitMergeEvent>,
+    next_event_seq: u64,
+}
+
+/// Durable, partition-scoped ontology store supporting R20A support snapshots and
+/// reversible G21 symbol split/merge operations with scoped redirects.
+pub struct NativeOntologyStore {
+    path: PathBuf,
+    state: OntologyStoreState,
+}
+
+impl NativeOntologyStore {
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, KernelError> {
+        let path = path.into();
+        let state = if path.exists() {
+            let bytes = fs::read(&path).map_err(|e| KernelError::Io(e.to_string()))?;
+            serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?
+        } else {
+            OntologyStoreState::default()
+        };
+        Ok(Self { path, state })
+    }
+
+    fn persist(&self) -> Result<(), KernelError> {
+        write_atomic_json(&self.path, &self.state)
+    }
+
+    fn sym_key(partition: &Partition, id: SymbolId) -> String {
+        format!(
+            "{}::{}",
+            partition.canonical_id(),
+            blake3::hash(&id.0).to_hex()
+        )
+    }
+
+    fn alloc_event_id(&mut self, prefix: &str) -> Result<String, KernelError> {
+        self.state.next_event_seq = self
+            .state
+            .next_event_seq
+            .checked_add(1)
+            .ok_or(KernelError::Exhausted)?;
+        Ok(format!("{prefix}-{}", self.state.next_event_seq))
+    }
+
+    pub fn upsert_symbol(
+        &mut self,
+        partition: &Partition,
+        record: SymbolRecord,
+    ) -> Result<(), KernelError> {
+        let key = Self::sym_key(partition, record.id);
+        self.state.symbols.insert(key, record);
+        self.persist()
+    }
+
+    pub fn get_symbol(&self, partition: &Partition, id: SymbolId) -> Option<&SymbolRecord> {
+        self.state.symbols.get(&Self::sym_key(partition, id))
+    }
+
+    /// Split `source` into successor symbols, recording scoped redirects while
+    /// preserving original history (`G21`).
+    pub fn split_symbol(
+        &mut self,
+        partition: &Partition,
+        source: SymbolId,
+        successors: Vec<(SymbolId, String)>,
+        evidence: EvidenceId,
+    ) -> Result<SplitMergeEvent, KernelError> {
+        if successors.is_empty() {
+            return Err(KernelError::InvalidRoles);
+        }
+        let src_key = Self::sym_key(partition, source);
+        let src_ns = self
+            .state
+            .symbols
+            .get(&src_key)
+            .ok_or(KernelError::Denied)?
+            .namespace
+            .clone();
+        let event_id = self.alloc_event_id("split")?;
+        let mut target_ids = Vec::with_capacity(successors.len());
+        for (succ_id, kind) in successors {
+            target_ids.push(succ_id);
+            let succ_key = Self::sym_key(partition, succ_id);
+            self.state.symbols.entry(succ_key).or_insert(SymbolRecord {
+                id: succ_id,
+                namespace: src_ns.clone(),
+                kind,
+                revision: 1,
+                lifecycle: SymbolLifecycle::Active,
+                redirects: Vec::new(),
+                support: SupportSnapshot::default(),
+            });
+        }
+        if let Some(src) = self.state.symbols.get_mut(&src_key) {
+            src.lifecycle = SymbolLifecycle::Split;
+            src.revision = src.revision.checked_add(1).ok_or(KernelError::Exhausted)?;
+            for &t in &target_ids {
+                src.redirects.push(RedirectEntry {
+                    partition: partition.clone(),
+                    target: t,
+                    event_id: event_id.clone(),
+                    active: true,
+                });
+            }
+        }
+        let ev = SplitMergeEvent {
+            event_id,
+            partition: partition.clone(),
+            kind: SplitMergeKind::Split,
+            sources: vec![source],
+            targets: target_ids,
+            evidence,
+            reversed_by: None,
+        };
+        self.state.events.push(ev.clone());
+        self.persist()?;
+        Ok(ev)
+    }
+
+    /// Merge `sources` into `target`, preserving provenance via scoped redirects (`G21`).
+    pub fn merge_symbols(
+        &mut self,
+        partition: &Partition,
+        sources: Vec<SymbolId>,
+        target: SymbolId,
+        evidence: EvidenceId,
+    ) -> Result<SplitMergeEvent, KernelError> {
+        if sources.is_empty() {
+            return Err(KernelError::InvalidRoles);
+        }
+        let target_key = Self::sym_key(partition, target);
+        if !self.state.symbols.contains_key(&target_key) {
+            return Err(KernelError::Denied);
+        }
+        for &src in &sources {
+            if !self
+                .state
+                .symbols
+                .contains_key(&Self::sym_key(partition, src))
+            {
+                return Err(KernelError::Denied);
+            }
+        }
+        let event_id = self.alloc_event_id("merge")?;
+        for &src in &sources {
+            if src == target {
+                continue;
+            }
+            if let Some(rec) = self.state.symbols.get_mut(&Self::sym_key(partition, src)) {
+                rec.lifecycle = SymbolLifecycle::Merged;
+                rec.revision = rec.revision.checked_add(1).ok_or(KernelError::Exhausted)?;
+                rec.redirects.push(RedirectEntry {
+                    partition: partition.clone(),
+                    target,
+                    event_id: event_id.clone(),
+                    active: true,
+                });
+            }
+        }
+        let ev = SplitMergeEvent {
+            event_id,
+            partition: partition.clone(),
+            kind: SplitMergeKind::Merge,
+            sources,
+            targets: vec![target],
+            evidence,
+            reversed_by: None,
+        };
+        self.state.events.push(ev.clone());
+        self.persist()?;
+        Ok(ev)
+    }
+
+    /// Resolve a symbol through active scoped redirects. Returns `Ok(None)` when
+    /// a split produces multiple ambiguous active targets (leaving reference unresolved).
+    pub fn resolve_redirect(&self, partition: &Partition, id: SymbolId) -> Option<SymbolId> {
+        let mut current = id;
+        let mut visited = BTreeSet::new();
+        while visited.insert(current) {
+            let rec = self.get_symbol(partition, current)?;
+            let active_targets: Vec<SymbolId> = rec
+                .redirects
+                .iter()
+                .filter(|r| r.active && r.partition == *partition)
+                .map(|r| r.target)
+                .collect();
+            match active_targets.as_slice() {
+                [] => return Some(current),
+                [single] => current = *single,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Reverse a prior split/merge event by emitting a new compensating event and
+    /// deactivating its redirects without rewriting or deleting prior history (`G21`).
+    pub fn reverse_event(
+        &mut self,
+        partition: &Partition,
+        event_id: &str,
+        evidence: EvidenceId,
+    ) -> Result<SplitMergeEvent, KernelError> {
+        let idx = self
+            .state
+            .events
+            .iter()
+            .position(|e| e.event_id == event_id && e.partition == *partition)
+            .ok_or(KernelError::Denied)?;
+        if self.state.events[idx].reversed_by.is_some()
+            || self.state.events[idx].kind == SplitMergeKind::Reverse
+        {
+            return Err(KernelError::Conflict);
+        }
+        let rev_id = self.alloc_event_id("reverse")?;
+        let orig_sources = self.state.events[idx].sources.clone();
+        let orig_targets = self.state.events[idx].targets.clone();
+        self.state.events[idx].reversed_by = Some(rev_id.clone());
+
+        for &src in &orig_sources {
+            if let Some(rec) = self.state.symbols.get_mut(&Self::sym_key(partition, src)) {
+                for r in &mut rec.redirects {
+                    if r.event_id == event_id && r.partition == *partition {
+                        r.active = false;
+                    }
+                }
+                let still_redirected = rec.redirects.iter().any(|r| r.active);
+                if !still_redirected {
+                    rec.lifecycle = SymbolLifecycle::Active;
+                }
+                rec.revision = rec.revision.checked_add(1).ok_or(KernelError::Exhausted)?;
+            }
+        }
+
+        let rev_ev = SplitMergeEvent {
+            event_id: rev_id,
+            partition: partition.clone(),
+            kind: SplitMergeKind::Reverse,
+            sources: orig_targets,
+            targets: orig_sources,
+            evidence,
+            reversed_by: None,
+        };
+        self.state.events.push(rev_ev.clone());
+        self.persist()?;
+        Ok(rev_ev)
+    }
+
+    pub fn events(&self) -> &[SplitMergeEvent] {
+        &self.state.events
+    }
+}

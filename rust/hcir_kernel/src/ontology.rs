@@ -292,3 +292,131 @@ impl ReplayReceipt {
         }
     }
 }
+
+/// Event payload folded deterministically inside an isolated [`ReplayPackage`] branch (`G24`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReplayEvent {
+    pub event_id: String,
+    pub node: hbllm_hcir_graph::FastNode,
+}
+
+/// Outcome of replaying a [`ReplayPackage`] in an isolated branch without live side effects.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReplayOutcome {
+    Reproduced {
+        snapshot_hash: String,
+        receipt: ReplayReceipt,
+    },
+    Unavailable {
+        missing_ids: Vec<String>,
+        reason: String,
+    },
+}
+
+/// Complete deterministic replay package (`G24`) binding versions, grant epochs,
+/// virtual clock, RNG seed/algorithm, numerical mode, commit order, input commitments,
+/// external receipts (secrets forbidden), and erasure markers.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReplayPackage {
+    pub schema_version: String,
+    pub policy_version: String,
+    pub accepted_grant_epochs: BTreeMap<String, u64>,
+    pub virtual_clock: u64,
+    pub rng_algorithm: String,
+    pub seed: u64,
+    pub numerical_mode: String,
+    pub commit_order: Vec<String>,
+    pub input_commitments: BTreeMap<String, String>,
+    pub external_receipts: BTreeMap<String, String>,
+    pub erased_event_ids: BTreeSet<String>,
+}
+
+impl ReplayPackage {
+    /// Rejects secret-bearing keys in `external_receipts` (`G24`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        schema_version: impl Into<String>,
+        policy_version: impl Into<String>,
+        accepted_grant_epochs: BTreeMap<String, u64>,
+        virtual_clock: u64,
+        rng_algorithm: impl Into<String>,
+        seed: u64,
+        numerical_mode: impl Into<String>,
+        commit_order: Vec<String>,
+        input_commitments: BTreeMap<String, String>,
+        external_receipts: BTreeMap<String, String>,
+        erased_event_ids: BTreeSet<String>,
+    ) -> Result<Self, KernelError> {
+        for key in external_receipts.keys() {
+            let lower = key.to_ascii_lowercase();
+            if lower.contains("secret")
+                || lower.contains("password")
+                || lower.contains("token")
+                || lower.contains("api_key")
+            {
+                return Err(KernelError::Denied);
+            }
+        }
+        Ok(Self {
+            schema_version: schema_version.into(),
+            policy_version: policy_version.into(),
+            accepted_grant_epochs,
+            virtual_clock,
+            rng_algorithm: rng_algorithm.into(),
+            seed,
+            numerical_mode: numerical_mode.into(),
+            commit_order,
+            input_commitments,
+            external_receipts,
+            erased_event_ids,
+        })
+    }
+
+    /// Replay `arrivals` in an isolated fresh `GraphState` strictly ordered by
+    /// `self.commit_order` regardless of arrival permutation (`G24`).
+    /// Never issues live side effects or revives erased events.
+    pub fn replay_isolated(&self, arrivals: &[ReplayEvent]) -> ReplayOutcome {
+        let mut by_id: BTreeMap<&str, &ReplayEvent> = BTreeMap::new();
+        for ev in arrivals {
+            by_id.insert(ev.event_id.as_str(), ev);
+        }
+        let mut missing_ids = Vec::new();
+        let mut erased_hit = false;
+        for id in &self.commit_order {
+            if self.erased_event_ids.contains(id) {
+                erased_hit = true;
+                missing_ids.push(id.clone());
+            } else if !by_id.contains_key(id.as_str()) {
+                missing_ids.push(id.clone());
+            }
+        }
+        if !missing_ids.is_empty() {
+            let reason = if erased_hit {
+                "one or more committed events were erased".to_string()
+            } else {
+                "one or more committed events are missing from arrival stream".to_string()
+            };
+            return ReplayOutcome::Unavailable {
+                missing_ids,
+                reason,
+            };
+        }
+        let mut graph = hbllm_hcir_graph::GraphState::new();
+        for id in &self.commit_order {
+            if let Some(ev) = by_id.get(id.as_str()) {
+                graph = graph.with_node_added(ev.node.clone());
+            }
+        }
+        let snapshot_hash = graph.canonical_hash();
+        let receipt = ReplayReceipt::compute(
+            &self.commit_order,
+            self.virtual_clock,
+            self.seed,
+            snapshot_hash.clone(),
+        );
+        ReplayOutcome::Reproduced {
+            snapshot_hash,
+            receipt,
+        }
+    }
+}

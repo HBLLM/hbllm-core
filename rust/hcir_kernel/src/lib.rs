@@ -13,11 +13,13 @@
 
 pub mod authority;
 pub mod contracts;
+pub mod delegation;
 pub mod ontology;
 pub mod publication;
 pub mod receipt;
 pub mod runtime;
 pub mod store;
+pub mod tiers;
 
 pub use authority::{
     compute_response_digest, infer_historical_receipt_kind, is_recognized_receipt_kind,
@@ -31,10 +33,14 @@ pub use contracts::{
     CandidatePromotion, ComputeProvider, CpuReferenceProvider, EpistemicCondition, ErasureFence,
     ExecutionBudget, MetacognitiveAction, OriginTag, ProviderError, RetentionClass,
 };
+pub use delegation::{
+    verify_legacy_tenant_matches, DelegatedScope, DelegationAuthority, DelegationToken,
+    DeploymentProfile, IdentityAuthority, IdentitySelector, LegacyAliasMap, PrincipalMembership,
+};
 pub use ontology::{
-    ClaimKind, Envelope, EvidenceId, RelationId, ReplayReceipt, RoleId, SupportEntry,
-    SupportSnapshot, SymbolId, TruthMaintenance, CAPABILITY_ABI_VERSION, CODEC_VERSION,
-    SCHEMA_VERSION, STORAGE_VERSION,
+    ClaimKind, Envelope, EvidenceId, RelationId, ReplayEvent, ReplayOutcome, ReplayPackage,
+    ReplayReceipt, RoleId, SupportEntry, SupportSnapshot, SymbolId, TruthMaintenance,
+    CAPABILITY_ABI_VERSION, CODEC_VERSION, SCHEMA_VERSION, STORAGE_VERSION,
 };
 pub use publication::{
     DerivedWorkTicket, DocumentState, DurableDeletionReceipt, DurableIndexReceipt, ProjectionKind,
@@ -47,3 +53,9 @@ pub use receipt::{
 };
 pub use runtime::{AbsenceVerifier, ProjectionTransformer, WorkspaceRuntime};
 pub use store::{DurablePublicationStore, DurableWorkspaceStore, PreparedRecoveryChoice};
+pub use tiers::{
+    BrainView, DocumentManifest, DurableEventJournal, JournalEntry, MetadataView,
+    NativeOntologyStore, NativeSpanStore, PersistentGraph, RedirectEntry, SplitMergeEvent,
+    SplitMergeKind, SymbolLifecycle, SymbolRecord, TierKind, TieredWorkspaceStore, VerbatimSpan,
+    WorkingView,
+};

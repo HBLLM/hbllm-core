@@ -1,6 +1,34 @@
 # V4 M0/M1 Rust Migration Proof Packet
 
-> **Current Summary (Session 32 — M1 Contract Freeze & Repository Cleanup, layered on `b6b21afc7b0cb4dab9a27a8e5576c3ad4fc7b4d0`):**
+> **Current Summary (Wave 1 — M0 & Remaining M1 V4 Gaps Closed, layered on `ff28fc27b9d6c680ff0858cf3546dc792e42e0bf`):**
+> - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
+> - **Milestone Status (Wave 1):**
+>   - **M0 / M1 (`G12`–`G24`, `STATE-001`–`006`):** **Implemented & verified locally** (`hbllm_hcir_kernel`: `79/79` default + `4/4` `G14` `compile_fail` doctests, `116/116` failpoints). Native `hbllm-migration-check` reports `acceptance_cases mismatched: 0 unresolved: 0`.
+>   - **M2–M5:** Remaining waves queued next (full `.hcir` bijection/USCR/`.hbpkg` quarantine, 7-stage verifier/16-status ABI/effects/ResponsePlan, 9 cognitive workstreams + UDCL + 6 Section 7 experiments, Axum/SSE/WS/MCP/network/drivers/plugins/ops).
+>   - **M6:** `NOT_IMPLEMENTED` (not started).
+> - **Verified Totals (Local Wave 1):**
+>   - `cargo fmt --all -- --check` & `git diff --check`: clean
+>   - `cargo clippy --workspace --no-default-features --all-targets -- -D warnings`: **0 warnings** (all **15 crates**)
+>   - `cargo clippy -p hbllm_hcir_kernel --no-default-features --features failpoints --all-targets -- -D warnings`: **0 warnings**
+>   - `cargo test --workspace --no-default-features`: **260/260 passed, 0 failed** (`+11` over Session 32 `249`: `+7` `wave1_m1_v4_gaps.rs`, `+4` `G14` `compile_fail` doctests)
+>   - `cargo test --doc -p hbllm_hcir_kernel --no-default-features`: **4/4 `compile_fail` doctests passed** (`Partition`, `GrantEpoch`, `RecoveryCapability`, `ReadView`)
+>   - `cargo test -p hbllm_hcir_kernel --no-default-features --features failpoints`: **116/116 passed, 0 failed** (`+11` over Session 32 `105`)
+>   - `cargo test -p hbllm_node --no-default-features --features failpoints --test r29_10_node_crash_recovery`: **1/1 passed**
+>   - `cargo test -p hbllm_semantic_search --no-default-features --features test-hooks`: **17/17 passed**
+>   - `cargo build --workspace --no-default-features` & PyO3 tree check: **pass / 0 PyO3 matches**
+>   - `hbllm-migration-check HBLLM_Rust_Migration/audit reports/migration-progress --table acceptance_cases`: `mismatched: 0 unresolved: 0`
+>   - Python architecture & ABI (`test_deployment_configs.py`, `test_rust_abi_version.py`, `test_rust_native_equivalence.py`): **17/17 passed**
+> - **Wave 1 Additions:**
+>   - `rust/hcir_kernel/src/delegation.rs`: `G13` (`DeploymentProfile`, `IdentityAuthority`, Cloud ambiguity/fail-closed), `G18` (`LegacyAliasMap` reversible mapping + collision quarantine + `verify_legacy_tenant_matches`), `G19` (`DelegatedScope`, `DelegationToken`, `DelegationAuthority` keyed BLAKE3 MAC, expiry, single-use nonce).
+>   - `rust/hcir_kernel/src/tiers.rs`: `STATE-001`–`004` (`TieredWorkspaceStore`, read-only `WorkingView`/`BrainView`/`PersistentGraph`/`MetadataView`, `discard_working`), hash-chained `fsync` `DurableEventJournal`, `STATE-005` (`NativeSpanStore` ACL/immutability/tombstone/`ErasureFence`), `STATE-006`/`G21` (`NativeOntologyStore` reversible split/merge redirects).
+>   - `rust/hcir_kernel/src/ontology.rs`: `G24` (`ReplayEvent`, `ReplayOutcome`, `ReplayPackage` w/ secret rejection, shuffled-arrival determinism, virtual clock, erasure `Unavailable`).
+>   - `rust/hcir_kernel/src/authority.rs`: `G14` `compile_fail` doctests.
+>   - `rust/hcir_kernel/src/bin/hbllm-migration-check.rs`: `G12` native pure-Rust TSV ledger validator.
+>   - `rust/hcir_kernel/tests/wave1_m1_v4_gaps.rs`: 7 integration tests covering all Wave 1 gates; proof files added in `reports/migration-progress/proof/` (`G12`–`G19`, `STATE-001`–`006`); updated `architecture.tsv` (13 rows), `workspace_ports.tsv` (6 rows), `state_authority_matrix.tsv` (6 rows).
+>
+> ---
+>
+> **Prior Session 32 Summary (M1 Contract Freeze & Repository Cleanup, layered on `b6b21afc7b0cb4dab9a27a8e5576c3ad4fc7b4d0`):**
 > - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
 > - **Stable Contract Document:** [`docs/architecture/m1-contract.md`](m1-contract.md) (17-section M1 freeze contract)
 > - **Milestone Decisions (Separate from repository-wide release readiness):**

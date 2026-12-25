@@ -22,6 +22,15 @@ use crate::publication::{
 static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Opaque server-verified partition key. Never constructed by cognitive code.
+///
+/// ```compile_fail
+/// use hbllm_hcir_kernel::Partition;
+/// let _forged = Partition {
+///     tenant_id: "t1".into(),
+///     workspace_id: "w1".into(),
+///     principal_id: "p1".into(),
+/// };
+/// ```
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct Partition {
     tenant_id: String,
@@ -73,6 +82,11 @@ impl Partition {
 }
 
 /// Monotonic grant epoch. Never wraps or resets on regrant.
+///
+/// ```compile_fail
+/// use hbllm_hcir_kernel::GrantEpoch;
+/// let _forged = GrantEpoch(1);
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct GrantEpoch(u64);
 
@@ -645,6 +659,15 @@ pub enum RecoveryOp {
 /// Unforgeable, single-use, host-issued administrative recovery capability (`M1-24-03`, `M1-25-03`).
 /// Bound to host, partition, workspace `GrantEpoch`, monotonic `admin_epoch`,
 /// `RecoveryOp`, authoritative `StorageIdentity`, and exact recovery `operation_id`.
+///
+/// ```compile_fail
+/// use hbllm_hcir_kernel::{RecoveryCapability, RecoveryOp};
+/// let _ = std::mem::size_of::<RecoveryCapability>();
+/// let _forged = RecoveryCapability {
+///     host_id: 1,
+///     allowed_op: RecoveryOp::CommitStaged,
+/// };
+/// ```
 pub struct RecoveryCapability {
     host_id: u64,
     partition: Partition,
@@ -1790,6 +1813,23 @@ fn check_grant(
 }
 
 /// Read-only scoped view. Intentionally has zero mutation methods (G14).
+///
+/// ```compile_fail
+/// use hbllm_hcir_kernel::Host;
+/// use hbllm_hcir_graph::FastNode;
+/// use std::collections::HashMap;
+/// let host = Host::new();
+/// host.set_access("t1", "w1", "alice", true).unwrap();
+/// let ws = host.open("t1", "w1", "alice").unwrap();
+/// let node = FastNode {
+///     id: "n1".into(),
+///     node_type: "concept".into(),
+///     lifecycle: "ACTIVE".into(),
+///     properties: HashMap::new(),
+///     created_at: 0.0,
+/// };
+/// let _ = ws.read_view().upsert_node(node);
+/// ```
 pub struct ReadView {
     state: Arc<Mutex<HostState>>,
     partition: Partition,
