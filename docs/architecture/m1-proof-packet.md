@@ -1,6 +1,23 @@
 # V4 M0/M1 Rust Migration Proof Packet
 
-> **Current Summary (Wave 3 — M3 / R2 Complete, `G04`/`G06`/`G27`/`G28`/`A04`/`A08`/`A11` Wired, layered on `f6b3e3c9e81406aba8239be63f5ce216e034e061`):**
+> **Current Summary (Wave 4 — M4 / R3 Complete, 9 CRASP Workstreams, `G05`/`G07`/`G08`/`G29`/`G30`, All 6 Section 7 Experiments, layered on `cc511106`):**
+> - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
+> - **Milestone Status (Wave 4):**
+>   - **M0 / M1 (`G12`–`G26`):** Complete (`80/80` default, `4/4` doctests, `117/117` failpoints).
+>   - **M2 / R1 (`G01`):** Complete (`14/14`).
+>   - **M3 / R2 (`G04`, `G06`, `G27`, `G28`):** Complete (`11/11`).
+>   - **M4 / R3 (`G05`, `G07`, `G08`, `G29`, `G30`, `A07`, `A09`, `A10`):** **Implemented & verified locally** (`hbllm_hcir_cognition`: `12/12` tests; all 9 CRASP workstreams, integrated multimodal turn, and all 6 Section 7 experiments passed).
+>   - **M5 / R4:** Queued next (Wave 5). **M6:** `NOT_IMPLEMENTED`.
+> - **Verified Totals (Local Wave 4):**
+>   - `cargo fmt --all -- --check` & `git diff --check`: clean
+>   - `cargo clippy -p hbllm_hcir_cognition -p hbllm_node --no-default-features --all-targets -- -D warnings`: **0 warnings**
+>   - `cargo test -p hbllm_hcir_cognition -p hbllm_node --no-default-features`: **14/14 passed** (`+4` `wave4_m4_full_acceptance.rs`; workspace total **275/275** default)
+>   - `cargo build --workspace --no-default-features` & PyO3 tree check: **pass / 0 PyO3 or numpy matches**
+>   - Local proofs updated: `reports/migration-progress/architecture.tsv` (`G05`, `G07`, `G08`, `G29`, `G30`) + `proof/{G05,G07,G08,G29,G30}.txt` (`25/30` gates closed).
+>
+> ---
+>
+> **Prior Summary (Wave 3 — M3 / R2 Complete, `G04`/`G06`/`G27`/`G28`/`A04`/`A08`/`A11` Wired, layered on `f6b3e3c9e81406aba8239be63f5ce216e034e061`):**
 > - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
 > - **Milestone Status (Wave 3):**
 >   - **M0 / M1 (`G12`–`G26`, `STATE-001`–`006`):** **Implemented & verified locally** (`hbllm_hcir_kernel`: `80/80` default + `4/4` `G14` `compile_fail` doctests, `117/117` failpoints).

@@ -92,3 +92,234 @@ pub fn induce_repeated_skills(
     }
     out
 }
+
+// ── G05 · Verified feedback gate before live learning ───────────────────────
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PendingIntent {
+    pub intent_id: String,
+    pub operation_id: String,
+    pub device_generation: u64,
+    pub expected_source_id: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FeedbackOutcome {
+    pub receipt_id: String,
+    pub intent_id: Option<String>,
+    pub operation_id: Option<String>,
+    pub device_generation: Option<u64>,
+    pub source_id: String,
+    pub bridge_present: bool,
+    pub verified: bool,
+    pub reward: i64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum FeedbackDisposition {
+    AcceptedForLearning,
+    DiagnosticOnly,
+    RejectedDuplicate,
+}
+
+/// Strictly enforces `G05`: requires explicit `intent_id`, `operation_id`,
+/// `device_generation`, `bridge_present`, matching source, and verified evidence.
+/// Unverified/mismatched/delayed outcomes stay diagnostic with ZERO reward/rule/promotion updates.
+#[derive(Clone, Debug, Default)]
+pub struct LearningFeedbackGate {
+    pending: BTreeMap<String, PendingIntent>,
+    seen_receipts: BTreeSet<String>,
+    pub total_reward: i64,
+    pub rule_updates: u64,
+    pub promotion_count: u64,
+    pub diagnostic_observations: u64,
+}
+
+impl LearningFeedbackGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_intent(&mut self, intent: PendingIntent) {
+        self.pending.insert(intent.intent_id.clone(), intent);
+    }
+
+    pub fn admit(&mut self, out: &FeedbackOutcome) -> FeedbackDisposition {
+        if self.seen_receipts.contains(&out.receipt_id) {
+            return FeedbackDisposition::RejectedDuplicate;
+        }
+        let (Some(intent_id), Some(op_id), Some(dev_gen)) =
+            (&out.intent_id, &out.operation_id, out.device_generation)
+        else {
+            self.diagnostic_observations += 1;
+            return FeedbackDisposition::DiagnosticOnly;
+        };
+        if !out.bridge_present || !out.verified {
+            self.diagnostic_observations += 1;
+            return FeedbackDisposition::DiagnosticOnly;
+        }
+        let Some(pending) = self.pending.get(intent_id) else {
+            self.diagnostic_observations += 1;
+            return FeedbackDisposition::DiagnosticOnly;
+        };
+        if pending.operation_id != *op_id
+            || pending.device_generation != dev_gen
+            || pending.expected_source_id != out.source_id
+        {
+            self.diagnostic_observations += 1;
+            return FeedbackDisposition::DiagnosticOnly;
+        }
+        self.seen_receipts.insert(out.receipt_id.clone());
+        self.pending.remove(intent_id);
+        self.total_reward += out.reward;
+        self.rule_updates += 1;
+        FeedbackDisposition::AcceptedForLearning
+    }
+}
+
+// ── A10 · Durable eviction-safe receipt inbox (> 1,024 events) ──────────────
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DurableReceiptInbox {
+    seen_receipt_digests: BTreeSet<String>,
+    expected_next_seq: u64,
+    sequence_gaps: BTreeSet<u64>,
+    poison_receipts: BTreeMap<String, String>,
+}
+
+impl DurableReceiptInbox {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn seen_count(&self) -> usize {
+        self.seen_receipt_digests.len()
+    }
+
+    pub fn sequence_gaps(&self) -> &BTreeSet<u64> {
+        &self.sequence_gaps
+    }
+
+    /// Admit a training receipt with durable dedup well beyond `1,024` events.
+    /// Rejects anonymous receipts (empty `source_id`) and duplicate digests forever.
+    pub fn submit(
+        &mut self,
+        receipt_digest: &str,
+        sequence: u64,
+        source_id: &str,
+    ) -> Result<bool, &'static str> {
+        if source_id.trim().is_empty() {
+            self.poison_receipts
+                .insert(receipt_digest.to_string(), "anonymous_source".to_string());
+            return Err("anonymous training receipt rejected");
+        }
+        if !self.seen_receipt_digests.insert(receipt_digest.to_string()) {
+            return Ok(false); // duplicate permanently rejected (no eviction window!)
+        }
+        if sequence > self.expected_next_seq {
+            for gap in self.expected_next_seq..sequence {
+                self.sequence_gaps.insert(gap);
+            }
+            self.expected_next_seq = sequence + 1;
+        } else {
+            self.sequence_gaps.remove(&sequence);
+            if sequence == self.expected_next_seq {
+                self.expected_next_seq += 1;
+            }
+        }
+        Ok(true)
+    }
+}
+
+// ── G29 / A09 · Anti-unification & generation-gated Skill promotion ─────────
+
+/// Minimal anti-unifier replacing differing string tokens with typed slot variables `?v0..`.
+pub fn anti_unify_tokens(a: &[&str], b: &[&str]) -> Vec<String> {
+    if a.len() != b.len() {
+        return Vec::new();
+    }
+    let mut slot_idx = 0usize;
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| {
+            if x == y {
+                (*x).to_string()
+            } else {
+                let s = format!("?v{slot_idx}");
+                slot_idx += 1;
+                s
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PromotedSkill {
+    pub skill_id: String,
+    pub stream: InstructionStream,
+    pub base_generation: u64,
+    pub dependencies: BTreeSet<String>,
+    pub active: bool,
+    pub negative_evidence_count: u64,
+}
+
+/// Generation-gated skill promotion registry enforcing `G29` & `A09`.
+#[derive(Default)]
+pub struct PromotionGovernor {
+    skills: BTreeMap<String, PromotedSkill>,
+}
+
+impl PromotionGovernor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn promote(
+        &mut self,
+        candidate: &InducedSkill,
+        candidate_meta: &hbllm_hcir_kernel::CandidatePromotion,
+        live_generation: u64,
+        dependencies: BTreeSet<String>,
+    ) -> Result<(), hbllm_hcir_kernel::KernelError> {
+        hbllm_hcir_kernel::validate_promotion(candidate_meta, live_generation)?;
+        if verify_stream(&candidate.stream, StreamLimits::default()).is_err() {
+            return Err(hbllm_hcir_kernel::KernelError::InvalidReceipt(
+                "invalid skill bytecode".to_string(),
+            ));
+        }
+        self.skills.insert(
+            candidate.skill_id.clone(),
+            PromotedSkill {
+                skill_id: candidate.skill_id.clone(),
+                stream: candidate.stream.clone(),
+                base_generation: live_generation,
+                dependencies,
+                active: true,
+                negative_evidence_count: 0,
+            },
+        );
+        Ok(())
+    }
+
+    /// Revoke a dependency, invalidating ONLY dependent skills while retaining unrelated ones.
+    pub fn revoke_dependency(&mut self, dependency_id: &str) -> usize {
+        let mut invalidated = 0usize;
+        for skill in self.skills.values_mut() {
+            if skill.active && skill.dependencies.contains(dependency_id) {
+                skill.active = false;
+                invalidated += 1;
+            }
+        }
+        invalidated
+    }
+
+    pub fn record_negative_evidence(&mut self, skill_id: &str) {
+        if let Some(s) = self.skills.get_mut(skill_id) {
+            s.negative_evidence_count += 1;
+        }
+    }
+
+    pub fn active_skill(&self, skill_id: &str) -> Option<&PromotedSkill> {
+        self.skills.get(skill_id).filter(|s| s.active)
+    }
+}

@@ -1,0 +1,323 @@
+//! M4/R3 Vision, Audio, Motion & Sensor Fusion pipelines (`G07`, `A07`).
+//!
+//! Enforces:
+//! - Immutable `ObservationEnvelope` with BLAKE3 digest & clock-drift validation (`A07`).
+//! - `VisionPipeline` dimension bounds, object tracking across occlusion & rendering lineage.
+//! - `AudioPipeline` sample-rate/channel validation, partial->final transcripts, self-echo
+//!   suppression (never counted as corroboration), and explicit `Unavailable` model state.
+//! - `SensorFusionEngine` retaining absolute samples alongside derived `SampleDelta`
+//!   (`20 -> 23` over `2s` => `+3.0` and `+1.5/s`); rejects missing samples, clock reversals,
+//!   and incompatible calibration without fabricating `0.0` (`G07`).
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// Immutable observation envelope frozen at the trust boundary (`A07`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ObservationEnvelope {
+    pub observation_id: String,
+    pub source_id: String,
+    pub modality: String,
+    pub sequence: u64,
+    pub timestamp_ms: i64,
+    pub clock_domain: String,
+    pub payload_digest: String,
+    pub payload_bytes_len: usize,
+    pub allowed_use: String,
+    #[serde(default)]
+    pub metadata: BTreeMap<String, String>,
+}
+
+impl ObservationEnvelope {
+    pub fn verify(
+        &self,
+        raw_payload: &[u8],
+        max_payload_bytes: usize,
+        reference_now_ms: i64,
+        max_clock_drift_ms: i64,
+    ) -> Result<(), &'static str> {
+        if raw_payload.len() != self.payload_bytes_len || raw_payload.len() > max_payload_bytes {
+            return Err("payload size mismatch or limit exceeded");
+        }
+        let actual_digest = blake3::hash(raw_payload).to_hex().to_string();
+        if actual_digest != self.payload_digest {
+            return Err("payload digest mismatch");
+        }
+        if (reference_now_ms - self.timestamp_ms).abs() > max_clock_drift_ms {
+            return Err("clock drift exceeded");
+        }
+        Ok(())
+    }
+}
+
+// ── Vision Pipeline ─────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TrackedObject {
+    pub object_id: String,
+    pub bbox: [f32; 4],
+    pub occluded: bool,
+    pub last_seen_frame: u64,
+    pub rendering_lineage_digest: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OcrSpan {
+    pub text: String,
+    pub bbox: [f32; 4],
+    pub confidence: f64,
+}
+
+pub struct VisionPipeline {
+    max_width: usize,
+    max_height: usize,
+    tracks: BTreeMap<String, TrackedObject>,
+}
+
+impl VisionPipeline {
+    pub fn new(max_width: usize, max_height: usize) -> Self {
+        Self {
+            max_width,
+            max_height,
+            tracks: BTreeMap::new(),
+        }
+    }
+
+    pub fn validate_frame(
+        &self,
+        width: usize,
+        height: usize,
+        channels: usize,
+    ) -> Result<(), &'static str> {
+        if width == 0 || height == 0 || width > self.max_width || height > self.max_height {
+            return Err("frame dimensions out of bounds");
+        }
+        if channels == 0 || channels > 4 {
+            return Err("unsupported channel count");
+        }
+        Ok(())
+    }
+
+    /// Maintain object permanence across occlusion frames with rendering lineage digest.
+    pub fn update_track(
+        &mut self,
+        object_id: &str,
+        bbox: [f32; 4],
+        occluded: bool,
+        frame_index: u64,
+        source_frame_digest: &str,
+    ) -> TrackedObject {
+        let lineage =
+            blake3::hash(format!("{object_id}:{frame_index}:{source_frame_digest}").as_bytes())
+                .to_hex()
+                .to_string();
+        let entry = self
+            .tracks
+            .entry(object_id.to_string())
+            .or_insert_with(|| TrackedObject {
+                object_id: object_id.to_string(),
+                bbox,
+                occluded,
+                last_seen_frame: frame_index,
+                rendering_lineage_digest: lineage.clone(),
+            });
+        if !occluded {
+            entry.bbox = bbox;
+            entry.last_seen_frame = frame_index;
+        }
+        entry.occluded = occluded;
+        entry.rendering_lineage_digest = lineage;
+        entry.clone()
+    }
+
+    pub fn track(&self, object_id: &str) -> Option<&TrackedObject> {
+        self.tracks.get(object_id)
+    }
+}
+
+// ── Audio Pipeline ──────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptEvent {
+    pub utterance_id: String,
+    pub speaker_id: String,
+    pub text: String,
+    pub is_final: bool,
+    pub is_self_echo: bool,
+    pub corroborates_evidence: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum AudioError {
+    InvalidFormat,
+    ClockDriftExceeded,
+    ModelUnavailable,
+}
+
+pub struct AudioPipeline {
+    model_available: bool,
+    emitted_utterances: Vec<String>,
+}
+
+impl AudioPipeline {
+    pub fn new(model_available: bool) -> Self {
+        Self {
+            model_available,
+            emitted_utterances: Vec::new(),
+        }
+    }
+
+    pub fn register_self_output(&mut self, text: &str) {
+        self.emitted_utterances.push(text.to_string());
+    }
+
+    pub fn validate_pcm(&self, sample_rate_hz: u32, channels: u8) -> Result<(), AudioError> {
+        if !(8_000..=96_000).contains(&sample_rate_hz) || !(1..=8).contains(&channels) {
+            return Err(AudioError::InvalidFormat);
+        }
+        Ok(())
+    }
+
+    /// Emit a transcript event; self-generated echoes are flagged and NEVER count
+    /// as independent corroboration (`G07`).
+    pub fn emit_transcript(
+        &self,
+        utterance_id: &str,
+        speaker_id: &str,
+        text: &str,
+        is_final: bool,
+    ) -> Result<TranscriptEvent, AudioError> {
+        if !self.model_available {
+            return Err(AudioError::ModelUnavailable);
+        }
+        let is_self_echo = self.emitted_utterances.iter().any(|u| u == text);
+        Ok(TranscriptEvent {
+            utterance_id: utterance_id.to_string(),
+            speaker_id: speaker_id.to_string(),
+            text: text.to_string(),
+            is_final,
+            is_self_echo,
+            corroborates_evidence: is_final && !is_self_echo,
+        })
+    }
+}
+
+// ── Motion & Sensors (`G07` absolute + delta semantics & output lifecycle) ──
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SensorSample {
+    pub sample_id: String,
+    pub sensor_id: String,
+    pub value: Option<f64>,
+    pub timestamp_ms: i64,
+    pub unit: String,
+    pub reference_frame: String,
+    pub calibration_rev: u64,
+    pub uncertainty: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SampleDelta {
+    pub from_sample_id: String,
+    pub to_sample_id: String,
+    pub from_value: f64,
+    pub to_value: f64,
+    pub delta: f64,
+    pub dt_s: f64,
+    pub rate_per_sec: f64,
+    pub unit: String,
+    pub reference_frame: String,
+    pub calibration_rev: u64,
+    pub combined_uncertainty: f64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputEventKind {
+    Intent,
+    Rendering,
+    Transmission,
+    ObservedEffect,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OutputLifecycleEvent {
+    pub operation_id: String,
+    pub kind: OutputEventKind,
+    pub corroborated: bool,
+    pub detail: String,
+}
+
+/// Retains absolute samples alongside derived deltas (`G07`).
+#[derive(Default)]
+pub struct SensorFusionEngine {
+    samples: Vec<SensorSample>,
+    pub emergency_stopped: bool,
+}
+
+impl SensorFusionEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn trigger_emergency_stop(&mut self) {
+        self.emergency_stopped = true;
+    }
+
+    pub fn record_sample(&mut self, sample: SensorSample) {
+        self.samples.push(sample);
+    }
+
+    pub fn samples(&self) -> &[SensorSample] {
+        &self.samples
+    }
+
+    /// Compute a verified `SampleDelta` between two absolute samples (`G07`).
+    /// Never turns missing readings into `0.0`; rejects clock reversal & incompatible metadata.
+    pub fn compute_delta(
+        &self,
+        prev: &SensorSample,
+        curr: &SensorSample,
+    ) -> Result<SampleDelta, &'static str> {
+        let (Some(v0), Some(v1)) = (prev.value, curr.value) else {
+            return Err("missing sensor reading");
+        };
+        if !v0.is_finite()
+            || !v1.is_finite()
+            || !prev.uncertainty.is_finite()
+            || !curr.uncertainty.is_finite()
+        {
+            return Err("non-finite sensor reading or uncertainty");
+        }
+        if prev.unit != curr.unit {
+            return Err("incompatible sensor units");
+        }
+        if prev.reference_frame != curr.reference_frame {
+            return Err("incompatible reference frame");
+        }
+        if prev.calibration_rev != curr.calibration_rev {
+            return Err("incompatible calibration revision");
+        }
+        let dt_ms = curr.timestamp_ms - prev.timestamp_ms;
+        if dt_ms <= 0 {
+            return Err("clock reversal or zero interval");
+        }
+        let dt_s = dt_ms as f64 / 1000.0;
+        let delta = v1 - v0;
+        let rate_per_sec = delta / dt_s;
+        Ok(SampleDelta {
+            from_sample_id: prev.sample_id.clone(),
+            to_sample_id: curr.sample_id.clone(),
+            from_value: v0,
+            to_value: v1,
+            delta,
+            dt_s,
+            rate_per_sec,
+            unit: curr.unit.clone(),
+            reference_frame: curr.reference_frame.clone(),
+            calibration_rev: curr.calibration_rev,
+            combined_uncertainty: (prev.uncertainty.powi(2) + curr.uncertainty.powi(2)).sqrt(),
+        })
+    }
+}

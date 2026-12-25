@@ -109,3 +109,170 @@ pub fn validate_and_order_plan(
     }
     Ok((order, total_cost))
 }
+
+/// Goal decomposition template into ordered subgoals (domain-agnostic).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SubgoalSpec {
+    pub subgoal_id: String,
+    pub required_effects: Vec<String>,
+    pub depends_on: Vec<String>,
+}
+
+/// Stateless subgoal decomposer preserving explicit dependency edges.
+#[derive(Default)]
+pub struct SubgoalDecomposer;
+
+impl SubgoalDecomposer {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn decompose(&self, subgoals: &[SubgoalSpec]) -> Result<Vec<SubgoalSpec>, PlanError> {
+        let steps: Vec<PlanStep> = subgoals
+            .iter()
+            .map(|sg| PlanStep {
+                id: sg.subgoal_id.clone(),
+                capability: "subgoal".to_string(),
+                depends_on: sg.depends_on.clone(),
+                preconditions: Vec::new(),
+                cost: 1,
+            })
+            .collect();
+        let (order, _) = validate_and_order_plan(&steps, &BTreeSet::new(), u64::MAX)?;
+        let by_id: BTreeMap<&str, &SubgoalSpec> = subgoals
+            .iter()
+            .map(|s| (s.subgoal_id.as_str(), s))
+            .collect();
+        Ok(order
+            .into_iter()
+            .filter_map(|id| by_id.get(id.as_str()).map(|s| (*s).clone()))
+            .collect())
+    }
+}
+
+/// Interruption policy controlling what happens when a plan is pre-empted mid-run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterruptionPolicy {
+    AbortImmediately,
+    FinishCurrentStepThenPause,
+    RollbackBranch,
+}
+
+/// Candidate alternative plan ranked deterministically in simulation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AlternativePlan {
+    pub plan_id: String,
+    pub steps: Vec<PlanStep>,
+    pub expected_reward: f64,
+    pub risk: f64,
+    pub interruption_policy: InterruptionPolicy,
+}
+
+/// Evaluation score returned by [`CounterfactualPlanEvaluator`] (strictly isolated).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EvaluatedPlan {
+    pub plan_id: String,
+    pub order: Vec<String>,
+    pub total_cost: u64,
+    pub score: f64,
+    pub branch_isolated: bool,
+}
+
+/// Evaluates candidate plans strictly inside isolated counterfactual simulation
+/// (never emits live side effects).
+#[derive(Default)]
+pub struct CounterfactualPlanEvaluator;
+
+impl CounterfactualPlanEvaluator {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn select_best(
+        &self,
+        alternatives: &[AlternativePlan],
+        satisfied_facts: &BTreeSet<String>,
+        budget_limit: u64,
+    ) -> Result<EvaluatedPlan, PlanError> {
+        let mut best: Option<EvaluatedPlan> = None;
+        let mut last_err: Option<PlanError> = None;
+        for alt in alternatives {
+            if !alt.expected_reward.is_finite() || !alt.risk.is_finite() {
+                continue;
+            }
+            match validate_and_order_plan(&alt.steps, satisfied_facts, budget_limit) {
+                Ok((order, total_cost)) => {
+                    let score = alt.expected_reward - alt.risk - (total_cost as f64 * 0.01);
+                    let cand = EvaluatedPlan {
+                        plan_id: alt.plan_id.clone(),
+                        order,
+                        total_cost,
+                        score,
+                        branch_isolated: true,
+                    };
+                    let replace = match &best {
+                        None => true,
+                        Some(b) => {
+                            cand.score > b.score
+                                || ((cand.score - b.score).abs() < 1e-12
+                                    && cand.plan_id < b.plan_id)
+                        }
+                    };
+                    if replace {
+                        best = Some(cand);
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        best.ok_or_else(|| {
+            last_err.unwrap_or(PlanError::BudgetExceeded {
+                total: 0,
+                limit: budget_limit,
+            })
+        })
+    }
+}
+
+/// Compiled executable plan artifact verifying DAG, preconditions, budget, and contract digest.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CompiledPlan {
+    pub execution_order: Vec<String>,
+    pub total_cost: u64,
+    pub interruption_policy: InterruptionPolicy,
+    pub contract_digest: String,
+}
+
+/// Output compiler validating a plan DAG into a deterministic execution contract.
+#[derive(Default)]
+pub struct OutputCompiler;
+
+impl OutputCompiler {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn compile(
+        &self,
+        steps: &[PlanStep],
+        satisfied_facts: &BTreeSet<String>,
+        budget_limit: u64,
+        interruption_policy: InterruptionPolicy,
+    ) -> Result<CompiledPlan, PlanError> {
+        let (execution_order, total_cost) =
+            validate_and_order_plan(steps, satisfied_facts, budget_limit)?;
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "order": execution_order,
+            "cost": total_cost,
+            "policy": interruption_policy,
+        }))
+        .unwrap_or_default();
+        Ok(CompiledPlan {
+            execution_order,
+            total_cost,
+            interruption_policy,
+            contract_digest: blake3::hash(&raw).to_hex().to_string(),
+        })
+    }
+}
