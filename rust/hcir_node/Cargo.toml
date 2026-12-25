@@ -2,7 +2,11 @@
 name = "hbllm_node"
 version = "0.1.0"
 edition = "2021"
-description = "Pure-Rust M5/R4 standalone composition root and CLI binary (hbllm-node): zero Python, zero PyO3, zero unsafe."
+description = "Pure-Rust M5/R4 standalone composition root, HTTP/SSE/WS/MCP server, Auth/LargeIO/Federation/Plugins/Migration runtime, and CLI binary (hbllm-node): zero Python, zero PyO3, zero unsafe."
+
+[lib]
+name = "hbllm_node"
+crate-type = ["rlib"]
 
 [[bin]]
 name = "hbllm-node"
@@ -17,5 +21,7 @@ hbllm_hcir_codec = { path = "../hcir_codec", default-features = false }
 hbllm_hcir_cognition = { path = "../hcir_cognition", default-features = false }
 hbllm_hcir_kernel = { path = "../hcir_kernel", default-features = false }
 hbllm_hcir_vm = { path = "../hcir_vm", default-features = false }
+hbllm_semantic_search = { path = "../semantic_search", default-features = false }
+blake3 = "1.5.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

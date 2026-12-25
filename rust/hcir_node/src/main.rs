@@ -8,26 +8,37 @@
 
 #![forbid(unsafe_code)]
 
-mod config;
-
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Instant;
 
 use hbllm_hcir_codec::{validate_seed_bundle, HBPkgManifest, ParseLimits, SemVer};
-use hbllm_hcir_cognition::{Hedge, IntegratedRequest, IntegratedRuntime, TNorm};
-use hbllm_hcir_kernel::{Host, WorkspaceRuntime};
+use hbllm_hcir_cognition::{
+    run_all_section7_experiments, Hedge, IntegratedRequest, IntegratedRuntime, TNorm,
+};
+use hbllm_hcir_kernel::{Host, LegacyAliasMap, WorkspaceRuntime};
 use hbllm_hcir_vm::MemoryUpdate;
-
-use crate::config::NodeConfig;
+use hbllm_node::{
+    route_catalog, AtomicDocumentStore, AuthService, DataMigrationEngine, LegacySourceRecord,
+    MigrationTargetState, NodeConfig, NodeServer, NodeServerState,
+};
 
 fn usage() -> &'static str {
     "Usage:
   hbllm-node status
   hbllm-node health
   hbllm-node diagnostics
+  hbllm-node routes
+  hbllm-node experiments
+  hbllm-node bench-native
+  hbllm-node serve <bind_addr> <data_dir>
+  hbllm-node migrate <source_json> <target_json>
+  hbllm-node backup <src_path> <backup_path>
+  hbllm-node restore <backup_path> <dst_path> [expected_digest]
   hbllm-node validate-seed <seed.hcir>
   hbllm-node validate-package <manifest.json>
   hbllm-node turn-json <snapshot_path> <request_json_path>
@@ -173,6 +184,84 @@ fn run() -> Result<String, String> {
                 knowledge_version: String::new(),
             };
             execute_node_turn(&cfg, Path::new(snap_s), &req)
+        }
+        "routes" => serde_json::to_string_pretty(&route_catalog()).map_err(|e| e.to_string()),
+        "experiments" => serde_json::to_string_pretty(&run_all_section7_experiments(42))
+            .map_err(|e| e.to_string()),
+        "bench-native" => {
+            let t0 = Instant::now();
+            let mut sum = 0u64;
+            for i in 0..10_000u64 {
+                let h = blake3::hash(&i.to_le_bytes());
+                sum = sum.wrapping_add(u64::from(h.as_bytes()[0]));
+            }
+            let elapsed_us = t0.elapsed().as_micros() as u64;
+            serde_json::to_string_pretty(&serde_json::json!({
+                "benchmark": "blake3_10k_pure_rust",
+                "iterations": 10_000,
+                "elapsed_us": elapsed_us,
+                "checksum": sum,
+                "python_required": false,
+            }))
+            .map_err(|e| e.to_string())
+        }
+        "backup" => {
+            let src = args.get(2).ok_or_else(|| usage().to_string())?;
+            let dst = args.get(3).ok_or_else(|| usage().to_string())?;
+            let digest = DataMigrationEngine::new().backup_file(Path::new(src), Path::new(dst))?;
+            serde_json::to_string_pretty(&serde_json::json!({"backed_up": true, "digest": digest}))
+                .map_err(|e| e.to_string())
+        }
+        "restore" => {
+            let bkp = args.get(2).ok_or_else(|| usage().to_string())?;
+            let dst = args.get(3).ok_or_else(|| usage().to_string())?;
+            let exp = args.get(4).map(String::as_str);
+            let digest =
+                DataMigrationEngine::new().restore_file(Path::new(bkp), Path::new(dst), exp)?;
+            serde_json::to_string_pretty(&serde_json::json!({"restored": true, "digest": digest}))
+                .map_err(|e| e.to_string())
+        }
+        "migrate" => {
+            let src = args.get(2).ok_or_else(|| usage().to_string())?;
+            let dst = args.get(3).ok_or_else(|| usage().to_string())?;
+            let raw = fs::read_to_string(src).map_err(|e| e.to_string())?;
+            let sources: Vec<LegacySourceRecord> =
+                serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            let dst_path = Path::new(dst);
+            let mut target: MigrationTargetState = if dst_path.exists() {
+                let t = fs::read_to_string(dst_path).map_err(|e| e.to_string())?;
+                serde_json::from_str(&t).map_err(|e| e.to_string())?
+            } else {
+                MigrationTargetState::default()
+            };
+            let mut aliases = LegacyAliasMap::new();
+            let report = DataMigrationEngine::new().run_isolated_migration(
+                &sources,
+                &mut aliases,
+                &mut target,
+                1,
+            );
+            let bytes = serde_json::to_vec_pretty(&target).map_err(|e| e.to_string())?;
+            fs::write(dst_path, bytes).map_err(|e| e.to_string())?;
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
+        }
+        "serve" => {
+            let bind_addr = args.get(2).ok_or_else(|| usage().to_string())?;
+            let data_dir = PathBuf::from(args.get(3).ok_or_else(|| usage().to_string())?);
+            fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+            let secret =
+                env::var("HBLLM_AUTH_SECRET").unwrap_or_else(|_| "dev-local-secret".to_string());
+            let docs = AtomicDocumentStore::open_or_create(data_dir.join("documents.json"))?;
+            let state = Arc::new(NodeServerState::new(
+                AuthService::new(&secret),
+                docs,
+                data_dir,
+            ));
+            let srv = NodeServer::bind(bind_addr, state)?;
+            println!("SERVING {}", srv.local_addr());
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
         }
         _ => Err(usage().to_string()),
     }

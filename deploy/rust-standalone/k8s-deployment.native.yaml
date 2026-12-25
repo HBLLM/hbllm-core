@@ -1,0 +1,45 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hbllm-node-native
+  labels:
+    app: hbllm-node
+    runtime: pure-rust
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: hbllm-node
+  template:
+    metadata:
+      labels:
+        app: hbllm-node
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: hbllm-node
+          image: hbllm-node:native
+          args: ["serve", "0.0.0.0:8080", "/var/lib/hbllm"]
+          ports:
+            - containerPort: 8080
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"

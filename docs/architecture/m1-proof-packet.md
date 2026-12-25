@@ -1,6 +1,30 @@
 # V4 M0/M1 Rust Migration Proof Packet
 
-> **Current Summary (Wave 4 — M4 / R3 Complete, 9 CRASP Workstreams, `G05`/`G07`/`G08`/`G29`/`G30`, All 6 Section 7 Experiments, layered on `cc511106`):**
+> **Current Summary (Wave 5 — M0–M5 Complete, `29/30` Architecture Gates Closed, layered on `91cc69fc`):**
+> - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
+> - **Milestone Status (Wave 5):**
+>   - **M0 / M1 (`G12`–`G26`, `STATE-001`–`006`):** Complete (`hbllm_hcir_kernel`: **80/80** default + **4/4** `G14` `compile_fail` doctests, **117/117** failpoints).
+>   - **M2 / R1 (`G01`):** Complete (`hbllm_hcir_codec`: **14/14**).
+>   - **M3 / R2 (`G04`, `G06`, `G27`, `G28`, `A04`, `A08`, `A11`):** Complete (`hbllm_hcir_vm`: **11/11**).
+>   - **M4 / R3 (`G05`, `G07`, `G08`, `G29`, `G30`, `A07`, `A09`, `A10`):** Complete (`hbllm_hcir_cognition`: **12/12**, all 6 Section 7 experiments passed).
+>   - **M5 / R4 (`G02`, `G03`, `G09`, `G10`, `A05`, `A06`, `A12`):** **Implemented & verified locally** (`hbllm_node`: **6/6** default + **1/1** `SIGABRT` failpoint; pure-Rust HTTP/1.1 + SSE revocation + WebSocket codec + MCP + OpenAI-compat + Studio + Admin, `AuthService`, `AtomicDocumentStore` `G03`, `FederationNode`, `PluginHost`/`DriverHost`, `DataMigrationEngine` `G09`, standalone CLI, and Python-free templates under `deploy/rust-standalone/`).
+>   - **M6 (`G11` — Python removal):** `NOT_IMPLEMENTED` (intentionally not started).
+> - **Verified Totals (Local Wave 5 — Full End-to-End Run):**
+>   - `cargo fmt --all -- --check` & `git diff --check`: clean
+>   - `cargo clippy --workspace --no-default-features --all-targets -- -D warnings`: **0 warnings** (all **15 crates**)
+>   - `cargo clippy -p hbllm_hcir_kernel --no-default-features --features failpoints --all-targets -- -D warnings`: **0 warnings**
+>   - `cargo test --workspace --no-default-features`: **279/279 passed, 0 failed, 0 ignored** (incl. **4/4** `compile_fail` doctests; `hbllm_node`: **6/6** default)
+>   - `cargo test -p hbllm_hcir_kernel --no-default-features --features failpoints`: **117/117 passed, 0 failed**
+>   - `cargo test -p hbllm_node --no-default-features --features failpoints --test r29_10_node_crash_recovery`: **1/1 passed**
+>   - `cargo test -p hbllm_semantic_search --no-default-features --features test-hooks`: **17/17 passed**
+>   - `cargo build --workspace --no-default-features` & PyO3 tree check: **pass / 0 PyO3 or numpy matches**
+>   - `hbllm-migration-check HBLLM_Rust_Migration/audit reports/migration-progress --table acceptance_cases`: `mismatched: 0 unresolved: 0`
+>   - Python architecture & ABI (`test_deployment_configs.py`, `test_rust_abi_version.py`, `test_rust_native_equivalence.py`): **17/17 passed**
+>   - Local proofs updated: `reports/migration-progress/architecture.tsv` (**29/30** gates closed; only `G11`/M6 `OPEN`).
+>
+> ---
+>
+> **Prior Summary (Wave 4 — M4 / R3 Complete, 9 CRASP Workstreams, `G05`/`G07`/`G08`/`G29`/`G30`, All 6 Section 7 Experiments, layered on `cc511106`):**
 > - **Branch:** `feat/rust-hcir-migration` · **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
 > - **Milestone Status (Wave 4):**
 >   - **M0 / M1 (`G12`–`G26`):** Complete (`80/80` default, `4/4` doctests, `117/117` failpoints).
