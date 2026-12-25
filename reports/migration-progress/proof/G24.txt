@@ -1,0 +1,7 @@
+revision: c08b2625
+record_ids: G24
+owner: hbllm_hcir_kernel::ontology::ReplayReceipt
+command: cargo test -p hbllm_hcir_kernel --test m1_contracts g23_g24_envelope_versions_and_replay_receipt
+expected: identical commit order, logical clock, seed, and snapshot hash yield identical ReplayReceipt input_digest
+actual: passed (1/1)
+reviewer: feat/rust-hcir-migration session 2

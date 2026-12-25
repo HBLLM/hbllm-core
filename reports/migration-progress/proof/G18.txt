@@ -1,0 +1,7 @@
+Requirement: G18 · Legacy import and wrapper compatibility
+Owner: hbllm_hcir_kernel::delegation::LegacyAliasMap
+Source: rust/hcir_kernel/src/delegation.rs
+Test: wave1_m1_v4_gaps::g18_legacy_alias_map_reversibility_collision_quarantine_and_tenant_mismatch
+Command: cargo test -p hbllm_hcir_kernel --no-default-features --test wave1_m1_v4_gaps g18
+Expected: Reversible scoped alias mapping, idempotent duplicates, collision quarantine -> Conflict, cross-partition isolation, and verify_legacy_tenant_matches mismatch -> Denied.
+Status: VERIFIED (local pure-Rust)

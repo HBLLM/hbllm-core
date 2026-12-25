@@ -1,0 +1,7 @@
+GATE: G05 — Verified evidence before learning
+OWNER: hbllm_hcir_cognition::learning::LearningFeedbackGate
+EVIDENCE:
+- Requires explicit intent_id, operation_id, device_generation, bridge_present,
+  matching source_id, and verified evidence before updating rewards/rules/promotions.
+- Rejects duplicates; unverified/mismatched outcomes stay DiagnosticOnly.
+TESTS: wave4_m4_full_acceptance::g05_g29_a09_a10_feedback_gate_inbox_and_promotion_revocation

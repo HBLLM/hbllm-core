@@ -1,0 +1,1 @@
+M03 PASS (Session 22): T3 extended to partial multi-target failure (SearchIndex confirmed, EmbeddingCache fails, restart #1 recovers only target 2 with t1_calls=0, restart #2 no-op).

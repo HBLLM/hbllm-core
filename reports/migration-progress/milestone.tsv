@@ -1,0 +1,11 @@
+id	requirement	native_owner	proof
+M01	Scope and baseline reconciliation	hbllm_hcir_kernel::authority::Host	proof/M01.txt
+M02	Authorized save restore and snapshot integrity	hbllm_hcir_kernel::store::DurableWorkspaceStore	proof/M02.txt
+M03	Scoped projection visibility and multiple projections	hbllm_hcir_kernel::runtime::WorkspaceRuntime	proof/M03.txt
+M04	Evidence monotonicity and truth maintenance	hbllm_hcir_kernel::ontology::SupportSnapshot	proof/M04.txt
+M05	Crash recovery and concurrent writers	hbllm_hcir_kernel::store::DurablePublicationStore	proof/M05.txt
+M06	Independent compatibility checks and migration	hbllm_hcir_kernel::ontology::Envelope	proof/M06.txt
+M07	Real search barrier and derived adapters	hbllm_hcir_kernel::store::DurablePublicationStore	proof/M07.txt
+M08	Portable knowledge and deterministic replay	hbllm_hcir_kernel::ontology::ReplayReceipt	proof/M08.txt
+M09	Native completeness and wrapper equivalence	hbllm_hcir_kernel::bin::hcir_fixture_runner	proof/M09.txt
+M10	Proof packet and remaining waves	hbllm_hcir_kernel::runtime::WorkspaceRuntime	proof/M10.txt

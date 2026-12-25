@@ -1,0 +1,7 @@
+revision: c08b2625
+record_ids: G23
+owner: hbllm_hcir_kernel::ontology::Envelope
+command: cargo test -p hbllm_hcir_kernel --test m1_contracts g23_g24_envelope_versions_and_replay_receipt
+expected: unknown optional extensions preserved; unknown required features and mismatched schema version rejected explicitly
+actual: passed (1/1)
+reviewer: feat/rust-hcir-migration session 2

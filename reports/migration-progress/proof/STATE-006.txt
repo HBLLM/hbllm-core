@@ -1,0 +1,6 @@
+Store: STATE-006 · lexical_ontology_store
+Owner: hbllm_hcir_kernel::tiers::NativeOntologyStore
+Source: rust/hcir_kernel/src/tiers.rs; rust/hcir_kernel/src/ontology.rs
+Test: wave1_m1_v4_gaps::g21_symbol_split_merge_scoped_redirects_and_reversible_history
+Expected: Durable R20A SupportSnapshot + reversible G21 split/merge redirects surviving restart with full audit event log.
+Status: VERIFIED (local pure-Rust)

@@ -1,0 +1,6 @@
+GATE: G29 — Learning isolation
+OWNER: hbllm_hcir_cognition::learning::PromotionGovernor
+EVIDENCE:
+- Generation-gated skill promotion enforces kernel CandidatePromotion invariants,
+  stream verification, negative-evidence tracking, and selective dependency revocation.
+TESTS: wave4_m4_full_acceptance::g05_g29_a09_a10_feedback_gate_inbox_and_promotion_revocation

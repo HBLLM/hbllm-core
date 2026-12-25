@@ -1,0 +1,7 @@
+Requirement: G12 · Native ledger checker replaces temporary tools
+Owner: hbllm_hcir_kernel::bin::hbllm_migration_check
+Source: rust/hcir_kernel/src/bin/hbllm-migration-check.rs
+Test: wave1_m1_v4_gaps::g12_native_migration_check_binary_validates_completed_and_rejects_open_and_tampered
+Command: cargo test -p hbllm_hcir_kernel --no-default-features --test wave1_m1_v4_gaps g12
+Expected: Exit 0 on valid completed tables; exit 1 on placeholders, missing proofs, tampered keys, and Python RETAINED rows.
+Status: VERIFIED (local pure-Rust, zero Python/awk)

@@ -1,0 +1,6 @@
+Store: STATE-005 · span_store_and_index
+Owner: hbllm_hcir_kernel::tiers::NativeSpanStore
+Source: rust/hcir_kernel/src/tiers.rs; rust/semantic_search/src/hybrid_index.rs
+Test: wave1_m1_v4_gaps::state_001_to_006_tiered_views_event_journal_span_store_and_ontology_store_persistence; g20_native_search
+Expected: Partition-scoped ACL filtering before search, revision immutability, atomic tombstones, and ErasureFence blocking backup restore across restart.
+Status: VERIFIED (local pure-Rust)

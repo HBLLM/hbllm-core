@@ -1,0 +1,9 @@
+GATE: G26 — Bootstrap profiles
+OWNER: hbllm_hcir_kernel::contracts::scan_bootstrap_manifest
+EVIDENCE:
+- Wired BootstrapAsset, BootstrapManifest, and scan_bootstrap_manifest negative
+  scanner enforcing Developmental (Mechanism only, zero target leaks), Educated
+  (Mechanism | Imported only, zero target leaks), and Experienced (requires
+  non-empty prior_checkpoint_lineage).
+TESTS: cargo test -p hbllm_hcir_kernel --no-default-features --test g25_g30_contracts
+       -> 7/7 passed (includes g25_g26_wired_retention_quarantine_and_bootstrap_negative_scan).

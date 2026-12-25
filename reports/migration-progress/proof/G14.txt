@@ -1,0 +1,7 @@
+Requirement: G14 · Narrow ports and API dependency rules
+Owner: hbllm_hcir_kernel::authority::ReadView
+Source: rust/hcir_kernel/src/authority.rs
+Test: cargo test --doc -p hbllm_hcir_kernel --no-default-features
+Command: cargo test --doc -p hbllm_hcir_kernel --no-default-features
+Expected: compile_fail doctests confirm external code cannot call ReadView::upsert_node or forge Partition, GrantEpoch, or RecoveryCapability.
+Status: VERIFIED (local pure-Rust)

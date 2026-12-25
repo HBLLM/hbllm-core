@@ -1,0 +1,7 @@
+Requirement: G15 · Isolation including shared infrastructure
+Owner: hbllm_hcir_kernel::authority::Partition
+Source: rust/hcir_kernel/src/authority.rs; rust/hcir_kernel/src/tiers.rs
+Test: wave1_m1_v4_gaps::state_001_to_006_tiered_views_event_journal_span_store_and_ontology_store_persistence
+Command: cargo test -p hbllm_hcir_kernel --no-default-features --test wave1_m1_v4_gaps state_001_to_006
+Expected: Identical local IDs and document searches across partitions remain strictly isolated across TieredWorkspaceStore, DurableEventJournal, NativeSpanStore, and NativeOntologyStore.
+Status: VERIFIED (local pure-Rust)

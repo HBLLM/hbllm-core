@@ -1,0 +1,7 @@
+GATE: G10 — Complete behavior and deployment coverage
+OWNER: hbllm_node::server::route_catalog
+EVIDENCE:
+- Machine-readable route & adapter disposition manifests exposed at `/v1/native-manifest`
+  and `hbllm-node routes`; standalone Python-free deployment templates added under
+  `deploy/rust-standalone/` while preserving root `Dockerfile`.
+TESTS: wave5_m5_full_acceptance::g02_g10_standalone_cli_federation_narrowing_and_plugin_quarantine

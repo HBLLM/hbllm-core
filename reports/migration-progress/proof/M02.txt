@@ -1,0 +1,1 @@
+M02 PASS (Session 22): M1-21-01 fixed via shared validate_snapshot_bytes (owner Denied before integrity/schema/graph checks; NotFound distinct from I/O errors; M02 empty save_owned Denied preserved). Tested in m1_21_01_rejects_foreign_snapshot_tampered_body_and_invalid_schema.

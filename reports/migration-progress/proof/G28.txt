@@ -1,0 +1,6 @@
+GATE: G28 — Resource ceilings
+OWNER: hbllm_hcir_vm::abi::ScopedBudgetEnforcer
+EVIDENCE:
+- ScopedBudgetEnforcer enforces step, expansion, output-byte, deadline, and
+  cyclic traversal ceilings with strictly narrower child derivation.
+TESTS: wave3_m3_full_acceptance::m3_abi_16_statuses_compiler_g27_providers_and_g28_cyclic_budget

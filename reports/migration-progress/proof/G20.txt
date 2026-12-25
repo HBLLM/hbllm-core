@@ -1,0 +1,8 @@
+revision: c08b2625
+record_ids: G20
+owner: hbllm_hcir_kernel::publication::PublicationLedger + DurablePublicationStore
+command: cargo test -p hbllm_hcir_kernel --test g20_multiprocess --test m1_contracts g20_stale_worker_delete_recreate_and_duplicate_receipt
+expected: stale r2 worker reports Superseded; r3 remains live and visible across two fresh-process reopens with pending=0; tombstone + recreation never reuses old ticket
+actual: 2/2 passed (cross-process g20_multiprocess_stale_worker_cannot_overwrite_newer_generation + in-process g20_stale_worker_delete_recreate_and_duplicate_receipt)
+note: Python CU-005 guards also verified on master 38136ee4 (test_cu_integrated_runtime_acceptance.py 47/47 passed)
+reviewer: feat/rust-hcir-migration session 5

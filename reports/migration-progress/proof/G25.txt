@@ -1,0 +1,9 @@
+GATE: G25 — Retention and forgetting
+OWNER: hbllm_hcir_kernel::contracts::RetentionRegistry
+EVIDENCE:
+- Wired RetentionRegistry with ExpirationAction, RetentionPolicy, separate
+  evicted_cache_ids vs durable ErasureFence, quarantined_models tracking,
+  and can_restore_from_backup blocking resurrection of forgotten records while
+  allowing cache-evicted records to restore.
+TESTS: cargo test -p hbllm_hcir_kernel --no-default-features --test g25_g30_contracts
+       -> 7/7 passed (includes g25_g26_wired_retention_quarantine_and_bootstrap_negative_scan).

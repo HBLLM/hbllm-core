@@ -1,0 +1,1 @@
+M05 PASS (Session 29 on 1e1e133a): R29-01 separate volatile/durable replay; R29-02 dirty-state guard (`last_disk_revision`); R29-03 versioned validated receipt envelope + centralized `validate_extension_key`; R29-04 Session 27 legacy `turn_receipt:*` migration; R29-05 real multi-thread/Host/OS-process durable concurrency. 95/95 kernel failpoints, 63/63 kernel default.

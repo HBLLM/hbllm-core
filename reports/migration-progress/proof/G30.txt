@@ -1,0 +1,7 @@
+GATE: G30 — Uncertainty and self-assessment
+OWNER: hbllm_hcir_cognition::world::ReasoningEngine
+EVIDENCE:
+- Preserves opposing claims without erasure and maps distinct EpistemicConditions
+  (Conflict, Unavailable, MissingModality, Unknown, LowConfidence, Sufficient) to
+  MetacognitiveActions via kernel contract.
+TESTS: wave4_m4_full_acceptance::m4_planning_world_reasoning_math_and_snn

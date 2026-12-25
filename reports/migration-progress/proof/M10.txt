@@ -1,0 +1,1 @@
+M10 READY FOR FINAL REVIEW (Session 29): 235/235 workspace --no-default-features, 95/95 kernel failpoints, 1/1 hbllm-node SIGABRT crash recovery, 17/17 semantic_search test-hooks, 0 clippy warnings across all 15 crates, 0 PyO3 leaks. M2–M5 FOUNDATION VERIFIED; M6 not started.

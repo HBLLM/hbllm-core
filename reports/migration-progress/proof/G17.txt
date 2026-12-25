@@ -1,0 +1,7 @@
+Requirement: G17 · Portable identity and controlled exchange
+Owner: hbllm_hcir_kernel::tiers::NativeOntologyStore
+Source: rust/hcir_kernel/src/tiers.rs; rust/hcir_kernel/src/ontology.rs
+Test: wave1_m1_v4_gaps::g21_symbol_split_merge_scoped_redirects_and_reversible_history
+Command: cargo test -p hbllm_hcir_kernel --no-default-features --test wave1_m1_v4_gaps g21
+Expected: Opaque SymbolId records and redirects remain scoped to Partition; foreign partitions see zero records.
+Status: VERIFIED (local kernel scope; full .hbpkg quarantine exchange in M2)

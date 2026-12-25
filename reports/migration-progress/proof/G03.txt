@@ -1,0 +1,8 @@
+GATE: G03 — Atomic document publish and erasure
+OWNER: hbllm_node::large_io::AtomicDocumentStore
+EVIDENCE:
+- Immutable generation staging verified on isolated index clone before atomic CAS
+  pointer swap; injected SpanStore/IndexStore/ClaimStore/PointerSwap failures preserve
+  prior generation with zero stage visibility; reader pinning & durable ErasureFence
+  tombstone prevent revival across restart.
+TESTS: wave5_m5_full_acceptance::g03_atomic_document_staging_faults_reader_pinning_and_tombstone

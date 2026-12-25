@@ -1,0 +1,7 @@
+GATE: G08 — Prelinguistic transfer and learned composition
+OWNER: hbllm_hcir_cognition::experiments::run_all_section7_experiments
+EVIDENCE:
+- All 6 Section 7 experiments (prelinguistic, synthetic literacy, quantity/reasoning,
+  action learning, continual replay >1,024, research scope/quota/testimony) run
+  deterministically with adaptive/frozen/shuffled/no_transfer controls.
+TESTS: wave4_m4_full_acceptance::m4_integrated_multimodal_turn_language_and_all_6_section7_experiments

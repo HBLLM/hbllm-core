@@ -1,0 +1,7 @@
+GATE: G07 — Sensory deltas and output round trip
+OWNER: hbllm_hcir_cognition::modalities::SensorFusionEngine
+EVIDENCE:
+- Retains absolute samples alongside derived SampleDelta (20->23 over 2s => +3.0, +1.5/s).
+- Rejects missing readings, clock reversals, and incompatible units/frames/calibrations.
+- AudioPipeline suppresses self-echoes from corroboration; ObservationEnvelope checks digest & drift.
+TESTS: wave4_m4_full_acceptance::g07_a07_modalities_vision_audio_and_sensor_deltas

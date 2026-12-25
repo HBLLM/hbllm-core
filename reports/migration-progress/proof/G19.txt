@@ -1,0 +1,7 @@
+Requirement: G19 · Concurrency and distributed execution
+Owner: hbllm_hcir_kernel::delegation::DelegationAuthority
+Source: rust/hcir_kernel/src/delegation.rs
+Test: wave1_m1_v4_gaps::g19_delegation_token_narrowing_expiry_audience_and_replay_rejection
+Command: cargo test -p hbllm_hcir_kernel --no-default-features --test wave1_m1_v4_gaps g19
+Expected: Broader scope, wrong audience/purpose, expired token, tampered MAC, and nonce replay are all denied; valid single-use delegation returns exact Partition.
+Status: VERIFIED (local kernel token scope; network/WebRTC transport deferred to M5)

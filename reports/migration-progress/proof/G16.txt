@@ -1,0 +1,7 @@
+Requirement: G16 · Revocation, queued jobs and streaming
+Owner: hbllm_hcir_kernel::authority::Host
+Source: rust/hcir_kernel/src/authority.rs
+Test: session26_recovery_atomicity; session27_closure; session28_closure
+Command: cargo test -p hbllm_hcir_kernel --no-default-features --features failpoints
+Expected: Monotonic GrantEpoch and admin_epoch permanently deny revoked handles and capabilities across regrants and recovery retries.
+Status: VERIFIED (local kernel scope; SSE/WS streaming revocation deferred to M5)

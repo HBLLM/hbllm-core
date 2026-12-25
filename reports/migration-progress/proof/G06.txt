@@ -1,0 +1,7 @@
+GATE: G06 — Consolidation and unknown outcomes
+OWNER: hbllm_hcir_vm::executive::ExecutiveRuntime
+EVIDENCE:
+- Durable ExecutiveRuntime verifying contiguous batch coverage against durable
+  tx log before terminal status; quarantines missing/conflicting/late batches
+  without global rollback or duplicate promotion across two restarts.
+TESTS: wave3_m3_full_acceptance::g06_executive_quarantines_missing_conflicting_and_late_batches_across_two_restarts

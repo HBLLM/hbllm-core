@@ -1,0 +1,8 @@
+GATE: G04 — All device paths and restart ownership
+OWNER: hbllm_hcir_vm::effects::DeviceDispatchOwner
+EVIDENCE:
+- Single dispatch owner (`DeviceDispatchOwner` + `ActionValidationGateway`) with
+  durable atomic reservation before send, generation-fenced revocation re-check
+  after reservation, LostAck -> Unknown blocking blind retry until reconciled,
+  and default-deny ownership on restart.
+TESTS: wave3_m3_full_acceptance::g04_a08_pause_after_reserve_revoke_lost_ack_and_restart_default_deny

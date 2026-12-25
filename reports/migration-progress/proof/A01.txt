@@ -1,0 +1,7 @@
+revision: c08b2625
+record_ids: A01
+owner: hbllm_rust_workspace (11 crates)
+command: cargo tree --workspace --no-default-features -e normal,build | grep -i pyo3 ; cargo test --workspace --no-default-features ; cargo clippy --workspace --no-default-features --all-targets -- -D warnings
+expected: zero pyo3 dependencies under --no-default-features; all pure-Rust APIs callable independently; 0 clippy warnings
+actual: zero pyo3 deps across all 11 crates; 11/11 FULL pure-Rust parity recorded in docs/architecture/native-parity-inventory.md; all tests and clippy passed; test_rust_abi_version.py 5/5 passed
+reviewer: feat/rust-hcir-migration session 1-4

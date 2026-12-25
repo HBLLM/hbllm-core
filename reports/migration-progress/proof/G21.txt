@@ -1,0 +1,7 @@
+revision: c08b2625
+record_ids: G21
+owner: hbllm_hcir_kernel::ontology::SupportSnapshot
+command: cargo test -p hbllm_hcir_kernel --test m1_contracts g21_r20a_mandatory_rejection_fixture
+expected: reject whole .1 v8, whole 0 v8, identical .2 v8, stale v7 without mutating generation or independent source B .7; accept whole .15 v9 incrementing generation once
+actual: passed (1/1); language-neutral SymbolId/RelationId/RoleId/EvidenceId and ClaimKind defined
+reviewer: feat/rust-hcir-migration session 2

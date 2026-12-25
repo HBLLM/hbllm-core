@@ -1,0 +1,1 @@
+M09 PASS (Session 22b): PyNativeHybridSpanIndex::query releases GIL (py.allow_threads); opt-in test-hooks native entry barrier verified (17/17 semantic_search tests, zero hooks in release wheel). 66/66 Python tests + 11/11 /tmp wheel imports.

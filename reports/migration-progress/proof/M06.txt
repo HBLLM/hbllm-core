@@ -1,0 +1,1 @@
+M06 PASS (Session 22b): Extended historical fixtures snapshot_471a714b_ext_pending.json (Conflict) and snapshot_9a5e8c01_ext_pending.json (Codec) built from unmodified git archive libraries with real optional_extensions and pending doc1 ticket; fail closed preserving bytes & live state.

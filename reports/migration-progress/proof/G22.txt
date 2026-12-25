@@ -1,0 +1,7 @@
+revision: c08b2625
+record_ids: G22
+owner: hbllm_hcir_kernel::ontology::TruthMaintenance
+command: cargo test -p hbllm_hcir_kernel --test m1_contracts g22_truth_maintenance_independent_proofs_and_cycle_rejection
+expected: independent alternative proof survives single-source retraction; removing last source retracts conclusion; unsupported cycle never grounded
+actual: passed (1/1)
+reviewer: feat/rust-hcir-migration session 2

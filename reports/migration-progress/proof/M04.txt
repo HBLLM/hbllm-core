@@ -1,0 +1,1 @@
+M04 PASS (Session 22): T2 extended to commit_if_hash_matches and in_branch with deterministic try_lock contention proof; zero lost updates. Checked-add overflow checks run before mutation in upsert_node/upsert_edge.

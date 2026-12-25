@@ -1,0 +1,1 @@
+M08 PASS (Session 22): Canonical BTreeMap snapshot serialization deterministic; hcir-fixture-runner built (--no-default-features); exact struct-order BLAKE3 digest checks in R2a/R5/M1-21-01.

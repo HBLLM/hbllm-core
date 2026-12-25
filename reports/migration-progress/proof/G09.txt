@@ -1,0 +1,6 @@
+GATE: G09 — Legacy data migration and recovery
+OWNER: hbllm_node::migration::DataMigrationEngine
+EVIDENCE:
+- Isolated backup/restore with digest check, LegacyAliasMap ID remapping, collision
+  quarantine, and idempotent double-replay (`writes_performed == 0` on second pass).
+TESTS: wave5_m5_full_acceptance::g09_migration_double_replay_idempotency_backup_and_restore

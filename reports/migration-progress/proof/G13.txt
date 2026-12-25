@@ -1,0 +1,7 @@
+Requirement: G13 · Identity selection and local bootstrap
+Owner: hbllm_hcir_kernel::delegation::IdentityAuthority
+Source: rust/hcir_kernel/src/delegation.rs
+Test: wave1_m1_v4_gaps::g13_deployment_profiles_and_cloud_identity_selection
+Command: cargo test -p hbllm_hcir_kernel --no-default-features --test wave1_m1_v4_gaps g13
+Expected: Local offline, Embedded bound/mismatch, SingleOrg active/revoked, Cloud multi-membership ambiguity -> Conflict, unauthenticated/falsified/inactive -> Denied, zero Cloud->Local downgrade.
+Status: VERIFIED (local pure-Rust)

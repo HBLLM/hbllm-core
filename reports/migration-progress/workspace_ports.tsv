@@ -1,0 +1,17 @@
+work_id	store_id	suggested_port	native_owner	proof
+STATE-001	hcir_working_tier	WorkingView	hbllm_hcir_kernel::tiers::WorkingView	proof/STATE-001.txt
+STATE-002	hcir_brain_tier	BrainView	hbllm_hcir_kernel::tiers::BrainView	proof/STATE-002.txt
+STATE-003	hcir_persistent_tier	PersistentGraph	hbllm_hcir_kernel::tiers::PersistentGraph	proof/STATE-003.txt
+STATE-004	hcir_meta_tier	MetadataView	hbllm_hcir_kernel::tiers::MetadataView	proof/STATE-004.txt
+STATE-005	span_store_and_index	DocumentReader	hbllm_hcir_kernel::tiers::NativeSpanStore	proof/STATE-005.txt
+STATE-006	lexical_ontology_store	OntologyView	hbllm_hcir_kernel::tiers::NativeOntologyStore	proof/STATE-006.txt
+STATE-007	grounded_concept_registry	GroundingView	OPEN	OPEN
+STATE-008	registry_session_turns	SessionHistory	OPEN	OPEN
+STATE-009	studio_fallback_workspace	StudioWorkspace	OPEN	OPEN
+STATE-010	proactive_sse_queues	EventSubscription	OPEN	OPEN
+STATE-011	scheduler_task_queue	JobLease	OPEN	OPEN
+STATE-012	personalization_values	Preferences	OPEN	OPEN
+STATE-013	kernel_event_bus_history	EventHistory	OPEN	OPEN
+STATE-014	studio_emotion_state	EmotionState	OPEN	OPEN
+STATE-015	vision_and_audio_caches	MediaCache	OPEN	OPEN
+STATE-016	autonomy_calibration_history	CalibrationHistory	OPEN	OPEN

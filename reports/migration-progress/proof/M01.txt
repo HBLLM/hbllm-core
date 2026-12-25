@@ -1,0 +1,1 @@
+M01 PASS (Session 22 on ab74fc1c, ancestor 7a615212 verified). 11 pure-Rust crates, 0 PyO3 under --no-default-features. rustc 1.98.1, Python 3.12.16, Darwin 24.6.0 x86_64.

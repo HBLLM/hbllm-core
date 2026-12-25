@@ -1,0 +1,6 @@
+Store: STATE-003 · hcir_persistent_tier
+Owner: hbllm_hcir_kernel::tiers::PersistentGraph
+Source: rust/hcir_kernel/src/tiers.rs; rust/hcir_kernel/src/store.rs
+Test: wave1_m1_v4_gaps::state_001_to_006_tiered_views_event_journal_span_store_and_ontology_store_persistence
+Expected: Narrow read-only PersistentGraph backed by durable write-ahead snapshot & hash-chained DurableEventJournal.
+Status: VERIFIED (local pure-Rust)

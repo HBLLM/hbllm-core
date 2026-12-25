@@ -1,0 +1,31 @@
+id	requirement	native_owner	proof
+G01	Independent HCIR interchange and semantic equivalence	hbllm_hcir_codec::hcir_ir::HcirDocument	proof/G01.txt
+G02	Stand-alone native execution and no fallback	hbllm_node::server::NodeServer	proof/G02.txt
+G03	Atomic document publish and erasure	hbllm_node::large_io::AtomicDocumentStore	proof/G03.txt
+G04	All device paths and restart ownership	hbllm_hcir_vm::effects::DeviceDispatchOwner	proof/G04.txt
+G05	Verified evidence before learning	hbllm_hcir_cognition::learning::LearningFeedbackGate	proof/G05.txt
+G06	Consolidation and unknown outcomes	hbllm_hcir_vm::executive::ExecutiveRuntime	proof/G06.txt
+G07	Sensory deltas and output round trip	hbllm_hcir_cognition::modalities::SensorFusionEngine	proof/G07.txt
+G08	Prelinguistic transfer and learned composition	hbllm_hcir_cognition::experiments::run_all_section7_experiments	proof/G08.txt
+G09	Legacy data migration and recovery	hbllm_node::migration::DataMigrationEngine	proof/G09.txt
+G10	Complete behavior and deployment coverage	hbllm_node::server::route_catalog	proof/G10.txt
+G11	No Python in final build, tests or operation	OPEN	OPEN
+G12	Native ledger checker replaces temporary tools	hbllm_hcir_kernel::bin::hbllm_migration_check	proof/G12.txt
+G13	Identity selection and local bootstrap	hbllm_hcir_kernel::delegation::IdentityAuthority	proof/G13.txt
+G14	Narrow ports and API dependency rules	hbllm_hcir_kernel::authority::ReadView	proof/G14.txt
+G15	Isolation including shared infrastructure	hbllm_hcir_kernel::authority::Partition	proof/G15.txt
+G16	Revocation, queued jobs and streaming	hbllm_hcir_kernel::authority::Host	proof/G16.txt
+G17	Portable identity and controlled exchange	hbllm_hcir_kernel::tiers::NativeOntologyStore	proof/G17.txt
+G18	Legacy import and wrapper compatibility	hbllm_hcir_kernel::delegation::LegacyAliasMap	proof/G18.txt
+G19	Concurrency and distributed execution	hbllm_hcir_kernel::delegation::DelegationAuthority	proof/G19.txt
+G20	Generation-safe publication	hbllm_hcir_kernel::store::DurablePublicationStore	proof/G20.txt
+G21	Identity and epistemic types	hbllm_hcir_kernel::tiers::NativeOntologyStore	proof/G21.txt
+G22	Truth maintenance	hbllm_hcir_kernel::ontology::TruthMaintenance	proof/G22.txt
+G23	Schema evolution	hbllm_hcir_kernel::ontology::Envelope	proof/G23.txt
+G24	Replay	hbllm_hcir_kernel::ontology::ReplayPackage	proof/G24.txt
+G25	Retention and forgetting	hbllm_hcir_kernel::contracts::RetentionRegistry	proof/G25.txt
+G26	Bootstrap profiles	hbllm_hcir_kernel::contracts::scan_bootstrap_manifest	proof/G26.txt
+G27	Provider compatibility	hbllm_hcir_vm::abi::ProviderRegistry	proof/G27.txt
+G28	Resource ceilings	hbllm_hcir_vm::abi::ScopedBudgetEnforcer	proof/G28.txt
+G29	Learning isolation	hbllm_hcir_cognition::learning::PromotionGovernor	proof/G29.txt
+G30	Uncertainty and self-assessment	hbllm_hcir_cognition::world::ReasoningEngine	proof/G30.txt

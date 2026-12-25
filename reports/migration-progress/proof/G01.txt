@@ -1,0 +1,15 @@
+GATE: G01 — Independent HCIR interchange and semantic equivalence
+OWNER: hbllm_hcir_codec::{uscr, hcir_ir, package, text, bin::hcir-codec}
+EVIDENCE:
+- 9 USCR canonical record types + EvidenceDerivation in rust/hcir_codec/src/uscr.rs
+  (ordered role_args, pre-map duplicate cardinality check, None != Some(0.0),
+   finite numeric & temporal validation, descriptive_only/revoked privilege gate).
+- Typed HcirDocument bijection, multiline formatter, required_features rejection,
+  optional_extensions preservation, exact vs semantic BLAKE3 digests in hcir_ir.rs.
+- .hbpkg quarantine, learned_skills_only scope denial, symbol remap, dry-run,
+  commit, undo, and export in package.rs.
+- Multilingual LexicalIndex preserving all homonym senses without English pivot.
+- Standalone CLI `hcir-codec inspect` and `hcir-codec quarantine-check`.
+- Golden vectors regenerated from Python reference in tests/fixtures/m2_cross_lang_golden.json.
+TESTS: cargo test -p hbllm_hcir_codec --no-default-features -> 14/14 passed
+       (m2_codec_acceptance 9/9 + wave2_m2_full_acceptance 5/5).
