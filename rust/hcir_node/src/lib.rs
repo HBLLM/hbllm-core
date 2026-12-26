@@ -16,7 +16,9 @@ pub mod server;
 pub mod sqlite_reader;
 pub mod state_persist;
 
-pub use auth::{AuthClaims, AuthError, AuthService, OidcClaims, SessionEntry, SessionKey};
+pub use auth::{
+    AuthClaims, AuthError, AuthService, OidcClaims, SessionEntry, SessionKey, VerifiedGrant,
+};
 pub use config::{parse_deployment_profile, resolve_auth_secret, NodeConfig};
 pub use entrypoints::{
     all_211_entrypoints, base64_encode, compute_ws_accept_key, entrypoint_audit_summary,

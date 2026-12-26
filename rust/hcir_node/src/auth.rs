@@ -5,9 +5,12 @@
 //! explicit admin role checks (zero tenant-only keys).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hbllm_hcir_kernel::IdentitySelector;
 use serde::{Deserialize, Serialize};
+
+static NEXT_AUTH_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Authoritative triple-key session identity (`A06`).
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
@@ -25,6 +28,60 @@ pub struct AuthClaims {
     pub is_admin: bool,
     pub scopes: BTreeSet<String>,
     pub expires_at_ms: u64,
+    #[serde(default)]
+    pub issued_epoch: u64,
+}
+
+/// Sealed, unforgeable proof of authentication & authorization bound to one
+/// [`AuthService`] instance and monotonic principal epoch (`B1`).
+///
+/// ```compile_fail
+/// use hbllm_node::VerifiedGrant;
+/// let _forged = VerifiedGrant {
+///     auth_instance_id: 1,
+///     token_id: "fake".into(),
+///     key: unreachable!(),
+///     is_admin: true,
+///     scopes: Default::default(),
+///     expires_at_ms: u64::MAX,
+///     epoch: 0,
+/// };
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerifiedGrant {
+    auth_instance_id: u64,
+    token_id: String,
+    key: SessionKey,
+    is_admin: bool,
+    scopes: BTreeSet<String>,
+    expires_at_ms: u64,
+    epoch: u64,
+}
+
+impl VerifiedGrant {
+    pub fn key(&self) -> &SessionKey {
+        &self.key
+    }
+
+    pub fn token_id(&self) -> &str {
+        &self.token_id
+    }
+
+    pub fn is_admin(&self) -> bool {
+        self.is_admin
+    }
+
+    pub fn scopes(&self) -> &BTreeSet<String> {
+        &self.scopes
+    }
+
+    pub fn expires_at_ms(&self) -> u64 {
+        self.expires_at_ms
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -80,11 +137,18 @@ struct PersistedAuthState {
     revoked_tokens: BTreeSet<String>,
     revoked_principals: Vec<SessionKey>,
     sessions: Vec<SessionEntry>,
+    #[serde(default)]
+    revocation_epoch: u64,
+    #[serde(default)]
+    principal_epochs: Vec<(SessionKey, u64)>,
 }
 
 /// Keyed BLAKE3 token authority & triple-key `(tenant, workspace, principal)` session registry.
 pub struct AuthService {
+    instance_id: u64,
     mac_key: [u8; 32],
+    revocation_epoch: u64,
+    principal_epochs: BTreeMap<SessionKey, u64>,
     revoked_tokens: BTreeSet<String>,
     revoked_principals: BTreeSet<SessionKey>,
     sessions: BTreeMap<SessionKey, SessionEntry>,
@@ -94,14 +158,34 @@ impl AuthService {
     pub fn new(secret: &str) -> Self {
         let mac_key = *blake3::hash(secret.as_bytes()).as_bytes();
         Self {
+            instance_id: NEXT_AUTH_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             mac_key,
+            revocation_epoch: 0,
+            principal_epochs: BTreeMap::new(),
             revoked_tokens: BTreeSet::new(),
             revoked_principals: BTreeSet::new(),
             sessions: BTreeMap::new(),
         }
     }
 
-    /// Mint a signed bearer token carrying canonical JSON claims and a keyed BLAKE3 MAC.
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    pub fn revocation_epoch(&self) -> u64 {
+        self.revocation_epoch
+    }
+
+    pub fn principal_epoch(&self, key: &SessionKey) -> u64 {
+        self.principal_epochs.get(key).copied().unwrap_or(0)
+    }
+
+    pub fn revoked_principals_list(&self) -> Vec<SessionKey> {
+        self.revoked_principals.iter().cloned().collect()
+    }
+
+    /// Mint a signed bearer token carrying canonical JSON claims, monotonic principal epoch,
+    /// and a keyed BLAKE3 MAC.
     pub fn mint_bearer(&self, claims: &AuthClaims) -> Result<String, AuthError> {
         if claims.key.tenant_id.is_empty()
             || claims.key.workspace_id.is_empty()
@@ -109,7 +193,9 @@ impl AuthService {
         {
             return Err(AuthError::UnboundIdentity);
         }
-        let payload = serde_json::to_string(claims).map_err(|_| AuthError::MalformedToken)?;
+        let mut stamped = claims.clone();
+        stamped.issued_epoch = self.principal_epoch(&claims.key);
+        let payload = serde_json::to_string(&stamped).map_err(|_| AuthError::MalformedToken)?;
         let mac = blake3::keyed_hash(&self.mac_key, payload.as_bytes())
             .to_hex()
             .to_string();
@@ -117,7 +203,7 @@ impl AuthService {
         Ok(format!("{hex_payload}.{mac}"))
     }
 
-    /// Verify token signature, expiry, and revocation status.
+    /// Verify token signature, expiry, revocation status, and monotonic principal epoch.
     pub fn verify_bearer(&self, token: &str, now_ms: u64) -> Result<AuthClaims, AuthError> {
         let Some((hex_payload, mac)) = token.split_once('.') else {
             return Err(AuthError::MalformedToken);
@@ -142,10 +228,92 @@ impl AuthService {
         }
         if self.revoked_tokens.contains(&claims.token_id)
             || self.revoked_principals.contains(&claims.key)
+            || claims.issued_epoch < self.principal_epoch(&claims.key)
         {
             return Err(AuthError::Revoked);
         }
         Ok(claims)
+    }
+
+    /// Verify a bearer token and mint a sealed [`VerifiedGrant`] bound to this authority.
+    pub fn verify_bearer_grant(
+        &self,
+        token: &str,
+        now_ms: u64,
+    ) -> Result<VerifiedGrant, AuthError> {
+        let claims = self.verify_bearer(token, now_ms)?;
+        let cur_epoch = self.principal_epoch(&claims.key);
+        if claims.issued_epoch < cur_epoch {
+            return Err(AuthError::Revoked);
+        }
+        Ok(VerifiedGrant {
+            auth_instance_id: self.instance_id,
+            token_id: claims.token_id,
+            key: claims.key,
+            is_admin: claims.is_admin,
+            scopes: claims.scopes,
+            expires_at_ms: claims.expires_at_ms,
+            epoch: cur_epoch,
+        })
+    }
+
+    /// Revalidate that a previously issued [`VerifiedGrant`] still belongs to this
+    /// authority, has not expired, has not been revoked, and matches the live epoch.
+    pub fn check_grant_live(&self, grant: &VerifiedGrant, now_ms: u64) -> Result<(), AuthError> {
+        if grant.auth_instance_id != self.instance_id {
+            return Err(AuthError::Forbidden);
+        }
+        if now_ms > grant.expires_at_ms {
+            return Err(AuthError::Expired);
+        }
+        if self.revoked_tokens.contains(&grant.token_id)
+            || self.revoked_principals.contains(&grant.key)
+            || grant.epoch < self.principal_epoch(&grant.key)
+        {
+            return Err(AuthError::Revoked);
+        }
+        Ok(())
+    }
+
+    /// Issue a sealed local grant explicitly bound to this authority's live epoch.
+    /// Rejects empty identity fields and currently revoked principals.
+    pub fn issue_trusted_local_grant(
+        &mut self,
+        key: SessionKey,
+        scopes: BTreeSet<String>,
+        is_admin: bool,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<VerifiedGrant, AuthError> {
+        if key.tenant_id.is_empty() || key.workspace_id.is_empty() || key.principal_id.is_empty() {
+            return Err(AuthError::UnboundIdentity);
+        }
+        if self.revoked_principals.contains(&key) {
+            return Err(AuthError::Revoked);
+        }
+        let epoch = self.principal_epoch(&key);
+        let tid = format!(
+            "local:{}:{}:{epoch}:{now_ms}",
+            self.instance_id, key.principal_id
+        );
+        let expires_at_ms = now_ms.saturating_add(ttl_ms);
+        self.sessions
+            .entry(key.clone())
+            .or_insert_with(|| SessionEntry {
+                session_id: format!("sess-local-{epoch}-{now_ms}"),
+                key: key.clone(),
+                active: true,
+                expires_at_ms,
+            });
+        Ok(VerifiedGrant {
+            auth_instance_id: self.instance_id,
+            token_id: tid,
+            key,
+            is_admin,
+            scopes,
+            expires_at_ms,
+            epoch,
+        })
     }
 
     pub fn is_principal_active(&self, key: &SessionKey) -> bool {
@@ -153,10 +321,14 @@ impl AuthService {
     }
 
     pub fn revoke_token(&mut self, token_id: &str) {
+        self.revocation_epoch = self.revocation_epoch.saturating_add(1);
         self.revoked_tokens.insert(token_id.to_string());
     }
 
     pub fn revoke_principal(&mut self, key: SessionKey) {
+        self.revocation_epoch = self.revocation_epoch.saturating_add(1);
+        let next = self.principal_epoch(&key).saturating_add(1);
+        self.principal_epochs.insert(key.clone(), next);
         self.revoked_principals.insert(key.clone());
         if let Some(s) = self.sessions.get_mut(&key) {
             s.active = false;
@@ -164,7 +336,12 @@ impl AuthService {
     }
 
     pub fn open_session(&mut self, session_id: String, key: SessionKey, expires_at_ms: u64) {
-        self.revoked_principals.remove(&key);
+        if self.revoked_principals.remove(&key) {
+            // Re-granting advances epoch so previously issued grants remain permanently invalid.
+            self.revocation_epoch = self.revocation_epoch.saturating_add(1);
+            let next = self.principal_epoch(&key).saturating_add(1);
+            self.principal_epochs.insert(key.clone(), next);
+        }
         self.sessions.insert(
             key.clone(),
             SessionEntry {
@@ -211,22 +388,40 @@ impl AuthService {
             revoked_tokens: self.revoked_tokens.clone(),
             revoked_principals: self.revoked_principals.iter().cloned().collect(),
             sessions: self.sessions.values().cloned().collect(),
+            revocation_epoch: self.revocation_epoch,
+            principal_epochs: self
+                .principal_epochs
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
         };
         crate::state_persist::write_json_atomic(path, &snap)
     }
 
-    /// Load persisted revocations & sessions, merging revocations monotonically so a
-    /// restarted process can never revive a previously revoked token or principal.
+    /// Load persisted revocations & sessions, merging revocations and principal epochs
+    /// monotonically so a restarted process can never revive a previously revoked token or
+    /// principal. Returns the set of principals that are revoked after the merge.
     pub fn load_and_merge_state(&mut self, path: &std::path::Path) -> Result<(), String> {
         if !path.exists() {
             return Ok(());
         }
         let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let snap: PersistedAuthState = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        self.revocation_epoch = self.revocation_epoch.max(snap.revocation_epoch);
+        for (p, ep) in snap.principal_epochs {
+            let entry = self.principal_epochs.entry(p).or_insert(0);
+            if ep > *entry {
+                *entry = ep;
+            }
+        }
         for tid in snap.revoked_tokens {
             self.revoked_tokens.insert(tid);
         }
         for p in snap.revoked_principals {
+            let entry = self.principal_epochs.entry(p.clone()).or_insert(0);
+            if *entry == 0 {
+                *entry = 1;
+            }
             self.revoked_principals.insert(p.clone());
             if let Some(s) = self.sessions.get_mut(&p) {
                 s.active = false;

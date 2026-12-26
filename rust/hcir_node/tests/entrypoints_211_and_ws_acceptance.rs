@@ -196,11 +196,28 @@ fn concurrent_http_410_retirements_real_handlers_ws_transport_and_mobile_bridge(
             token_id: "tok-a-211".into(),
             key: key_a.clone(),
             is_admin: false,
-            scopes: BTreeSet::from(["kb.read".into()]),
+            scopes: BTreeSet::from(["kb.read".into(), "math.read".into()]),
             expires_at_ms: now_ms() + 60_000,
+            issued_epoch: 0,
+        })
+        .unwrap();
+    let key_m = SessionKey {
+        tenant_id: "tM".into(),
+        workspace_id: "wM".into(),
+        principal_id: "bob".into(),
+    };
+    let token_m = auth
+        .mint_bearer(&AuthClaims {
+            token_id: "tok-m-211".into(),
+            key: key_m,
+            is_admin: false,
+            scopes: BTreeSet::from(["kb.read".into(), "state.write".into()]),
+            expires_at_ms: now_ms() + 60_000,
+            issued_epoch: 0,
         })
         .unwrap();
     let state = Arc::new(NodeServerState::new(auth, docs, dir.clone()));
+    let grant_a = state.verify_bearer_grant(&token_a, now_ms()).unwrap();
     let srv = NodeServer::bind("127.0.0.1:0", Arc::clone(&state)).unwrap();
     let addr = srv.local_addr();
 
@@ -380,39 +397,53 @@ fn concurrent_http_410_retirements_real_handlers_ws_transport_and_mobile_bridge(
     let _ = ws.write_all(&[0x88, 0x80, 0, 0, 0, 0]);
     drop(ws);
 
-    // 5. All 8 internal service methods directly on NodeServerState.
+    // Read-only MCP account MUST be denied on state-mutating tools (`B1`).
+    let (mc_deny, mb_deny) = http_req_body(
+        addr,
+        "POST",
+        "/mcp",
+        Some(&token_a),
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"agents.register","arguments":{"agent_id":"evil"}}}"#,
+    );
+    assert_eq!(mc_deny, 200);
+    let mv_deny: serde_json::Value = serde_json::from_str(&mb_deny).unwrap();
+    assert_eq!(
+        mv_deny["result"]["status"], "denied",
+        "read-only MCP token must not mutate: {mv_deny}"
+    );
+
+    // 5. All 8 internal service methods directly on NodeServerState using VerifiedGrant.
     let d1 = state
-        .dialogue_process(&key_a, "int-dlg-1", "hello")
+        .dialogue_process(&grant_a, "int-dlg-1", "hello")
         .unwrap();
     let d2 = state
-        .dialogue_process(&key_a, "int-dlg-1", "hello")
+        .dialogue_process(&grant_a, "int-dlg-1", "hello")
         .unwrap();
     assert_eq!(d1.turn.revision_after, d2.turn.revision_after);
     let cap_out = state.execute_capability(
-        &key_a,
+        &grant_a,
         "math.eval",
         BranchMode::Live,
         CognitiveMode::ReadOnly,
-        &BTreeSet::from(["math.read".to_string()]),
         &serde_json::json!({"a": 1.5, "b": 2.5}),
     );
     assert_eq!(cap_out.status, CognitiveStatus::Ok);
     assert_eq!(cap_out.payload["value"], 4.0);
     state
-        .schedule_task(&key_a, "job-1", serde_json::json!({"ok": true}))
+        .schedule_task(&grant_a, "job-1", serde_json::json!({"ok": true}))
         .unwrap();
-    state.emit_proactive_event(&key_a, "alerts", serde_json::json!({"m": 1}));
+    state.emit_proactive_event(&grant_a, "alerts", serde_json::json!({"m": 1}));
     assert_eq!(
         state
-            .coordinate_agents(&key_a, serde_json::json!({"msg": "sync"}))
+            .coordinate_agents(&grant_a, serde_json::json!({"msg": "sync"}))
             .unwrap(),
         1
     );
     let dev_res = state
-        .dispatch_device_event(&key_a, "lamp-1", serde_json::json!({"on": true}))
+        .dispatch_device_event(&grant_a, "lamp-1", serde_json::json!({"on": true}))
         .unwrap();
     assert_eq!(dev_res["device_id"], "lamp-1");
-    assert_eq!(state.sleep_consolidate(&key_a).unwrap(), 1);
+    assert_eq!(state.sleep_consolidate(&grant_a).unwrap(), 1);
 
     // Device action fails closed with 503 when no physical transport is registered,
     // and persists Simulated (zero live send) when simulated=true.
@@ -466,10 +497,15 @@ fn concurrent_http_410_retirements_real_handlers_ws_transport_and_mobile_bridge(
     assert_eq!(rec.state, EffectLifecycleState::Verified);
     assert_eq!(frame.sequence, 1);
 
-    // 7. Handle-safe MobileRuntimeBridge (Flutter/mobile JSON ABI).
+    // 7. Handle-safe MobileRuntimeBridge (Flutter/mobile JSON ABI) requires verified bearer token.
     let bridge = MobileRuntimeBridge::new(Arc::clone(&state));
-    let opened: serde_json::Value = serde_json::from_str(
+    let forged: serde_json::Value = serde_json::from_str(
         &bridge.open_session_json(r#"{"tenant_id":"tM","workspace_id":"wM","principal_id":"bob"}"#),
+    )
+    .unwrap();
+    assert_eq!(forged["ok"], false, "raw tenant strings must be rejected");
+    let opened: serde_json::Value = serde_json::from_str(
+        &bridge.open_session_json(&format!(r#"{{"bearer_token":"{token_m}"}}"#)),
     )
     .unwrap();
     assert_eq!(opened["ok"], true);

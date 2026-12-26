@@ -328,6 +328,7 @@ fn run() -> Result<String, String> {
                     is_admin,
                     scopes: BTreeSet::new(),
                     expires_at_ms,
+                    issued_epoch: 0,
                 })
                 .map_err(|e| format!("mint_bearer failed: {e:?}"))?;
             auth.save_state_to_file(&auth_path)?;
@@ -352,7 +353,8 @@ fn run() -> Result<String, String> {
                 workspace_id: cfg.workspace_id.clone(),
                 principal_id: cfg.principal_id.clone(),
             };
-            let mut port = state.open_workspace(&key)?;
+            let grant = state.issue_local_grant(key, BTreeSet::new(), false, 300_000)?;
+            let mut port = state.open_workspace_for_grant(&grant)?;
             let mut docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
             let mut aliases = LegacyAliasMap::new();
             let report = DataMigrationEngine::new().migrate_sqlite_into_workspace(

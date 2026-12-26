@@ -181,6 +181,137 @@ impl WorkspaceRuntime {
         Ok((rt, recovered))
     }
 
+    /// Attach to an existing authoritative `Host` without creating a new `Host`
+    /// (`B1` single-authority workspace binding).
+    ///
+    /// - Reuses `host`'s `GrantEpoch`, `partition_tx_lock`, and fence state.
+    /// - If `host` already has committed state for this partition, validates on-disk
+    ///   integrity and refreshes only when disk advanced cleanly (passes explicit
+    ///   `Some(live_rev)` so destructive unchecked replacement is never used).
+    /// - Fails closed on corrupt/missing authoritative snapshots or active fences.
+    pub fn open_or_attach(
+        host: Host,
+        tenant_id: &str,
+        workspace_id: &str,
+        principal_id: &str,
+        snapshot_path: impl Into<PathBuf>,
+        transformers: Vec<Arc<dyn ProjectionTransformer>>,
+        supported_features: &BTreeSet<String>,
+    ) -> Result<(Self, usize), KernelError> {
+        let ws = host.open(tenant_id, workspace_id, principal_id)?;
+        let snapshot_path = snapshot_path.into();
+
+        let mut registry = BTreeMap::new();
+        let mut ns_versions = BTreeSet::new();
+        let mut verifiers = BTreeMap::new();
+        for t in transformers {
+            let key = (
+                t.projection_kind(),
+                t.adapter_id().to_string(),
+                t.target_id(),
+                t.transform_version().to_string(),
+            );
+            let ns_ver = (
+                t.projection_kind(),
+                t.target_id(),
+                t.transform_version().to_string(),
+            );
+            if registry.contains_key(&key) || !ns_versions.insert(ns_ver) {
+                return Err(KernelError::Conflict);
+            }
+            if let Some(v) = t.absence_verifier() {
+                verifiers.insert((t.adapter_id().to_string(), t.target_id()), v);
+            }
+            registry.insert(key, t);
+        }
+
+        let _lock = crate::store::acquire_snapshot_os_lock(&snapshot_path)?;
+        let tx_lock = host.partition_tx_lock(&ws)?;
+        let _tx_guard = tx_lock.lock();
+        let already_populated = host.is_partition_populated(&ws)?;
+        let live_rev = host.tx_revision(&ws)?;
+
+        let (last_disk_digest, last_disk_revision) = match std::fs::metadata(&snapshot_path) {
+            Ok(_) => {
+                let info = DurableWorkspaceStore::peek_disk_lineage_locked(
+                    &snapshot_path,
+                    &ws.partition_clone(),
+                    supported_features,
+                )?;
+                let Some(info) = info else {
+                    return Err(KernelError::Io(
+                        "snapshot disappeared during attach".to_string(),
+                    ));
+                };
+                if already_populated && info.tx_revision == live_rev {
+                    (Some(info.payload_digest), live_rev)
+                } else {
+                    let expected = if already_populated {
+                        Some(live_rev)
+                    } else {
+                        None
+                    };
+                    let (_hash, digest, rev) = DurableWorkspaceStore::restore_owned_locked(
+                        &snapshot_path,
+                        &host,
+                        &ws,
+                        expected,
+                        supported_features,
+                    )?;
+                    (Some(digest), rev)
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                DurableWorkspaceStore::check_recovery_before_open_locked(
+                    &snapshot_path,
+                    &ws.partition_clone(),
+                )?;
+                if already_populated {
+                    return Err(KernelError::Io(
+                        "authoritative snapshot missing for populated partition".to_string(),
+                    ));
+                }
+                (None, 0)
+            }
+            Err(e) => return Err(KernelError::Io(e.to_string())),
+        };
+
+        let mut rt = Self {
+            host,
+            ws,
+            snapshot_path,
+            last_disk_digest,
+            last_disk_revision,
+            max_snapshot_bytes: None,
+            max_replay_records: MAX_REPLAY_RECORDS,
+            fenced: false,
+            supported_features: supported_features.clone(),
+            transformers: registry,
+            verifiers,
+        };
+        let recovered = rt.recover_pending_internal_locked()?;
+        Ok((rt, recovered))
+    }
+
+    /// Re-verify live handle authorization, fence state, and on-disk snapshot integrity.
+    pub fn verify_disk_healthy(&self) -> Result<(), KernelError> {
+        self.ensure_not_fenced()?;
+        let _lock = crate::store::acquire_snapshot_os_lock(&self.snapshot_path)?;
+        let tx_lock = self.host.partition_tx_lock(&self.ws)?;
+        let _tx_guard = tx_lock.lock();
+        let info = DurableWorkspaceStore::peek_disk_lineage_locked(
+            &self.snapshot_path,
+            &self.ws.partition_clone(),
+            &self.supported_features,
+        )?;
+        match (self.last_disk_digest.as_deref(), info) {
+            (Some(_), None) => Err(KernelError::Io(
+                "authoritative snapshot missing on disk".to_string(),
+            )),
+            _ => Ok(()),
+        }
+    }
+
     pub fn register_absence_verifier(
         &mut self,
         adapter_id: impl Into<String>,

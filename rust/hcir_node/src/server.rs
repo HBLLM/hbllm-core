@@ -22,7 +22,7 @@ use hbllm_hcir_vm::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{AuthError, AuthService, SessionKey};
+use crate::auth::{AuthError, AuthService, SessionKey, VerifiedGrant};
 use crate::entrypoints::{
     all_211_entrypoints, compute_ws_accept_key, entrypoint_audit_summary, find_entrypoint,
     EntrypointDisposition,
@@ -340,6 +340,7 @@ pub struct NodeServerState {
     pub docs: Mutex<AtomicDocumentStore>,
     pub host: Host,
     pub runtime: Mutex<Option<WorkspaceRuntime>>,
+    synced_revocations: Mutex<BTreeMap<SessionKey, u64>>,
     pub requests_served: AtomicU64,
     pub data_dir: std::path::PathBuf,
     pub capabilities: Arc<NativeCapabilityRegistry>,
@@ -366,13 +367,21 @@ impl NodeServerState {
         let dir_path = data_dir.join("admin_directory.json");
         let admin_dir = read_json_optional::<AdminDirectory>(&dir_path)?.unwrap_or_default();
 
+        let host = Host::new();
+        let mut synced_revocations = BTreeMap::new();
+        for p in auth.revoked_principals_list() {
+            let ep = auth.principal_epoch(&p);
+            let _ = host.revoke(&p.tenant_id, &p.workspace_id, &p.principal_id);
+            synced_revocations.insert(p, ep);
+        }
         let ledger_path = data_dir.join("effects.ledger.json");
         let device_owner = Arc::new(DeviceDispatchOwner::open(&ledger_path)?);
         Ok(Self {
             auth: Mutex::new(auth),
             docs: Mutex::new(docs),
-            host: Host::new(),
+            host,
             runtime: Mutex::new(None),
+            synced_revocations: Mutex::new(synced_revocations),
             requests_served: AtomicU64::new(0),
             data_dir,
             capabilities: Arc::new(NativeCapabilityRegistry::with_all_84()),
@@ -395,21 +404,131 @@ impl NodeServerState {
             .unwrap_or_else(|e| panic!("NodeServerState init failed closed: {e}"))
     }
 
-    /// Single trusted ingress boundary: authenticates/binds `SessionKey` into a
-    /// [`ScopedWorkspacePort`] whose snapshot path hashes `partition.canonical_id()`
-    /// (all 3 components) so zero downstream domain/store methods take `tenant_id`.
-    pub fn open_workspace(&self, key: &SessionKey) -> Result<ScopedWorkspacePort, String> {
-        let host = Host::new();
-        host.set_access(&key.tenant_id, &key.workspace_id, &key.principal_id, true)
+    /// Reload and merge persisted revocations/epochs monotonically from `auth_state.json`
+    /// and propagate any newly discovered revocations immediately to the single authoritative
+    /// `self.host` so existing `WorkspaceHandle`s, SSE streams, and WS frames are fenced (`B1`).
+    pub fn sync_auth_and_host(&self) -> Result<(), String> {
+        let auth_path = self.data_dir.join("auth_state.json");
+        let revoked_list = {
+            let mut auth = self.auth.lock().unwrap_or_else(|e| e.into_inner());
+            auth.load_and_merge_state(&auth_path)?;
+            auth.revoked_principals_list()
+                .into_iter()
+                .map(|p| {
+                    let ep = auth.principal_epoch(&p);
+                    (p, ep)
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut synced = self
+            .synced_revocations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (p, ep) in revoked_list {
+            let prev = synced.get(&p).copied().unwrap_or(0);
+            if ep > prev || !synced.contains_key(&p) {
+                self.host
+                    .revoke(&p.tenant_id, &p.workspace_id, &p.principal_id)
+                    .map_err(|e| format!("host revoke sync failed: {e:?}"))?;
+                synced.insert(p, ep);
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify a bearer token against live merged auth state and return a sealed [`VerifiedGrant`].
+    pub fn verify_bearer_grant(
+        &self,
+        token: &str,
+        now_ms: u64,
+    ) -> Result<VerifiedGrant, AuthError> {
+        if self.sync_auth_and_host().is_err() {
+            return Err(AuthError::Forbidden);
+        }
+        self.auth
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .verify_bearer_grant(token, now_ms)
+    }
+
+    /// Revalidate a previously issued [`VerifiedGrant`] against live merged disk auth state.
+    pub fn verify_grant_live(&self, grant: &VerifiedGrant, now_ms: u64) -> Result<(), AuthError> {
+        if self.sync_auth_and_host().is_err() {
+            return Err(AuthError::Forbidden);
+        }
+        self.auth
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .check_grant_live(grant, now_ms)
+    }
+
+    /// Explicit local/offline grant issuance bound to this server's `AuthService` instance
+    /// and monotonic principal epoch. Never bypasses revocations.
+    pub fn issue_local_grant(
+        &self,
+        key: SessionKey,
+        scopes: BTreeSet<String>,
+        is_admin: bool,
+        ttl_ms: u64,
+    ) -> Result<VerifiedGrant, String> {
+        self.sync_auth_and_host()?;
+        self.auth
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .issue_trusted_local_grant(key, scopes, is_admin, ttl_ms, now_ms())
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    /// Immediately revoke a principal in `auth`, persist `auth_state.json` fail-closed,
+    /// and advance `GrantEpoch` on the single authoritative `self.host` (`B1`).
+    pub fn revoke_principal_now(&self, target: SessionKey) -> Result<(), String> {
+        let ep = {
+            let mut auth = self.auth.lock().unwrap_or_else(|e| e.into_inner());
+            auth.revoke_principal(target.clone());
+            auth.save_state_to_file(&self.data_dir.join("auth_state.json"))?;
+            auth.principal_epoch(&target)
+        };
+        self.host
+            .revoke(
+                &target.tenant_id,
+                &target.workspace_id,
+                &target.principal_id,
+            )
             .map_err(|e| format!("{e:?}"))?;
-        let ws_tmp = host
+        self.synced_revocations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(target, ep);
+        Ok(())
+    }
+
+    /// Single trusted ingress boundary: binds a live, verified [`VerifiedGrant`] into a
+    /// sealed [`ScopedWorkspacePort`] on the SINGLE authoritative `self.host` (zero `Host::new()`
+    /// self-granting, zero `tenant_id` args on downstream methods; `B1`).
+    pub fn open_workspace_for_grant(
+        &self,
+        grant: &VerifiedGrant,
+    ) -> Result<ScopedWorkspacePort, String> {
+        self.verify_grant_live(grant, now_ms())
+            .map_err(|e| format!("unauthorized: {e:?}"))?;
+        let key = grant.key();
+        if !self
+            .host
+            .has_active_grant(&key.tenant_id, &key.workspace_id, &key.principal_id)
+        {
+            self.host
+                .set_access(&key.tenant_id, &key.workspace_id, &key.principal_id, true)
+                .map_err(|e| format!("{e:?}"))?;
+        }
+        let ws_tmp = self
+            .host
             .open(&key.tenant_id, &key.workspace_id, &key.principal_id)
             .map_err(|e| format!("{e:?}"))?;
         let partition: Partition = ws_tmp.partition().clone();
         drop(ws_tmp);
         let snap = partition_snapshot_path(&self.data_dir, &partition);
-        let (rt, _) = WorkspaceRuntime::open_or_init(
-            host,
+        let (rt, _) = WorkspaceRuntime::open_or_attach(
+            self.host.clone(),
             &key.tenant_id,
             &key.workspace_id,
             &key.principal_id,
@@ -432,7 +551,57 @@ impl NodeServerState {
         if let Some(dir_snap) = newly_registered {
             write_json_atomic(&self.data_dir.join("admin_directory.json"), &dir_snap)?;
         }
-        Ok(ScopedWorkspacePort::new(rt))
+        Ok(ScopedWorkspacePort::new(grant.clone(), rt))
+    }
+
+    /// Read-only admin audit helper inspecting a target partition's persisted operational
+    /// state WITHOUT granting or mutating access for that principal on `self.host`.
+    pub fn read_operational_for_admin_audit(
+        &self,
+        admin_grant: &VerifiedGrant,
+        target: &SessionKey,
+    ) -> Result<crate::state_persist::WorkspaceOperationalState, String> {
+        self.verify_grant_live(admin_grant, now_ms())
+            .map_err(|e| format!("unauthorized: {e:?}"))?;
+        if !admin_grant.is_admin() {
+            return Err("admin role required".to_string());
+        }
+        let ro_host = Host::new();
+        ro_host
+            .set_access(
+                &target.tenant_id,
+                &target.workspace_id,
+                &target.principal_id,
+                true,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        let ws = ro_host
+            .open(
+                &target.tenant_id,
+                &target.workspace_id,
+                &target.principal_id,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        let snap = partition_snapshot_path(&self.data_dir, ws.partition());
+        if !snap.exists() {
+            return Ok(crate::state_persist::WorkspaceOperationalState::default());
+        }
+        let (rt, _) = WorkspaceRuntime::open_or_init(
+            ro_host,
+            &target.tenant_id,
+            &target.workspace_id,
+            &target.principal_id,
+            &snap,
+            vec![],
+            &BTreeSet::new(),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let exts = rt.optional_extensions().map_err(|e| format!("{e:?}"))?;
+        let Some(raw) = exts.get(crate::state_persist::WORKSPACE_STATE_EXT_KEY) else {
+            return Ok(crate::state_persist::WorkspaceOperationalState::default());
+        };
+        serde_json::from_str(raw)
+            .map_err(|e| format!("corrupt workspace operational state extension: {e}"))
     }
 
     /// Atomically persist auth revocations & session metadata to `<data_dir>/auth_state.json`.
@@ -461,31 +630,44 @@ impl NodeServerState {
     /// 1. `SVC:CognitiveSystemRegistry.process_dialogue`
     pub fn process_dialogue(
         &self,
-        key: &SessionKey,
+        grant: &VerifiedGrant,
         req: &IntegratedRequest,
     ) -> Result<hbllm_hcir_cognition::IntegratedReceipt, String> {
-        let mut port = self.open_workspace(key)?;
+        let mut port = self.open_workspace_for_grant(grant)?;
         IntegratedRuntime::new()
             .execute_durable_turn(port.runtime_mut(), req, &BTreeSet::new(), None, None)
             .map_err(|e| format!("{e:?}"))
     }
 
     /// 2. `SVC:CognitiveSystemRegistry.execute_capability`
+    ///
+    /// Derives granted scopes strictly from the live verified [`VerifiedGrant`] (zero hardcoded
+    /// scope sets; `B1`).
     pub fn execute_capability(
         &self,
-        key: &SessionKey,
+        grant: &VerifiedGrant,
         capability_id: &str,
         branch: BranchMode,
         mode: CognitiveMode,
-        granted_scopes: &BTreeSet<String>,
         args: &serde_json::Value,
     ) -> CapabilityOutcome {
+        if let Err(e) = self.verify_grant_live(grant, now_ms()) {
+            return CapabilityOutcome {
+                capability_id: capability_id.to_string(),
+                status: CognitiveStatus::Denied,
+                class: None,
+                failed_stage: Some(hbllm_hcir_vm::VerificationStageKind::ScopeVerifier),
+                effects_committed: 0,
+                payload: serde_json::json!({"error": format!("unauthorized: {e:?}")}),
+                detail: Some(format!("grant validation failed: {e:?}")),
+            };
+        }
         self.capabilities.dispatch(
             capability_id,
             branch,
             mode,
-            Some(&key.principal_id),
-            granted_scopes,
+            Some(&grant.key().principal_id),
+            grant.scopes(),
             args,
         )
     }
@@ -493,11 +675,12 @@ impl NodeServerState {
     /// 3. `BG:ServingTaskScheduler`
     pub fn schedule_task(
         &self,
-        key: &SessionKey,
+        grant: &VerifiedGrant,
         job_id: &str,
         payload: serde_json::Value,
     ) -> Result<(), String> {
-        let mut port = self.open_workspace(key)?;
+        let key = grant.key();
+        let mut port = self.open_workspace_for_grant(grant)?;
         let job = ScheduledJob {
             job_id: format!("{}:{}:{}", key.tenant_id, key.workspace_id, job_id),
             tenant_id: key.tenant_id.clone(),
@@ -515,12 +698,13 @@ impl NodeServerState {
     /// 4. `BG:ProactiveEngine`
     pub fn try_emit_proactive_event(
         &self,
-        key: &SessionKey,
+        grant: &VerifiedGrant,
         topic: &str,
         payload: serde_json::Value,
     ) -> Result<usize, String> {
+        let key = grant.key();
         let seq = self.next_seq();
-        let mut port = self.open_workspace(key)?;
+        let mut port = self.open_workspace_for_grant(grant)?;
         let alert = serde_json::json!({"seq": seq, "topic": topic, "payload": payload});
         port.mutate_operational(|ops| {
             ops.proactive_alerts.push(alert);
@@ -543,21 +727,21 @@ impl NodeServerState {
 
     pub fn emit_proactive_event(
         &self,
-        key: &SessionKey,
+        grant: &VerifiedGrant,
         topic: &str,
         payload: serde_json::Value,
     ) -> usize {
-        self.try_emit_proactive_event(key, topic, payload)
+        self.try_emit_proactive_event(grant, topic, payload)
             .unwrap_or_else(|e| panic!("emit_proactive_event failed closed: {e}"))
     }
 
     /// 5. `NET:MultiAgentCoordinator`
     pub fn coordinate_agents(
         &self,
-        key: &SessionKey,
+        grant: &VerifiedGrant,
         message: serde_json::Value,
     ) -> Result<usize, String> {
-        let mut port = self.open_workspace(key)?;
+        let mut port = self.open_workspace_for_grant(grant)?;
         port.mutate_operational(|ops| {
             ops.mailboxes.push(message);
             Ok(ops.mailboxes.len())
@@ -567,14 +751,14 @@ impl NodeServerState {
     /// 6. `DEV:DeviceBridge`
     pub fn dispatch_device_event(
         &self,
-        key: &SessionKey,
+        grant: &VerifiedGrant,
         device_id: &str,
         state_patch: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         if device_id.trim().is_empty() {
             return Err("device_id must be non-empty".to_string());
         }
-        let mut port = self.open_workspace(key)?;
+        let mut port = self.open_workspace_for_grant(grant)?;
         port.mutate_operational(|ops| {
             ops.devices
                 .insert(device_id.to_string(), state_patch.clone());
@@ -582,14 +766,14 @@ impl NodeServerState {
         })?;
         Ok(serde_json::json!({
             "device_id": device_id,
-            "workspace": key.workspace_id,
+            "workspace": grant.key().workspace_id,
             "state": state_patch,
         }))
     }
 
     /// 7. `RT:ExecutiveRuntime.sleep_consolidate`
-    pub fn sleep_consolidate(&self, key: &SessionKey) -> Result<u64, String> {
-        let mut port = self.open_workspace(key)?;
+    pub fn sleep_consolidate(&self, grant: &VerifiedGrant) -> Result<u64, String> {
+        let mut port = self.open_workspace_for_grant(grant)?;
         port.mutate_operational(|ops| {
             ops.consolidation_runs = ops.consolidation_runs.saturating_add(1);
             Ok(ops.consolidation_runs)
@@ -599,7 +783,7 @@ impl NodeServerState {
     /// 8. `RT:DialogueService.process`
     pub fn dialogue_process(
         &self,
-        key: &SessionKey,
+        grant: &VerifiedGrant,
         idempotency_key: &str,
         text: &str,
     ) -> Result<hbllm_hcir_cognition::IntegratedReceipt, String> {
@@ -608,7 +792,7 @@ impl NodeServerState {
             text_query: text.to_string(),
             ..IntegratedRequest::default()
         };
-        self.process_dialogue(key, &req)
+        self.process_dialogue(grant, &req)
     }
 }
 
@@ -792,23 +976,22 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
     }
     state.requests_served.fetch_add(1, Ordering::Relaxed);
 
-    let verify_auth =
-        |require_admin: bool| -> Result<crate::auth::AuthClaims, (u16, &'static str)> {
-            let Some(tok) = bearer.as_deref() else {
-                return Err((401, "missing bearer token"));
-            };
-            let auth = state.auth.lock().unwrap_or_else(|e| e.into_inner());
-            let claims = auth.verify_bearer(tok, now_ms()).map_err(|e| match e {
+    let verify_auth = |require_admin: bool| -> Result<VerifiedGrant, (u16, &'static str)> {
+        let Some(tok) = bearer.as_deref() else {
+            return Err((401, "missing bearer token"));
+        };
+        let grant = state
+            .verify_bearer_grant(tok, now_ms())
+            .map_err(|e| match e {
                 AuthError::Revoked => (401, "token revoked"),
                 AuthError::Expired => (401, "token expired"),
                 _ => (401, "unauthorized"),
             })?;
-            if require_admin {
-                auth.require_admin(&claims)
-                    .map_err(|_| (403, "admin role required"))?;
-            }
-            Ok(claims)
-        };
+        if require_admin && !grant.is_admin() {
+            return Err((403, "admin role required"));
+        }
+        Ok(grant)
+    };
 
     // Real RFC 6455 WebSocket upgrade on `/v1/ws` and required catalog WS routes;
     // retired Studio WS routes return HTTP `410 Gone` after auth.
@@ -859,7 +1042,7 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 .write_all(handshake.as_bytes())
                 .map_err(|e| e.to_string())?;
             stream.flush().map_err(|e| e.to_string())?;
-            let _ = handle_ws_session(&mut stream, &mut reader, state, path, &claims.key);
+            let _ = handle_ws_session(&mut stream, &mut reader, state, path, &claims);
             return Ok(());
         }
         return write_json(
@@ -941,7 +1124,7 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     )
                 }
             };
-            let receipt = state.process_dialogue(&claims.key, &req)?;
+            let receipt = state.process_dialogue(&claims, &req)?;
             write_json(
                 &mut stream,
                 200,
@@ -973,7 +1156,7 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 }
             };
             let req = extract_chat_request(&payload, "stream");
-            let receipt = match state.process_dialogue(&claims.key, &req) {
+            let receipt = match state.process_dialogue(&claims, &req) {
                 Ok(r) => r,
                 Err(e) => {
                     return write_json(
@@ -1014,11 +1197,7 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
             let mut session = StreamSession::new(plan);
             let mut out = String::new();
             while let Some(chunk) = {
-                let ok = state
-                    .auth
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_principal_active(&claims.key);
+                let ok = state.verify_grant_live(&claims, now_ms()).is_ok();
                 session.next_chunk(ok)
             } {
                 out.push_str(&format!(
@@ -1079,17 +1258,6 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                             .get("arguments")
                             .cloned()
                             .unwrap_or_else(|| serde_json::json!({}));
-                        let scopes: BTreeSet<String> = [
-                            "math.read",
-                            "math.propose",
-                            "kb.read",
-                            "planning.read",
-                            "io.read",
-                            "state.write",
-                        ]
-                        .into_iter()
-                        .map(str::to_string)
-                        .collect();
                         let mode = if name.starts_with("math.")
                             || name.starts_with("planning.")
                             || name.starts_with("knowledge.explain")
@@ -1101,14 +1269,8 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                         } else {
                             CognitiveMode::Execute
                         };
-                        let out = state.execute_capability(
-                            &claims.key,
-                            name,
-                            BranchMode::Live,
-                            mode,
-                            &scopes,
-                            &args,
-                        );
+                        let out =
+                            state.execute_capability(&claims, name, BranchMode::Live, mode, &args);
                         serde_json::to_value(out).unwrap_or_default()
                     }
                 }
@@ -1154,7 +1316,7 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                         .collect()
                 })
                 .unwrap_or_default();
-            let port = match state.open_workspace(&claims.key) {
+            let port = match state.open_workspace_for_grant(&claims) {
                 Ok(p) => p,
                 Err(e) => {
                     return write_json(
@@ -1210,7 +1372,7 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 }
             };
             let doc_id = v.get("doc_id").and_then(|x| x.as_str()).unwrap_or("");
-            let port = match state.open_workspace(&claims.key) {
+            let port = match state.open_workspace_for_grant(&claims) {
                 Ok(p) => p,
                 Err(e) => {
                     return write_json(
@@ -1254,7 +1416,7 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     );
                 }
             };
-            let port = match state.open_workspace(&claims.key) {
+            let port = match state.open_workspace_for_grant(&claims) {
                 Ok(p) => p,
                 Err(e) => {
                     return write_json(
@@ -1266,6 +1428,14 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 }
             };
             let rv = port.read_view();
+            if let Err(e) = port.verify_disk_healthy() {
+                return write_json(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    &serde_json::json!({"error": e}),
+                );
+            }
             let node_count = match rv.node_count() {
                 Ok(n) => n,
                 Err(e) => {
@@ -1330,7 +1500,7 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     );
                 }
             };
-            let port = match state.open_workspace(&claims.key) {
+            let port = match state.open_workspace_for_grant(&claims) {
                 Ok(p) => p,
                 Err(e) => {
                     return write_json(
@@ -1383,7 +1553,7 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     );
                 }
             };
-            let port = match state.open_workspace(&claims.key) {
+            let port = match state.open_workspace_for_grant(&claims) {
                 Ok(p) => p,
                 Err(e) => {
                     return write_json(
@@ -1434,7 +1604,7 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     );
                 }
             };
-            let port = match state.open_workspace(&claims.key) {
+            let port = match state.open_workspace_for_grant(&claims) {
                 Ok(p) => p,
                 Err(e) => {
                     return write_json(
@@ -1538,14 +1708,17 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
             )
         }
         ("GET", "/v1/admin/interventions") => {
-            if let Err((code, msg)) = verify_auth(true) {
-                return write_json(
-                    &mut stream,
-                    code,
-                    "Error",
-                    &serde_json::json!({"error": msg}),
-                );
-            }
+            let admin_grant = match verify_auth(true) {
+                Ok(g) => g,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
             let keys: Vec<SessionKey> = state
                 .admin_directory
                 .lock()
@@ -1556,18 +1729,7 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 .collect();
             let mut items: Vec<InterventionRecord> = Vec::new();
             for k in keys {
-                let port = match state.open_workspace(&k) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        return write_json(
-                            &mut stream,
-                            500,
-                            "Internal Server Error",
-                            &serde_json::json!({"error": e}),
-                        );
-                    }
-                };
-                match port.read_operational() {
+                match state.read_operational_for_admin_audit(&admin_grant, &k) {
                     Ok(ops) => items.extend(ops.interventions.into_values()),
                     Err(e) => {
                         return write_json(
@@ -1623,12 +1785,14 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     .unwrap_or("")
                     .to_string(),
             };
-            state
-                .auth
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .revoke_principal(key.clone());
-            state.persist_auth()?;
+            if let Err(e) = state.revoke_principal_now(key.clone()) {
+                return write_json(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    &serde_json::json!({"error": e}),
+                );
+            }
             write_json(
                 &mut stream,
                 200,
@@ -1655,7 +1819,7 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 };
                 if let (Some(ref c), Some(param_tid)) = (&claims_opt, path_params.get("tenant_id"))
                 {
-                    if param_tid != &c.key.tenant_id && !c.is_admin {
+                    if param_tid != &c.key().tenant_id && !c.is_admin() {
                         return write_json(
                             &mut stream,
                             403,
@@ -1696,11 +1860,22 @@ fn handle_ws_session(
     reader: &mut BufReader<TcpStream>,
     state: &NodeServerState,
     path: &str,
-    key: &SessionKey,
+    grant: &VerifiedGrant,
 ) -> Result<(), String> {
+    let key = grant.key();
     loop {
         let mut hdr = [0u8; 2];
         if reader.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        if state.verify_grant_live(grant, now_ms()).is_err() {
+            let err_frame = ws_encode_text_frame(
+                &serde_json::json!({"path": path, "error": "grant revoked or expired", "transport": "ws"})
+                    .to_string(),
+            );
+            let _ = stream.write_all(&err_frame);
+            let _ = stream.write_all(&[0x88, 0x00]);
+            let _ = stream.flush();
             break;
         }
         let opcode = hdr[0] & 0x0F;
@@ -1749,7 +1924,7 @@ fn handle_ws_session(
                             .and_then(|v| v.as_str())
                             .unwrap_or("ws-turn");
                         let q = cmd.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                        match state.dialogue_process(key, ikey, q) {
+                        match state.dialogue_process(grant, ikey, q) {
                             Ok(rcpt) => serde_json::json!({
                                 "path": path,
                                 "op": "turn",

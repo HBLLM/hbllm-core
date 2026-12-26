@@ -1054,6 +1054,41 @@ impl Host {
         })
     }
 
+    /// Return `true` iff `ws` belongs to this host, holds an active matching grant epoch,
+    /// and is NOT fenced by an uncertain commit.
+    pub fn is_handle_live(&self, ws: &WorkspaceHandle) -> bool {
+        self.check_handle_live(ws).is_ok()
+    }
+
+    /// Return `true` iff this host currently has a live (unrevoked) grant for `(t, w, p)`.
+    pub fn has_active_grant(
+        &self,
+        tenant_id: &str,
+        workspace_id: &str,
+        principal_id: &str,
+    ) -> bool {
+        let p = Partition {
+            tenant_id: tenant_id.to_string(),
+            workspace_id: workspace_id.to_string(),
+            principal_id: principal_id.to_string(),
+        };
+        let st = self.state.lock();
+        matches!(st.grants.get(&p), Some((_, true)))
+    }
+
+    /// Return `true` iff this host already holds committed partition state for `ws`.
+    pub fn is_partition_populated(&self, ws: &WorkspaceHandle) -> Result<bool, KernelError> {
+        if ws.host_id != self.host_id {
+            return Err(KernelError::Denied);
+        }
+        let st = self.state.lock();
+        check_grant_and_not_fenced(&st, &ws.partition, ws.epoch)?;
+        Ok(st
+            .partitions
+            .get(&ws.partition)
+            .is_some_and(|p| p.tx_revision > 0 || p.graph.snapshot().node_count() > 0))
+    }
+
     /// Revalidate that `ws` belongs to this host, holds an active grant epoch,
     /// and is NOT fenced by an uncertain commit.
     pub(crate) fn check_handle_live(&self, ws: &WorkspaceHandle) -> Result<(), KernelError> {

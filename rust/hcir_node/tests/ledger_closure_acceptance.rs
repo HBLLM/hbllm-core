@@ -64,6 +64,7 @@ fn state_007_to_016_all_remaining_native_ports_enforced() {
             is_admin: false,
             scopes: BTreeSet::new(),
             expires_at_ms: 9_999,
+            issued_epoch: 0,
         })
         .unwrap();
     assert!(auth.verify_bearer(&tok_a, 100).is_ok());

@@ -11,14 +11,12 @@ use hbllm_hcir_cognition::IntegratedRequest;
 use hbllm_hcir_vm::MemoryUpdate;
 use serde::{Deserialize, Serialize};
 
-use crate::auth::SessionKey;
+use crate::auth::VerifiedGrant;
 use crate::server::NodeServerState;
 
 #[derive(Clone, Debug, Deserialize)]
 struct OpenSessionRequest {
-    tenant_id: String,
-    workspace_id: String,
-    principal_id: String,
+    bearer_token: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -73,7 +71,7 @@ fn err_json(msg: impl Into<String>) -> String {
 /// Handle-safe pure-Rust embedding facade for Flutter/mobile FFI bindings.
 pub struct MobileRuntimeBridge {
     state: Arc<NodeServerState>,
-    sessions: Mutex<BTreeMap<u64, SessionKey>>,
+    sessions: Mutex<BTreeMap<u64, VerifiedGrant>>,
     next_handle: AtomicU64,
 }
 
@@ -86,37 +84,44 @@ impl MobileRuntimeBridge {
         }
     }
 
-    fn resolve_session(&self, handle: u64) -> Result<SessionKey, String> {
-        self.sessions
+    fn resolve_session(&self, handle: u64) -> Result<VerifiedGrant, String> {
+        let grant = self
+            .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&handle)
             .cloned()
-            .ok_or_else(|| format!("invalid or closed session handle {handle}"))
+            .ok_or_else(|| format!("invalid or closed session handle {handle}"))?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.state
+            .verify_grant_live(&grant, now_ms)
+            .map_err(|e| format!("session unauthorized: {e:?}"))?;
+        Ok(grant)
     }
 
-    /// Open a scoped session returning `{"ok": true, "handle": <u64>}`.
+    /// Open a scoped session strictly from a verified bearer token returning
+    /// `{"ok": true, "handle": <u64>}` (never accepts unauthenticated tenant strings; `B1`).
     pub fn open_session_json(&self, req_json: &str) -> String {
         let req: OpenSessionRequest = match serde_json::from_str(req_json) {
             Ok(r) => r,
             Err(e) => return err_json(format!("invalid open_session JSON: {e}")),
         };
-        if req.tenant_id.trim().is_empty()
-            || req.workspace_id.trim().is_empty()
-            || req.principal_id.trim().is_empty()
-        {
-            return err_json("tenant_id, workspace_id, and principal_id must be non-empty");
-        }
-        let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        let key = SessionKey {
-            tenant_id: req.tenant_id,
-            workspace_id: req.workspace_id,
-            principal_id: req.principal_id,
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let grant = match self.state.verify_bearer_grant(&req.bearer_token, now_ms) {
+            Ok(g) => g,
+            Err(e) => return err_json(format!("unauthorized bearer_token: {e:?}")),
         };
+        let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(handle, key);
+            .insert(handle, grant);
         serde_json::json!({"ok": true, "handle": handle}).to_string()
     }
 
@@ -155,7 +160,7 @@ impl MobileRuntimeBridge {
             Ok(k) => k,
             Err(e) => return err_json(e),
         };
-        let port = match self.state.open_workspace(&key) {
+        let port = match self.state.open_workspace_for_grant(&key) {
             Ok(p) => p,
             Err(e) => return err_json(e),
         };
@@ -184,7 +189,7 @@ impl MobileRuntimeBridge {
             Ok(k) => k,
             Err(e) => return err_json(e),
         };
-        let port = match self.state.open_workspace(&key) {
+        let port = match self.state.open_workspace_for_grant(&key) {
             Ok(p) => p,
             Err(e) => return err_json(e),
         };

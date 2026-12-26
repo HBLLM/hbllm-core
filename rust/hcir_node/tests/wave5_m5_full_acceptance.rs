@@ -94,6 +94,7 @@ fn a05_a06_live_loopback_http_sse_revocation_mcp_admin_and_ws_codec() {
             is_admin: false,
             scopes: BTreeSet::new(),
             expires_at_ms: future_ms,
+            issued_epoch: 0,
         })
         .unwrap();
     let admin_tok = auth
@@ -103,6 +104,7 @@ fn a05_a06_live_loopback_http_sse_revocation_mcp_admin_and_ws_codec() {
             is_admin: true,
             scopes: BTreeSet::new(),
             expires_at_ms: future_ms,
+            issued_epoch: 0,
         })
         .unwrap();
 
@@ -654,6 +656,7 @@ fn priority_1_2_hardening_restart_persistence_and_real_studio_admin_reads() {
             is_admin: false,
             scopes: BTreeSet::new(),
             expires_at_ms: future_ms,
+            issued_epoch: 0,
         })
         .unwrap();
     let bob_tok = auth
@@ -663,6 +666,7 @@ fn priority_1_2_hardening_restart_persistence_and_real_studio_admin_reads() {
             is_admin: false,
             scopes: BTreeSet::new(),
             expires_at_ms: future_ms,
+            issued_epoch: 0,
         })
         .unwrap();
     let admin_tok = auth
@@ -672,6 +676,7 @@ fn priority_1_2_hardening_restart_persistence_and_real_studio_admin_reads() {
             is_admin: true,
             scopes: BTreeSet::new(),
             expires_at_ms: future_ms,
+            issued_epoch: 0,
         })
         .unwrap();
 
@@ -717,12 +722,21 @@ fn priority_1_2_hardening_restart_persistence_and_real_studio_admin_reads() {
         .0,
         200
     );
-    assert_eq!(state.sleep_consolidate(&alice).unwrap(), 1);
-    state.emit_proactive_event(&alice, "sys.check", serde_json::json!({"ok": true}));
-    state
-        .dispatch_device_event(&alice, "pump-1", serde_json::json!({"on": true}))
+    let alice_grant = state
+        .verify_bearer_grant(
+            &alice_tok,
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64,
+        )
         .unwrap();
-    let mut alice_port = state.open_workspace(&alice).unwrap();
+    assert_eq!(state.sleep_consolidate(&alice_grant).unwrap(), 1);
+    state.emit_proactive_event(&alice_grant, "sys.check", serde_json::json!({"ok": true}));
+    state
+        .dispatch_device_event(&alice_grant, "pump-1", serde_json::json!({"on": true}))
+        .unwrap();
+    let mut alice_port = state.open_workspace_for_grant(&alice_grant).unwrap();
     alice_port
         .set_preference("theme", "calm", BTreeMap::new())
         .unwrap();
@@ -833,7 +847,16 @@ fn priority_1_2_hardening_restart_persistence_and_real_studio_admin_reads() {
     let nv2: serde_json::Value = serde_json::from_str(&nb2).unwrap();
     assert_eq!(nv2["telemetry"]["consolidation_runs"], 1);
     assert_eq!(nv2["telemetry"]["receipt_inbox_seen"], 1);
-    let alice_port2 = state2.open_workspace(&alice).unwrap();
+    let alice_grant2 = state2
+        .verify_bearer_grant(
+            &alice_tok,
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64,
+        )
+        .unwrap();
+    let alice_port2 = state2.open_workspace_for_grant(&alice_grant2).unwrap();
     assert_eq!(
         alice_port2.get_preference("theme").unwrap().unwrap().value,
         "calm"
@@ -910,6 +933,7 @@ fn scoped_workspace_port_multi_tenant_isolation_and_doc_forget_isolation() {
         is_admin: false,
         scopes: BTreeSet::new(),
         expires_at_ms: future_ms,
+        issued_epoch: 0,
     };
     let carol_claims = AuthClaims {
         token_id: "tok-c".into(),
@@ -917,12 +941,19 @@ fn scoped_workspace_port_multi_tenant_isolation_and_doc_forget_isolation() {
         is_admin: false,
         scopes: BTreeSet::new(),
         expires_at_ms: future_ms,
+        issued_epoch: 0,
     };
     let alice_tok = auth.mint_bearer(&alice_claims).unwrap();
     let carol_tok = auth.mint_bearer(&carol_claims).unwrap();
 
     let docs = AtomicDocumentStore::open_or_create(dir.join("docs.json")).unwrap();
     let state = Arc::new(NodeServerState::try_new(auth, docs, dir.clone()).unwrap());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let alice_claims = state.verify_bearer_grant(&alice_tok, now).unwrap();
+    let carol_claims = state.verify_bearer_grant(&carol_tok, now).unwrap();
     let server = NodeServer::bind("127.0.0.1:0", Arc::clone(&state)).unwrap();
     let addr = server.local_addr();
 
@@ -950,7 +981,7 @@ fn scoped_workspace_port_multi_tenant_isolation_and_doc_forget_isolation() {
     };
     let cands = induce_repeated_skills(&[mk("t1"), mk("t2")], 2, 2);
     {
-        let mut ap = state.open_workspace(&alice).unwrap();
+        let mut ap = state.open_workspace_for_grant(&alice_claims).unwrap();
         ap.promote_skill(
             &cands[0],
             &CandidatePromotion {
@@ -1162,12 +1193,21 @@ fn scoped_workspace_port_multi_tenant_isolation_and_doc_forget_isolation() {
         serde_json::from_str::<serde_json::Value>(&csb2).unwrap()["count"],
         0
     );
+    let carol_claims2 = state2
+        .verify_bearer_grant(
+            &carol_tok,
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64,
+        )
+        .unwrap();
     let cq2 = dispatch_catalog_http_real(
         &state2,
         ep_query,
         BTreeMap::new(),
         None,
-        Some(&carol_claims),
+        Some(&carol_claims2),
         br#"{"query":"beta public"}"#,
         1000,
     );
@@ -1233,10 +1273,20 @@ fn fail_closed_startup_on_corrupt_auth_and_catalog_malformed_json_400() {
         is_admin: false,
         scopes: BTreeSet::new(),
         expires_at_ms: future_ms,
+        issued_epoch: 0,
     };
     let alice_tok = auth.mint_bearer(&alice_claims).unwrap();
     let docs = AtomicDocumentStore::open_or_create(dir.join("docs.json")).unwrap();
     let state = Arc::new(NodeServerState::try_new(auth, docs, dir.clone()).unwrap());
+    let alice_claims = state
+        .verify_bearer_grant(
+            &alice_tok,
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64,
+        )
+        .unwrap();
     let server = NodeServer::bind("127.0.0.1:0", Arc::clone(&state)).unwrap();
     let addr = server.local_addr();
 
@@ -1261,7 +1311,7 @@ fn fail_closed_startup_on_corrupt_auth_and_catalog_malformed_json_400() {
     }
 
     let snap_path = {
-        let p = state.open_workspace(&alice).unwrap();
+        let p = state.open_workspace_for_grant(&alice_claims).unwrap();
         partition_snapshot_path(&dir, p.workspace().partition())
     };
     std::fs::write(&snap_path, b"corrupt-snapshot-bytes").unwrap();
@@ -1305,7 +1355,10 @@ fn migrate_sqlite_into_workspace_zero_tenant_arg_quarantine_and_idempotency() {
         workspace_id: "w_main".into(),
         principal_id: "alice".into(),
     };
-    let mut port = state.open_workspace(&alice).unwrap();
+    let alice_grant = state
+        .issue_local_grant(alice, BTreeSet::new(), false, 60_000)
+        .unwrap();
+    let mut port = state.open_workspace_for_grant(&alice_grant).unwrap();
     let mut aliases = LegacyAliasMap::new();
     let engine = DataMigrationEngine::new();
 
@@ -1360,5 +1413,168 @@ fn migrate_sqlite_into_workspace_zero_tenant_arg_quarantine_and_idempotency() {
     assert_eq!(r2.migration.writes_performed, 0);
     assert_eq!(r2.migration.quarantined_count, 2);
     assert_eq!(r2.migration.target_digest, r1.migration.target_digest);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn b1_authorization_epoch_revocation_cross_process_and_same_tenant_isolation() {
+    let dir = tmp_dir("b1_auth_matrix");
+    let secret = "test-strong-secret-0123456789abcdef";
+    let mut auth = AuthService::new(secret);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let future_ms = now + 600_000;
+
+    let p_w1_a = SessionKey {
+        tenant_id: "t_same".into(),
+        workspace_id: "w1".into(),
+        principal_id: "alice".into(),
+    };
+    let p_w1_b = SessionKey {
+        tenant_id: "t_same".into(),
+        workspace_id: "w1".into(),
+        principal_id: "bob".into(),
+    };
+    let p_w2_a = SessionKey {
+        tenant_id: "t_same".into(),
+        workspace_id: "w2".into(),
+        principal_id: "alice".into(),
+    };
+    let admin = SessionKey {
+        tenant_id: "t_same".into(),
+        workspace_id: "w1".into(),
+        principal_id: "root".into(),
+    };
+    auth.open_session("s1".into(), p_w1_a.clone(), future_ms);
+    auth.open_session("s2".into(), p_w1_b.clone(), future_ms);
+    auth.open_session("s3".into(), p_w2_a.clone(), future_ms);
+    let old_alice_tok = auth
+        .mint_bearer(&AuthClaims {
+            token_id: "tok-a-old".into(),
+            key: p_w1_a.clone(),
+            is_admin: false,
+            scopes: BTreeSet::from(["kb.read".into(), "state.write".into()]),
+            expires_at_ms: future_ms,
+            issued_epoch: 0,
+        })
+        .unwrap();
+    let bob_tok = auth
+        .mint_bearer(&AuthClaims {
+            token_id: "tok-b".into(),
+            key: p_w1_b.clone(),
+            is_admin: false,
+            scopes: BTreeSet::from(["kb.read".into()]),
+            expires_at_ms: future_ms,
+            issued_epoch: 0,
+        })
+        .unwrap();
+    let w2_tok = auth
+        .mint_bearer(&AuthClaims {
+            token_id: "tok-w2".into(),
+            key: p_w2_a.clone(),
+            is_admin: false,
+            scopes: BTreeSet::from(["kb.read".into()]),
+            expires_at_ms: future_ms,
+            issued_epoch: 0,
+        })
+        .unwrap();
+    let expired_tok = auth
+        .mint_bearer(&AuthClaims {
+            token_id: "tok-exp".into(),
+            key: p_w1_b.clone(),
+            is_admin: false,
+            scopes: BTreeSet::from(["kb.read".into()]),
+            expires_at_ms: now.saturating_sub(1),
+            issued_epoch: 0,
+        })
+        .unwrap();
+    let admin_tok = auth
+        .mint_bearer(&AuthClaims {
+            token_id: "tok-root".into(),
+            key: admin,
+            is_admin: true,
+            scopes: BTreeSet::new(),
+            expires_at_ms: future_ms,
+            issued_epoch: 0,
+        })
+        .unwrap();
+
+    let docs = AtomicDocumentStore::open_or_create(dir.join("docs.json")).unwrap();
+    let state = Arc::new(NodeServerState::try_new(auth, docs, dir.clone()).unwrap());
+    let g_a_old = state.verify_bearer_grant(&old_alice_tok, now).unwrap();
+    let g_b = state.verify_bearer_grant(&bob_tok, now).unwrap();
+    let g_w2 = state.verify_bearer_grant(&w2_tok, now).unwrap();
+    let g_admin = state.verify_bearer_grant(&admin_tok, now).unwrap();
+    assert!(state.verify_bearer_grant(&expired_tok, now).is_err());
+
+    // 1. Different principal & different workspace in the same tenant are isolated.
+    let mut pa = state.open_workspace_for_grant(&g_a_old).unwrap();
+    pa.set_preference("k", "alice_w1", BTreeMap::new()).unwrap();
+    let pb = state.open_workspace_for_grant(&g_b).unwrap();
+    let pw2 = state.open_workspace_for_grant(&g_w2).unwrap();
+    assert!(pb.get_preference("k").unwrap().is_none());
+    assert!(pw2.get_preference("k").unwrap().is_none());
+
+    // 2. Revoking Alice fences old handle, old VerifiedGrant, and old token PERMANENTLY
+    //    even after re-granting Alice a fresh session!
+    let ws_handle_old = pa.workspace();
+    state.revoke_principal_now(p_w1_a.clone()).unwrap();
+    assert!(!state.host.is_handle_live(ws_handle_old));
+    assert!(state.verify_grant_live(&g_a_old, now).is_err());
+    assert!(state.open_workspace_for_grant(&g_a_old).is_err());
+
+    // Re-grant Alice -> new token works, OLD token/grant/handle stay DEAD!
+    let new_alice_tok = {
+        let mut a = state.auth.lock().unwrap();
+        a.open_session("s1-new".into(), p_w1_a.clone(), future_ms);
+        a.save_state_to_file(&dir.join("auth_state.json")).unwrap();
+        a.mint_bearer(&AuthClaims {
+            token_id: "tok-a-new".into(),
+            key: p_w1_a.clone(),
+            is_admin: false,
+            scopes: BTreeSet::from(["kb.read".into()]),
+            expires_at_ms: future_ms,
+            issued_epoch: 0,
+        })
+        .unwrap()
+    };
+    assert!(state.verify_bearer_grant(&old_alice_tok, now).is_err());
+    assert!(state.verify_grant_live(&g_a_old, now).is_err());
+    assert!(!state.host.is_handle_live(ws_handle_old));
+    let g_a_new = state.verify_bearer_grant(&new_alice_tok, now).unwrap();
+    assert!(g_a_new.epoch() > g_a_old.epoch());
+
+    // 3. Cross-process revocation written to auth_state.json fences Bob immediately.
+    let mut external_auth = AuthService::new(secret);
+    external_auth
+        .load_and_merge_state(&dir.join("auth_state.json"))
+        .unwrap();
+    external_auth.revoke_principal(p_w1_b.clone());
+    external_auth
+        .save_state_to_file(&dir.join("auth_state.json"))
+        .unwrap();
+    assert!(state.verify_grant_live(&g_b, now).is_err());
+    assert!(state.open_workspace_for_grant(&g_b).is_err());
+
+    // 4. Admin read-only audit works without granting Bob access on state.host.
+    assert!(!state.host.has_active_grant(
+        &p_w1_b.tenant_id,
+        &p_w1_b.workspace_id,
+        &p_w1_b.principal_id
+    ));
+    assert!(state
+        .read_operational_for_admin_audit(&g_admin, &p_w1_b)
+        .is_ok());
+    assert!(!state.host.has_active_grant(
+        &p_w1_b.tenant_id,
+        &p_w1_b.workspace_id,
+        &p_w1_b.principal_id
+    ));
+    assert!(state
+        .read_operational_for_admin_audit(&g_a_new, &p_w1_b)
+        .is_err());
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -30,7 +30,7 @@ use hbllm_hcir_kernel::{
 use hbllm_hcir_vm::Scheduler;
 use serde::{Deserialize, Serialize};
 
-use crate::auth::SessionKey;
+use crate::auth::{SessionKey, VerifiedGrant};
 use crate::hcir_handlers::InterventionRecord;
 use crate::server::EmotionEntry;
 
@@ -71,15 +71,25 @@ pub struct WorkspaceOperationalState {
     pub receipt_inbox: DurableReceiptInbox,
 }
 
-/// Zero-`tenant_id` scoped handle bundling `WorkspaceRuntime`, homoiconic graph mind
-/// reads/writes, and atomic per-partition operational state transactions.
+/// Zero-`tenant_id` sealed scoped handle bundling a verified [`VerifiedGrant`],
+/// [`WorkspaceRuntime`], homoiconic graph mind reads/writes, and atomic per-partition
+/// operational state transactions (`B1`).
 pub struct ScopedWorkspacePort {
+    grant: VerifiedGrant,
     rt: WorkspaceRuntime,
 }
 
 impl ScopedWorkspacePort {
-    pub fn new(rt: WorkspaceRuntime) -> Self {
-        Self { rt }
+    pub(crate) fn new(grant: VerifiedGrant, rt: WorkspaceRuntime) -> Self {
+        Self { grant, rt }
+    }
+
+    pub fn grant(&self) -> &VerifiedGrant {
+        &self.grant
+    }
+
+    pub fn verify_disk_healthy(&self) -> Result<(), String> {
+        self.rt.verify_disk_healthy().map_err(|e| format!("{e:?}"))
     }
 
     pub fn workspace(&self) -> &WorkspaceHandle {

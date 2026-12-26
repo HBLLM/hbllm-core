@@ -5,7 +5,7 @@
 //! Zero generic placeholder `200 OK` responses, zero external network sockets,
 //! zero Python fallback, `#![forbid(unsafe_code)]`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
 
 use hbllm_hcir_codec::{
@@ -18,7 +18,7 @@ use hbllm_hcir_cognition::{ClaimEntry, FeedbackOutcome, IntegratedRequest, Pendi
 use hbllm_hcir_vm::{BranchMode, CognitiveMode, CognitiveStatus, EffectIntent, TransportOutcome};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::AuthClaims;
+use crate::auth::VerifiedGrant;
 use crate::entrypoints::{base64_encode, EntrypointDescriptor, EntrypointDisposition};
 use crate::plugins::adapter_disposition_manifest;
 use crate::server::NodeServerState;
@@ -66,9 +66,9 @@ impl HttpReply {
 
 fn open_port(
     state: &NodeServerState,
-    key: &crate::auth::SessionKey,
+    grant: &VerifiedGrant,
 ) -> Result<ScopedWorkspacePort, String> {
-    state.open_workspace(key)
+    state.open_workspace_for_grant(grant)
 }
 
 fn parse_catalog_json_body(body: &[u8]) -> Result<serde_json::Value, String> {
@@ -179,7 +179,7 @@ pub fn dispatch_catalog_http_real(
     ep: &EntrypointDescriptor,
     path_params: BTreeMap<String, String>,
     query: Option<&str>,
-    claims: Option<&AuthClaims>,
+    claims: Option<&VerifiedGrant>,
     body: &[u8],
     now_ms: u64,
 ) -> HttpReply {
@@ -249,20 +249,20 @@ pub fn dispatch_catalog_http_real(
     }
 
     // All non-health routes require authenticated claims.
-    let Some(c) = claims else {
+    let Some(grant) = claims else {
         return HttpReply::json(
             401,
             "Unauthorized",
             &serde_json::json!({"error": "unauthorized"}),
         );
     };
-    let key = &c.key;
+    let key = grant.key();
 
     match (ep.method, canonical_path) {
         // ── Chat / Turn / Streaming Aliases ─────────────────────────────────
         ("POST", "/v1/turn") => {
             let req = extract_chat_request(&payload, "chat");
-            match state.process_dialogue(key, &req) {
+            match state.process_dialogue(grant, &req) {
                 Ok(receipt) => {
                     if ep.path_or_symbol == "/v1/chat/completions" {
                         let summary = format!(
@@ -304,7 +304,7 @@ pub fn dispatch_catalog_http_real(
         }
         ("POST", "/v1/turn/stream") => {
             let req = extract_chat_request(&payload, "stream");
-            match state.process_dialogue(key, &req) {
+            match state.process_dialogue(grant, &req) {
                 Ok(receipt) => {
                     let ev = format!(
                         "data: {}\n\n",
@@ -318,6 +318,13 @@ pub fn dispatch_catalog_http_real(
 
         // ── Admin Revoke Alias (`/studio/rbac/revoke` -> `/v1/admin/revoke`) ─
         ("POST", "/v1/admin/revoke") => {
+            if !grant.is_admin() {
+                return HttpReply::json(
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": "admin role required"}),
+                );
+            }
             let target = crate::auth::SessionKey {
                 tenant_id: extract_str(&payload, &["tenant_id"])
                     .unwrap_or(&key.tenant_id)
@@ -329,12 +336,7 @@ pub fn dispatch_catalog_http_real(
                     .unwrap_or("")
                     .to_string(),
             };
-            state
-                .auth
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .revoke_principal(target.clone());
-            if let Err(e) = state.persist_auth() {
+            if let Err(e) = state.revoke_principal_now(target.clone()) {
                 return HttpReply::json(
                     500,
                     "Internal Server Error",
@@ -380,7 +382,7 @@ pub fn dispatch_catalog_http_real(
                 })
                 .unwrap_or_default();
             let expected = payload.get("expected_generation").and_then(|v| v.as_u64());
-            let port = match open_port(state, key) {
+            let port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -414,7 +416,7 @@ pub fn dispatch_catalog_http_real(
                         .filter_map(|x| x.as_str().map(str::to_string))
                         .collect()
                 });
-            let port = match open_port(state, key) {
+            let port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -477,14 +479,18 @@ pub fn dispatch_catalog_http_real(
         }
         ("POST", "/v1/large-io/discover-math") => {
             let out = state.execute_capability(
-                key,
+                grant,
                 "math.discover",
                 BranchMode::Live,
                 CognitiveMode::Propose,
-                &BTreeSet::from(["math.propose".to_string()]),
                 &payload,
             );
-            HttpReply::json(200, "OK", &serde_json::to_value(out).unwrap_or_default())
+            let code = if out.status == CognitiveStatus::Denied {
+                403
+            } else {
+                200
+            };
+            HttpReply::json(code, "OK", &serde_json::to_value(out).unwrap_or_default())
         }
         ("POST", "/v1/math/eval") => {
             let cap = extract_str(&payload, &["capability"]).unwrap_or("math.eval");
@@ -495,17 +501,11 @@ pub fn dispatch_catalog_http_real(
                     &serde_json::json!({"error": "only math.* capabilities allowed on /v1/math/eval"}),
                 );
             }
-            let scope = if cap == "math.discover" {
-                "math.propose"
-            } else {
-                "math.read"
-            };
             let out = state.execute_capability(
-                key,
+                grant,
                 cap,
                 BranchMode::Live,
                 CognitiveMode::ReadOnly,
-                &BTreeSet::from([scope.to_string()]),
                 &payload,
             );
             let code = if matches!(
@@ -513,6 +513,8 @@ pub fn dispatch_catalog_http_real(
                 CognitiveStatus::Ok | CognitiveStatus::ProposalOnly
             ) {
                 200
+            } else if out.status == CognitiveStatus::Denied {
+                403
             } else {
                 400
             };
@@ -520,7 +522,7 @@ pub fn dispatch_catalog_http_real(
         }
         ("POST", "/v1/documents/forget") => {
             let doc_id = extract_str(&payload, &["doc_id", "id"]).unwrap_or("");
-            let port = match open_port(state, key) {
+            let port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -543,7 +545,7 @@ pub fn dispatch_catalog_http_real(
         }
         ("POST", "/collections") => {
             let cid = extract_str(&payload, &["collection_id", "id", "name"]).unwrap_or("default");
-            let mut port = match open_port(state, key) {
+            let mut port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -570,7 +572,7 @@ pub fn dispatch_catalog_http_real(
             )
         }
         ("GET", "/collections") => {
-            let port = match open_port(state, key) {
+            let port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -622,7 +624,7 @@ pub fn dispatch_catalog_http_real(
                     extract_str(&payload, &["text", "content"]).map(|t| vec![t.to_string()])
                 })
                 .unwrap_or_default();
-            let mut port = match open_port(state, key) {
+            let mut port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -666,7 +668,7 @@ pub fn dispatch_catalog_http_real(
                 .get("collection_id")
                 .map(String::as_str)
                 .unwrap_or("default");
-            let port = match open_port(state, key) {
+            let port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -702,7 +704,7 @@ pub fn dispatch_catalog_http_real(
                 .get("collection_id")
                 .map(String::as_str)
                 .unwrap_or("default");
-            let port = match open_port(state, key) {
+            let port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -749,7 +751,7 @@ pub fn dispatch_catalog_http_real(
             )
         }
         ("GET", "/collections/{collection_id}/conflicts") => {
-            let port = match open_port(state, key) {
+            let port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -789,7 +791,7 @@ pub fn dispatch_catalog_http_real(
                 resolved: false,
                 resolution: None,
             };
-            let mut port = match open_port(state, key) {
+            let mut port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -829,25 +831,33 @@ pub fn dispatch_catalog_http_real(
         // ── Kernel Agents (real NativeCapabilityRegistry calls) ─────────────
         ("GET", "/v1/kernel/agents") => {
             let out = state.execute_capability(
-                key,
+                grant,
                 "agents.list",
                 BranchMode::Live,
                 CognitiveMode::ReadOnly,
-                &BTreeSet::from(["kb.read".to_string()]),
                 &payload,
             );
-            HttpReply::json(200, "OK", &serde_json::to_value(out).unwrap_or_default())
+            let code = if out.status == CognitiveStatus::Denied {
+                403
+            } else {
+                200
+            };
+            HttpReply::json(code, "OK", &serde_json::to_value(out).unwrap_or_default())
         }
         ("POST", "/v1/kernel/agents/register") => {
             let out = state.execute_capability(
-                key,
+                grant,
                 "agents.register",
                 BranchMode::Live,
                 CognitiveMode::Execute,
-                &BTreeSet::from(["state.write".to_string()]),
                 &payload,
             );
-            HttpReply::json(200, "OK", &serde_json::to_value(out).unwrap_or_default())
+            let code = if out.status == CognitiveStatus::Denied {
+                403
+            } else {
+                200
+            };
+            HttpReply::json(code, "OK", &serde_json::to_value(out).unwrap_or_default())
         }
         ("POST", "/v1/kernel/agents/delegate") => {
             let mut args = payload.clone();
@@ -856,26 +866,34 @@ pub fn dispatch_catalog_http_real(
                     .or_insert_with(|| serde_json::json!(aid));
             }
             let out = state.execute_capability(
-                key,
+                grant,
                 "agents.delegate",
                 BranchMode::Live,
                 CognitiveMode::Execute,
-                &BTreeSet::from(["state.write".to_string()]),
                 &args,
             );
-            HttpReply::json(200, "OK", &serde_json::to_value(out).unwrap_or_default())
+            let code = if out.status == CognitiveStatus::Denied {
+                403
+            } else {
+                200
+            };
+            HttpReply::json(code, "OK", &serde_json::to_value(out).unwrap_or_default())
         }
         ("DELETE", "/v1/kernel/agents/{agent_id}") => {
             let aid = path_params.get("agent_id").cloned().unwrap_or_default();
             let out = state.execute_capability(
-                key,
+                grant,
                 "agents.remove",
                 BranchMode::Live,
                 CognitiveMode::Execute,
-                &BTreeSet::from(["state.write".to_string()]),
                 &serde_json::json!({"agent_id": aid}),
             );
-            HttpReply::json(200, "OK", &serde_json::to_value(out).unwrap_or_default())
+            let code = if out.status == CognitiveStatus::Denied {
+                403
+            } else {
+                200
+            };
+            HttpReply::json(code, "OK", &serde_json::to_value(out).unwrap_or_default())
         }
 
         // ── Audio / Speech Perception (`hbllm_perception_rs`) ───────────────
@@ -951,7 +969,7 @@ pub fn dispatch_catalog_http_real(
                     &serde_json::json!({"error": "device_id required"}),
                 );
             }
-            let port = match open_port(state, key) {
+            let port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -1031,7 +1049,7 @@ pub fn dispatch_catalog_http_real(
                 .get("device_id")
                 .map(String::as_str)
                 .unwrap_or("");
-            let mut port = match open_port(state, key) {
+            let mut port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -1060,7 +1078,7 @@ pub fn dispatch_catalog_http_real(
             )
         }
         ("GET", p) if p.starts_with("/v1/devices") => {
-            let port = match open_port(state, key) {
+            let port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -1102,14 +1120,14 @@ pub fn dispatch_catalog_http_real(
                 .cloned()
                 .or_else(|| extract_str(&payload, &["device_id"]).map(str::to_string))
                 .unwrap_or_else(|| "default-device".to_string());
-            match state.dispatch_device_event(key, &dev_id, payload) {
+            match state.dispatch_device_event(grant, &dev_id, payload) {
                 Ok(v) => HttpReply::json(200, "OK", &v),
                 Err(e) => HttpReply::json(400, "Bad Request", &serde_json::json!({"error": e})),
             }
         }
 
         // ── Federation Mailbox ──────────────────────────────────────────────
-        ("POST", "/v1/federation/mailbox") => match state.coordinate_agents(key, payload) {
+        ("POST", "/v1/federation/mailbox") => match state.coordinate_agents(grant, payload) {
             Ok(depth) => HttpReply::json(
                 200,
                 "OK",
@@ -1138,7 +1156,7 @@ pub fn dispatch_catalog_http_real(
         ("GET", "/interventions")
         | ("GET", "/interventions/delegations")
         | ("GET", "/interventions/stream") => {
-            let port = match open_port(state, key) {
+            let port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -1178,7 +1196,7 @@ pub fn dispatch_catalog_http_real(
                 .get("intervention_id")
                 .map(String::as_str)
                 .unwrap_or("");
-            let port = match open_port(state, key) {
+            let port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -1213,7 +1231,7 @@ pub fn dispatch_catalog_http_real(
             let res_txt = extract_str(&payload, &["resolution", "decision"])
                 .unwrap_or("approved")
                 .to_string();
-            let mut port = match open_port(state, key) {
+            let mut port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -1265,7 +1283,7 @@ pub fn dispatch_catalog_http_real(
 
         // ── Knowledge Graph, Sync, Feedback, Rules, Epistemics ──────────────
         ("POST", "/sync/semantic") | ("POST", "/sync/episodic") => {
-            let mut port = match open_port(state, key) {
+            let mut port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -1388,7 +1406,7 @@ pub fn dispatch_catalog_http_real(
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(6usize)
                 .min(16);
-            let port = match open_port(state, key) {
+            let port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -1416,7 +1434,7 @@ pub fn dispatch_catalog_http_real(
             )
         }
         ("GET", "/knowledge/stats") => {
-            let port = match open_port(state, key) {
+            let port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -1460,7 +1478,7 @@ pub fn dispatch_catalog_http_real(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(2)
                 .min(4) as usize;
-            let port = match open_port(state, key) {
+            let port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -1489,7 +1507,7 @@ pub fn dispatch_catalog_http_real(
         }
         ("GET", "/knowledge/{entity}") => {
             let entity = path_params.get("entity").map(String::as_str).unwrap_or("");
-            let port = match open_port(state, key) {
+            let port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -1507,7 +1525,7 @@ pub fn dispatch_catalog_http_real(
             )
         }
         ("GET", "/rules") => {
-            let port = match open_port(state, key) {
+            let port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -1535,7 +1553,7 @@ pub fn dispatch_catalog_http_real(
             )
         }
         (_, "/memory/{session_id}") => {
-            let port = match open_port(state, key) {
+            let port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -1590,7 +1608,7 @@ pub fn dispatch_catalog_http_real(
                     )
                 }
             };
-            let mut port = match open_port(state, key) {
+            let mut port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -1623,7 +1641,7 @@ pub fn dispatch_catalog_http_real(
                 .get("tier_name")
                 .map(String::as_str)
                 .unwrap_or("persistent");
-            let port = match open_port(state, key) {
+            let port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -1650,7 +1668,7 @@ pub fn dispatch_catalog_http_real(
             )
         }
         ("GET", "/studio/epistemics/status") => {
-            let port = match open_port(state, key) {
+            let port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -1688,7 +1706,7 @@ pub fn dispatch_catalog_http_real(
         }
         ("GET", "/studio/epistemics/contradictions")
         | ("POST", "/studio/epistemics/contradictions/scan") => {
-            let port = match open_port(state, key) {
+            let port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -1715,7 +1733,7 @@ pub fn dispatch_catalog_http_real(
                 &serde_json::json!({"contradictions": pairs, "count": pairs.len()}),
             )
         }
-        ("POST", "sleep_consolidate") => match state.sleep_consolidate(key) {
+        ("POST", "sleep_consolidate") => match state.sleep_consolidate(grant) {
             Ok(runs) => {
                 HttpReply::json(200, "OK", &serde_json::json!({"consolidation_runs": runs}))
             }
@@ -1729,7 +1747,7 @@ pub fn dispatch_catalog_http_real(
         // ── Personalization & Task Proposals ────────────────────────────────
         ("GET", "/personalization/profile") => {
             let pref_key = qparams.get("key").map(String::as_str).unwrap_or("default");
-            let port = match open_port(state, key) {
+            let port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -1768,7 +1786,7 @@ pub fn dispatch_catalog_http_real(
         ("PATCH", "/personalization/profile") => {
             let pref_key = extract_str(&payload, &["key"]).unwrap_or("default");
             let pref_val = extract_str(&payload, &["value"]).unwrap_or("");
-            let mut port = match open_port(state, key) {
+            let mut port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -1790,7 +1808,7 @@ pub fn dispatch_catalog_http_real(
             }
         }
         ("DELETE", "/personalization/profile") => {
-            let mut port = match open_port(state, key) {
+            let mut port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
                     return HttpReply::json(
@@ -1818,14 +1836,18 @@ pub fn dispatch_catalog_http_real(
         }
         ("POST", "/v1/tasks/propose") => {
             let out = state.execute_capability(
-                key,
+                grant,
                 "planning.expand",
                 BranchMode::Live,
                 CognitiveMode::Propose,
-                &BTreeSet::from(["planning.read".to_string()]),
                 &payload,
             );
-            HttpReply::json(200, "OK", &serde_json::to_value(out).unwrap_or_default())
+            let code = if out.status == CognitiveStatus::Denied {
+                403
+            } else {
+                200
+            };
+            HttpReply::json(code, "OK", &serde_json::to_value(out).unwrap_or_default())
         }
 
         // ── Plugins (`.hbpkg` quarantine) ───────────────────────────────────
