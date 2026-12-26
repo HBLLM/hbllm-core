@@ -28,7 +28,8 @@ pub use effects::{
     ActionDispatchHandle, ActionValidationGateway, AfterReserveHook, DeviceDispatchOwner,
     EffectIntent, EffectLifecycleState, EffectOperationLedger, EffectRecord,
     IndependentOutcomeEvidence, ObservationIngestorHandle, ReconciliationHandle,
-    RewardIssuanceHandle, SourceAdminHandle, TransportOutcome, TrustedObservationRecord,
+    RewardIssuanceHandle, RewardOutboxState, SourceAdminHandle, TransportOutcome,
+    TrustedObservationRecord,
 };
 pub use executive::{
     BusEvent, ConsolidationBatch, ConsolidationRun, ConsolidationState, EpistemicSupport, EventBus,

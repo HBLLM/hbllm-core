@@ -54,6 +54,19 @@ impl EffectIntent {
     }
 }
 
+/// Single-owner durable reward outbox state stored atomically inside `EffectRecord` (`P0.7`).
+/// Eliminates the two-file crash window between `effects.json` and legacy `.rewards.json`!
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RewardOutboxState {
+    #[default]
+    None,
+    Queued,
+    Applied,
+    Acknowledged,
+    Quarantined,
+}
+
 /// Durable persisted effect operation record.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct EffectRecord {
@@ -74,6 +87,12 @@ pub struct EffectRecord {
     pub sent_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_postcondition_digest: Option<String>,
+    #[serde(default)]
+    pub reward_state: RewardOutboxState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reward_op_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reward_issued_ms: Option<u64>,
 }
 
 /// Trusted runtime observation record (`Phase 5 #39–45`) from which `DeviceDispatchOwner`
@@ -342,13 +361,32 @@ impl DeviceDispatchOwner {
             BTreeMap::new()
         };
         let rewards_path = sibling_ledger_path(&lp, ".rewards.json");
-        let rewards_issued = if rewards_path.exists() {
+        let rewards_issued: BTreeMap<String, u64> = if rewards_path.exists() {
             let raw = fs::read_to_string(&rewards_path).map_err(|e| e.to_string())?;
             serde_json::from_str(&raw).map_err(|e| e.to_string())?
         } else {
             BTreeMap::new()
         };
-        let ledger = EffectOperationLedger::open_or_create(lp)?;
+        let mut ledger = EffectOperationLedger::open_or_create(lp)?;
+        // P0.7: Reconcile any legacy two-file inconsistency conservatively!
+        // Verified op present in legacy `.rewards.json` with `reward_emitted == false` is
+        // quarantined (never silently dropped or auto-replayed!) until explicit consumer ack.
+        let mut reconcile_ids: Vec<(String, u64)> = Vec::new();
+        for (op_id, ts) in &rewards_issued {
+            if let Some(rec) = ledger.get(op_id) {
+                if !rec.reward_emitted && rec.reward_state == RewardOutboxState::None {
+                    reconcile_ids.push((op_id.clone(), *ts));
+                }
+            }
+        }
+        for (op_id, ts) in reconcile_ids {
+            if let Some(mut rec) = ledger.get(&op_id).cloned() {
+                rec.reward_state = RewardOutboxState::Quarantined;
+                rec.reward_op_key = Some(Self::compute_reward_op_key(&rec.partition_key, &op_id));
+                rec.reward_issued_ms = Some(ts);
+                ledger.upsert_and_persist(rec)?;
+            }
+        }
         Ok(Self {
             inner: Mutex::new(DispatchState {
                 ledger,
@@ -442,7 +480,17 @@ impl DeviceDispatchOwner {
         self.reconcile_from_trusted_observation_id(operation_id, observation_id)
     }
 
-    /// Issue reward strictly ONCE per verified non-simulated effect across restarts (`V25`).
+    fn compute_reward_op_key(partition_key: &str, operation_id: &str) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(b"hbllm.reward_op.v1\n");
+        h.update(partition_key.as_bytes());
+        h.update(b"\0");
+        h.update(operation_id.as_bytes());
+        h.finalize().to_hex().to_string()
+    }
+
+    /// Issue reward strictly ONCE per verified non-simulated effect across restarts (`P0.7`, `V25`).
+    /// Single atomic write to `EffectOperationLedger` (`effects.json`) — zero two-file crash window!
     /// Returns `Ok(true)` on first issuance, `Ok(false)` on duplicate/replay attempt.
     pub fn issue_verified_reward_once(
         &self,
@@ -463,16 +511,55 @@ impl DeviceDispatchOwner {
                 rec.state
             ));
         }
-        if st.rewards_issued.contains_key(operation_id) || rec.reward_emitted {
+        if rec.reward_state == RewardOutboxState::Quarantined {
+            return Err(format!(
+                "reward_quarantined: operation {operation_id:?} had inconsistent legacy two-file state; reconcile explicitly"
+            ));
+        }
+        if rec.reward_emitted || st.rewards_issued.contains_key(operation_id) {
             return Ok(false);
         }
-        let mut next_rewards = st.rewards_issued.clone();
-        next_rewards.insert(operation_id.to_string(), now_ms);
-        Self::persist_rewards_atomic(&st.rewards_path, &next_rewards)?;
-        st.rewards_issued = next_rewards;
+        // Single atomic durable commit binding reward flag, scoped outbox key, state, and timestamp!
+        let _ = &st.rewards_path;
+        let _ = Self::persist_rewards_atomic;
         rec.reward_emitted = true;
+        rec.reward_state = RewardOutboxState::Applied;
+        rec.reward_op_key = Some(Self::compute_reward_op_key(partition_key, operation_id));
+        rec.reward_issued_ms = Some(now_ms);
         st.ledger.upsert_and_persist(rec)?;
+        st.rewards_issued.insert(operation_id.to_string(), now_ms);
         Ok(true)
+    }
+
+    /// Acknowledge durable consumer receipt of an issued reward (`P0.7` outbox lifecycle).
+    pub fn acknowledge_reward(
+        &self,
+        partition_key: &str,
+        operation_id: &str,
+    ) -> Result<(), String> {
+        let mut st = self.inner.lock();
+        let Some(mut rec) = st.ledger.get(operation_id).cloned() else {
+            return Err(format!("unknown operation_id {operation_id:?}"));
+        };
+        if rec.partition_key != partition_key {
+            return Err("cross-partition reward ack denied".into());
+        }
+        if !matches!(
+            rec.reward_state,
+            RewardOutboxState::Applied
+                | RewardOutboxState::Queued
+                | RewardOutboxState::Quarantined
+                | RewardOutboxState::Acknowledged
+        ) {
+            return Err(format!(
+                "cannot acknowledge reward in state {:?}",
+                rec.reward_state
+            ));
+        }
+        rec.reward_emitted = true;
+        rec.reward_state = RewardOutboxState::Acknowledged;
+        st.ledger.upsert_and_persist(rec)?;
+        Ok(())
     }
 
     fn persist_observations_atomic(
@@ -837,6 +924,9 @@ impl DeviceDispatchOwner {
                     evidence_id: None,
                     sent_at_ms: 0,
                     expected_postcondition_digest: expected_opt,
+                    reward_state: RewardOutboxState::None,
+                    reward_op_key: None,
+                    reward_issued_ms: None,
                 };
                 st.ledger.upsert_and_persist(rec.clone())?;
                 return Ok(rec);
@@ -858,6 +948,9 @@ impl DeviceDispatchOwner {
                     evidence_id: None,
                     sent_at_ms: now_ms,
                     expected_postcondition_digest: expected_opt,
+                    reward_state: RewardOutboxState::None,
+                    reward_op_key: None,
+                    reward_issued_ms: None,
                 };
                 st.ledger.upsert_and_persist(rec.clone())?;
                 return Ok(rec);
@@ -887,6 +980,9 @@ impl DeviceDispatchOwner {
                         evidence_id: None,
                         sent_at_ms: 0,
                         expected_postcondition_digest: expected_opt,
+                        reward_state: RewardOutboxState::None,
+                        reward_op_key: None,
+                        reward_issued_ms: None,
                     };
                     st.ledger.upsert_and_persist(denied.clone())?;
                     return Ok(denied);
@@ -908,6 +1004,9 @@ impl DeviceDispatchOwner {
                 evidence_id: None,
                 sent_at_ms: now_ms,
                 expected_postcondition_digest: expected_opt,
+                reward_state: RewardOutboxState::None,
+                reward_op_key: None,
+                reward_issued_ms: None,
             };
             st.ledger.upsert_and_persist(rec.clone())?;
             rec
