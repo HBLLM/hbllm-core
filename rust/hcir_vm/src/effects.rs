@@ -149,9 +149,7 @@ impl EffectOperationLedger {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
         }
-        let tmp = self
-            .path
-            .with_extension(format!("tmp.{}", std::process::id()));
+        let tmp = sibling_ledger_path(&self.path, &format!(".tmp.{}", std::process::id()));
         let bytes = serde_json::to_vec_pretty(map).map_err(|e| e.to_string())?;
         {
             let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
@@ -323,19 +321,27 @@ fn is_eligible_verification_use(allowed_use: &str) -> bool {
     )
 }
 
+/// Derive an unambiguous sibling path by appending `suffix` to the full ledger filename.
+/// Avoids `Path::with_extension()` stripping version/timestamp suffixes and colliding across ledgers!
+fn sibling_ledger_path(ledger_path: &Path, suffix: &str) -> PathBuf {
+    let mut s = ledger_path.as_os_str().to_os_string();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
 impl DeviceDispatchOwner {
     /// Open durable ledger and sibling trusted observation store with default-deny
     /// device ownership and default-deny trusted source registration on restart (`A4`).
     pub fn open(ledger_path: impl Into<PathBuf>) -> Result<Self, String> {
         let lp = ledger_path.into();
-        let observations_path = lp.with_extension("observations.json");
+        let observations_path = sibling_ledger_path(&lp, ".observations.json");
         let observations = if observations_path.exists() {
             let raw = fs::read_to_string(&observations_path).map_err(|e| e.to_string())?;
             serde_json::from_str(&raw).map_err(|e| e.to_string())?
         } else {
             BTreeMap::new()
         };
-        let rewards_path = lp.with_extension("rewards.json");
+        let rewards_path = sibling_ledger_path(&lp, ".rewards.json");
         let rewards_issued = if rewards_path.exists() {
             let raw = fs::read_to_string(&rewards_path).map_err(|e| e.to_string())?;
             serde_json::from_str(&raw).map_err(|e| e.to_string())?
@@ -397,7 +403,7 @@ impl DeviceDispatchOwner {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
         }
-        let tmp = path.with_extension(format!("rew.tmp.{}", std::process::id()));
+        let tmp = sibling_ledger_path(path, &format!(".rew.tmp.{}", std::process::id()));
         let bytes = serde_json::to_vec_pretty(map).map_err(|e| e.to_string())?;
         {
             let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
@@ -478,7 +484,7 @@ impl DeviceDispatchOwner {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
         }
-        let tmp = path.with_extension(format!("obs.tmp.{}", std::process::id()));
+        let tmp = sibling_ledger_path(path, &format!(".obs.tmp.{}", std::process::id()));
         let bytes = serde_json::to_vec_pretty(map).map_err(|e| e.to_string())?;
         {
             let mut f = File::create(&tmp).map_err(|e| e.to_string())?;

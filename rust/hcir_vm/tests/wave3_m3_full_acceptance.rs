@@ -349,7 +349,9 @@ fn g04_a08_pause_after_reserve_revoke_lost_ack_and_restart_default_deny() {
         .expect("dispatch after restart");
     assert_eq!(rec3.state, EffectLifecycleState::Denied);
     assert_eq!(rec3.send_attempts, 0);
-    let _ = std::fs::remove_file(ledger_path);
+    let _ = std::fs::remove_file(&ledger_path);
+    let _ = std::fs::remove_file(format!("{}.observations.json", ledger_path.display()));
+    let _ = std::fs::remove_file(format!("{}.rewards.json", ledger_path.display()));
 }
 
 #[test]
@@ -727,7 +729,9 @@ fn c2_effect_ledger_protects_unknown_and_rejects_mismatched_retries() {
         .reconcile_unknown("op-c2-1", EffectLifecycleState::Failed, "late-conflict")
         .is_err());
 
-    let _ = std::fs::remove_file(ledger_path);
+    let _ = std::fs::remove_file(&ledger_path);
+    let _ = std::fs::remove_file(format!("{}.observations.json", ledger_path.display()));
+    let _ = std::fs::remove_file(format!("{}.rewards.json", ledger_path.display()));
 }
 
 #[test]
