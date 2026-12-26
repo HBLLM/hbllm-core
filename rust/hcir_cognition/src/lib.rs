@@ -33,6 +33,7 @@ pub use hbllm_hcir_kernel::ReceiptFusedSummary;
 pub use integrated::{
     IntegratedAudioInput, IntegratedError, IntegratedEvidenceInput, IntegratedQuantityCheck,
     IntegratedReceipt, IntegratedRequest, IntegratedRuntime, IntegratedVisionInput,
+    TrustedVerificationEnv,
 };
 pub use language::{
     AnswerPlanner, ConstructionGrammar, ConstructionTemplate, DialogueState, EvidenceRetriever,

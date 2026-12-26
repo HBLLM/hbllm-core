@@ -545,3 +545,79 @@ fn a11_response_plan_streaming_revocation_eventbus_scheduler_and_vm_unify_alpha_
     );
     assert_eq!(res.yielded.get("$r1").and_then(|v| v.as_f64()), Some(0.82));
 }
+
+#[test]
+fn c2_effect_ledger_protects_unknown_and_rejects_mismatched_retries() {
+    let ledger_path = tmp_path("c2_effects.json");
+    let owner = Arc::new(DeviceDispatchOwner::open(&ledger_path).unwrap());
+    owner.grant_device("valve-1", "t1/w1", "alice");
+    let payload = r#"{"open":true}"#.to_string();
+    let intent = EffectIntent {
+        operation_id: "op-c2-1".into(),
+        actuator_id: "valve-1".into(),
+        partition_key: "t1/w1".into(),
+        principal_id: "alice".into(),
+        payload_digest: EffectIntent::compute_payload_digest(&payload),
+        payload_json: payload,
+        deadline_ms: 5_000,
+        simulated: false,
+    };
+
+    // 1. Dispatch -> LostAck -> Unknown.
+    let rec = owner
+        .dispatch(&intent, 1_000, None, &|_| TransportOutcome::LostAck)
+        .unwrap();
+    assert_eq!(rec.state, EffectLifecycleState::Unknown);
+    assert!(!rec.reward_emitted);
+
+    // 2. Late/expired retry MUST NOT overwrite Unknown!
+    assert!(owner
+        .dispatch(&intent, 9_999, None, &|_| {
+            TransportOutcome::VerifiedEffect("late".into())
+        })
+        .is_err());
+    assert_eq!(
+        owner.record("op-c2-1").unwrap().state,
+        EffectLifecycleState::Unknown
+    );
+
+    // 3. Simulated retry MUST NOT overwrite Unknown!
+    let mut sim_retry = intent.clone();
+    sim_retry.simulated = true;
+    assert!(owner
+        .dispatch(&sim_retry, 1_000, None, &|_| TransportOutcome::LostAck)
+        .is_err());
+    assert_eq!(
+        owner.record("op-c2-1").unwrap().state,
+        EffectLifecycleState::Unknown
+    );
+
+    // 4. Different payload / different tenant reusing same operation_id MUST fail!
+    let mut diff_payload = intent.clone();
+    diff_payload.payload_json = r#"{"open":false}"#.into();
+    diff_payload.payload_digest = EffectIntent::compute_payload_digest(&diff_payload.payload_json);
+    assert!(owner
+        .dispatch(&diff_payload, 1_000, None, &|_| TransportOutcome::LostAck)
+        .is_err());
+
+    let mut diff_tenant = intent.clone();
+    diff_tenant.partition_key = "t2/w1".into();
+    assert!(owner
+        .dispatch(&diff_tenant, 1_000, None, &|_| TransportOutcome::LostAck)
+        .is_err());
+
+    // 5. Empty evidence rejected; valid independent evidence reconciles once and blocks re-reconcile.
+    assert!(owner
+        .reconcile_unknown("op-c2-1", EffectLifecycleState::Verified, "   ")
+        .is_err());
+    let done = owner
+        .reconcile_unknown("op-c2-1", EffectLifecycleState::Verified, "sensor-obs-99")
+        .unwrap();
+    assert_eq!(done.state, EffectLifecycleState::Verified);
+    assert!(done.reward_emitted);
+    assert!(owner
+        .reconcile_unknown("op-c2-1", EffectLifecycleState::Failed, "late-conflict")
+        .is_err());
+
+    let _ = std::fs::remove_file(ledger_path);
+}

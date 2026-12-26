@@ -96,12 +96,16 @@ impl EffectOperationLedger {
         &self.records
     }
 
+    /// Stage candidate map privately and persist + sync parent dir BEFORE exposing in memory (`C2`).
     pub fn upsert_and_persist(&mut self, record: EffectRecord) -> Result<(), String> {
-        self.records.insert(record.operation_id.clone(), record);
-        self.persist_atomic()
+        let mut candidate = self.records.clone();
+        candidate.insert(record.operation_id.clone(), record);
+        self.persist_map_atomic(&candidate)?;
+        self.records = candidate;
+        Ok(())
     }
 
-    fn persist_atomic(&self) -> Result<(), String> {
+    fn persist_map_atomic(&self, map: &BTreeMap<String, EffectRecord>) -> Result<(), String> {
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -110,31 +114,34 @@ impl EffectOperationLedger {
         let tmp = self
             .path
             .with_extension(format!("tmp.{}", std::process::id()));
-        let bytes = serde_json::to_vec_pretty(&self.records).map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec_pretty(map).map_err(|e| e.to_string())?;
         {
             let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
             f.write_all(&bytes).map_err(|e| e.to_string())?;
             f.sync_all().map_err(|e| e.to_string())?;
         }
         fs::rename(&tmp, &self.path).map_err(|e| e.to_string())?;
-        sync_parent(&self.path);
+        sync_parent(&self.path)?;
         Ok(())
     }
 }
 
 #[cfg(unix)]
-fn sync_parent(path: &Path) {
+fn sync_parent(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            if let Ok(dir) = File::open(parent) {
-                let _ = dir.sync_all();
-            }
+            let dir = File::open(parent).map_err(|e| format!("open parent dir: {e}"))?;
+            dir.sync_all()
+                .map_err(|e| format!("sync parent dir: {e}"))?;
         }
     }
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn sync_parent(_path: &Path) {}
+fn sync_parent(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
 
 /// Device ownership grant held strictly in memory (defaults to DENY on restart!).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -225,13 +232,17 @@ impl DeviceDispatchOwner {
         self.inner.lock().ledger.get(operation_id).cloned()
     }
 
-    /// Reconcile an `Unknown` operation once an independent observation is available.
+    /// Reconcile an `Unknown` or `Sent` operation once an independent observation is available.
+    /// Requires non-empty `detail` evidence and never allows reconciling terminal states (`C2`).
     pub fn reconcile_unknown(
         &self,
         operation_id: &str,
         outcome: EffectLifecycleState,
         detail: &str,
     ) -> Result<EffectRecord, String> {
+        if detail.trim().is_empty() {
+            return Err("reconciliation requires non-empty independent evidence".to_string());
+        }
         let mut st = self.inner.lock();
         let Some(mut rec) = st.ledger.get(operation_id).cloned() else {
             return Err(format!("unknown operation_id {operation_id:?}"));
@@ -242,6 +253,16 @@ impl DeviceDispatchOwner {
                 rec.state
             ));
         }
+        if matches!(
+            outcome,
+            EffectLifecycleState::Validated
+                | EffectLifecycleState::Authorized
+                | EffectLifecycleState::Reserved
+                | EffectLifecycleState::Sent
+                | EffectLifecycleState::Simulated
+        ) {
+            return Err(format!("invalid reconciliation target state {outcome:?}"));
+        }
         rec.state = outcome;
         rec.reward_emitted = outcome == EffectLifecycleState::Verified;
         rec.detail = Some(detail.to_string());
@@ -249,14 +270,17 @@ impl DeviceDispatchOwner {
         Ok(rec)
     }
 
-    /// Single guarded dispatch path used by EVERY actuator caller:
-    /// 1. Validate payload digest & deadline.
-    /// 2. Reject duplicate/uncertain operation IDs (`Unknown`/`Sent` never blindly retried).
-    /// 3. Verify active ownership grant & capture `device_generation`.
-    /// 4. Durably persist `Reserved` state BEFORE calling transport.
-    /// 5. Invoke optional `after_reserve_hook` (for deterministic revoke/handoff tests).
-    /// 6. Re-check ownership grant & exact `device_generation` BEFORE calling transport.
-    /// 7. Send once; convert `LostAck` into `Unknown` (zero reward, blocks retry).
+    /// Single guarded dispatch path used by EVERY actuator caller (`C2`):
+    /// 1. Validate payload digest.
+    /// 2. Look up existing `operation_id` FIRST (before deadline/simulated checks) and verify
+    ///    full intent identity `(partition_key, principal_id, actuator_id, payload_digest,
+    ///    simulated)`; never overwrite `Sent`, `Unknown`, `Reported`, `Verified`, or `Failed`.
+    /// 3. Check deadline and simulation mode for genuinely new operations only.
+    /// 4. Verify active ownership grant & capture `device_generation`.
+    /// 5. Durably persist `Reserved` state BEFORE calling transport.
+    /// 6. Invoke optional `after_reserve_hook` (for deterministic revoke/handoff tests).
+    /// 7. Re-check ownership grant & exact `device_generation` BEFORE calling transport.
+    /// 8. Send once; convert `LostAck` into `Unknown` (zero reward, blocks retry).
     pub fn dispatch(
         &self,
         intent: &EffectIntent,
@@ -267,45 +291,22 @@ impl DeviceDispatchOwner {
         if EffectIntent::compute_payload_digest(&intent.payload_json) != intent.payload_digest {
             return Err("payload digest mismatch".to_string());
         }
-        if now_ms > intent.deadline_ms {
-            let rec = EffectRecord {
-                operation_id: intent.operation_id.clone(),
-                actuator_id: intent.actuator_id.clone(),
-                partition_key: intent.partition_key.clone(),
-                principal_id: intent.principal_id.clone(),
-                payload_digest: intent.payload_digest.clone(),
-                device_generation: 0,
-                deadline_ms: intent.deadline_ms,
-                state: EffectLifecycleState::Denied,
-                send_attempts: 0,
-                reward_emitted: false,
-                detail: Some("deadline expired".to_string()),
-            };
-            self.inner.lock().ledger.upsert_and_persist(rec.clone())?;
-            return Ok(rec);
-        }
-
-        if intent.simulated {
-            let rec = EffectRecord {
-                operation_id: intent.operation_id.clone(),
-                actuator_id: intent.actuator_id.clone(),
-                partition_key: intent.partition_key.clone(),
-                principal_id: intent.principal_id.clone(),
-                payload_digest: intent.payload_digest.clone(),
-                device_generation: 0,
-                deadline_ms: intent.deadline_ms,
-                state: EffectLifecycleState::Simulated,
-                send_attempts: 0,
-                reward_emitted: false,
-                detail: Some("simulated; zero live send".to_string()),
-            };
-            self.inner.lock().ledger.upsert_and_persist(rec.clone())?;
-            return Ok(rec);
-        }
 
         let reserved = {
             let mut st = self.inner.lock();
             if let Some(existing) = st.ledger.get(&intent.operation_id) {
+                let existing_is_sim = existing.state == EffectLifecycleState::Simulated;
+                if existing.partition_key != intent.partition_key
+                    || existing.principal_id != intent.principal_id
+                    || existing.actuator_id != intent.actuator_id
+                    || existing.payload_digest != intent.payload_digest
+                    || existing_is_sim != intent.simulated
+                {
+                    return Err(format!(
+                        "idempotency mismatch: operation {:?} reused with different intent",
+                        intent.operation_id
+                    ));
+                }
                 if existing.state == EffectLifecycleState::Unknown
                     || existing.state == EffectLifecycleState::Sent
                 {
@@ -315,6 +316,42 @@ impl DeviceDispatchOwner {
                     ));
                 }
                 return Ok(existing.clone());
+            }
+
+            if now_ms > intent.deadline_ms {
+                let rec = EffectRecord {
+                    operation_id: intent.operation_id.clone(),
+                    actuator_id: intent.actuator_id.clone(),
+                    partition_key: intent.partition_key.clone(),
+                    principal_id: intent.principal_id.clone(),
+                    payload_digest: intent.payload_digest.clone(),
+                    device_generation: 0,
+                    deadline_ms: intent.deadline_ms,
+                    state: EffectLifecycleState::Denied,
+                    send_attempts: 0,
+                    reward_emitted: false,
+                    detail: Some("deadline expired".to_string()),
+                };
+                st.ledger.upsert_and_persist(rec.clone())?;
+                return Ok(rec);
+            }
+
+            if intent.simulated {
+                let rec = EffectRecord {
+                    operation_id: intent.operation_id.clone(),
+                    actuator_id: intent.actuator_id.clone(),
+                    partition_key: intent.partition_key.clone(),
+                    principal_id: intent.principal_id.clone(),
+                    payload_digest: intent.payload_digest.clone(),
+                    device_generation: 0,
+                    deadline_ms: intent.deadline_ms,
+                    state: EffectLifecycleState::Simulated,
+                    send_attempts: 0,
+                    reward_emitted: false,
+                    detail: Some("simulated; zero live send".to_string()),
+                };
+                st.ledger.upsert_and_persist(rec.clone())?;
+                return Ok(rec);
             }
 
             let grant = match st.ownership.get(&intent.actuator_id) {

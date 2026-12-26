@@ -982,6 +982,35 @@ impl WorkspaceRuntime {
         F: FnOnce(u64, usize) -> Result<String, KernelError>,
         C: FnOnce() -> Result<(), KernelError>,
     {
+        self.execute_durable_turn_checked(
+            receipt_kind,
+            idempotency_key,
+            payload_digest,
+            None,
+            staged_nodes,
+            build_response_json,
+            before_commit,
+        )
+    }
+
+    /// Same as [`Self::execute_durable_turn`], additionally asserting `base_rev == expected`
+    /// INSIDE the authoritative `partition_tx_lock` right before committing (`B2`).
+    /// Prevents persisting cognitive evaluations computed against a stale `ReadView`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_durable_turn_checked<F, C>(
+        &mut self,
+        receipt_kind: &str,
+        idempotency_key: &str,
+        payload_digest: &str,
+        expected_base_revision: Option<u64>,
+        staged_nodes: Vec<FastNode>,
+        build_response_json: F,
+        before_commit: C,
+    ) -> Result<(DurableReplayRecord, bool), KernelError>
+    where
+        F: FnOnce(u64, usize) -> Result<String, KernelError>,
+        C: FnOnce() -> Result<(), KernelError>,
+    {
         if idempotency_key.is_empty() || payload_digest.is_empty() || receipt_kind.is_empty() {
             return Err(KernelError::InvalidReceipt(
                 "idempotency_key, receipt_kind, and payload_digest must be non-empty".to_string(),
@@ -1010,6 +1039,11 @@ impl WorkspaceRuntime {
 
         // Stage ALL mutations + validated versioned replay envelope privately (`R29-01`, `R29-03`).
         let (base_rev, mut candidate) = self.host.capture_candidate(&self.ws)?;
+        if let Some(exp_rev) = expected_base_revision {
+            if base_rev != exp_rev {
+                return Err(KernelError::StaleRevision);
+            }
+        }
         if candidate.replay_records.len() >= self.max_replay_records {
             return Err(KernelError::ReplayCapacityExceeded);
         }

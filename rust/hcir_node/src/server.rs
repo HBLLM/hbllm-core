@@ -634,8 +634,30 @@ impl NodeServerState {
         req: &IntegratedRequest,
     ) -> Result<hbllm_hcir_cognition::IntegratedReceipt, String> {
         let mut port = self.open_workspace_for_grant(grant)?;
+        let now = now_ms();
+        let env = hbllm_hcir_cognition::TrustedVerificationEnv {
+            principal: Some(grant.key().principal_id.clone()),
+            granted_scopes: grant.scopes().clone(),
+            authority_epoch: grant.epoch(),
+            grant_expired: now > grant.expires_at_ms(),
+            grant_revoked: self.verify_grant_live(grant, now).is_err(),
+            now_ms: now,
+            deadline_ms: grant.expires_at_ms(),
+            policy_version: "node-v1".to_string(),
+            policy_allows: true,
+            schema_version_supported: true,
+            ..hbllm_hcir_cognition::TrustedVerificationEnv::default()
+        };
         IntegratedRuntime::new()
-            .execute_durable_turn(port.runtime_mut(), req, &BTreeSet::new(), None, None)
+            .execute_durable_turn_with_env(
+                port.runtime_mut(),
+                req,
+                &BTreeSet::new(),
+                &env,
+                None,
+                None,
+                None,
+            )
             .map_err(|e| format!("{e:?}"))
     }
 

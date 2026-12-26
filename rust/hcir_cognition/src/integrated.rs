@@ -39,6 +39,56 @@ use crate::world::{QuantitativeReasoner, Quantity, ReasoningEngine, WorldModel};
 /// Distinct receipt kind tag for `IntegratedRuntime` receipts (`R29-03`).
 pub const INTEGRATED_TURN_RECEIPT_KIND: &str = "integrated_turn";
 
+/// Trusted runtime-owned verification context separated strictly from untrusted
+/// `CorticalInput` / `IntegratedRequest` observations (`B2`).
+///
+/// Never deserialize this struct from client JSON: populate it strictly from the
+/// authenticated `VerifiedGrant`, trusted server clock, and admitted service limits.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrustedVerificationEnv {
+    pub principal: Option<String>,
+    pub granted_scopes: BTreeSet<String>,
+    pub authority_epoch: u64,
+    pub grant_expired: bool,
+    pub grant_revoked: bool,
+    pub now_ms: u64,
+    pub deadline_ms: u64,
+    pub policy_version: String,
+    pub policy_allows: bool,
+    pub schema_version_supported: bool,
+    pub max_frame_dim: usize,
+    pub max_observation_bytes: usize,
+    pub max_proposed_ops: usize,
+    pub max_bytes: usize,
+    pub requires_human_intervention: bool,
+    pub tainted_source_override: bool,
+}
+
+impl Default for TrustedVerificationEnv {
+    /// Default-deny verification environment: empty principal/scopes, `policy_allows = false`,
+    /// zero clock/deadline, and bounded allocation limits.
+    fn default() -> Self {
+        Self {
+            principal: None,
+            granted_scopes: BTreeSet::new(),
+            authority_epoch: 0,
+            grant_expired: false,
+            grant_revoked: false,
+            now_ms: 0,
+            deadline_ms: 0,
+            policy_version: String::new(),
+            policy_allows: false,
+            schema_version_supported: false,
+            max_frame_dim: 256,
+            max_observation_bytes: 4 * 1024 * 1024,
+            max_proposed_ops: 64,
+            max_bytes: 65_536,
+            requires_human_intervention: false,
+            tainted_source_override: false,
+        }
+    }
+}
+
 /// Optional vision-tracking payload fused into an integrated turn.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IntegratedVisionInput {
@@ -289,6 +339,7 @@ fn evaluate_subsystems(
     req: &IntegratedRequest,
     satisfied_facts: &BTreeSet<String>,
     read_view: Option<&ReadView>,
+    env: &TrustedVerificationEnv,
 ) -> Result<SubsystemEval, IntegratedError> {
     let fuzzy_combined_grade = match req.fuzzy_grades {
         Some((a, b)) => {
@@ -319,6 +370,15 @@ fn evaluate_subsystems(
 
         // 1. VisionPipeline frame validation + object tracking across occlusion (hydrated from ReadView).
         if let Some(ref vis) = req.vision_input {
+            if vis.max_width > env.max_frame_dim
+                || vis.max_height > env.max_frame_dim
+                || vis.frame_width > env.max_frame_dim
+                || vis.frame_height > env.max_frame_dim
+            {
+                return Err(IntegratedError::CorticalVerificationDenied(
+                    CognitiveStatus::BudgetExhausted,
+                ));
+            }
             let mut vp = match read_view {
                 Some(rv) => hydrate_vision_pipeline(rv, vis.max_width, vis.max_height)
                     .map_err(|e| IntegratedError::Codec(format!("{e:?}")))?,
@@ -396,10 +456,27 @@ fn evaluate_subsystems(
         }
 
         // 6. CorticalPipeline 5-stage epistemic cycle hydrated from ReadView and gated
-        //    through the 7-stage VerificationPipeline (incl. ADR 009 taint firewall).
+        //    strictly by the trusted runtime `TrustedVerificationEnv` (`B2`).
+        //    Untrusted `ci.principal`, `ci.granted_scopes`, `ci.now_ms`, and `ci.deadline_ms`
+        //    are NEVER consulted for authorization, clock, or allocation limits!
         if let Some(ref ci) = req.cortical_input {
-            let dim = ci.width.max(ci.height).max(64);
-            let pipeline = CorticalPipeline::new(dim, ci.raw_observation.len().max(4096), 60_000);
+            if ci.width == 0
+                || ci.height == 0
+                || ci.width > env.max_frame_dim
+                || ci.height > env.max_frame_dim
+                || ci.raw_observation.len() > env.max_observation_bytes
+            {
+                return Err(IntegratedError::CorticalVerificationDenied(
+                    CognitiveStatus::BudgetExhausted,
+                ));
+            }
+            if !env.schema_version_supported {
+                return Err(IntegratedError::CorticalVerificationDenied(
+                    CognitiveStatus::UnsupportedSchema,
+                ));
+            }
+            let dim = ci.width.max(ci.height).max(64).min(env.max_frame_dim);
+            let pipeline = CorticalPipeline::new(dim, env.max_observation_bytes, 60_000);
             let mut vp = match read_view {
                 Some(rv) => hydrate_vision_pipeline(rv, dim, dim)
                     .map_err(|e| IntegratedError::Codec(format!("{e:?}")))?,
@@ -416,12 +493,26 @@ fn evaluate_subsystems(
                     .map_err(|e| IntegratedError::Codec(format!("{e:?}")))?,
                 None => ReasoningEngine::new(),
             };
-            let mut budget = ScopedBudgetEnforcer::new(64, 8, 65_536, 10_000, false);
+            let mut budget = ScopedBudgetEnforcer::new(
+                env.max_proposed_ops as u64,
+                8,
+                env.max_bytes,
+                10_000,
+                false,
+            );
+            // Supply trusted runtime authority/clock fields into the inner pipeline so
+            // deliberation and motor gating cannot observe forged caller claims.
+            let mut bounded_ci = ci.clone();
+            bounded_ci.principal = env.principal.clone();
+            bounded_ci.granted_scopes = env.granted_scopes.clone();
+            bounded_ci.now_ms = env.now_ms;
+            bounded_ci.deadline_ms = env.deadline_ms;
             let res = pipeline
-                .run_cycle(ci, &mut vp, &mut wm, &re, &mut budget)
+                .run_cycle(&bounded_ci, &mut vp, &mut wm, &re, &mut budget)
                 .map_err(IntegratedError::Cortical)?;
             if !res.proposed_ops.is_empty() {
-                let tainted = ci.envelope.allowed_use == "non_executable"
+                let tainted = env.tainted_source_override
+                    || ci.envelope.allowed_use == "non_executable"
                     || ci.envelope.allowed_use == "fictional"
                     || ci.envelope.allowed_use == "tainted"
                     || ci
@@ -446,26 +537,26 @@ fn evaluate_subsystems(
                     branch_mode: BranchMode::Live,
                     cognitive_mode: CognitiveMode::Execute,
                     capability_class: CapabilityClass::StateWrite,
-                    authenticated_principal: ci.principal.clone(),
-                    granted_scopes: ci.granted_scopes.clone(),
+                    authenticated_principal: env.principal.clone(),
+                    granted_scopes: env.granted_scopes.clone(),
                     required_scopes: BTreeSet::from(["state.write".to_string()]),
-                    grant_expired: false,
-                    grant_revoked: false,
-                    schema_valid: true,
-                    schema_version_supported: true,
+                    grant_expired: env.grant_expired,
+                    grant_revoked: env.grant_revoked,
+                    schema_valid: env.schema_version_supported,
+                    schema_version_supported: env.schema_version_supported,
                     existing_normative_tier: 1,
                     proposed_normative_tier: 1,
                     attempts_verifier_modification: attempts_verifier_mod,
                     requested_steps: res.proposed_ops.len() as u64,
-                    max_steps: 64,
+                    max_steps: env.max_proposed_ops as u64,
                     requested_bytes: res.proposed_ops.len().saturating_mul(256),
-                    max_bytes: 65_536,
-                    deadline_ms: ci.deadline_ms,
-                    now_ms: ci.now_ms,
+                    max_bytes: env.max_bytes,
+                    deadline_ms: env.deadline_ms,
+                    now_ms: env.now_ms,
                     tainted_evidence_for_privileged_op: tainted,
                     violates_constitutional_rule: attempts_verifier_mod,
-                    policy_allows: true,
-                    requires_human_intervention: false,
+                    policy_allows: env.policy_allows,
+                    requires_human_intervention: env.requires_human_intervention,
                 };
                 let verdict = VerificationPipeline::new().verify(&vctx);
                 if !verdict.approved {
@@ -549,8 +640,8 @@ impl IntegratedRuntime {
     }
 
     /// **Authoritative durable production turn (`R29-06`, `R29-07`, `Phase E`).**
-    /// Checks durable replay BEFORE running cognitive evaluation (`on_eval` instrumentation
-    /// proves replay skips meaning lowering, SNN, fuzzy, planning, vision, audio, cortical, and staging!).
+    /// Uses default-deny [`TrustedVerificationEnv::default`] for privileged cortical writes;
+    /// callers executing authorized cortical cycles must use [`Self::execute_durable_turn_with_env`].
     pub fn execute_durable_turn(
         &self,
         runtime: &mut WorkspaceRuntime,
@@ -559,10 +650,12 @@ impl IntegratedRuntime {
         cancel_token: Option<&Arc<AtomicBool>>,
         stage_hook: Option<&dyn Fn(TurnStageHook)>,
     ) -> Result<IntegratedReceipt, IntegratedError> {
-        self.execute_durable_turn_with_observer(
+        let default_env = TrustedVerificationEnv::default();
+        self.execute_durable_turn_with_env(
             runtime,
             req,
             satisfied_facts,
+            &default_env,
             cancel_token,
             stage_hook,
             None,
@@ -576,6 +669,31 @@ impl IntegratedRuntime {
         runtime: &mut WorkspaceRuntime,
         req: &IntegratedRequest,
         satisfied_facts: &BTreeSet<String>,
+        cancel_token: Option<&Arc<AtomicBool>>,
+        stage_hook: Option<&dyn Fn(TurnStageHook)>,
+        on_cognitive_eval: Option<&dyn Fn()>,
+    ) -> Result<IntegratedReceipt, IntegratedError> {
+        let default_env = TrustedVerificationEnv::default();
+        self.execute_durable_turn_with_env(
+            runtime,
+            req,
+            satisfied_facts,
+            &default_env,
+            cancel_token,
+            stage_hook,
+            on_cognitive_eval,
+        )
+    }
+
+    /// Authoritative durable turn accepting a runtime-owned [`TrustedVerificationEnv`] and
+    /// enforcing exact `expected_base_revision` inside the atomic commit lock (`B2`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_durable_turn_with_env(
+        &self,
+        runtime: &mut WorkspaceRuntime,
+        req: &IntegratedRequest,
+        satisfied_facts: &BTreeSet<String>,
+        env: &TrustedVerificationEnv,
         cancel_token: Option<&Arc<AtomicBool>>,
         stage_hook: Option<&dyn Fn(TurnStageHook)>,
         on_cognitive_eval: Option<&dyn Fn()>,
@@ -606,8 +724,11 @@ impl IntegratedRuntime {
         if let Some(cb) = on_cognitive_eval {
             cb();
         }
+        let eval_base_rev = runtime
+            .tx_revision()
+            .map_err(|e| IntegratedError::Turn(TurnError::from(e)))?;
         let view = runtime.workspace().read_view();
-        let eval = evaluate_subsystems(req, satisfied_facts, Some(&view))?;
+        let eval = evaluate_subsystems(req, satisfied_facts, Some(&view), env)?;
         let meaning =
             hbllm_hcir_codec::lower_to_meaning_ir(&req.text_query, req.language_tag.as_deref());
         let (mut staged, sensor_recorded, memory_committed) =
@@ -615,10 +736,11 @@ impl IntegratedRuntime {
         staged.extend(eval.extra_nodes.iter().cloned());
 
         let (rec, replayed) = runtime
-            .execute_durable_turn(
+            .execute_durable_turn_checked(
                 INTEGRATED_TURN_RECEIPT_KIND,
                 &req.idempotency_key,
                 &combined_digest,
+                Some(eval_base_rev),
                 staged,
                 |next_rev, predicted_count| {
                     let turn = build_turn_response(
@@ -675,7 +797,8 @@ impl IntegratedRuntime {
         cancel_token: Option<&Arc<AtomicBool>>,
     ) -> Result<IntegratedReceipt, IntegratedError> {
         let view = ws.read_view();
-        let eval = evaluate_subsystems(req, satisfied_facts, Some(&view))?;
+        let default_env = TrustedVerificationEnv::default();
+        let eval = evaluate_subsystems(req, satisfied_facts, Some(&view), &default_env)?;
         let ctx_digest = req.context_digest(satisfied_facts)?;
         let turn_req = req.to_turn_request();
         let turn = self.turn_engine.handle_turn_with_context(

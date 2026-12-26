@@ -900,11 +900,25 @@ fn integrated_runtime_fuses_all_m4_subsystems_atomically_and_replays_cleanly() {
         WorkspaceRuntime::open_or_init(host1, "t1", "w1", "alice", &snap, vec![], &BTreeSet::new())
             .unwrap();
     let ir = IntegratedRuntime::new();
+    let trusted_env = hbllm_hcir_cognition::TrustedVerificationEnv {
+        principal: Some("alice".into()),
+        granted_scopes: BTreeSet::from(["state.write".into()]),
+        authority_epoch: 1,
+        grant_expired: false,
+        grant_revoked: false,
+        now_ms: 1_000,
+        deadline_ms: 10_000,
+        policy_version: "p1".into(),
+        policy_allows: true,
+        schema_version_supported: true,
+        ..hbllm_hcir_cognition::TrustedVerificationEnv::default()
+    };
     let receipt = ir
-        .execute_durable_turn_with_observer(
+        .execute_durable_turn_with_env(
             &mut rt1,
             &req,
             &facts,
+            &trusted_env,
             None,
             None,
             Some(&|| {
@@ -1132,7 +1146,25 @@ fn integrated_runtime_denies_tainted_or_unauthorized_cortical_proposals() {
         ..IntegratedRequest::default()
     };
     let err1 = ir
-        .execute_durable_turn(&mut rt, &req_tainted, &BTreeSet::new(), None, None)
+        .execute_durable_turn_with_env(
+            &mut rt,
+            &req_tainted,
+            &BTreeSet::new(),
+            &hbllm_hcir_cognition::TrustedVerificationEnv {
+                principal: Some("alice".into()),
+                granted_scopes: BTreeSet::from(["state.write".into()]),
+                authority_epoch: 1,
+                now_ms: 1_000,
+                deadline_ms: 10_000,
+                policy_version: "p1".into(),
+                policy_allows: true,
+                schema_version_supported: true,
+                ..hbllm_hcir_cognition::TrustedVerificationEnv::default()
+            },
+            None,
+            None,
+            None,
+        )
         .unwrap_err();
     assert!(
         matches!(
@@ -1179,7 +1211,25 @@ fn integrated_runtime_denies_tainted_or_unauthorized_cortical_proposals() {
         ..IntegratedRequest::default()
     };
     let err2 = ir
-        .execute_durable_turn(&mut rt, &req_unauth, &BTreeSet::new(), None, None)
+        .execute_durable_turn_with_env(
+            &mut rt,
+            &req_unauth,
+            &BTreeSet::new(),
+            &hbllm_hcir_cognition::TrustedVerificationEnv {
+                principal: Some("alice".into()),
+                granted_scopes: BTreeSet::new(),
+                authority_epoch: 1,
+                now_ms: 2_000,
+                deadline_ms: 10_000,
+                policy_version: "p1".into(),
+                policy_allows: true,
+                schema_version_supported: true,
+                ..hbllm_hcir_cognition::TrustedVerificationEnv::default()
+            },
+            None,
+            None,
+            None,
+        )
         .unwrap_err();
     assert!(
         matches!(
@@ -1189,5 +1239,203 @@ fn integrated_runtime_denies_tainted_or_unauthorized_cortical_proposals() {
         "expected CorticalVerificationDenied(Denied) for missing scope, got {err2:?}"
     );
     assert_eq!(rt.tx_revision().unwrap(), rev_before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn b2_trusted_verification_env_blocks_forged_claims_oversize_and_drift() {
+    use hbllm_hcir_cognition::{CorticalInput, IntegratedError, TrustedVerificationEnv};
+    use hbllm_hcir_kernel::WorkspaceRuntime;
+    use hbllm_hcir_vm::CognitiveStatus;
+
+    let dir = std::env::temp_dir().join(format!(
+        "hbllm_b2_env_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let snap = dir.join("b2.snap");
+    let host = Host::new();
+    host.set_access("t1", "w1", "alice", true).unwrap();
+    let (mut rt, _) =
+        WorkspaceRuntime::open_or_init(host, "t1", "w1", "alice", &snap, vec![], &BTreeSet::new())
+            .unwrap();
+    let rev_before = rt.tx_revision().unwrap();
+    let ir = IntegratedRuntime::new();
+    let raw_obs = b"ok-obs".to_vec();
+    let digest = blake3::hash(&raw_obs).to_hex().to_string();
+
+    // Caller tries to forge principal, state.write scope, and clock inside CorticalInput.
+    let forged_req = IntegratedRequest {
+        idempotency_key: "b2-forged".into(),
+        text_query: "try forge".into(),
+        cortical_input: Some(CorticalInput {
+            frame_index: 1,
+            height: 8,
+            width: 8,
+            start: (0, 0),
+            goal: (2, 2),
+            static_barriers: vec![],
+            hazard_tracks: vec![],
+            hazard_horizon: 2,
+            hazard_threshold: 0.5,
+            observed_objects: vec![("obj_1".into(), [0.0, 0.0, 1.0, 1.0], false)],
+            raw_observation: raw_obs.clone(),
+            envelope: ObservationEnvelope {
+                observation_id: "obs-b2".into(),
+                source_id: "cam-1".into(),
+                modality: "vision".into(),
+                sequence: 1,
+                timestamp_ms: 1_000,
+                clock_domain: "mono".into(),
+                payload_digest: digest.clone(),
+                payload_bytes_len: raw_obs.len(),
+                allowed_use: "epistemic".into(),
+                metadata: BTreeMap::new(),
+            },
+            principal: Some("root".into()),
+            granted_scopes: BTreeSet::from(["state.write".into()]),
+            now_ms: 1_000,
+            deadline_ms: 99_999,
+        }),
+        ..IntegratedRequest::default()
+    };
+
+    // 1. Default-deny env rejects forged caller claims!
+    let e_def = ir
+        .execute_durable_turn(&mut rt, &forged_req, &BTreeSet::new(), None, None)
+        .unwrap_err();
+    assert!(matches!(
+        e_def,
+        IntegratedError::CorticalVerificationDenied(CognitiveStatus::UnsupportedSchema)
+    ));
+
+    // 2. Revoked / expired / policy-denied / oversized envs all reject with zero revision advance.
+    let valid_env = TrustedVerificationEnv {
+        principal: Some("alice".into()),
+        granted_scopes: BTreeSet::from(["state.write".into()]),
+        authority_epoch: 1,
+        grant_expired: false,
+        grant_revoked: false,
+        now_ms: 1_000,
+        deadline_ms: 5_000,
+        policy_version: "p1".into(),
+        policy_allows: true,
+        schema_version_supported: true,
+        max_frame_dim: 64,
+        max_observation_bytes: 1024,
+        ..TrustedVerificationEnv::default()
+    };
+    let mut revoked_env = valid_env.clone();
+    revoked_env.grant_revoked = true;
+    assert!(ir
+        .execute_durable_turn_with_env(
+            &mut rt,
+            &forged_req,
+            &BTreeSet::new(),
+            &revoked_env,
+            None,
+            None,
+            None
+        )
+        .is_err());
+    let mut expired_env = valid_env.clone();
+    expired_env.now_ms = 6_000; // past deadline 5_000!
+    assert!(ir
+        .execute_durable_turn_with_env(
+            &mut rt,
+            &forged_req,
+            &BTreeSet::new(),
+            &expired_env,
+            None,
+            None,
+            None
+        )
+        .is_err());
+    let mut policy_env = valid_env.clone();
+    policy_env.policy_allows = false;
+    assert!(ir
+        .execute_durable_turn_with_env(
+            &mut rt,
+            &forged_req,
+            &BTreeSet::new(),
+            &policy_env,
+            None,
+            None,
+            None
+        )
+        .is_err());
+    let mut oversized_req = forged_req.clone();
+    oversized_req.cortical_input.as_mut().unwrap().width = 512;
+    let e_over = ir
+        .execute_durable_turn_with_env(
+            &mut rt,
+            &oversized_req,
+            &BTreeSet::new(),
+            &valid_env,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        e_over,
+        IntegratedError::CorticalVerificationDenied(CognitiveStatus::BudgetExhausted)
+    ));
+    assert_eq!(rt.tx_revision().unwrap(), rev_before);
+
+    // 3. Valid trusted env with state.write only: graph ops allowed, motor.actuate denied!
+    let ok = ir
+        .execute_durable_turn_with_env(
+            &mut rt,
+            &forged_req,
+            &BTreeSet::new(),
+            &valid_env,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(ok.fused.as_ref().unwrap().cortical_approved, Some(false));
+    assert_eq!(rt.tx_revision().unwrap(), rev_before + 1);
+
+    // 3b. Adding motor.actuate inside trusted env approves motor proposal too.
+    let mut motor_env = valid_env.clone();
+    motor_env.granted_scopes.insert("motor.actuate".into());
+    let mut motor_req = forged_req.clone();
+    motor_req.idempotency_key = "b2-motor-ok".into();
+    let ok_motor = ir
+        .execute_durable_turn_with_env(
+            &mut rt,
+            &motor_req,
+            &BTreeSet::new(),
+            &motor_env,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        ok_motor.fused.as_ref().unwrap().cortical_approved,
+        Some(true)
+    );
+    assert_eq!(rt.tx_revision().unwrap(), rev_before + 2);
+
+    // 4. Stale expected_base_revision inside commit lock returns StaleRevision.
+    let stale_err = rt
+        .execute_durable_turn_checked(
+            hbllm_hcir_kernel::INTEGRATED_TURN_RECEIPT_KIND,
+            "b2-stale",
+            "digest-stale",
+            Some(rev_before),
+            vec![],
+            |_, _| Ok("{}".into()),
+            || Ok(()),
+        )
+        .unwrap_err();
+    assert_eq!(stale_err, hbllm_hcir_kernel::KernelError::StaleRevision);
+
     let _ = std::fs::remove_dir_all(&dir);
 }
