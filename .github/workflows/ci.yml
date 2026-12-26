@@ -294,10 +294,35 @@ jobs:
           cargo build --workspace --no-default-features
           cargo build -p hbllm_hcir_kernel -p hbllm_hcir_codec -p hbllm_node --no-default-features
 
-      - name: Verify G12 acceptance_cases & report full-mode open counts
+      - name: Verify G12 acceptance_cases & parse full-mode JSON report
         run: |
           cargo run --locked -p hbllm_hcir_kernel --no-default-features --bin hbllm-migration-check -- HBLLM_Rust_Migration/audit reports/migration-progress --table acceptance_cases
-          cargo run --locked -p hbllm_hcir_kernel --no-default-features --bin hbllm-migration-check -- HBLLM_Rust_Migration/audit reports/migration-progress --json || true
+          python3 - <<'PY'
+          import json, subprocess, sys
+          proc = subprocess.run(
+              [
+                  "cargo", "run", "--locked", "-p", "hbllm_hcir_kernel",
+                  "--no-default-features", "--bin", "hbllm-migration-check", "--",
+                  "HBLLM_Rust_Migration/audit", "reports/migration-progress", "--json",
+              ],
+              capture_output=True, text=True,
+          )
+          if proc.returncode not in (0, 1):
+              print(f"hbllm-migration-check crashed (rc={proc.returncode}):\n{proc.stderr}", file=sys.stderr)
+              sys.exit(1)
+          data = json.loads(proc.stdout)
+          assert isinstance(data.get("tables"), list) and data["tables"], "empty tables report"
+          assert not data.get("missing_proofs"), f"missing proofs: {data.get('missing_proofs')}"
+          for t in data["tables"]:
+              print(f"{t['table']}: rows={t['rows']} mismatched={t['mismatched']} unresolved={t['unresolved']} ok={t['ok']}")
+              if t["mismatched"] != 0:
+                  print(f"ERROR: baseline mismatch in {t['table']}", file=sys.stderr)
+                  sys.exit(1)
+              if t["table"] == "acceptance_cases" and t["unresolved"] != 0:
+                  print("ERROR: acceptance_cases must have 0 unresolved rows", file=sys.stderr)
+                  sys.exit(1)
+          PY
+          python3 scripts/validate_migration_current.py
 
   # ── Documentation Build ──────────────────────────────────────────────
   docs-build:
