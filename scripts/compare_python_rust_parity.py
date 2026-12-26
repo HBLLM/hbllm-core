@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -53,16 +54,17 @@ def check_no_libpython(binary: pathlib.Path) -> tuple[bool, list[str]]:
     return not has_python, proc.stdout.strip().splitlines()[:12]
 
 
-def run_node_json(binary: pathlib.Path, *args: str) -> tuple[dict, float]:
+def run_node_json(binary: pathlib.Path, *args: str) -> tuple[dict[str, Any], float]:
     t0 = time.perf_counter()
     proc = subprocess.run([str(binary), *args], capture_output=True, text=True)
     ms = (time.perf_counter() - t0) * 1000.0
     if proc.returncode != 0:
         raise RuntimeError(f"hbllm-node {' '.join(args)} failed ({proc.returncode}): {proc.stderr}")
-    return json.loads(proc.stdout), ms
+    parsed: dict[str, Any] = json.loads(proc.stdout)
+    return parsed, ms
 
 
-def run_python_oracle_subprocess(py_exe: str) -> tuple[bool, dict]:
+def run_python_oracle_subprocess(py_exe: str) -> tuple[bool, dict[str, Any]]:
     script = """
 import json
 from hbllm.hcir import bytecode as bc
@@ -88,8 +90,8 @@ print(json.dumps(payload))
 
 
 def compare_behavioral(
-    expected: dict,
-    actual: dict,
+    expected: dict[str, Any],
+    actual: dict[str, Any],
     *,
     expected_sha: str | None = None,
     actual_sha: str | None = None,
@@ -113,7 +115,7 @@ def compare_behavioral(
 
 
 def run_self_test() -> int:
-    base = {
+    base: dict[str, Any] = {
         "concept_alias": "c0",
         "matched_form": "zorp",
         "status": "ok",
@@ -123,7 +125,7 @@ def run_self_test() -> int:
     }
     assert compare_behavioral(base, base, expected_sha="abc", actual_sha="abc") == []
 
-    cases = [
+    cases: list[tuple[str, dict[str, Any]]] = [
         ("wrong_concept", {"concept_alias": "c1"}),
         ("swapped_label", {"matched_form": "kalu"}),
         ("extra_write", {"extra_writes": 1}),
@@ -132,7 +134,7 @@ def run_self_test() -> int:
         ("incorrect_negative", {"negative_abstained": False}),
     ]
     for name, patch in cases:
-        mut = copy.deepcopy(base)
+        mut: dict[str, Any] = copy.deepcopy(base)
         mut.update(patch)
         errs = compare_behavioral(base, mut)
         if not errs:
