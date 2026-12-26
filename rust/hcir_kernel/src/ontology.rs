@@ -373,22 +373,48 @@ impl ReplayPackage {
     }
 
     /// Replay `arrivals` in an isolated fresh `GraphState` strictly ordered by
-    /// `self.commit_order` regardless of arrival permutation (`G24`).
+    /// `self.commit_order` regardless of arrival permutation (`G24`, Appendix B5).
+    /// Rejects duplicate arrival event IDs and mismatched `input_commitments`.
     /// Never issues live side effects or revives erased events.
     pub fn replay_isolated(&self, arrivals: &[ReplayEvent]) -> ReplayOutcome {
         let mut by_id: BTreeMap<&str, &ReplayEvent> = BTreeMap::new();
         for ev in arrivals {
-            by_id.insert(ev.event_id.as_str(), ev);
+            if let Some(prev) = by_id.insert(ev.event_id.as_str(), ev) {
+                if serde_json::to_vec(&prev.node).ok() != serde_json::to_vec(&ev.node).ok() {
+                    return ReplayOutcome::Unavailable {
+                        missing_ids: vec![ev.event_id.clone()],
+                        reason: "conflicting duplicate arrival event_id".to_string(),
+                    };
+                }
+            }
         }
         let mut missing_ids = Vec::new();
         let mut erased_hit = false;
+        let mut bad_commitment_ids = Vec::new();
         for id in &self.commit_order {
             if self.erased_event_ids.contains(id) {
                 erased_hit = true;
                 missing_ids.push(id.clone());
-            } else if !by_id.contains_key(id.as_str()) {
+            } else if let Some(ev) = by_id.get(id.as_str()) {
+                if let Some(expected_hex) = self.input_commitments.get(id) {
+                    if let Ok(bytes) = serde_json::to_vec(&ev.node) {
+                        let actual_hex = blake3::hash(&bytes).to_hex().to_string();
+                        if actual_hex != *expected_hex {
+                            bad_commitment_ids.push(id.clone());
+                        }
+                    } else {
+                        bad_commitment_ids.push(id.clone());
+                    }
+                }
+            } else {
                 missing_ids.push(id.clone());
             }
+        }
+        if !bad_commitment_ids.is_empty() {
+            return ReplayOutcome::Unavailable {
+                missing_ids: bad_commitment_ids,
+                reason: "arrival payload failed input_commitments digest verification".to_string(),
+            };
         }
         if !missing_ids.is_empty() {
             let reason = if erased_hit {

@@ -711,3 +711,120 @@ fn hcir_document_pure_sexpr_pattern_fuzzy_stream_and_legacy_compat() {
         stream_doc
     );
 }
+
+#[test]
+fn appendix_d1_d2_uscr_value_kind_and_package_ownership_export_undo() {
+    use hbllm_hcir_codec::{
+        validate_proposition_against_relation, HBPkgBundle, HBPkgManifest, HcirValue, PackageStore,
+        Polarity, Proposition, QuarantineLimits, RelationDef, RoleSpec, SemVer,
+    };
+
+    // D1: Duplicate RoleSpec rejected & value_kind enforced strictly.
+    let dup_rel = RelationDef {
+        relation_id: "r:dup".into(),
+        roles: vec![
+            RoleSpec {
+                name: "x".into(),
+                min_cardinality: 1,
+                max_cardinality: Some(1),
+                value_kind: Some("int".into()),
+            },
+            RoleSpec {
+                name: "x".into(),
+                min_cardinality: 1,
+                max_cardinality: Some(1),
+                value_kind: Some("str".into()),
+            },
+        ],
+        symmetric: false,
+        transitive: false,
+        extensions: BTreeMap::new(),
+    };
+    let p_ok = Proposition {
+        proposition_id: "p1".into(),
+        relation_id: "r:dup".into(),
+        role_args: vec![("x".into(), HcirValue::Int(5))],
+        polarity: Polarity::True,
+        uncertainty: None,
+        valid_from_ms: None,
+        valid_until_ms: None,
+        evidence_ids: vec![],
+        extensions: BTreeMap::new(),
+    };
+    assert!(validate_proposition_against_relation(&p_ok, &dup_rel).is_err());
+
+    let rel = RelationDef {
+        relation_id: "r:typed".into(),
+        roles: vec![RoleSpec {
+            name: "count".into(),
+            min_cardinality: 1,
+            max_cardinality: Some(1),
+            value_kind: Some("int".into()),
+        }],
+        symmetric: false,
+        transitive: false,
+        extensions: BTreeMap::new(),
+    };
+    let p_bad = Proposition {
+        relation_id: "r:typed".into(),
+        role_args: vec![("count".into(), HcirValue::Str("five".into()))],
+        ..p_ok.clone()
+    };
+    assert!(validate_proposition_against_relation(&p_bad, &rel).is_err());
+    let p_good = Proposition {
+        relation_id: "r:typed".into(),
+        role_args: vec![("count".into(), HcirValue::Int(5))],
+        ..p_ok
+    };
+    assert!(validate_proposition_against_relation(&p_good, &rel).is_ok());
+
+    // D2: Export with blank prefix never leaks sibling package; extensions preserved; double-undo rejected.
+    let mut store = PackageStore::new();
+    let limits = QuarantineLimits::default();
+    let abi = SemVer::parse("1.0.0").unwrap();
+    let mk_bundle = |name: &str, file: &str, sym: &str, ext: &str| HBPkgBundle {
+        manifest: HBPkgManifest {
+            name: name.into(),
+            version: "1.0.0".into(),
+            min_abi_version: "1.0.0".into(),
+            description: "".into(),
+            capabilities: vec![],
+            permissions: vec![],
+            dependencies: BTreeMap::new(),
+            asset_dirs: vec![],
+            optional_extensions: BTreeMap::new(),
+            required_features: vec![],
+            extra_fields: BTreeMap::new(),
+        },
+        files: BTreeMap::from([(file.into(), "data".into())]),
+        symbol_map: BTreeMap::from([(sym.into(), sym.into())]),
+        optional_extensions: BTreeMap::from([("vendor.meta".into(), serde_json::json!(ext))]),
+    };
+    let u_a = store
+        .commit_import(
+            &mk_bundle("pkg-a", "a.hcir", "sym_a", "ext-a"),
+            "ns",
+            abi,
+            &[],
+            &limits,
+        )
+        .unwrap();
+    let _u_b = store
+        .commit_import(
+            &mk_bundle("pkg-b", "b.hcir", "sym_b", "ext-b"),
+            "ns",
+            abi,
+            &[],
+            &limits,
+        )
+        .unwrap();
+    let exp_a = store.export_bundle("pkg-a", "").unwrap();
+    assert!(exp_a.files.contains_key("a.hcir"));
+    assert!(!exp_a.files.contains_key("b.hcir"));
+    assert_eq!(
+        exp_a.optional_extensions.get("vendor.meta"),
+        Some(&serde_json::json!("ext-a"))
+    );
+    store.undo_import(&u_a).unwrap();
+    assert!(store.undo_import(&u_a).is_err());
+}

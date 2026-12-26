@@ -294,13 +294,24 @@ pub fn validate_proposition_against_relation(
         }
     }
 
-    let role_specs: BTreeMap<&str, &RoleSpec> =
-        rel.roles.iter().map(|r| (r.name.as_str(), r)).collect();
+    let mut role_specs: BTreeMap<&str, &RoleSpec> = BTreeMap::new();
+    for spec in &rel.roles {
+        if role_specs.insert(spec.name.as_str(), spec).is_some() {
+            return Err(ParseError::new(
+                format!(
+                    "Duplicate RoleSpec {:?} declared on relation {:?}",
+                    spec.name, rel.relation_id
+                ),
+                0,
+                0,
+            ));
+        }
+    }
 
-    // Count occurrences directly on the ordered Vec before any map construction.
+    // Count occurrences and validate declared value_kind directly on the ordered Vec.
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut seen_single: BTreeSet<&str> = BTreeSet::new();
-    for (role_name, _) in &prop.role_args {
+    for (role_name, role_val) in &prop.role_args {
         let Some(spec) = role_specs.get(role_name.as_str()) else {
             return Err(ParseError::new(
                 format!(
@@ -311,6 +322,32 @@ pub fn validate_proposition_against_relation(
                 0,
             ));
         };
+        if let Some(ref expected_kind) = spec.value_kind {
+            let kind_ok = match expected_kind.to_ascii_lowercase().as_str() {
+                "str" | "string" => matches!(role_val, HcirValue::Str(_)),
+                "symbol" => matches!(role_val, HcirValue::Sym(_) | HcirValue::Str(_)),
+                "int" | "integer" => matches!(role_val, HcirValue::Int(_)),
+                "float" | "number" => {
+                    matches!(role_val, HcirValue::Float(_) | HcirValue::Int(_))
+                }
+                "bool" | "boolean" => matches!(role_val, HcirValue::Bool(_)),
+                "list" | "array" => matches!(role_val, HcirValue::List(_)),
+                "dict" | "map" | "record" => matches!(role_val, HcirValue::Map(_)),
+                "null" | "none" | "nil" => matches!(role_val, HcirValue::Nil),
+                "any" => true,
+                _ => false,
+            };
+            if !kind_ok {
+                return Err(ParseError::new(
+                    format!(
+                        "Role {role_name:?} expected value_kind {expected_kind:?} on relation {:?}",
+                        rel.relation_id
+                    ),
+                    0,
+                    0,
+                ));
+            }
+        }
         if spec.max_cardinality == Some(1) && !seen_single.insert(role_name.as_str()) {
             return Err(ParseError::new(
                 format!(

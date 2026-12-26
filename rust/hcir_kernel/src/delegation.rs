@@ -395,8 +395,11 @@ impl DelegationToken {
 }
 
 /// Authority issuing and verifying single-use [`DelegationToken`]s with keyed BLAKE3 MACs.
+/// Supports optional durable nonce persistence via [`Self::open_persistent`] so consumed
+/// nonces remain rejected across process restarts (`Appendix B4`).
 pub struct DelegationAuthority {
     signing_key: [u8; 32],
+    nonce_path: Option<std::path::PathBuf>,
     consumed_nonces: Mutex<BTreeSet<String>>,
 }
 
@@ -404,8 +407,53 @@ impl DelegationAuthority {
     pub fn new(signing_key: [u8; 32]) -> Self {
         Self {
             signing_key,
+            nonce_path: None,
             consumed_nonces: Mutex::new(BTreeSet::new()),
         }
+    }
+
+    pub fn open_persistent(
+        signing_key: [u8; 32],
+        nonce_path: impl Into<std::path::PathBuf>,
+    ) -> Result<Self, KernelError> {
+        let path = nonce_path.into();
+        let nonces: BTreeSet<String> = if path.exists() {
+            let bytes = std::fs::read(&path).map_err(|e| KernelError::Io(e.to_string()))?;
+            serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?
+        } else {
+            BTreeSet::new()
+        };
+        Ok(Self {
+            signing_key,
+            nonce_path: Some(path),
+            consumed_nonces: Mutex::new(nonces),
+        })
+    }
+
+    fn persist_nonces(path: &std::path::Path, set: &BTreeSet<String>) -> Result<(), KernelError> {
+        use std::io::Write;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| KernelError::Io(e.to_string()))?;
+            }
+        }
+        let bytes = serde_json::to_vec(set).map_err(|e| KernelError::Codec(e.to_string()))?;
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        {
+            let mut f = std::fs::File::create(&tmp).map_err(|e| KernelError::Io(e.to_string()))?;
+            f.write_all(&bytes)
+                .and_then(|()| f.sync_all())
+                .map_err(|e| KernelError::Io(e.to_string()))?;
+        }
+        std::fs::rename(&tmp, path).map_err(|e| KernelError::Io(e.to_string()))?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let dir =
+                    std::fs::File::open(parent).map_err(|e| KernelError::Io(e.to_string()))?;
+                dir.sync_all().map_err(|e| KernelError::Io(e.to_string()))?;
+            }
+        }
+        Ok(())
     }
 
     fn compute_mac(
@@ -501,7 +549,24 @@ impl DelegationAuthority {
             return Err(KernelError::Denied);
         }
         let mut consumed = self.consumed_nonces.lock();
-        if !consumed.insert(token.nonce.clone()) {
+        if let Some(ref path) = self.nonce_path {
+            let _lock = crate::store::acquire_snapshot_os_lock(path)?;
+            if path.exists() {
+                let bytes = std::fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
+                let disk_set: BTreeSet<String> = serde_json::from_slice(&bytes)
+                    .map_err(|e| KernelError::Codec(e.to_string()))?;
+                for n in disk_set {
+                    consumed.insert(n);
+                }
+            }
+            if consumed.contains(&token.nonce) {
+                return Err(KernelError::Denied);
+            }
+            let mut next = consumed.clone();
+            next.insert(token.nonce.clone());
+            Self::persist_nonces(path, &next)?;
+            *consumed = next;
+        } else if !consumed.insert(token.nonce.clone()) {
             return Err(KernelError::Denied);
         }
         Ok(token.partition.clone())

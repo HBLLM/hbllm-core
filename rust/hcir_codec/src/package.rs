@@ -2,7 +2,7 @@
 //! semver compatibility negotiation, and unknown optional extension preservation
 //! matching `hbllm/hbpkg/manifest.py`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -357,11 +357,22 @@ pub struct UndoManifest {
     pub previous_symbols: BTreeMap<String, Option<String>>,
 }
 
+/// Per-package ownership record isolating export & undo strictly to one installation (`D2`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct PackageOwnership {
+    import_id: String,
+    namespace_prefix: String,
+    owned_files: BTreeSet<String>,
+    owned_symbols: BTreeSet<String>,
+    optional_extensions: BTreeMap<String, serde_json::Value>,
+}
+
 /// Pure-Rust in-memory `.hbpkg` store supporting quarantine checks, symbol remapping,
-/// dry-run import, atomic commit, reversible undo, and deterministic bundle export.
+/// dry-run import, atomic commit, owner-checked undo, and isolated bundle export.
 #[derive(Clone, Debug, Default)]
 pub struct PackageStore {
     installed_packages: BTreeMap<String, HBPkgManifest>,
+    ownership: BTreeMap<String, PackageOwnership>,
     files: BTreeMap<String, String>,
     symbols: BTreeMap<String, String>,
     import_seq: u64,
@@ -589,8 +600,20 @@ impl PackageStore {
             installed_symbols.push(remapped.clone());
         }
 
+        let owned_files: BTreeSet<String> = installed_files.iter().cloned().collect();
+        let owned_symbols: BTreeSet<String> = installed_symbols.iter().cloned().collect();
         self.installed_packages
             .insert(bundle.manifest.name.clone(), bundle.manifest.clone());
+        self.ownership.insert(
+            bundle.manifest.name.clone(),
+            PackageOwnership {
+                import_id: import_id.clone(),
+                namespace_prefix: namespace_prefix.to_string(),
+                owned_files,
+                owned_symbols,
+                optional_extensions: bundle.optional_extensions.clone(),
+            },
+        );
 
         Ok(UndoManifest {
             import_id,
@@ -602,8 +625,26 @@ impl PackageStore {
         })
     }
 
-    /// Reverse a previously committed import using its `UndoManifest`.
+    /// Reverse a previously committed import ONLY if its `import_id` is still the
+    /// active installation (rejects double-undo, stale undo, and cross-owner undo, `D2`).
     pub fn undo_import(&mut self, undo: &UndoManifest) -> Result<(), ParseError> {
+        let active = self.ownership.get(&undo.package_name).ok_or_else(|| {
+            ParseError::new(
+                format!("Package {:?} is not currently installed", undo.package_name),
+                0,
+                0,
+            )
+        })?;
+        if active.import_id != undo.import_id {
+            return Err(ParseError::new(
+                format!(
+                    "Stale or cross-owner undo for {:?}: expected active {:?}, got {:?}",
+                    undo.package_name, active.import_id, undo.import_id
+                ),
+                0,
+                0,
+            ));
+        }
         for path in &undo.installed_files {
             match undo.previous_files.get(path) {
                 Some(Some(prev)) => {
@@ -625,10 +666,13 @@ impl PackageStore {
             }
         }
         self.installed_packages.remove(&undo.package_name);
+        self.ownership.remove(&undo.package_name);
         Ok(())
     }
 
-    /// Deterministically export an installed package into an `HBPkgBundle`.
+    /// Deterministically export ONLY the selected package's owned files, symbols,
+    /// and preserved `optional_extensions` (never leaks sibling packages even when
+    /// `namespace_prefix` is blank, `D2`).
     pub fn export_bundle(
         &self,
         package_name: &str,
@@ -641,31 +685,55 @@ impl PackageStore {
             .ok_or_else(|| {
                 ParseError::new(format!("Package {package_name:?} is not installed"), 0, 0)
             })?;
+        let own = self.ownership.get(package_name).ok_or_else(|| {
+            ParseError::new(
+                format!("Ownership record missing for package {package_name:?}"),
+                0,
+                0,
+            )
+        })?;
+        let eff_prefix = if namespace_prefix.is_empty() {
+            own.namespace_prefix.as_str()
+        } else {
+            namespace_prefix
+        };
 
-        let file_prefix = if namespace_prefix.is_empty() {
+        let file_prefix = if eff_prefix.is_empty() {
             String::new()
         } else {
-            format!("{namespace_prefix}/")
+            format!("{eff_prefix}/")
         };
         let mut files = BTreeMap::new();
-        for (k, v) in &self.files {
-            if file_prefix.is_empty() {
-                files.insert(k.clone(), v.clone());
-            } else if let Some(rel) = k.strip_prefix(&file_prefix) {
+        for owned_path in &own.owned_files {
+            if let Some(v) = self.files.get(owned_path) {
+                let rel = if file_prefix.is_empty() {
+                    owned_path.as_str()
+                } else {
+                    match owned_path.strip_prefix(&file_prefix) {
+                        Some(r) => r,
+                        None => continue,
+                    }
+                };
                 files.insert(rel.to_string(), v.clone());
             }
         }
 
-        let sym_prefix = if namespace_prefix.is_empty() {
+        let sym_prefix = if eff_prefix.is_empty() {
             String::new()
         } else {
-            format!("{namespace_prefix}::")
+            format!("{eff_prefix}::")
         };
         let mut symbol_map = BTreeMap::new();
-        for (remapped, local_sym) in &self.symbols {
-            if sym_prefix.is_empty() {
-                symbol_map.insert(local_sym.clone(), remapped.clone());
-            } else if let Some(rel) = remapped.strip_prefix(&sym_prefix) {
+        for owned_sym in &own.owned_symbols {
+            if let Some(local_sym) = self.symbols.get(owned_sym) {
+                let rel = if sym_prefix.is_empty() {
+                    owned_sym.as_str()
+                } else {
+                    match owned_sym.strip_prefix(&sym_prefix) {
+                        Some(r) => r,
+                        None => continue,
+                    }
+                };
                 symbol_map.insert(local_sym.clone(), rel.to_string());
             }
         }
@@ -674,7 +742,7 @@ impl PackageStore {
             manifest,
             files,
             symbol_map,
-            optional_extensions: BTreeMap::new(),
+            optional_extensions: own.optional_extensions.clone(),
         })
     }
 }

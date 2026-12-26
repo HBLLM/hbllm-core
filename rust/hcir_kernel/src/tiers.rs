@@ -144,11 +144,37 @@ impl<'a> MetadataView<'a> {
     }
 }
 
-/// Partition-scoped tier index overlaying the single authoritative `Host` graph.
-/// Never duplicates graph node payloads or introduces a second transaction owner.
+/// Reserved node property storing durable tier membership inside `GraphState` (`STATE-001`–`004`).
+pub const TIER_PROPERTY_KEY: &str = "hcir.tier";
+
+impl TierKind {
+    fn as_tag(self) -> &'static str {
+        match self {
+            TierKind::Working => "Working",
+            TierKind::Brain => "Brain",
+            TierKind::Persistent => "Persistent",
+            TierKind::Meta => "Meta",
+        }
+    }
+
+    fn from_tag(s: &str) -> Option<Self> {
+        match s {
+            "Working" => Some(TierKind::Working),
+            "Brain" => Some(TierKind::Brain),
+            "Persistent" => Some(TierKind::Persistent),
+            "Meta" => Some(TierKind::Meta),
+            _ => None,
+        }
+    }
+}
+
+/// Partition-scoped tier view over the single authoritative `Host` graph.
+/// Persists tier membership directly as [`TIER_PROPERTY_KEY`] on each `FastNode`
+/// inside the same atomic graph transaction (zero split-brain across restarts;
+/// untagged legacy nodes remain unclassified).
 #[derive(Default)]
 pub struct TieredWorkspaceStore {
-    memberships: Mutex<BTreeMap<(Partition, String), TierKind>>,
+    _cache: Mutex<BTreeMap<(Partition, String), TierKind>>,
 }
 
 impl TieredWorkspaceStore {
@@ -156,49 +182,51 @@ impl TieredWorkspaceStore {
         Self::default()
     }
 
-    /// Upsert a node into `Host`'s graph and tag it with `tier` under `ws`'s partition.
+    /// Upsert a node into `Host`'s graph with durable tier tag `tier` in one transaction.
     pub fn upsert_in_tier(
         &self,
         host: &Host,
         ws: &WorkspaceHandle,
         tier: TierKind,
-        node: FastNode,
+        mut node: FastNode,
     ) -> Result<u64, KernelError> {
         host.check_handle_live(ws)?;
+        node.properties
+            .insert(TIER_PROPERTY_KEY.to_string(), tier.as_tag().to_string());
         let node_id = node.id.clone();
         ws.commit_port().upsert_node(node)?;
-        let mut map = self.memberships.lock();
-        map.insert((ws.partition_clone(), node_id), tier);
+        self._cache
+            .lock()
+            .insert((ws.partition_clone(), node_id), tier);
         host.tx_revision(ws)
     }
 
-    /// Drop all `Working`-tier nodes on rollback while preserving `Brain`,
-    /// `Persistent`, and `Meta` nodes (`STATE-001`–`STATE-004`).
+    /// Atomically drop all `Working`-tier nodes directly from the live `GraphState`
+    /// inside one `in_branch` transaction while preserving `Brain`, `Persistent`,
+    /// `Meta`, and untagged nodes (`STATE-001`–`STATE-004`).
     pub fn discard_working(&self, host: &Host, ws: &WorkspaceHandle) -> Result<usize, KernelError> {
         host.check_handle_live(ws)?;
-        let part = ws.partition_clone();
-        let to_drop: Vec<String> = {
-            let map = self.memberships.lock();
-            map.iter()
-                .filter_map(|((p, id), t)| {
-                    if *p == part && *t == TierKind::Working {
-                        Some(id.clone())
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        };
-        if to_drop.is_empty() {
-            return Ok(0);
-        }
         let rev = host.tx_revision(ws)?;
-        let drop_set: BTreeSet<&str> = to_drop.iter().map(String::as_str).collect();
+        let mut dropped = Vec::new();
         ws.commit_port()
             .in_branch_if_revision(rev, |g: &mut GraphState| {
+                let drop_set: BTreeSet<String> = g
+                    .nodes
+                    .keys()
+                    .filter(|id| {
+                        g.get_node(id)
+                            .and_then(|n| n.properties.get(TIER_PROPERTY_KEY))
+                            .and_then(|t| TierKind::from_tag(t))
+                            == Some(TierKind::Working)
+                    })
+                    .cloned()
+                    .collect();
+                if drop_set.is_empty() {
+                    return Ok(());
+                }
                 let mut next = GraphState::new();
                 for id in g.nodes.keys() {
-                    if !drop_set.contains(id.as_str()) {
+                    if !drop_set.contains(id) {
                         if let Some(n) = g.get_node(id) {
                             next = next.with_node_added(n.clone());
                         }
@@ -210,20 +238,24 @@ impl TieredWorkspaceStore {
                             .sources
                             .iter()
                             .chain(e.targets.iter())
-                            .any(|ep| drop_set.contains(ep.as_str()));
+                            .any(|ep| drop_set.contains(ep));
                         if !touches_dropped {
                             next = next.with_edge_added(e.clone());
                         }
                     }
                 }
+                dropped = drop_set.into_iter().collect();
                 *g = next;
                 Ok(())
             })?;
-        let mut map = self.memberships.lock();
-        for id in &to_drop {
-            map.remove(&(part.clone(), id.clone()));
+        if !dropped.is_empty() {
+            let part = ws.partition_clone();
+            let mut map = self._cache.lock();
+            for id in &dropped {
+                map.remove(&(part.clone(), id.clone()));
+            }
         }
-        Ok(to_drop.len())
+        Ok(dropped.len())
     }
 
     pub fn working_view<'a>(&'a self, host: &'a Host, ws: &'a WorkspaceHandle) -> WorkingView<'a> {
@@ -274,17 +306,18 @@ impl TieredWorkspaceStore {
         id: &str,
     ) -> Result<Option<FastNode>, KernelError> {
         host.check_handle_live(ws)?;
-        let part = ws.partition_clone();
-        let belongs = self
-            .memberships
-            .lock()
-            .get(&(part, id.to_string()))
-            .copied()
-            == Some(tier);
-        if !belongs {
+        let Some(node) = ws.read_view().get_node(id)? else {
             return Ok(None);
+        };
+        let node_tier = node
+            .properties
+            .get(TIER_PROPERTY_KEY)
+            .and_then(|t| TierKind::from_tag(t));
+        if node_tier == Some(tier) {
+            Ok(Some(node))
+        } else {
+            Ok(None)
         }
-        ws.read_view().get_node(id)
     }
 
     fn list_in_tier(
@@ -294,18 +327,20 @@ impl TieredWorkspaceStore {
         tier: TierKind,
     ) -> Result<Vec<String>, KernelError> {
         host.check_handle_live(ws)?;
-        let part = ws.partition_clone();
-        let map = self.memberships.lock();
-        Ok(map
-            .iter()
-            .filter_map(|((p, id), t)| {
-                if *p == part && *t == tier {
-                    Some(id.clone())
-                } else {
-                    None
-                }
+        let snap = ws.read_view().snapshot()?;
+        let mut ids: Vec<String> = snap
+            .nodes
+            .keys()
+            .filter(|id| {
+                snap.get_node(id)
+                    .and_then(|n| n.properties.get(TIER_PROPERTY_KEY))
+                    .and_then(|t| TierKind::from_tag(t))
+                    == Some(tier)
             })
-            .collect())
+            .cloned()
+            .collect();
+        ids.sort();
+        Ok(ids)
     }
 }
 
@@ -393,6 +428,18 @@ impl DurableEventJournal {
         if op_kind.is_empty() {
             return Err(KernelError::InvalidRoles);
         }
+        // Serialize independent journal handles/processes via OS lock & reload tail.
+        let _lock = crate::store::acquire_snapshot_os_lock(&self.path)?;
+        if self.path.exists() {
+            let entries = Self::load_verified(&self.path, &self.partition)?;
+            if let Some(last) = entries.last() {
+                self.next_seq = last.seq.checked_add(1).ok_or(KernelError::Exhausted)?;
+                self.last_digest = last.entry_digest.clone();
+            } else {
+                self.next_seq = 1;
+                self.last_digest = JOURNAL_GENESIS_DIGEST.to_string();
+            }
+        }
         let seq = self.next_seq;
         let prev_digest = self.last_digest.clone();
         let entry_digest = JournalEntry::compute_digest(
@@ -422,6 +469,12 @@ impl DurableEventJournal {
         f.write_all(&line)
             .and_then(|()| f.sync_all())
             .map_err(|e| KernelError::Io(e.to_string()))?;
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let dir = fs::File::open(parent).map_err(|e| KernelError::Io(e.to_string()))?;
+                dir.sync_all().map_err(|e| KernelError::Io(e.to_string()))?;
+            }
+        }
         self.next_seq = seq.checked_add(1).ok_or(KernelError::Exhausted)?;
         self.last_digest = entry_digest;
         Ok(entry)
@@ -522,17 +575,23 @@ impl NativeSpanStore {
         Ok(Self { path, state })
     }
 
-    fn persist(&self) -> Result<(), KernelError> {
-        write_atomic_json(&self.path, &self.state)
+    fn scoped_key(partition: &Partition, doc_id: &str) -> String {
+        let cid = partition.canonical_id();
+        let mut h = blake3::Hasher::new();
+        h.update(&(cid.len() as u64).to_le_bytes());
+        h.update(cid.as_bytes());
+        h.update(&(doc_id.len() as u64).to_le_bytes());
+        h.update(doc_id.as_bytes());
+        format!("doc:{}", h.finalize().to_hex())
     }
 
-    fn scoped_key(partition: &Partition, doc_id: &str) -> String {
-        format!("{}::{}", partition.canonical_id(), doc_id)
+    fn scoped_span_key(doc_key: &str, span_id: &str) -> String {
+        format!("{doc_key}:{}", blake3::hash(span_id.as_bytes()).to_hex())
     }
 
     /// Put an immutable document revision and its verbatim spans atomically.
-    /// Rejects erased documents (`Denied`), stale revisions (`StaleRevision`),
-    /// and conflicting same-revision overwrites (`Conflict`).
+    /// Stages mutations privately, persists + dir-syncs BEFORE updating live state,
+    /// retires obsolete spans from previous revisions, and binds offsets into digests.
     pub fn put_document(
         &mut self,
         partition: &Partition,
@@ -549,13 +608,18 @@ impl NativeSpanStore {
         }
 
         let mut h = blake3::Hasher::new();
+        let mut seen_span_ids = BTreeSet::new();
         let mut span_ids = Vec::with_capacity(raw_spans.len());
         let mut new_spans = Vec::with_capacity(raw_spans.len());
         for (sid, bstart, bend, text) in raw_spans {
-            if sid.is_empty() || bstart > bend {
+            if sid.is_empty() || bstart > bend || !seen_span_ids.insert(sid.as_str()) {
                 return Err(KernelError::InvalidRoles);
             }
             let sdigest = blake3::hash(text.as_bytes()).to_hex().to_string();
+            h.update(&(sid.len() as u64).to_le_bytes());
+            h.update(sid.as_bytes());
+            h.update(&(*bstart as u64).to_le_bytes());
+            h.update(&(*bend as u64).to_le_bytes());
             h.update(sdigest.as_bytes());
             span_ids.push(sid.clone());
             new_spans.push(VerbatimSpan {
@@ -594,16 +658,22 @@ impl NativeSpanStore {
             span_ids,
             tombstoned: false,
         };
+        let mut next = self.state.clone();
+        // Retire all prior spans belonging to this exact document before inserting new ones.
+        next.spans
+            .retain(|_, sp| !(sp.owner_partition == *partition && sp.doc_id == doc_id));
         for span in new_spans {
-            let skey = format!("{key}::{}", span.span_id);
-            self.state.spans.insert(skey, span);
+            let skey = Self::scoped_span_key(&key, &span.span_id);
+            next.spans.insert(skey, span);
         }
-        self.state.manifests.insert(key, manifest.clone());
-        self.persist()?;
+        next.manifests.insert(key, manifest.clone());
+        write_atomic_json(&self.path, &next)?;
+        self.state = next;
         Ok(manifest)
     }
 
     /// Atomically tombstone `doc_id` and record it in the durable [`ErasureFence`].
+    /// Persists + dir-syncs BEFORE mutating live `self.state`.
     pub fn tombstone_document(
         &mut self,
         partition: &Partition,
@@ -611,11 +681,8 @@ impl NativeSpanStore {
         revision: u64,
     ) -> Result<(), KernelError> {
         let key = Self::scoped_key(partition, doc_id);
-        let manifest = self
-            .state
-            .manifests
-            .get_mut(&key)
-            .ok_or(KernelError::Denied)?;
+        let mut next = self.state.clone();
+        let manifest = next.manifests.get_mut(&key).ok_or(KernelError::Denied)?;
         if manifest.owner_partition != *partition {
             return Err(KernelError::Denied);
         }
@@ -625,21 +692,29 @@ impl NativeSpanStore {
         manifest.revision = revision;
         manifest.tombstoned = true;
         manifest.span_ids.clear();
-        self.state.erasure_fence.forget(key.clone());
-        let prefix = format!("{key}::");
-        self.state.spans.retain(|k, _| !k.starts_with(&prefix));
-        self.persist()
+        next.erasure_fence.forget(key);
+        next.spans
+            .retain(|_, sp| !(sp.owner_partition == *partition && sp.doc_id == doc_id));
+        write_atomic_json(&self.path, &next)?;
+        self.state = next;
+        Ok(())
     }
 
-    /// Fetch non-tombstoned spans matching `needle`, strictly filtering by `partition` first.
+    /// Fetch active-revision spans matching `needle`, checking exact manifest membership.
     pub fn search_spans(&self, partition: &Partition, needle: &str) -> Vec<VerbatimSpan> {
-        let active_keys: BTreeSet<&str> = self
+        let active_membership: BTreeMap<&str, BTreeSet<&str>> = self
             .state
             .manifests
             .iter()
             .filter_map(|(k, m)| {
                 if m.owner_partition == *partition && !m.tombstoned {
-                    Some(k.as_str())
+                    Some((
+                        k.as_str(),
+                        m.span_ids
+                            .iter()
+                            .map(String::as_str)
+                            .collect::<BTreeSet<_>>(),
+                    ))
                 } else {
                     None
                 }
@@ -647,24 +722,23 @@ impl NativeSpanStore {
             .collect();
         self.state
             .spans
-            .iter()
-            .filter_map(|(skey, span)| {
+            .values()
+            .filter(|span| {
                 if span.owner_partition != *partition {
-                    return None;
+                    return false;
                 }
                 let doc_key = Self::scoped_key(partition, &span.doc_id);
-                if !active_keys.contains(doc_key.as_str()) {
-                    return None;
+                let Some(members) = active_membership.get(doc_key.as_str()) else {
+                    return false;
+                };
+                if !members.contains(span.span_id.as_str())
+                    || !self.state.erasure_fence.allow_restore(&doc_key)
+                {
+                    return false;
                 }
-                if !self.state.erasure_fence.allow_restore(&doc_key) {
-                    return None;
-                }
-                if skey.starts_with(&format!("{doc_key}::")) && span.text.contains(needle) {
-                    Some(span.clone())
-                } else {
-                    None
-                }
+                span.text.contains(needle)
             })
+            .cloned()
             .collect()
     }
 
@@ -682,15 +756,18 @@ impl NativeSpanStore {
         if !self.state.erasure_fence.allow_restore(&key) {
             return Err(KernelError::Denied);
         }
+        let mut next = self.state.clone();
         for span in spans {
             if span.owner_partition != *partition || span.doc_id != manifest.doc_id {
                 return Err(KernelError::Denied);
             }
-            let skey = format!("{key}::{}", span.span_id);
-            self.state.spans.insert(skey, span);
+            let skey = Self::scoped_span_key(&key, &span.span_id);
+            next.spans.insert(skey, span);
         }
-        self.state.manifests.insert(key, manifest);
-        self.persist()
+        next.manifests.insert(key, manifest);
+        write_atomic_json(&self.path, &next)?;
+        self.state = next;
+        Ok(())
     }
 
     pub fn get_manifest(&self, partition: &Partition, doc_id: &str) -> Option<&DocumentManifest> {
@@ -775,10 +852,6 @@ impl NativeOntologyStore {
         Ok(Self { path, state })
     }
 
-    fn persist(&self) -> Result<(), KernelError> {
-        write_atomic_json(&self.path, &self.state)
-    }
-
     fn sym_key(partition: &Partition, id: SymbolId) -> String {
         format!(
             "{}::{}",
@@ -787,31 +860,25 @@ impl NativeOntologyStore {
         )
     }
 
-    fn alloc_event_id(&mut self, prefix: &str) -> Result<String, KernelError> {
-        self.state.next_event_seq = self
-            .state
-            .next_event_seq
-            .checked_add(1)
-            .ok_or(KernelError::Exhausted)?;
-        Ok(format!("{prefix}-{}", self.state.next_event_seq))
-    }
-
     pub fn upsert_symbol(
         &mut self,
         partition: &Partition,
         record: SymbolRecord,
     ) -> Result<(), KernelError> {
+        let mut next = self.state.clone();
         let key = Self::sym_key(partition, record.id);
-        self.state.symbols.insert(key, record);
-        self.persist()
+        next.symbols.insert(key, record);
+        write_atomic_json(&self.path, &next)?;
+        self.state = next;
+        Ok(())
     }
 
     pub fn get_symbol(&self, partition: &Partition, id: SymbolId) -> Option<&SymbolRecord> {
         self.state.symbols.get(&Self::sym_key(partition, id))
     }
 
-    /// Split `source` into successor symbols, recording scoped redirects while
-    /// preserving original history (`G21`).
+    /// Split `source` into distinct successor symbols, staging + persisting atomically
+    /// before mutating live state (`G21`, Appendix B2/B4).
     pub fn split_symbol(
         &mut self,
         partition: &Partition,
@@ -822,20 +889,30 @@ impl NativeOntologyStore {
         if successors.is_empty() {
             return Err(KernelError::InvalidRoles);
         }
+        let mut seen = BTreeSet::new();
+        for &(succ_id, _) in &successors {
+            if succ_id == source || !seen.insert(succ_id) {
+                return Err(KernelError::InvalidRoles);
+            }
+        }
+        let mut next = self.state.clone();
         let src_key = Self::sym_key(partition, source);
-        let src_ns = self
-            .state
+        let src_ns = next
             .symbols
             .get(&src_key)
             .ok_or(KernelError::Denied)?
             .namespace
             .clone();
-        let event_id = self.alloc_event_id("split")?;
+        next.next_event_seq = next
+            .next_event_seq
+            .checked_add(1)
+            .ok_or(KernelError::Exhausted)?;
+        let event_id = format!("split-{}", next.next_event_seq);
         let mut target_ids = Vec::with_capacity(successors.len());
         for (succ_id, kind) in successors {
             target_ids.push(succ_id);
             let succ_key = Self::sym_key(partition, succ_id);
-            self.state.symbols.entry(succ_key).or_insert(SymbolRecord {
+            next.symbols.entry(succ_key).or_insert(SymbolRecord {
                 id: succ_id,
                 namespace: src_ns.clone(),
                 kind,
@@ -845,7 +922,7 @@ impl NativeOntologyStore {
                 support: SupportSnapshot::default(),
             });
         }
-        if let Some(src) = self.state.symbols.get_mut(&src_key) {
+        if let Some(src) = next.symbols.get_mut(&src_key) {
             src.lifecycle = SymbolLifecycle::Split;
             src.revision = src.revision.checked_add(1).ok_or(KernelError::Exhausted)?;
             for &t in &target_ids {
@@ -866,12 +943,14 @@ impl NativeOntologyStore {
             evidence,
             reversed_by: None,
         };
-        self.state.events.push(ev.clone());
-        self.persist()?;
+        next.events.push(ev.clone());
+        write_atomic_json(&self.path, &next)?;
+        self.state = next;
         Ok(ev)
     }
 
-    /// Merge `sources` into `target`, preserving provenance via scoped redirects (`G21`).
+    /// Merge distinct `sources` into `target`, staging + persisting atomically before
+    /// updating live state (`G21`, Appendix B2/B4).
     pub fn merge_symbols(
         &mut self,
         partition: &Partition,
@@ -882,25 +961,29 @@ impl NativeOntologyStore {
         if sources.is_empty() {
             return Err(KernelError::InvalidRoles);
         }
+        let mut seen = BTreeSet::new();
+        for &src in &sources {
+            if src == target || !seen.insert(src) {
+                return Err(KernelError::InvalidRoles);
+            }
+        }
+        let mut next = self.state.clone();
         let target_key = Self::sym_key(partition, target);
-        if !self.state.symbols.contains_key(&target_key) {
+        if !next.symbols.contains_key(&target_key) {
             return Err(KernelError::Denied);
         }
         for &src in &sources {
-            if !self
-                .state
-                .symbols
-                .contains_key(&Self::sym_key(partition, src))
-            {
+            if !next.symbols.contains_key(&Self::sym_key(partition, src)) {
                 return Err(KernelError::Denied);
             }
         }
-        let event_id = self.alloc_event_id("merge")?;
+        next.next_event_seq = next
+            .next_event_seq
+            .checked_add(1)
+            .ok_or(KernelError::Exhausted)?;
+        let event_id = format!("merge-{}", next.next_event_seq);
         for &src in &sources {
-            if src == target {
-                continue;
-            }
-            if let Some(rec) = self.state.symbols.get_mut(&Self::sym_key(partition, src)) {
+            if let Some(rec) = next.symbols.get_mut(&Self::sym_key(partition, src)) {
                 rec.lifecycle = SymbolLifecycle::Merged;
                 rec.revision = rec.revision.checked_add(1).ok_or(KernelError::Exhausted)?;
                 rec.redirects.push(RedirectEntry {
@@ -920,8 +1003,9 @@ impl NativeOntologyStore {
             evidence,
             reversed_by: None,
         };
-        self.state.events.push(ev.clone());
-        self.persist()?;
+        next.events.push(ev.clone());
+        write_atomic_json(&self.path, &next)?;
+        self.state = next;
         Ok(ev)
     }
 
@@ -955,24 +1039,28 @@ impl NativeOntologyStore {
         event_id: &str,
         evidence: EvidenceId,
     ) -> Result<SplitMergeEvent, KernelError> {
-        let idx = self
-            .state
+        let mut next = self.state.clone();
+        let idx = next
             .events
             .iter()
             .position(|e| e.event_id == event_id && e.partition == *partition)
             .ok_or(KernelError::Denied)?;
-        if self.state.events[idx].reversed_by.is_some()
-            || self.state.events[idx].kind == SplitMergeKind::Reverse
+        if next.events[idx].reversed_by.is_some()
+            || next.events[idx].kind == SplitMergeKind::Reverse
         {
             return Err(KernelError::Conflict);
         }
-        let rev_id = self.alloc_event_id("reverse")?;
-        let orig_sources = self.state.events[idx].sources.clone();
-        let orig_targets = self.state.events[idx].targets.clone();
-        self.state.events[idx].reversed_by = Some(rev_id.clone());
+        next.next_event_seq = next
+            .next_event_seq
+            .checked_add(1)
+            .ok_or(KernelError::Exhausted)?;
+        let rev_id = format!("reverse-{}", next.next_event_seq);
+        let orig_sources = next.events[idx].sources.clone();
+        let orig_targets = next.events[idx].targets.clone();
+        next.events[idx].reversed_by = Some(rev_id.clone());
 
         for &src in &orig_sources {
-            if let Some(rec) = self.state.symbols.get_mut(&Self::sym_key(partition, src)) {
+            if let Some(rec) = next.symbols.get_mut(&Self::sym_key(partition, src)) {
                 for r in &mut rec.redirects {
                     if r.event_id == event_id && r.partition == *partition {
                         r.active = false;
@@ -995,8 +1083,9 @@ impl NativeOntologyStore {
             evidence,
             reversed_by: None,
         };
-        self.state.events.push(rev_ev.clone());
-        self.persist()?;
+        next.events.push(rev_ev.clone());
+        write_atomic_json(&self.path, &next)?;
+        self.state = next;
         Ok(rev_ev)
     }
 

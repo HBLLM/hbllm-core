@@ -814,3 +814,154 @@ fn g12_native_migration_check_binary_validates_completed_and_rejects_open_and_ta
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn appendix_b1_b5_durable_tiers_span_retirement_journal_lock_nonces_and_replay_digests() {
+    let dir = std::env::temp_dir().join(format!(
+        "hbllm_appendix_b_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let host = Host::new();
+    host.set_access("t1", "w1", "alice", true).unwrap();
+    let ws = host.open("t1", "w1", "alice").unwrap();
+    let part = ws.partition().clone();
+
+    // B1: Tier membership survives fresh TieredWorkspaceStore instance (graph-backed).
+    let tiers1 = TieredWorkspaceStore::new();
+    let mk_node = |id: &str| FastNode {
+        id: id.into(),
+        node_type: "concept".into(),
+        lifecycle: "ACTIVE".into(),
+        properties: HashMap::new(),
+        created_at: 1.0,
+    };
+    tiers1
+        .upsert_in_tier(&host, &ws, TierKind::Working, mk_node("tmp-1"))
+        .unwrap();
+    tiers1
+        .upsert_in_tier(&host, &ws, TierKind::Persistent, mk_node("perm-1"))
+        .unwrap();
+    let tiers2 = TieredWorkspaceStore::new();
+    assert_eq!(
+        tiers2.working_view(&host, &ws).node_ids().unwrap(),
+        vec!["tmp-1"]
+    );
+    assert_eq!(
+        tiers2.persistent_graph(&host, &ws).node_ids().unwrap(),
+        vec!["perm-1"]
+    );
+    assert_eq!(tiers2.discard_working(&host, &ws).unwrap(), 1);
+    assert!(tiers2
+        .working_view(&host, &ws)
+        .node_ids()
+        .unwrap()
+        .is_empty());
+    assert!(tiers2
+        .persistent_graph(&host, &ws)
+        .get_node("perm-1")
+        .unwrap()
+        .is_some());
+
+    // B3: Replacing rev 1 (A, B) with rev 2 (C) retires A & B; offset change at same rev conflicts.
+    let sp = dir.join("spans.json");
+    let mut ss = NativeSpanStore::open(&sp).unwrap();
+    ss.put_document(
+        &part,
+        "d::1",
+        1,
+        &[
+            ("sA".into(), 0, 5, "alpha".into()),
+            ("sB".into(), 6, 10, "beta".into()),
+        ],
+    )
+    .unwrap();
+    assert!(ss
+        .put_document(&part, "d::1", 1, &[("sA".into(), 1, 6, "alpha".into())])
+        .is_err());
+    ss.put_document(&part, "d::1", 2, &[("sC".into(), 0, 5, "gamma".into())])
+        .unwrap();
+    drop(ss);
+    let ss2 = NativeSpanStore::open(&sp).unwrap();
+    assert!(ss2.search_spans(&part, "alpha").is_empty());
+    assert_eq!(ss2.search_spans(&part, "gamma").len(), 1);
+
+    // B4: Two independent DurableEventJournal handles serialize cleanly without duplicate seq.
+    let jp = dir.join("journal.jsonl");
+    let mut j1 = DurableEventJournal::open(&jp, part.clone()).unwrap();
+    let mut j2 = DurableEventJournal::open(&jp, part.clone()).unwrap();
+    assert_eq!(j1.append(1, "op", "{}").unwrap().seq, 1);
+    assert_eq!(j2.append(2, "op", "{}").unwrap().seq, 2);
+    assert_eq!(
+        DurableEventJournal::load_verified(&jp, &part)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // B4: Durable DelegationAuthority persists consumed nonce across restart.
+    let np = dir.join("nonces.json");
+    let da1 = DelegationAuthority::open_persistent([7u8; 32], &np).unwrap();
+    let tok = da1
+        .issue(
+            DelegatedScope::Commit,
+            DelegatedScope::ReadOnly,
+            part.clone(),
+            "peer-b",
+            "sync",
+            10_000,
+            100,
+            "nonce-persist-1",
+        )
+        .unwrap();
+    assert!(da1.verify_and_consume(&tok, "peer-b", "sync", 200).is_ok());
+    let da2 = DelegationAuthority::open_persistent([7u8; 32], &np).unwrap();
+    assert!(da2.verify_and_consume(&tok, "peer-b", "sync", 300).is_err());
+
+    // B5: ReplayPackage validates input_commitments and rejects conflicting duplicate event_ids.
+    let node1 = mk_node("rn-1");
+    let digest = blake3::hash(&serde_json::to_vec(&node1).unwrap())
+        .to_hex()
+        .to_string();
+    let pkg = ReplayPackage::new(
+        "hcir-schema/1.0",
+        "policy/1.0",
+        BTreeMap::new(),
+        1,
+        "none",
+        1,
+        "f64",
+        vec!["ev1".into()],
+        BTreeMap::from([("ev1".into(), digest)]),
+        BTreeMap::new(),
+        BTreeSet::new(),
+    )
+    .unwrap();
+    let mut tampered = node1.clone();
+    tampered.lifecycle = "RETIRED".into();
+    assert!(matches!(
+        pkg.replay_isolated(&[ReplayEvent {
+            event_id: "ev1".into(),
+            node: tampered.clone(),
+        }]),
+        ReplayOutcome::Unavailable { .. }
+    ));
+    assert!(matches!(
+        pkg.replay_isolated(&[
+            ReplayEvent {
+                event_id: "ev1".into(),
+                node: node1,
+            },
+            ReplayEvent {
+                event_id: "ev1".into(),
+                node: tampered,
+            },
+        ]),
+        ReplayOutcome::Unavailable { .. }
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

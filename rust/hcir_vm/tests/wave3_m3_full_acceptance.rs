@@ -621,3 +621,45 @@ fn c2_effect_ledger_protects_unknown_and_rejects_mismatched_retries() {
 
     let _ = std::fs::remove_file(ledger_path);
 }
+
+#[test]
+fn appendix_c3_executive_quarantines_out_of_range_and_duplicate_batch_digests() {
+    let path = tmp_path("exec_c3.json");
+    let mut exec = ExecutiveRuntime::open_or_create(&path).unwrap();
+    exec.begin_run("r-oor", 2).unwrap();
+    exec.record_batch(
+        "r-oor",
+        ConsolidationBatch {
+            batch_seq: 99,
+            tx_digest: "d99".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        exec.run_state("r-oor").unwrap().state,
+        ConsolidationState::QuarantinedUncertain
+    );
+
+    exec.begin_run("r-dup", 2).unwrap();
+    exec.record_batch(
+        "r-dup",
+        ConsolidationBatch {
+            batch_seq: 1,
+            tx_digest: "same-digest".into(),
+        },
+    )
+    .unwrap();
+    exec.record_batch(
+        "r-dup",
+        ConsolidationBatch {
+            batch_seq: 2,
+            tx_digest: "same-digest".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        exec.run_state("r-dup").unwrap().state,
+        ConsolidationState::QuarantinedUncertain
+    );
+    let _ = std::fs::remove_file(path);
+}

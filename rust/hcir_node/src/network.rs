@@ -52,6 +52,7 @@ pub struct FederationNode {
     seen_events: BTreeSet<String>,
     inbox: VecDeque<FederationEnvelope>,
     signaling: BTreeMap<String, SignalingState>,
+    pub dropped_overflow_count: u64,
 }
 
 impl FederationNode {
@@ -63,6 +64,7 @@ impl FederationNode {
             seen_events: BTreeSet::new(),
             inbox: VecDeque::new(),
             signaling: BTreeMap::new(),
+            dropped_overflow_count: 0,
         }
     }
 
@@ -94,6 +96,7 @@ impl FederationNode {
         self.clock.observe(env.lamport_ts);
         if self.inbox.len() >= self.max_queue_len {
             self.inbox.pop_front();
+            self.dropped_overflow_count = self.dropped_overflow_count.saturating_add(1);
         }
         self.inbox.push_back(env);
         Ok(true)

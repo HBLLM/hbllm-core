@@ -279,6 +279,14 @@ impl ExecutiveRuntime {
             // Late completion after commit cannot trigger a second promotion.
             return Ok(());
         }
+        if batch.batch_seq == 0 || batch.batch_seq > run.expected_batches {
+            run.state = ConsolidationState::QuarantinedUncertain;
+            run.quarantine_reason = Some(format!(
+                "out-of-range batch sequence {} (expected 1..={})",
+                batch.batch_seq, run.expected_batches
+            ));
+            return self.persist();
+        }
         if let Some(existing) = run.recorded_batches.get(&batch.batch_seq) {
             if existing != &batch.tx_digest {
                 run.state = ConsolidationState::QuarantinedUncertain;
@@ -287,6 +295,14 @@ impl ExecutiveRuntime {
                     batch.batch_seq, existing, batch.tx_digest
                 ));
             }
+            return self.persist();
+        }
+        if run.recorded_batches.values().any(|d| d == &batch.tx_digest) {
+            run.state = ConsolidationState::QuarantinedUncertain;
+            run.quarantine_reason = Some(format!(
+                "duplicate tx_digest {} reused on batch {}",
+                batch.tx_digest, batch.batch_seq
+            ));
             return self.persist();
         }
         if run.state == ConsolidationState::QuarantinedUncertain {
