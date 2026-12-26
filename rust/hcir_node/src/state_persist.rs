@@ -150,7 +150,16 @@ impl ScopedWorkspacePort {
     }
 
     /// Atomically mutate per-partition operational state via M1 write-ahead commit.
+    /// Enforces `GraphWrite` permission at the final write boundary (`R03`).
     pub fn mutate_operational<F, R>(&mut self, f: F) -> Result<R, String>
+    where
+        F: FnOnce(&mut WorkspaceOperationalState) -> Result<R, String>,
+    {
+        crate::auth::require_permission(&self.grant, crate::auth::OperationPermission::GraphWrite)?;
+        self.mutate_operational_checked(f)
+    }
+
+    fn mutate_operational_checked<F, R>(&mut self, f: F) -> Result<R, String>
     where
         F: FnOnce(&mut WorkspaceOperationalState) -> Result<R, String>,
     {
@@ -173,12 +182,17 @@ impl ScopedWorkspacePort {
     /// Promote a verified executable skill as a typed v2 `skill_node` + `DEPENDS_ON` edges.
     /// Resolves `live_generation` strictly from the authoritative transaction `base_rev`
     /// INSIDE the snapshot + partition lock (`B3` — never trusts a caller-supplied generation!).
+    /// Enforces `LearningWrite` permission at the final write boundary (`R03`).
     pub fn promote_skill(
         &mut self,
         candidate: &InducedSkill,
         candidate_meta: &CandidatePromotion,
         dependencies: BTreeSet<String>,
     ) -> Result<PromotedSkill, String> {
+        crate::auth::require_permission(
+            &self.grant,
+            crate::auth::OperationPermission::LearningWrite,
+        )?;
         self.rt
             .transact_graph_and_extension_with_rev(
                 WORKSPACE_STATE_EXT_KEY,
@@ -211,7 +225,9 @@ impl ScopedWorkspacePort {
     }
 
     /// Add a [`ClaimEntry`] as a typed v2 `claim_node` with `CLAIM_RELATES`/`DERIVED_FROM` edges.
+    /// Enforces `GraphWrite` permission at the final write boundary (`R03`).
     pub fn add_claim(&mut self, claim: ClaimEntry) -> Result<(), String> {
+        crate::auth::require_permission(&self.grant, crate::auth::OperationPermission::GraphWrite)?;
         let (node, edges) = claim_to_graph_ops(&claim)?;
         self.rt
             .transact_graph_and_extension(WORKSPACE_STATE_EXT_KEY, |graph, _prev_ext| {
@@ -226,7 +242,9 @@ impl ScopedWorkspacePort {
     }
 
     /// Retract an existing claim while retaining its historical provenance on the graph (`B3`).
+    /// Enforces `GraphWrite` permission at the final write boundary (`R03`).
     pub fn retract_claim(&mut self, claim_id: &str, reason: &str) -> Result<(), String> {
+        crate::auth::require_permission(&self.grant, crate::auth::OperationPermission::GraphWrite)?;
         let cid = claim_id.to_string();
         let reason_s = reason.to_string();
         self.rt
@@ -243,11 +261,13 @@ impl ScopedWorkspacePort {
 
     /// Supersede an existing claim with a new evidenced claim, preserving the prior
     /// claim as `SUPERSEDED` linked via a typed `SUPERSEDES` edge (`B3`, `E3`).
+    /// Enforces `GraphWrite` permission at the final write boundary (`R03`).
     pub fn supersede_claim(
         &mut self,
         old_claim_id: &str,
         new_claim: ClaimEntry,
     ) -> Result<(), String> {
+        crate::auth::require_permission(&self.grant, crate::auth::OperationPermission::GraphWrite)?;
         let old_id = old_claim_id.to_string();
         self.rt
             .transact_graph_and_extension_with_rev(
@@ -279,6 +299,8 @@ impl ScopedWorkspacePort {
         value: &str,
         metadata: BTreeMap<String, String>,
     ) -> Result<PreferenceEntry, KernelError> {
+        crate::auth::require_permission(&self.grant, crate::auth::OperationPermission::GraphWrite)
+            .map_err(|_| KernelError::Denied)?;
         if key.is_empty() {
             return Err(KernelError::InvalidRoles);
         }
@@ -358,7 +380,11 @@ impl ScopedWorkspacePort {
         sequence: u64,
         source_id: &str,
     ) -> Result<bool, String> {
-        self.mutate_operational(|ops| {
+        crate::auth::require_permission(
+            &self.grant,
+            crate::auth::OperationPermission::LearningWrite,
+        )?;
+        self.mutate_operational_checked(|ops| {
             ops.receipt_inbox
                 .submit(receipt_digest, sequence, source_id)
                 .map_err(str::to_string)
@@ -370,7 +396,11 @@ impl ScopedWorkspacePort {
         intent: Option<PendingIntent>,
         outcome: &FeedbackOutcome,
     ) -> Result<(FeedbackDisposition, i64), String> {
-        self.mutate_operational(|ops| {
+        crate::auth::require_permission(
+            &self.grant,
+            crate::auth::OperationPermission::LearningWrite,
+        )?;
+        self.mutate_operational_checked(|ops| {
             if let Some(i) = intent {
                 ops.feedback_gate.register_intent(i);
             }
@@ -398,9 +428,9 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), Str
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            if let Ok(dir) = File::open(parent) {
-                let _ = dir.sync_all();
-            }
+            let dir = File::open(parent).map_err(|e| format!("open parent dir: {e}"))?;
+            dir.sync_all()
+                .map_err(|e| format!("sync parent dir: {e}"))?;
         }
     }
     Ok(())

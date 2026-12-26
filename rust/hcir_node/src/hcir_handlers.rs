@@ -93,7 +93,7 @@ fn extract_str<'a>(v: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|k| v.get(*k).and_then(|x| x.as_str()))
 }
 
-fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if clean.is_empty() {
         return Ok(Vec::new());
@@ -284,96 +284,121 @@ pub fn dispatch_catalog_http_real(
                         let mut response_plan_json = serde_json::Value::Null;
                         if let Ok(port) = open_port(state, grant) {
                             let rv = port.read_view();
-                            let query_lower = req.text_query.to_ascii_lowercase();
-                            let query_tokens: Vec<&str> = req
+                            let query_tokens: Vec<String> = req
                                 .text_query
-                                .split_whitespace()
-                                .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric()))
+                                .split(|c: char| !c.is_alphanumeric())
                                 .filter(|t| !t.is_empty())
+                                .map(str::to_lowercase)
                                 .collect();
+                            let token_set: std::collections::BTreeSet<&str> =
+                                query_tokens.iter().map(String::as_str).collect();
                             let mut retriever = EvidenceRetriever::new();
                             let allowed =
                                 std::collections::BTreeSet::from(["workspace".to_string()]);
                             let mut matched_count = 0usize;
-                            if let Ok(re) = hydrate_reasoning_engine(&rv) {
-                                for clm in re.claims().values() {
-                                    let subj_l = clm.subject.to_ascii_lowercase();
-                                    let obj_l = clm.object.to_ascii_lowercase();
-                                    let pred_l = clm.predicate.to_ascii_lowercase();
-                                    if query_tokens.is_empty()
-                                        || query_lower.contains(&subj_l)
-                                        || query_lower.contains(&obj_l)
-                                        || query_lower.contains(&pred_l)
-                                    {
-                                        retriever.index(RoleBoundClaim {
-                                            claim_id: clm.claim_id.clone(),
-                                            subject: clm.subject.clone(),
-                                            relation: if clm.negated {
-                                                format!("not {}", clm.predicate)
-                                            } else {
-                                                clm.predicate.clone()
-                                            },
-                                            object: clm.object.clone(),
-                                            polarity: if clm.negated {
-                                                "negative".into()
-                                            } else {
-                                                "positive".into()
-                                            },
-                                            timestamp_ms: None,
-                                            unit: None,
-                                            provenance: clm.source_id.clone(),
-                                            scope: "workspace".into(),
-                                            entailed: clm.epistemic_confidence >= 0.8,
-                                            uncertainty: Some(
-                                                (1.0 - clm.epistemic_confidence).clamp(0.0, 1.0),
-                                            ),
+                            let mut contradiction_notes: Vec<String> = Vec::new();
+                            // R08/MM4: empty or punctuation-only queries MUST NOT admit all claims.
+                            if !query_tokens.is_empty() {
+                                if let Ok(re) = hydrate_reasoning_engine(&rv) {
+                                    let contras = re.detect_contradictions();
+                                    for clm in re.claims().values() {
+                                        let fields_match = [
+                                            clm.subject.as_str(),
+                                            clm.predicate.as_str(),
+                                            clm.object.as_str(),
+                                        ]
+                                        .iter()
+                                        .any(|f| {
+                                            f.split(|c: char| !c.is_alphanumeric())
+                                                .filter(|t| !t.is_empty())
+                                                .any(|t| {
+                                                    token_set.contains(t.to_lowercase().as_str())
+                                                })
                                         });
-                                        matched_count += 1;
+                                        if fields_match {
+                                            let is_contradicted = contras.iter().any(|p| {
+                                                p.positive_claim_id == clm.claim_id
+                                                    || p.negative_claim_id == clm.claim_id
+                                            });
+                                            if is_contradicted {
+                                                contradiction_notes.push(format!(
+                                                    "contradiction_detected:{}",
+                                                    clm.claim_id
+                                                ));
+                                            }
+                                            retriever.index(RoleBoundClaim {
+                                                claim_id: clm.claim_id.clone(),
+                                                subject: clm.subject.clone(),
+                                                relation: if clm.negated {
+                                                    format!("not {}", clm.predicate)
+                                                } else {
+                                                    clm.predicate.clone()
+                                                },
+                                                object: clm.object.clone(),
+                                                polarity: if clm.negated {
+                                                    "negative".into()
+                                                } else {
+                                                    "positive".into()
+                                                },
+                                                timestamp_ms: None,
+                                                unit: None,
+                                                provenance: clm.source_id.clone(),
+                                                scope: "workspace".into(),
+                                                entailed: clm.epistemic_confidence >= 0.8
+                                                    && !is_contradicted,
+                                                uncertainty: Some(if is_contradicted {
+                                                    1.0
+                                                } else {
+                                                    (1.0 - clm.epistemic_confidence).clamp(0.0, 1.0)
+                                                }),
+                                            });
+                                            matched_count += 1;
+                                        }
                                     }
                                 }
-                            }
-                            // Also ground any active multimodal concept names mentioned in the query.
-                            for tok in &query_tokens {
-                                if let Ok(pred) = MultimodalCycleLearner::query_text_only(
-                                    &rv, "chat-q", tok, None,
-                                ) {
-                                    if let Some(cid) = pred.concept_id {
-                                        let label_list = if pred.names.is_empty() {
-                                            tok.to_string()
-                                        } else {
-                                            pred.names.join(", ")
-                                        };
-                                        retriever.index(RoleBoundClaim {
-                                            claim_id: format!("mm:{tok}"),
-                                            subject: (*tok).to_string(),
-                                            relation: "denotes".into(),
-                                            object: format!("{cid} ({label_list})"),
-                                            polarity: "positive".into(),
-                                            timestamp_ms: None,
-                                            unit: None,
-                                            provenance: "hcir.mind.v2:NAMED_BY".into(),
-                                            scope: "workspace".into(),
-                                            entailed: false,
-                                            uncertainty: Some(
-                                                (1.0 - pred.confidence).clamp(0.0, 1.0),
-                                            ),
-                                        });
-                                        matched_count += 1;
-                                    } else if !pred.ambiguous_candidates.is_empty() {
-                                        retriever.index(RoleBoundClaim {
-                                            claim_id: format!("mm-amb:{tok}"),
-                                            subject: (*tok).to_string(),
-                                            relation: "is_ambiguous_among".into(),
-                                            object: pred.ambiguous_candidates.join(", "),
-                                            polarity: "uncertain".into(),
-                                            timestamp_ms: None,
-                                            unit: None,
-                                            provenance: "hcir.mind.v2:NAMED_BY".into(),
-                                            scope: "workspace".into(),
-                                            entailed: false,
-                                            uncertainty: Some(1.0),
-                                        });
-                                        matched_count += 1;
+                                // Ground active multimodal concept names matching exact Unicode tokens.
+                                for tok in &query_tokens {
+                                    if let Ok(pred) = MultimodalCycleLearner::query_text_only(
+                                        &rv, "chat-q", tok, None,
+                                    ) {
+                                        if let Some(cid) = pred.concept_id {
+                                            let label_list = if pred.names.is_empty() {
+                                                tok.clone()
+                                            } else {
+                                                pred.names.join(", ")
+                                            };
+                                            retriever.index(RoleBoundClaim {
+                                                claim_id: format!("mm:{tok}"),
+                                                subject: tok.clone(),
+                                                relation: "denotes".into(),
+                                                object: format!("{cid} ({label_list})"),
+                                                polarity: "positive".into(),
+                                                timestamp_ms: None,
+                                                unit: None,
+                                                provenance: "hcir.mind.v2:NAMED_BY".into(),
+                                                scope: "workspace".into(),
+                                                entailed: false,
+                                                uncertainty: Some(
+                                                    (1.0 - pred.confidence).clamp(0.0, 1.0),
+                                                ),
+                                            });
+                                            matched_count += 1;
+                                        } else if !pred.ambiguous_candidates.is_empty() {
+                                            retriever.index(RoleBoundClaim {
+                                                claim_id: format!("mm-amb:{tok}"),
+                                                subject: tok.clone(),
+                                                relation: "is_ambiguous_among".into(),
+                                                object: pred.ambiguous_candidates.join(", "),
+                                                polarity: "uncertain".into(),
+                                                timestamp_ms: None,
+                                                unit: None,
+                                                provenance: "hcir.mind.v2:NAMED_BY".into(),
+                                                scope: "workspace".into(),
+                                                entailed: false,
+                                                uncertainty: Some(1.0),
+                                            });
+                                            matched_count += 1;
+                                        }
                                     }
                                 }
                             }
@@ -395,12 +420,20 @@ pub fn dispatch_catalog_http_real(
                                     .iter()
                                     .all(|c| c.support == EpistemicSupport::Abstained);
                                 if !abstained {
-                                    answer_text = plan
+                                    let body_text = plan
                                         .claims
                                         .iter()
                                         .map(|c| c.text.as_str())
                                         .collect::<Vec<_>>()
                                         .join("; ");
+                                    answer_text = if contradiction_notes.is_empty() {
+                                        body_text
+                                    } else {
+                                        format!(
+                                            "{body_text} [contradictions: {}]",
+                                            contradiction_notes.join(", ")
+                                        )
+                                    };
                                 }
                                 response_plan_json =
                                     serde_json::to_value(&plan).unwrap_or(serde_json::Value::Null);
@@ -1088,9 +1121,8 @@ pub fn dispatch_catalog_http_real(
                         "frame_count": frames.len(),
                         "engine": "pure-rust-cochlear",
                     });
-                    // MM3: NEVER return frame_count pretending to be a transcript!
-                    // Attempt DTW match against learned acoustic prototypes in the scoped workspace;
-                    // otherwise return explicit HTTP 503 provider_unavailable with diagnostics.
+                    // R08/MM3: NEVER return frame_count pretending to be a transcript,
+                    // and NEVER return an unrelated synonym as the spoken form!
                     if let Ok(port) = open_port(state, grant) {
                         let rv = port.read_view();
                         if let Ok(pred) = MultimodalCycleLearner::query_audio_only(
@@ -1099,16 +1131,31 @@ pub fn dispatch_catalog_http_real(
                             &wav,
                             &MultimodalLearnerConfig::default(),
                         ) {
-                            if !pred.abstained && !pred.names.is_empty() {
+                            if !pred.abstained {
+                                if let Some(spoken_form) = pred.matched_form {
+                                    return HttpReply::json(
+                                        200,
+                                        "OK",
+                                        &serde_json::json!({
+                                            "recognition_kind": "spoken_form",
+                                            "text": spoken_form,
+                                            "semantic_labels": pred.names,
+                                            "concept_id": pred.concept_id,
+                                            "confidence": pred.confidence,
+                                            "source": "learned_acoustic_dtw",
+                                            "diagnostics": diag,
+                                        }),
+                                    );
+                                }
                                 return HttpReply::json(
                                     200,
                                     "OK",
                                     &serde_json::json!({
-                                        "text": pred.names[0],
-                                        "matched_names": pred.names,
+                                        "recognition_kind": "environmental_sound",
                                         "concept_id": pred.concept_id,
+                                        "semantic_labels": pred.names,
                                         "confidence": pred.confidence,
-                                        "source": "learned_acoustic_dtw",
+                                        "source": "learned_unnamed_audio_prototype",
                                         "diagnostics": diag,
                                     }),
                                 );

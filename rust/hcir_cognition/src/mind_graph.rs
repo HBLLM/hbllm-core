@@ -839,6 +839,12 @@ pub struct MultimodalObservationRecord {
 pub struct ConceptRecord {
     pub concept_id: String,
     pub member_count: u64,
+    #[serde(default)]
+    pub visual_count: u64,
+    #[serde(default)]
+    pub audio_count: u64,
+    #[serde(default)]
+    pub sensor_count: u64,
     pub confidence: f64,
     pub visual_prototype: Vec<f32>,
     pub audio_prototype: Vec<Vec<f32>>,
@@ -993,6 +999,9 @@ pub fn concept_to_node(rec: &ConceptRecord) -> Result<FastNode, String> {
     );
     properties.insert("concept_id".to_string(), rec.concept_id.clone());
     properties.insert("member_count".to_string(), rec.member_count.to_string());
+    properties.insert("visual_count".to_string(), rec.visual_count.to_string());
+    properties.insert("audio_count".to_string(), rec.audio_count.to_string());
+    properties.insert("sensor_count".to_string(), rec.sensor_count.to_string());
     properties.insert("confidence".to_string(), rec.confidence.to_string());
     properties.insert("created_ms".to_string(), rec.created_ms.to_string());
     properties.insert(
@@ -1047,9 +1056,32 @@ pub fn node_to_concept(node: &FastNode) -> Result<ConceptRecord, String> {
         Some(raw) => serde_json::from_str::<Vec<Vec<f32>>>(raw).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
+    let member_count = req_u64(node, "member_count")?;
+    let opt_u64 = |k: &str| -> Result<u64, String> {
+        node.properties
+            .get(k)
+            .map(|s| s.parse::<u64>().map_err(|e| e.to_string()))
+            .transpose()
+            .map(|v| v.unwrap_or(0))
+    };
+    let visual_count = node
+        .properties
+        .get("visual_count")
+        .map(|s| s.parse::<u64>().map_err(|e| e.to_string()))
+        .transpose()?
+        .unwrap_or(if visual_prototype.is_empty() {
+            0
+        } else {
+            member_count
+        });
+    let audio_count = opt_u64("audio_count")?;
+    let sensor_count = opt_u64("sensor_count")?;
     Ok(ConceptRecord {
         concept_id: req_prop(node, "concept_id")?.to_string(),
-        member_count: req_u64(node, "member_count")?,
+        member_count,
+        visual_count,
+        audio_count,
+        sensor_count,
         confidence: req_finite_f64(node, "confidence")?,
         visual_prototype,
         audio_prototype,
@@ -1212,13 +1244,16 @@ pub fn lookup_concepts_for_form(
     let form_ids: BTreeSet<String> = graph
         .nodes_of_type(NODE_TYPE_FORM)
         .into_iter()
-        .filter(|n| n.properties.get("surface").map(String::as_str) == Some(surface))
+        .filter(|n| {
+            n.properties.get("modality").map(String::as_str) == Some("text")
+                && n.properties.get("surface").map(String::as_str) == Some(surface)
+        })
         .map(|n| n.id.clone())
         .collect();
     if form_ids.is_empty() {
         return Vec::new();
     }
-    let mut matches = Vec::new();
+    let mut best_by_concept_ctx: BTreeMap<(String, Option<String>), f64> = BTreeMap::new();
     for edge in graph.edges.values() {
         if edge.edge_type != EDGE_TYPE_NAMED_BY {
             continue;
@@ -1241,8 +1276,19 @@ pub fn lookup_concepts_for_form(
                 continue;
             }
         }
-        matches.push((cid.clone(), edge.weight, edge_ctx));
+        best_by_concept_ctx
+            .entry((cid.clone(), edge_ctx))
+            .and_modify(|cur| {
+                if edge.weight > *cur {
+                    *cur = edge.weight;
+                }
+            })
+            .or_insert(edge.weight);
     }
+    let mut matches: Vec<(String, f64, Option<String>)> = best_by_concept_ctx
+        .into_iter()
+        .map(|((cid, ctx), w)| (cid, w, ctx))
+        .collect();
     matches.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     matches
 }
@@ -1341,7 +1387,91 @@ pub fn lookup_concepts_for_audio(
     Ok(out)
 }
 
-/// Sensor query: matches strictly within compatible units and combined uncertainty band.
+/// Normalize physically equivalent units into a canonical `(quantity_kind, si_value, si_uncertainty)`
+/// tuple so `"C"`, `"K"`, and `"F"` (or `"m"`, `"cm"`, `"mm"`, `"Pa"`, `"kPa"`) compare equivalently (`R06`).
+pub fn normalize_sensor_unit_value(
+    unit: &str,
+    value: f64,
+    uncertainty: f64,
+) -> (&'static str, f64, f64) {
+    match unit {
+        "K" => ("temperature", value, uncertainty),
+        "C" => ("temperature", value + 273.15, uncertainty),
+        "F" => (
+            "temperature",
+            (value - 32.0) * (5.0 / 9.0) + 273.15,
+            uncertainty * (5.0 / 9.0),
+        ),
+        "m" => ("length", value, uncertainty),
+        "cm" => ("length", value * 0.01, uncertainty * 0.01),
+        "mm" => ("length", value * 0.001, uncertainty * 0.001),
+        "Pa" => ("pressure", value, uncertainty),
+        "kPa" => ("pressure", value * 1_000.0, uncertainty * 1_000.0),
+        _ => ("custom", value, uncertainty),
+    }
+}
+
+/// Unnamed audio-only query: banded DTW match directly against `concept_node.audio_prototype`
+/// so unfamiliar sounds match BEFORE any linguistic name exists (`R07`).
+pub fn lookup_concepts_for_unnamed_audio(
+    graph: &GraphState,
+    mfcc_frames: &[Vec<f32>],
+    max_dtw: f32,
+) -> Result<Vec<(String, f32)>, String> {
+    if mfcc_frames.is_empty() {
+        return Ok(Vec::new());
+    }
+    let core = hbllm_perception_rs::ffi::NativePerceptionCore;
+    let mut out = Vec::new();
+    for node in graph.nodes_of_type(NODE_TYPE_CONCEPT) {
+        let Ok(concept) = node_to_concept(node) else {
+            continue;
+        };
+        if concept.audio_prototype.is_empty() {
+            continue;
+        }
+        let dist = core.speech_dtw_distance(mfcc_frames, &concept.audio_prototype, 0.35)?;
+        if dist <= max_dtw {
+            out.push((concept_node_id(&concept.concept_id), dist));
+        }
+    }
+    out.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(out)
+}
+
+/// Transitively discover every `skill_node` depending on any invalidated target ID via `DEPENDS_ON` (`R05`).
+pub fn traverse_dependent_skills(
+    graph: &GraphState,
+    invalidated_ids: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut affected = BTreeSet::new();
+    let mut frontier: Vec<String> = invalidated_ids.iter().cloned().collect();
+    let mut visited = invalidated_ids.clone();
+    while let Some(target) = frontier.pop() {
+        for edge in graph.edges.values() {
+            if edge.edge_type != EDGE_TYPE_DEPENDS_ON {
+                continue;
+            }
+            if !edge.targets.iter().any(|t| t == &target) {
+                continue;
+            }
+            for src in &edge.sources {
+                if let Some(node) = graph.get_node(src) {
+                    if node.node_type == NODE_TYPE_SKILL {
+                        affected.insert(src.clone());
+                    }
+                }
+                if visited.insert(src.clone()) {
+                    frontier.push(src.clone());
+                }
+            }
+        }
+    }
+    affected
+}
+
+/// Sensor query: matches strictly within physically equivalent quantities/units and
+/// calibrated combined uncertainty (no universal minimum band of `1.0`; `R06`).
 pub fn lookup_concepts_for_sensor(
     graph: &GraphState,
     unit: &str,
@@ -1351,6 +1481,7 @@ pub fn lookup_concepts_for_sensor(
     if !value.is_finite() || !uncertainty.is_finite() || uncertainty < 0.0 {
         return Vec::new();
     }
+    let (q_kind, q_si, q_unc) = normalize_sensor_unit_value(unit, value, uncertainty);
     let mut out = Vec::new();
     for node in graph.nodes_of_type(NODE_TYPE_CONCEPT) {
         let Ok(concept) = node_to_concept(node) else {
@@ -1359,12 +1490,13 @@ pub fn lookup_concepts_for_sensor(
         let (Some(cu), Some(cm)) = (concept.sensor_unit.as_deref(), concept.sensor_mean) else {
             continue;
         };
-        if cu != unit {
+        let c_unc = concept.sensor_uncertainty.unwrap_or(0.0);
+        let (c_kind, c_si, c_si_unc) = normalize_sensor_unit_value(cu, cm, c_unc);
+        if q_kind != c_kind || (q_kind == "custom" && cu != unit) {
             continue;
         }
-        let c_unc = concept.sensor_uncertainty.unwrap_or(0.0);
-        let band = uncertainty.hypot(c_unc).max(1.0);
-        let z = (value - cm).abs() / band;
+        let band = q_unc.hypot(c_si_unc).max(1e-9);
+        let z = (q_si - c_si).abs() / band;
         if z <= 2.5 {
             out.push((concept_node_id(&concept.concept_id), z));
         }

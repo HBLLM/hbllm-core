@@ -1,0 +1,47 @@
+{
+  "schema_version": "hcir.mm.obs.v1",
+  "language_neutral_notes": "Golden cross-language contract fixture for R07/MM1; independent of Rust enum layouts and Python pickle/objects.",
+  "examples": [
+    {
+      "case_id": "sound_first_unnamed",
+      "modalities": ["audio"],
+      "clock_domain": "mono",
+      "acquisition_ms": 1000,
+      "allowed_use": "learning",
+      "unit": null,
+      "uncertainty": null
+    },
+    {
+      "case_id": "multilingual_nfc_text",
+      "modalities": ["text"],
+      "clock_domain": "mono",
+      "acquisition_ms": 2000,
+      "text": "සූර්ය | சூரியன் | solar | café",
+      "language_tag": "mul",
+      "allowed_use": "learning"
+    },
+    {
+      "case_id": "sensor_si_equivalent",
+      "modalities": ["sensor"],
+      "clock_domain": "mono",
+      "acquisition_ms": 3000,
+      "value": 288.15,
+      "unit": "K",
+      "equivalent_value": 15.0,
+      "equivalent_unit": "C",
+      "uncertainty": 0.05,
+      "reference_frame": "lab",
+      "calibration_rev": 1
+    },
+    {
+      "case_id": "sensor_missing_distinct_from_zero",
+      "modalities": ["sensor"],
+      "clock_domain": "mono",
+      "acquisition_ms": 4000,
+      "value": null,
+      "unit": "C",
+      "uncertainty": 0.05,
+      "expected_admission": "missing_not_zero"
+    }
+  ]
+}

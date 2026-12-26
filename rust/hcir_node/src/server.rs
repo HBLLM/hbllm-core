@@ -29,7 +29,9 @@ use crate::entrypoints::{
     all_211_entrypoints, compute_ws_accept_key, entrypoint_audit_summary, find_entrypoint,
     EntrypointDisposition,
 };
-use crate::hcir_handlers::{dispatch_catalog_http_real, extract_chat_request, InterventionRecord};
+use crate::hcir_handlers::{
+    base64_decode, dispatch_catalog_http_real, extract_chat_request, InterventionRecord,
+};
 use crate::large_io::AtomicDocumentStore;
 use crate::network::FederationNode;
 use crate::plugins::{adapter_disposition_manifest, PluginHost};
@@ -653,6 +655,14 @@ impl NodeServerState {
         require_permission(grant, OperationPermission::TurnExecute)?;
         if req.text_query.len() > 64 * 1024 || req.snn_stimulus.len() > 4096 {
             return Err("invalid input: request exceeds size limits".to_string());
+        }
+        // R03: a read-only grant (kb.read only) cannot trigger domain/memory/device side effects.
+        if req.memory_update.is_some() || req.cortical_input.is_some() || req.vision_input.is_some()
+        {
+            require_permission(grant, OperationPermission::GraphWrite)?;
+        }
+        if req.requested_actuator.is_some() {
+            require_permission(grant, OperationPermission::DeviceActuate)?;
         }
         let policy_ver = if req.policy_version.is_empty() {
             self.active_policy_version.as_str()
@@ -1529,6 +1539,283 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     &mut stream,
                     403,
                     "Forbidden",
+                    &serde_json::json!({"error": e}),
+                ),
+            }
+        }
+        ("POST", "/v1/multimodal/observe") => {
+            let claims = match verify_auth(false) {
+                Ok(c) => c,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
+            if let Err(e) = require_permission(&claims, OperationPermission::LearningWrite) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                );
+            }
+            let v = match parse_json_object(&body, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
+            let event_id = v.get("event_id").and_then(|x| x.as_str()).unwrap_or("");
+            let obs_id = v.get("obs_id").and_then(|x| x.as_str()).unwrap_or(event_id);
+            let source_id = v
+                .get("source_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("http");
+            let clk = v
+                .get("clock_domain")
+                .and_then(|x| x.as_str())
+                .unwrap_or("mono");
+            let acq_ms = v
+                .get("acquisition_ms")
+                .and_then(|x| x.as_i64())
+                .unwrap_or(now_ms() as i64);
+            let mut batch = hbllm_hcir_cognition::MultimodalBatch {
+                event_id: event_id.to_string(),
+                schema_version: v
+                    .get("schema_version")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(hbllm_hcir_cognition::MM_OBS_SCHEMA_VERSION)
+                    .to_string(),
+                provenance: v
+                    .get("provenance")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("http_ingress")
+                    .to_string(),
+                allowed_use: v
+                    .get("allowed_use")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("learning")
+                    .to_string(),
+                ..hbllm_hcir_cognition::MultimodalBatch::default()
+            };
+            if let Some(ab64) = v.get("audio_base64").and_then(|x| x.as_str()) {
+                let wav = match base64_decode(ab64) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return write_json(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &serde_json::json!({"error": e}),
+                        )
+                    }
+                };
+                batch.audio = Some(hbllm_hcir_cognition::RawAudioStimulus {
+                    obs_id: obs_id.to_string(),
+                    source_id: source_id.to_string(),
+                    acquisition_ms: acq_ms,
+                    clock_domain: clk.to_string(),
+                    wav_bytes: wav,
+                });
+            }
+            if let Some(vb64) = v.get("vision_rgba_base64").and_then(|x| x.as_str()) {
+                let rgba = match base64_decode(vb64) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return write_json(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &serde_json::json!({"error": e}),
+                        )
+                    }
+                };
+                let w = v.get("vision_width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                let h = v.get("vision_height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                batch.vision = Some(hbllm_hcir_cognition::RawVisionStimulus {
+                    obs_id: format!("{obs_id}:v"),
+                    source_id: source_id.to_string(),
+                    acquisition_ms: acq_ms,
+                    clock_domain: clk.to_string(),
+                    width: w,
+                    height: h,
+                    rgba,
+                });
+            }
+            if let Some(txt) = v.get("text").and_then(|x| x.as_str()) {
+                batch.text = Some(hbllm_hcir_cognition::RawTextStimulus {
+                    obs_id: format!("{obs_id}:t"),
+                    source_id: source_id.to_string(),
+                    acquisition_ms: acq_ms,
+                    clock_domain: clk.to_string(),
+                    text: txt.to_string(),
+                    language_tag: v
+                        .get("language_tag")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("und")
+                        .to_string(),
+                    context_key: v
+                        .get("context_key")
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string),
+                });
+            }
+            let mut port = match state.open_workspace_for_grant(&claims) {
+                Ok(p) => p,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            match hbllm_hcir_cognition::MultimodalCycleLearner::observe_batch(
+                port.runtime_mut(),
+                &batch,
+                &hbllm_hcir_cognition::MultimodalLearnerConfig::default(),
+            ) {
+                Ok((concept_id, replayed)) => write_json(
+                    &mut stream,
+                    200,
+                    "OK",
+                    &serde_json::json!({"concept_id": concept_id, "replayed": replayed}),
+                ),
+                Err(e) => write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({"error": e}),
+                ),
+            }
+        }
+        ("POST", "/v1/multimodal/attach") => {
+            let claims = match verify_auth(false) {
+                Ok(c) => c,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
+            if let Err(e) = require_permission(&claims, OperationPermission::LearningWrite) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                );
+            }
+            let v = match parse_json_object(&body, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
+            let event_id = v.get("event_id").and_then(|x| x.as_str()).unwrap_or("");
+            let concept_id = v.get("concept_id").and_then(|x| x.as_str()).unwrap_or("");
+            let written_form = v.get("written_form").and_then(|x| x.as_str());
+            let lang = v
+                .get("language_tag")
+                .and_then(|x| x.as_str())
+                .unwrap_or("und");
+            let ctx = v.get("context_key").and_then(|x| x.as_str());
+            let prov = v
+                .get("provenance")
+                .and_then(|x| x.as_str())
+                .unwrap_or("http_attach");
+            let vis = match v.get("vision_rgba_base64").and_then(|x| x.as_str()) {
+                Some(b64) => match base64_decode(b64) {
+                    Ok(rgba) => Some(hbllm_hcir_cognition::RawVisionStimulus {
+                        obs_id: format!("{event_id}:v"),
+                        source_id: "http".to_string(),
+                        acquisition_ms: now_ms() as i64,
+                        clock_domain: "mono".to_string(),
+                        width: v.get("vision_width").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                        height: v.get("vision_height").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                        rgba,
+                    }),
+                    Err(e) => {
+                        return write_json(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &serde_json::json!({"error": e}),
+                        )
+                    }
+                },
+                None => None,
+            };
+            let spk = match v.get("spoken_base64").and_then(|x| x.as_str()) {
+                Some(b64) => match base64_decode(b64) {
+                    Ok(wav_bytes) => Some(hbllm_hcir_cognition::RawAudioStimulus {
+                        obs_id: format!("{event_id}:a"),
+                        source_id: "http".to_string(),
+                        acquisition_ms: now_ms() as i64,
+                        clock_domain: "mono".to_string(),
+                        wav_bytes,
+                    }),
+                    Err(e) => {
+                        return write_json(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &serde_json::json!({"error": e}),
+                        )
+                    }
+                },
+                None => None,
+            };
+            let mut port = match state.open_workspace_for_grant(&claims) {
+                Ok(p) => p,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            match hbllm_hcir_cognition::MultimodalCycleLearner::attach_to_concept(
+                port.runtime_mut(),
+                event_id,
+                concept_id,
+                vis.as_ref(),
+                written_form,
+                spk.as_ref(),
+                lang,
+                ctx,
+                prov,
+            ) {
+                Ok((cid, replayed)) => write_json(
+                    &mut stream,
+                    200,
+                    "OK",
+                    &serde_json::json!({"concept_id": cid, "replayed": replayed}),
+                ),
+                Err(e) => write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
                     &serde_json::json!({"error": e}),
                 ),
             }

@@ -382,8 +382,13 @@ impl AuthService {
         self.revoked_principals.len()
     }
 
-    /// Atomically persist revocations & session metadata (never stores raw MAC secret).
-    pub fn save_state_to_file(&self, path: &std::path::Path) -> Result<(), String> {
+    /// Atomically persist revocations & session metadata under a cross-process OS lock,
+    /// loading and merging peer revocations/epochs monotonically BEFORE writing so
+    /// concurrent auth writers revoking different principals never overwrite each other (`R03`).
+    pub fn save_state_to_file(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let _lock = hbllm_hcir_kernel::acquire_file_lock(path)
+            .map_err(|e| format!("lock auth state: {e:?}"))?;
+        self.load_and_merge_state(path)?;
         let snap = PersistedAuthState {
             revoked_tokens: self.revoked_tokens.clone(),
             revoked_principals: self.revoked_principals.iter().cloned().collect(),
@@ -408,23 +413,40 @@ impl AuthService {
         let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let snap: PersistedAuthState = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
         self.revocation_epoch = self.revocation_epoch.max(snap.revocation_epoch);
-        for (p, ep) in snap.principal_epochs {
-            let entry = self.principal_epochs.entry(p).or_insert(0);
-            if ep > *entry {
-                *entry = ep;
-            }
-        }
+        let snap_epochs: BTreeMap<SessionKey, u64> = snap.principal_epochs.into_iter().collect();
         for tid in snap.revoked_tokens {
             self.revoked_tokens.insert(tid);
         }
-        for p in snap.revoked_principals {
+        // Merge revocations respecting monotonic per-principal epochs so a strictly newer
+        // local re-grant (local_ep > disk_ep) is never overwritten by a stale on-disk revoke,
+        // while concurrent revocations of other principals always merge additively (`R03`).
+        let revoked_set: BTreeSet<SessionKey> = snap.revoked_principals.into_iter().collect();
+        for (p, disk_ep) in &snap_epochs {
             let entry = self.principal_epochs.entry(p.clone()).or_insert(0);
-            if *entry == 0 {
-                *entry = 1;
+            if *disk_ep > *entry {
+                *entry = *disk_ep;
+                if revoked_set.contains(p) {
+                    self.revoked_principals.insert(p.clone());
+                } else {
+                    // Strictly newer peer re-grant.
+                    self.revoked_principals.remove(p);
+                }
+            } else if *disk_ep == *entry && revoked_set.contains(p) {
+                self.revoked_principals.insert(p.clone());
             }
-            self.revoked_principals.insert(p.clone());
-            if let Some(s) = self.sessions.get_mut(&p) {
-                s.active = false;
+        }
+        for p in revoked_set {
+            let disk_ep = snap_epochs.get(&p).copied().unwrap_or(1);
+            let local_ep = self.principal_epoch(&p);
+            if disk_ep >= local_ep {
+                let entry = self.principal_epochs.entry(p.clone()).or_insert(0);
+                if *entry < disk_ep {
+                    *entry = disk_ep;
+                }
+                self.revoked_principals.insert(p.clone());
+                if let Some(s) = self.sessions.get_mut(&p) {
+                    s.active = false;
+                }
             }
         }
         for mut s in snap.sessions {
