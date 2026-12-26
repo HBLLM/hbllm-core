@@ -70,6 +70,25 @@ pub struct EffectRecord {
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_id: Option<String>,
+    #[serde(default)]
+    pub sent_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_postcondition_digest: Option<String>,
+}
+
+/// Trusted runtime observation record (`Phase 5 #39–45`) from which `DeviceDispatchOwner`
+/// derives postcondition verification INTERNALLY (zero caller-supplied `verified: bool`!).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TrustedObservationRecord {
+    pub observation_id: String,
+    pub partition_key: String,
+    pub actuator_id: String,
+    pub device_generation: u64,
+    pub source_id: String,
+    pub observed_at_ms: u64,
+    pub allowed_use: String,
+    pub observed_postcondition_digest: String,
+    pub simulated: bool,
 }
 
 /// Typed independent observation evidence required to verify a real-world effect
@@ -380,6 +399,87 @@ impl DeviceDispatchOwner {
         Ok(rec)
     }
 
+    /// Derive postcondition verification internally from a trusted runtime observation
+    /// (`Phase 5 #39–45`): accepts NO caller boolean, rejects observations predating `sent_at_ms`,
+    /// rejects mismatched partition/device/gen/allowed_use/simulated, and binds the expected
+    /// postcondition digest recorded on the original effect intent.
+    pub fn reconcile_from_trusted_observation(
+        &self,
+        operation_id: &str,
+        obs: &TrustedObservationRecord,
+        expected_postcondition_digest: &str,
+    ) -> Result<EffectRecord, String> {
+        if obs.simulated
+            || matches!(
+                obs.allowed_use.as_str(),
+                "simulated" | "self_output" | "non_executable" | "fictional" | "tainted"
+            )
+        {
+            return Err("observation ineligible for live effect verification".into());
+        }
+        if obs.observation_id.trim().is_empty()
+            || obs.source_id.trim().is_empty()
+            || expected_postcondition_digest.trim().is_empty()
+        {
+            return Err("observation_id, source_id, and expected digest required".into());
+        }
+        let mut st = self.inner.lock();
+        if st
+            .ledger
+            .records()
+            .values()
+            .any(|r| r.evidence_id.as_deref() == Some(obs.observation_id.as_str()))
+        {
+            return Err(format!("duplicate observation_id {:?}", obs.observation_id));
+        }
+        let Some(mut rec) = st.ledger.get(operation_id).cloned() else {
+            return Err(format!("unknown operation_id {operation_id:?}"));
+        };
+        if !matches!(
+            rec.state,
+            EffectLifecycleState::Unknown
+                | EffectLifecycleState::Sent
+                | EffectLifecycleState::Reported
+        ) {
+            return Err(format!(
+                "operation {operation_id:?} in state {:?} cannot transition to Verified",
+                rec.state
+            ));
+        }
+        if rec.partition_key != obs.partition_key
+            || rec.actuator_id != obs.actuator_id
+            || rec.device_generation != obs.device_generation
+        {
+            return Err("observation partition/device/generation mismatch".into());
+        }
+        let Some(ref bound) = rec.expected_postcondition_digest else {
+            return Err(
+                "effect intent has no bound expected_postcondition_digest; use dispatch_with_postcondition"
+                    .into(),
+            );
+        };
+        if bound != expected_postcondition_digest {
+            return Err("expected postcondition digest does not match bound intent".into());
+        }
+        if obs.observed_at_ms < rec.sent_at_ms || obs.observed_at_ms > rec.deadline_ms {
+            return Err("observation timestamp outside [sent_at_ms, deadline_ms] window".into());
+        }
+        let matched = obs.observed_postcondition_digest == *bound;
+        rec.evidence_id = Some(obs.observation_id.clone());
+        rec.state = if matched {
+            EffectLifecycleState::Verified
+        } else {
+            EffectLifecycleState::Failed
+        };
+        rec.reward_emitted = matched;
+        rec.detail = Some(format!(
+            "runtime_derived_match={matched} source={} obs={}",
+            obs.source_id, obs.observation_id
+        ));
+        st.ledger.upsert_and_persist(rec.clone())?;
+        Ok(rec)
+    }
+
     /// Single guarded dispatch path used by EVERY actuator caller (`C2`):
     /// 1. Validate payload digest.
     /// 2. Look up existing `operation_id` FIRST (before deadline/simulated checks) and verify
@@ -398,10 +498,29 @@ impl DeviceDispatchOwner {
         after_reserve_hook: Option<&AfterReserveHook>,
         transport: &dyn Fn(&EffectIntent) -> TransportOutcome,
     ) -> Result<EffectRecord, String> {
+        self.dispatch_with_postcondition(intent, None, now_ms, after_reserve_hook, transport)
+    }
+
+    /// Guarded dispatch binding an expected postcondition digest directly to the reserved
+    /// effect record persisted BEFORE transport send (`Phase 5 #39`).
+    pub fn dispatch_with_postcondition(
+        &self,
+        intent: &EffectIntent,
+        expected_postcondition_digest: Option<&str>,
+        now_ms: u64,
+        after_reserve_hook: Option<&AfterReserveHook>,
+        transport: &dyn Fn(&EffectIntent) -> TransportOutcome,
+    ) -> Result<EffectRecord, String> {
+        if let Some(d) = expected_postcondition_digest {
+            if d.trim().is_empty() {
+                return Err("expected_postcondition_digest must be non-empty when provided".into());
+            }
+        }
         if EffectIntent::compute_payload_digest(&intent.payload_json) != intent.payload_digest {
             return Err("payload digest mismatch".to_string());
         }
 
+        let expected_opt = expected_postcondition_digest.map(str::to_string);
         let reserved = {
             let mut st = self.inner.lock();
             if let Some(existing) = st.ledger.get(&intent.operation_id) {
@@ -410,6 +529,7 @@ impl DeviceDispatchOwner {
                     || existing.principal_id != intent.principal_id
                     || existing.actuator_id != intent.actuator_id
                     || existing.payload_digest != intent.payload_digest
+                    || existing.expected_postcondition_digest != expected_opt
                     || existing_is_sim != intent.simulated
                 {
                     return Err(format!(
@@ -442,6 +562,8 @@ impl DeviceDispatchOwner {
                     reward_emitted: false,
                     detail: Some("deadline expired".to_string()),
                     evidence_id: None,
+                    sent_at_ms: 0,
+                    expected_postcondition_digest: None,
                 };
                 st.ledger.upsert_and_persist(rec.clone())?;
                 return Ok(rec);
@@ -461,6 +583,8 @@ impl DeviceDispatchOwner {
                     reward_emitted: false,
                     detail: Some("simulated; zero live send".to_string()),
                     evidence_id: None,
+                    sent_at_ms: now_ms,
+                    expected_postcondition_digest: None,
                 };
                 st.ledger.upsert_and_persist(rec.clone())?;
                 return Ok(rec);
@@ -488,6 +612,8 @@ impl DeviceDispatchOwner {
                         reward_emitted: false,
                         detail: Some("missing or mismatched device ownership grant".to_string()),
                         evidence_id: None,
+                        sent_at_ms: 0,
+                        expected_postcondition_digest: None,
                     };
                     st.ledger.upsert_and_persist(denied.clone())?;
                     return Ok(denied);
@@ -507,6 +633,8 @@ impl DeviceDispatchOwner {
                 reward_emitted: false,
                 detail: None,
                 evidence_id: None,
+                sent_at_ms: now_ms,
+                expected_postcondition_digest: expected_opt,
             };
             st.ledger.upsert_and_persist(rec.clone())?;
             rec

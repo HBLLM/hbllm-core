@@ -1222,14 +1222,23 @@ pub fn dispatch_catalog_http_real(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
+            let expected_post = extract_str(&payload, &["expected_postcondition_digest"]);
             let dispatch_res = if intent.simulated {
-                state
-                    .device_owner
-                    .dispatch(&intent, now_ms, None, &|_| TransportOutcome::LostAck)
+                state.device_owner.dispatch_with_postcondition(
+                    &intent,
+                    expected_post,
+                    now_ms,
+                    None,
+                    &|_| TransportOutcome::LostAck,
+                )
             } else if let Some(transport) = transport_opt {
-                state
-                    .device_owner
-                    .dispatch(&intent, now_ms, None, &|i| transport(i))
+                state.device_owner.dispatch_with_postcondition(
+                    &intent,
+                    expected_post,
+                    now_ms,
+                    None,
+                    &|i| transport(i),
+                )
             } else {
                 return HttpReply::json(
                     503,

@@ -27,7 +27,7 @@ pub use capabilities::{
 pub use effects::{
     ActionValidationGateway, AfterReserveHook, DeviceDispatchOwner, EffectIntent,
     EffectLifecycleState, EffectOperationLedger, EffectRecord, IndependentOutcomeEvidence,
-    TransportOutcome,
+    TransportOutcome, TrustedObservationRecord,
 };
 pub use executive::{
     BusEvent, ConsolidationBatch, ConsolidationRun, ConsolidationState, EpistemicSupport, EventBus,

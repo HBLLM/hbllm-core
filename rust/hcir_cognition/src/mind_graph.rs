@@ -45,10 +45,19 @@ pub const EDGE_TYPE_AFFORDS: &str = "AFFORDS";
 pub const EDGE_TYPE_OBSERVED_AS: &str = "OBSERVED_AS";
 pub const EDGE_TYPE_CO_OCCURS_WITH: &str = "CO_OCCURS_WITH";
 pub const EDGE_TYPE_NAMED_BY: &str = "NAMED_BY";
+pub const EDGE_TYPE_MERGED_INTO: &str = "MERGED_INTO";
+pub const EDGE_TYPE_SPLIT_FROM: &str = "SPLIT_FROM";
+pub const EDGE_TYPE_COMPOSED_OF: &str = "COMPOSED_OF";
+pub const EDGE_TYPE_HAS_PRONUNCIATION: &str = "HAS_PRONUNCIATION";
 
 pub const VALIDITY_ACTIVE: &str = "ACTIVE";
 pub const VALIDITY_RETRACTED: &str = "RETRACTED";
 pub const VALIDITY_SUPERSEDED: &str = "SUPERSEDED";
+pub const VALIDITY_MERGED: &str = "MERGED";
+pub const VALIDITY_FORGOTTEN: &str = "FORGOTTEN";
+
+pub const MAX_VISUAL_PROTOTYPES: usize = 6;
+pub const MAX_AUDIO_PROTOTYPES: usize = 6;
 
 const PREF_META_PREFIX: &str = "meta.";
 const ACTION_PROP_PREFIX: &str = "action.";
@@ -835,6 +844,8 @@ pub struct MultimodalObservationRecord {
 }
 
 /// Opaque auto-discovered concept cluster decoupled from surface forms & symbol sets.
+/// Carries bounded multi-prototype visual/acoustic variation, per-modality sample counts,
+/// source-diversity tracking, prediction calibration, and reversible merge/split metadata.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ConceptRecord {
     pub concept_id: String,
@@ -847,12 +858,55 @@ pub struct ConceptRecord {
     pub sensor_count: u64,
     pub confidence: f64,
     pub visual_prototype: Vec<f32>,
+    #[serde(default)]
+    pub visual_prototypes: Vec<Vec<f32>>,
     pub audio_prototype: Vec<Vec<f32>>,
+    #[serde(default)]
+    pub audio_prototypes: Vec<Vec<Vec<f32>>>,
     pub sensor_unit: Option<String>,
     pub sensor_mean: Option<f64>,
     pub sensor_uncertainty: Option<f64>,
+    #[serde(default)]
+    pub context_tags: BTreeSet<String>,
+    #[serde(default)]
+    pub independent_sources: BTreeSet<String>,
+    #[serde(default)]
+    pub contradiction_count: u64,
+    #[serde(default)]
+    pub prediction_hits: u64,
+    #[serde(default)]
+    pub prediction_total: u64,
+    #[serde(default)]
+    pub provisional: bool,
+    #[serde(default)]
+    pub merged_into: Option<String>,
+    #[serde(default)]
+    pub split_from: Option<String>,
     pub created_ms: i64,
     pub last_observed_ms: i64,
+}
+
+/// Calibrated evidence-based confidence (`Phase 3`).
+/// Duplicate observations from the SAME source never inflate `independent_sources.len()`;
+/// reliable contradictions strictly decrease confidence.
+pub fn compute_calibrated_confidence(rec: &ConceptRecord) -> f64 {
+    let indep = rec
+        .independent_sources
+        .len()
+        .max(usize::from(rec.member_count > 0)) as i32;
+    let source_term = 1.0 - 0.55_f64.powi(indep.min(16));
+    let modalities = u8::from(rec.visual_count > 0 || !rec.visual_prototype.is_empty())
+        + u8::from(rec.audio_count > 0 || !rec.audio_prototype.is_empty())
+        + u8::from(rec.sensor_count > 0 || rec.sensor_mean.is_some());
+    let diversity_bonus = 0.08 * f64::from(modalities.saturating_sub(1));
+    let acc_factor = if rec.prediction_total > 0 {
+        0.5 + 0.5 * ((rec.prediction_hits as f64 + 1.0) / (rec.prediction_total as f64 + 2.0))
+    } else {
+        0.92
+    };
+    let contra_penalty = 0.72_f64.powi(rec.contradiction_count.min(20) as i32);
+    let prov_cap = if rec.provisional { 0.45 } else { 0.99 };
+    ((source_term + diversity_bonus) * acc_factor * contra_penalty).clamp(0.01, prov_cap)
 }
 
 /// Surface form (written text span or acoustic MFCC prototype) independent of concept ID.
@@ -1014,12 +1068,60 @@ pub fn concept_to_node(rec: &ConceptRecord) -> Result<FastNode, String> {
             encode_f32_vec(&rec.visual_prototype),
         );
     }
+    if !rec.visual_prototypes.is_empty() {
+        properties.insert(
+            "visual_prototypes_json".to_string(),
+            serde_json::to_string(&rec.visual_prototypes).map_err(|e| e.to_string())?,
+        );
+    }
     if !rec.audio_prototype.is_empty() {
         properties.insert(
             "audio_prototype_json".to_string(),
             serde_json::to_string(&rec.audio_prototype).map_err(|e| e.to_string())?,
         );
     }
+    if !rec.audio_prototypes.is_empty() {
+        properties.insert(
+            "audio_prototypes_json".to_string(),
+            serde_json::to_string(&rec.audio_prototypes).map_err(|e| e.to_string())?,
+        );
+    }
+    if !rec.context_tags.is_empty() {
+        properties.insert(
+            "context_tags_json".to_string(),
+            serde_json::to_string(&rec.context_tags).map_err(|e| e.to_string())?,
+        );
+    }
+    if !rec.independent_sources.is_empty() {
+        properties.insert(
+            "independent_sources_json".to_string(),
+            serde_json::to_string(&rec.independent_sources).map_err(|e| e.to_string())?,
+        );
+    }
+    properties.insert(
+        "contradiction_count".to_string(),
+        rec.contradiction_count.to_string(),
+    );
+    properties.insert(
+        "prediction_hits".to_string(),
+        rec.prediction_hits.to_string(),
+    );
+    properties.insert(
+        "prediction_total".to_string(),
+        rec.prediction_total.to_string(),
+    );
+    properties.insert("provisional".to_string(), rec.provisional.to_string());
+    if let Some(ref m) = rec.merged_into {
+        properties.insert("merged_into".to_string(), m.clone());
+    }
+    if let Some(ref s) = rec.split_from {
+        properties.insert("split_from".to_string(), s.clone());
+    }
+    let lifecycle = if rec.merged_into.is_some() {
+        VALIDITY_MERGED
+    } else {
+        VALIDITY_ACTIVE
+    };
     if let Some(ref u) = rec.sensor_unit {
         properties.insert("sensor_unit".to_string(), u.clone());
     }
@@ -1038,7 +1140,7 @@ pub fn concept_to_node(rec: &ConceptRecord) -> Result<FastNode, String> {
     Ok(FastNode {
         id: concept_node_id(&rec.concept_id),
         node_type: NODE_TYPE_CONCEPT.to_string(),
-        lifecycle: VALIDITY_ACTIVE.to_string(),
+        lifecycle: lifecycle.to_string(),
         properties,
         created_at: rec.created_ms as f64,
     })
@@ -1076,6 +1178,28 @@ pub fn node_to_concept(node: &FastNode) -> Result<ConceptRecord, String> {
         });
     let audio_count = opt_u64("audio_count")?;
     let sensor_count = opt_u64("sensor_count")?;
+    let visual_prototypes = match node.properties.get("visual_prototypes_json") {
+        Some(raw) => serde_json::from_str::<Vec<Vec<f32>>>(raw).map_err(|e| e.to_string())?,
+        None if !visual_prototype.is_empty() => vec![visual_prototype.clone()],
+        None => Vec::new(),
+    };
+    let audio_prototypes = match node.properties.get("audio_prototypes_json") {
+        Some(raw) => serde_json::from_str::<Vec<Vec<Vec<f32>>>>(raw).map_err(|e| e.to_string())?,
+        None if !audio_prototype.is_empty() => vec![audio_prototype.clone()],
+        None => Vec::new(),
+    };
+    let context_tags = match node.properties.get("context_tags_json") {
+        Some(raw) => serde_json::from_str::<BTreeSet<String>>(raw).map_err(|e| e.to_string())?,
+        None => BTreeSet::new(),
+    };
+    let independent_sources = match node.properties.get("independent_sources_json") {
+        Some(raw) => serde_json::from_str::<BTreeSet<String>>(raw).map_err(|e| e.to_string())?,
+        None => BTreeSet::new(),
+    };
+    let provisional = node
+        .properties
+        .get("provisional")
+        .is_some_and(|s| s == "true");
     Ok(ConceptRecord {
         concept_id: req_prop(node, "concept_id")?.to_string(),
         member_count,
@@ -1084,7 +1208,9 @@ pub fn node_to_concept(node: &FastNode) -> Result<ConceptRecord, String> {
         sensor_count,
         confidence: req_finite_f64(node, "confidence")?,
         visual_prototype,
+        visual_prototypes,
         audio_prototype,
+        audio_prototypes,
         sensor_unit: node.properties.get("sensor_unit").cloned(),
         sensor_mean: node
             .properties
@@ -1096,6 +1222,14 @@ pub fn node_to_concept(node: &FastNode) -> Result<ConceptRecord, String> {
             .get("sensor_uncertainty")
             .map(|s| s.parse::<f64>().map_err(|e| e.to_string()))
             .transpose()?,
+        context_tags,
+        independent_sources,
+        contradiction_count: opt_u64("contradiction_count")?,
+        prediction_hits: opt_u64("prediction_hits")?,
+        prediction_total: opt_u64("prediction_total")?,
+        provisional,
+        merged_into: node.properties.get("merged_into").cloned(),
+        split_from: node.properties.get("split_from").cloned(),
         created_ms: req_prop(node, "created_ms")?
             .parse::<i64>()
             .map_err(|e| e.to_string())?,
@@ -1330,9 +1464,25 @@ pub fn lookup_concepts_for_visual(
 ) -> Vec<(String, f32)> {
     let mut out = Vec::new();
     for node in graph.nodes_of_type(NODE_TYPE_CONCEPT) {
+        if node.lifecycle != VALIDITY_ACTIVE {
+            continue;
+        }
         if let Ok(concept) = node_to_concept(node) {
-            if !concept.visual_prototype.is_empty() {
-                let sim = cosine_sim_f32(desc, &concept.visual_prototype);
+            let mut best_sim: Option<f32> = None;
+            let iter_protos = if concept.visual_prototypes.is_empty() {
+                std::slice::from_ref(&concept.visual_prototype)
+            } else {
+                concept.visual_prototypes.as_slice()
+            };
+            for vp in iter_protos {
+                if !vp.is_empty() {
+                    let sim = cosine_sim_f32(desc, vp);
+                    if best_sim.is_none_or(|b| sim > b) {
+                        best_sim = Some(sim);
+                    }
+                }
+            }
+            if let Some(sim) = best_sim {
                 if sim >= min_cosine {
                     out.push((concept_node_id(&concept.concept_id), sim));
                 }
@@ -1424,15 +1574,34 @@ pub fn lookup_concepts_for_unnamed_audio(
     let core = hbllm_perception_rs::ffi::NativePerceptionCore;
     let mut out = Vec::new();
     for node in graph.nodes_of_type(NODE_TYPE_CONCEPT) {
+        if node.lifecycle != VALIDITY_ACTIVE {
+            continue;
+        }
         let Ok(concept) = node_to_concept(node) else {
             continue;
         };
-        if concept.audio_prototype.is_empty() {
-            continue;
+        let protos = if concept.audio_prototypes.is_empty() {
+            if concept.audio_prototype.is_empty() {
+                continue;
+            }
+            std::slice::from_ref(&concept.audio_prototype)
+        } else {
+            concept.audio_prototypes.as_slice()
+        };
+        let mut best_dist: Option<f32> = None;
+        for ap in protos {
+            if ap.is_empty() {
+                continue;
+            }
+            let dist = core.speech_dtw_distance(mfcc_frames, ap, 0.35)?;
+            if best_dist.is_none_or(|b| dist < b) {
+                best_dist = Some(dist);
+            }
         }
-        let dist = core.speech_dtw_distance(mfcc_frames, &concept.audio_prototype, 0.35)?;
-        if dist <= max_dtw {
-            out.push((concept_node_id(&concept.concept_id), dist));
+        if let Some(dist) = best_dist {
+            if dist <= max_dtw {
+                out.push((concept_node_id(&concept.concept_id), dist));
+            }
         }
     }
     out.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
@@ -1557,4 +1726,353 @@ pub fn supersede_named_by_edge(
         .with_edge_added(old_updated)
         .with_edge_added(replacement)
         .with_edge_added(sup_edge))
+}
+
+/// Reversible concept merge (`Phase 2 #14`): combines two active concepts into a new union
+/// node while keeping both originals intact as `MERGED` linked by `MERGED_INTO` edges.
+pub fn merge_concepts_in_graph(
+    graph: &GraphState,
+    cid_a: &str,
+    cid_b: &str,
+    reason: &str,
+    rev: u64,
+) -> Result<(GraphState, String), String> {
+    let na = concept_node_id(cid_a);
+    let nb = concept_node_id(cid_b);
+    if na == nb {
+        return Err("cannot merge a concept with itself".to_string());
+    }
+    let rec_a = node_to_concept(
+        graph
+            .get_node(&na)
+            .ok_or_else(|| format!("concept {na} not found"))?,
+    )?;
+    let rec_b = node_to_concept(
+        graph
+            .get_node(&nb)
+            .ok_or_else(|| format!("concept {nb} not found"))?,
+    )?;
+    let merge_id = format!("c_m_{}", &digest_hex(&[&na, &nb, &rev.to_string()])[..12]);
+    let merged_nid = concept_node_id(&merge_id);
+
+    let mut vis_protos = rec_a.visual_prototypes.clone();
+    if vis_protos.is_empty() && !rec_a.visual_prototype.is_empty() {
+        vis_protos.push(rec_a.visual_prototype.clone());
+    }
+    for p in rec_b.visual_prototypes.iter() {
+        if vis_protos.len() < MAX_VISUAL_PROTOTYPES {
+            vis_protos.push(p.clone());
+        }
+    }
+    let mut aud_protos = rec_a.audio_prototypes.clone();
+    if aud_protos.is_empty() && !rec_a.audio_prototype.is_empty() {
+        aud_protos.push(rec_a.audio_prototype.clone());
+    }
+    for p in rec_b.audio_prototypes.iter() {
+        if aud_protos.len() < MAX_AUDIO_PROTOTYPES {
+            aud_protos.push(p.clone());
+        }
+    }
+    let mut sources = rec_a.independent_sources.clone();
+    sources.extend(rec_b.independent_sources.iter().cloned());
+    let mut ctxs = rec_a.context_tags.clone();
+    ctxs.extend(rec_b.context_tags.iter().cloned());
+    let mut merged = ConceptRecord {
+        concept_id: merge_id,
+        member_count: rec_a.member_count.saturating_add(rec_b.member_count),
+        visual_count: rec_a.visual_count.saturating_add(rec_b.visual_count),
+        audio_count: rec_a.audio_count.saturating_add(rec_b.audio_count),
+        sensor_count: rec_a.sensor_count.saturating_add(rec_b.sensor_count),
+        confidence: 0.5,
+        visual_prototype: vis_protos.first().cloned().unwrap_or_default(),
+        visual_prototypes: vis_protos,
+        audio_prototype: aud_protos.first().cloned().unwrap_or_default(),
+        audio_prototypes: aud_protos,
+        sensor_unit: rec_a
+            .sensor_unit
+            .clone()
+            .or_else(|| rec_b.sensor_unit.clone()),
+        sensor_mean: rec_a.sensor_mean.or(rec_b.sensor_mean),
+        sensor_uncertainty: rec_a.sensor_uncertainty.or(rec_b.sensor_uncertainty),
+        context_tags: ctxs,
+        independent_sources: sources,
+        contradiction_count: rec_a
+            .contradiction_count
+            .saturating_add(rec_b.contradiction_count),
+        prediction_hits: rec_a.prediction_hits.saturating_add(rec_b.prediction_hits),
+        prediction_total: rec_a
+            .prediction_total
+            .saturating_add(rec_b.prediction_total),
+        provisional: false,
+        merged_into: None,
+        split_from: None,
+        created_ms: rec_a.created_ms.min(rec_b.created_ms),
+        last_observed_ms: rec_a.last_observed_ms.max(rec_b.last_observed_ms),
+    };
+    merged.confidence = compute_calibrated_confidence(&merged);
+
+    let mut upd_a = rec_a;
+    upd_a.merged_into = Some(merged_nid.clone());
+    let mut upd_b = rec_b;
+    upd_b.merged_into = Some(merged_nid.clone());
+
+    let mut next = graph
+        .with_node_added(concept_to_node(&merged)?)
+        .with_node_added(concept_to_node(&upd_a)?)
+        .with_node_added(concept_to_node(&upd_b)?);
+    for orig in [&na, &nb] {
+        next = next.with_edge_added(FastEdge {
+            id: format!("edge:merged:{orig}:{merged_nid}:{rev}"),
+            edge_type: EDGE_TYPE_MERGED_INTO.to_string(),
+            sources: vec![orig.clone()],
+            targets: vec![merged_nid.clone()],
+            weight: 1.0,
+            properties: HashMap::from([
+                (
+                    "schema_version".to_string(),
+                    MIND_SCHEMA_VERSION.to_string(),
+                ),
+                ("reason".to_string(), reason.to_string()),
+                ("rev".to_string(), rev.to_string()),
+            ]),
+            created_at: rev as f64,
+        });
+    }
+    Ok((next, merged_nid))
+}
+
+/// Reverse a prior concept merge losslessly (`Phase 2 #14`).
+pub fn unmerge_concept_in_graph(
+    graph: &GraphState,
+    merged_cid: &str,
+    rev: u64,
+) -> Result<GraphState, String> {
+    let mid = concept_node_id(merged_cid);
+    let mnode = graph
+        .get_node(&mid)
+        .ok_or_else(|| format!("merged concept {mid} not found"))?;
+    let mut m_updated = mnode.clone();
+    m_updated.lifecycle = VALIDITY_SUPERSEDED.to_string();
+    m_updated
+        .properties
+        .insert("unmerged_at_rev".to_string(), rev.to_string());
+    let mut next = graph.with_node_added(m_updated);
+    let orig_ids: Vec<String> = graph
+        .edges
+        .values()
+        .filter(|e| e.edge_type == EDGE_TYPE_MERGED_INTO)
+        .filter(|e| e.targets.first().map(String::as_str) == Some(mid.as_str()))
+        .filter_map(|e| e.sources.first().cloned())
+        .collect();
+    if orig_ids.is_empty() {
+        return Err(format!("concept {mid} has no MERGED_INTO originals"));
+    }
+    for oid in orig_ids {
+        if let Some(onode) = next.get_node(&oid) {
+            let mut rec = node_to_concept(onode)?;
+            rec.merged_into = None;
+            next = next.with_node_added(concept_to_node(&rec)?);
+        }
+    }
+    Ok(next)
+}
+
+/// Split selected observations off a concept into a new child concept (`Phase 2 #14`).
+pub fn split_concept_in_graph(
+    graph: &GraphState,
+    parent_cid: &str,
+    obs_ids_for_child: &BTreeSet<String>,
+    reason: &str,
+    rev: u64,
+) -> Result<(GraphState, String), String> {
+    let pid = concept_node_id(parent_cid);
+    let parent = node_to_concept(
+        graph
+            .get_node(&pid)
+            .ok_or_else(|| format!("concept {pid} not found"))?,
+    )?;
+    if obs_ids_for_child.is_empty() {
+        return Err("split requires at least one observation ID".to_string());
+    }
+    let child_id = format!(
+        "c_s_{}",
+        &digest_hex(&[&pid, &rev.to_string(), reason])[..12]
+    );
+    let child_nid = concept_node_id(&child_id);
+    let mut child = ConceptRecord {
+        concept_id: child_id,
+        member_count: obs_ids_for_child.len() as u64,
+        visual_count: 0,
+        audio_count: 0,
+        sensor_count: 0,
+        confidence: 0.4,
+        visual_prototype: Vec::new(),
+        visual_prototypes: Vec::new(),
+        audio_prototype: Vec::new(),
+        audio_prototypes: Vec::new(),
+        sensor_unit: None,
+        sensor_mean: None,
+        sensor_uncertainty: None,
+        context_tags: parent.context_tags.clone(),
+        independent_sources: BTreeSet::new(),
+        contradiction_count: 0,
+        prediction_hits: 0,
+        prediction_total: 0,
+        provisional: true,
+        merged_into: None,
+        split_from: Some(pid.clone()),
+        created_ms: parent.last_observed_ms,
+        last_observed_ms: parent.last_observed_ms,
+    };
+    let mut next = graph.clone();
+    for oid in obs_ids_for_child {
+        let onid = observation_node_id(oid);
+        if let Some(onode) = next.get_node(&onid) {
+            let obs = node_to_observation(onode)?;
+            child.independent_sources.insert(obs.source_id.clone());
+            if obs.modality == "visual" && !obs.vector.is_empty() {
+                if child.visual_prototype.is_empty() {
+                    child.visual_prototype = obs.vector.clone();
+                }
+                if child.visual_prototypes.len() < MAX_VISUAL_PROTOTYPES {
+                    child.visual_prototypes.push(obs.vector.clone());
+                }
+                child.visual_count += 1;
+            }
+        }
+        next = next.with_edge_added(observed_as_edge(oid, &child_nid, 1.0, rev));
+    }
+    child.confidence = compute_calibrated_confidence(&child);
+    next = next
+        .with_node_added(concept_to_node(&child)?)
+        .with_edge_added(FastEdge {
+            id: format!("edge:split:{child_nid}:{pid}:{rev}"),
+            edge_type: EDGE_TYPE_SPLIT_FROM.to_string(),
+            sources: vec![child_nid.clone()],
+            targets: vec![pid],
+            weight: 1.0,
+            properties: HashMap::from([
+                (
+                    "schema_version".to_string(),
+                    MIND_SCHEMA_VERSION.to_string(),
+                ),
+                ("reason".to_string(), reason.to_string()),
+                ("rev".to_string(), rev.to_string()),
+            ]),
+            created_at: rev as f64,
+        });
+    Ok((next, child_nid))
+}
+
+/// Controlled forgetting (`Phase 3 #25`): marks a concept `FORGOTTEN` and transitively
+/// suspends dependent `skill_node`s while retaining audit provenance.
+pub fn forget_concept_in_graph(
+    graph: &GraphState,
+    concept_id: &str,
+    reason: &str,
+    rev: u64,
+) -> Result<GraphState, String> {
+    let cid = concept_node_id(concept_id);
+    let node = graph
+        .get_node(&cid)
+        .ok_or_else(|| format!("concept {cid} not found"))?;
+    let mut updated = node.clone();
+    updated.lifecycle = VALIDITY_FORGOTTEN.to_string();
+    updated
+        .properties
+        .insert("forgotten_reason".to_string(), reason.to_string());
+    updated
+        .properties
+        .insert("forgotten_at_rev".to_string(), rev.to_string());
+    let mut next = graph.with_node_added(updated);
+    let affected = traverse_dependent_skills(&next, &BTreeSet::from([cid]));
+    for snid in affected {
+        if let Some(snode) = next.get_node(&snid).cloned() {
+            let mut s_upd = snode;
+            s_upd.lifecycle = "SUSPENDED".to_string();
+            s_upd
+                .properties
+                .insert("active".to_string(), "false".to_string());
+            s_upd
+                .properties
+                .insert("suspended_reason".to_string(), reason.to_string());
+            next = next.with_node_added(s_upd);
+        }
+    }
+    Ok(next)
+}
+
+/// Unsupervised language-independent acoustic segment code extraction (`Phase 6 #47`):
+/// quantizes MFCC delta transitions without any hardcoded phoneme table or alphabet.
+pub fn extract_acoustic_segment_codes(mfcc_frames: &[Vec<f32>]) -> Vec<u8> {
+    let mut codes = Vec::new();
+    for win in mfcc_frames.windows(2) {
+        let mut bits = 0u8;
+        for (i, (a, b)) in win[0].iter().zip(win[1].iter()).take(4).enumerate() {
+            if b > a {
+                bits |= 1u8 << i;
+            }
+        }
+        if codes.last().copied() != Some(bits) {
+            codes.push(bits);
+        }
+    }
+    codes
+}
+
+/// Language-independent Unicode grapheme/scalar combination discovery (`Phase 6 #47/#51`):
+/// extracts ordered character bigrams across ANY script (including unseen/constructed glyphs)
+/// with zero hardcoded character tables.
+pub fn discover_grapheme_bigrams(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if chars.len() < 2 {
+        return chars.into_iter().map(|c| c.to_string()).collect();
+    }
+    chars
+        .windows(2)
+        .map(|w| w.iter().collect::<String>())
+        .collect()
+}
+
+/// Lookup contextual pronunciations for a written form (`Phase 6 #49`).
+pub fn lookup_pronunciations_for_form(
+    graph: &GraphState,
+    surface: &str,
+    context_hint: Option<&str>,
+) -> Vec<(String, Option<String>, f64)> {
+    let form_ids: BTreeSet<String> = graph
+        .nodes_of_type(NODE_TYPE_FORM)
+        .into_iter()
+        .filter(|n| {
+            n.properties.get("modality").map(String::as_str) == Some("text")
+                && n.properties.get("surface").map(String::as_str) == Some(surface)
+        })
+        .map(|n| n.id.clone())
+        .collect();
+    let mut out = Vec::new();
+    for edge in graph.edges.values() {
+        if edge.edge_type != EDGE_TYPE_HAS_PRONUNCIATION {
+            continue;
+        }
+        if edge.properties.get("validity_state").map(String::as_str) != Some(VALIDITY_ACTIVE) {
+            continue;
+        }
+        let Some(src) = edge.sources.first() else {
+            continue;
+        };
+        if !form_ids.contains(src) {
+            continue;
+        }
+        let ctx = edge.properties.get("context_key").cloned();
+        if let Some(want) = context_hint {
+            if ctx.as_deref() != Some(want) {
+                continue;
+            }
+        }
+        if let Some(tgt) = edge.targets.first() {
+            out.push((tgt.clone(), ctx, edge.weight));
+        }
+    }
+    out.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    out
 }

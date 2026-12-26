@@ -1,0 +1,522 @@
+//! Phase 4 & Phase 5 regression tests:
+//! - Universal `/v1/multimodal/observe` sensor sequences, invalid/missing sensor rejection,
+//!   deterministic retry without explicit timestamps, policy denial on `self_output`,
+//!   empty-attach rejection, full metadata replay digest, and all 7 public authenticated
+//!   multimodal endpoints (`#27–36`).
+//! - In-tx grant revocation, simultaneous policy change, cross-process grant change,
+//!   and `DeviceDispatchOwner::reconcile_from_trusted_observation` binding expected
+//!   postconditions internally without caller-supplied booleans (`#37–45`).
+
+use std::collections::BTreeSet;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use hbllm_hcir_cognition::hbllm_perception_rs::ffi::NativePerceptionCore;
+use hbllm_hcir_cognition::render_synthetic_rgba;
+use hbllm_hcir_vm::{
+    DeviceDispatchOwner, EffectIntent, EffectLifecycleState, TransportOutcome,
+    TrustedObservationRecord,
+};
+use hbllm_node::{
+    base64_encode, AtomicDocumentStore, AuthClaims, AuthService, NodeServer, NodeServerState,
+    SessionKey,
+};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(label: &str) -> std::path::PathBuf {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!(
+        "hbllm_p45_{label}_{}_{ts}_{id}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn http_req(
+    addr: &str,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<&serde_json::Value>,
+) -> (u16, String) {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let payload = body
+        .map(|v| serde_json::to_string(v).unwrap())
+        .unwrap_or_default();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    s.write_all(req.as_bytes()).unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    let (hdr, b) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+    let code: u16 = hdr
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("0")
+        .parse()
+        .unwrap_or(0);
+    (code, b.to_string())
+}
+
+fn mint(auth: &AuthService, key: SessionKey, scopes: &[&str], ttl_ms: u64) -> String {
+    auth.mint_bearer(&AuthClaims {
+        token_id: format!("tok-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed)),
+        key,
+        is_admin: false,
+        scopes: scopes.iter().map(|s| s.to_string()).collect(),
+        expires_at_ms: now_ms() + ttl_ms,
+        issued_epoch: 0,
+    })
+    .unwrap()
+}
+
+#[test]
+fn p4_universal_ingress_sensors_retry_and_all_endpoints() {
+    let dir = temp_dir("ingress");
+    let auth = AuthService::new("test-secret-p45-ingress");
+    let key = SessionKey {
+        tenant_id: "t-p4".into(),
+        workspace_id: "w-p4".into(),
+        principal_id: "alice".into(),
+    };
+    let tok_rw = mint(
+        &auth,
+        key.clone(),
+        &["kb.read", "kb.write", "learning.write"],
+        60_000,
+    );
+    let tok_ro = mint(&auth, key, &["kb.read"], 60_000);
+    let docs = AtomicDocumentStore::open_or_create(dir.join("documents.json")).unwrap();
+    let state = Arc::new(NodeServerState::new(auth, docs, dir.clone()));
+    let srv = NodeServer::bind("127.0.0.1:0", state).unwrap();
+    let addr = srv.local_addr().to_string();
+
+    // 1. Sensor-only missing value rejected 400 (NOT coerced to 0.0!).
+    let (c_miss, _) = http_req(
+        &addr,
+        "POST",
+        "/v1/multimodal/observe",
+        &tok_rw,
+        Some(&serde_json::json!({
+            "event_id": "s-miss",
+            "sensor": {"sample_id": "sm1", "sensor_id": "th1", "value": null, "unit": "C", "uncertainty": 0.1}
+        })),
+    );
+    assert_eq!(c_miss, 400);
+
+    // 2. Malformed sensor entry (missing unit) rejected 400.
+    let (c_bad, _) = http_req(
+        &addr,
+        "POST",
+        "/v1/multimodal/observe",
+        &tok_rw,
+        Some(&serde_json::json!({
+            "event_id": "s-bad",
+            "sensors": [{"sample_id": "sb1", "value": 25.0}]
+        })),
+    );
+    assert_eq!(c_bad, 400);
+
+    // 3. Disallowed allowed_use rejected 403.
+    let (c_pol, _) = http_req(
+        &addr,
+        "POST",
+        "/v1/multimodal/observe",
+        &tok_rw,
+        Some(&serde_json::json!({
+            "event_id": "s-pol",
+            "allowed_use": "self_output",
+            "sensor": {"sample_id": "sp1", "sensor_id": "th1", "value": 25.0, "unit": "C", "uncertainty": 0.1}
+        })),
+    );
+    assert_eq!(c_pol, 403);
+
+    // 4. Universal observe with sensors sequence & NO explicit timestamp -> retry after sleep stays idempotent!
+    let img = render_synthetic_rgba(48, 48, [12, 18, 22], [220, 90, 40], 0, 0, 3);
+    let wav = NativePerceptionCore
+        .synthesize_text_wav("nema", 16_000, 130.0, 0.06)
+        .unwrap();
+    let observe_body = serde_json::json!({
+        "event_id": "mm-seq-1",
+        "source_id": "rig-1",
+        "vision_rgba_base64": base64_encode(&img),
+        "vision_width": 48,
+        "vision_height": 48,
+        "audio_base64": base64_encode(&wav),
+        "sensors": [
+            {"sample_id": "sq1", "sensor_id": "th-a", "value": 21.5, "unit": "C", "uncertainty": 0.2, "reference_frame": "room"},
+            {"sample_id": "sq2", "sensor_id": "th-b", "value": 21.7, "unit": "C", "uncertainty": 0.2, "reference_frame": "room"}
+        ],
+    });
+    let (c1, b1) = http_req(
+        &addr,
+        "POST",
+        "/v1/multimodal/observe",
+        &tok_rw,
+        Some(&observe_body),
+    );
+    assert_eq!(c1, 200, "b1={b1}");
+    let j1: serde_json::Value = serde_json::from_str(&b1).unwrap();
+    let cid = j1["concept_id"].as_str().unwrap().to_string();
+    assert_eq!(j1["replayed"], false);
+
+    std::thread::sleep(Duration::from_millis(15));
+    let (c2, b2) = http_req(
+        &addr,
+        "POST",
+        "/v1/multimodal/observe",
+        &tok_rw,
+        Some(&observe_body),
+    );
+    assert_eq!(c2, 200, "b2={b2}");
+    let j2: serde_json::Value = serde_json::from_str(&b2).unwrap();
+    assert_eq!(
+        j2["replayed"], true,
+        "retry without timestamp MUST replay deterministically"
+    );
+    assert_eq!(j2["concept_id"], cid);
+
+    // 5. Empty attach rejected 400.
+    let (c_ea, _) = http_req(
+        &addr,
+        "POST",
+        "/v1/multimodal/attach",
+        &tok_rw,
+        Some(&serde_json::json!({"event_id": "att-empty", "concept_id": cid})),
+    );
+    assert_eq!(c_ea, 400);
+
+    // 6. Attach written form & verify metadata digest mismatch detection on replay!
+    let (c_a1, _) = http_req(
+        &addr,
+        "POST",
+        "/v1/multimodal/attach",
+        &tok_rw,
+        Some(&serde_json::json!({
+            "event_id": "att-1", "concept_id": cid, "written_form": "nema",
+            "language_tag": "art", "source_id": "tutor-1", "clock_domain": "mono"
+        })),
+    );
+    assert_eq!(c_a1, 200);
+    let (c_a_dup, _) = http_req(
+        &addr,
+        "POST",
+        "/v1/multimodal/attach",
+        &tok_rw,
+        Some(&serde_json::json!({
+            "event_id": "att-1", "concept_id": cid, "written_form": "nema",
+            "language_tag": "art", "source_id": "tutor-DIFFERENT", "clock_domain": "mono"
+        })),
+    );
+    assert_eq!(
+        c_a_dup, 400,
+        "changing metadata under same event_id must fail"
+    );
+
+    // 7. Read-only endpoints: query, hypotheses, concepts, evidence, relationships!
+    let (c_q, b_q) = http_req(
+        &addr,
+        "POST",
+        "/v1/multimodal/query",
+        &tok_ro,
+        Some(&serde_json::json!({"modality": "text", "text": "nema"})),
+    );
+    assert_eq!(c_q, 200, "b_q={b_q}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&b_q).unwrap()["concept_id"],
+        cid
+    );
+
+    let (c_h, b_h) = http_req(
+        &addr,
+        "POST",
+        "/v1/multimodal/hypotheses",
+        &tok_ro,
+        Some(&serde_json::json!({"audio_base64": base64_encode(&wav)})),
+    );
+    assert_eq!(c_h, 200, "b_h={b_h}");
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&b_h).unwrap()["count"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+
+    let (c_co, b_co) = http_req(&addr, "GET", "/v1/multimodal/concepts", &tok_ro, None);
+    assert_eq!(c_co, 200, "b_co={b_co}");
+    let j_co: serde_json::Value = serde_json::from_str(&b_co).unwrap();
+    assert_eq!(j_co["count"], 1);
+    assert_eq!(j_co["concepts"][0]["sensor_count"], 2);
+
+    let (c_ev, b_ev) = http_req(
+        &addr,
+        "GET",
+        &format!("/v1/multimodal/evidence?concept_id={cid}"),
+        &tok_ro,
+        None,
+    );
+    assert_eq!(c_ev, 200, "b_ev={b_ev}");
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&b_ev).unwrap()["count"]
+            .as_u64()
+            .unwrap()
+            >= 4
+    );
+
+    let (c_rel, b_rel) = http_req(
+        &addr,
+        "GET",
+        &format!("/v1/multimodal/relationships?concept_id={cid}"),
+        &tok_ro,
+        None,
+    );
+    assert_eq!(c_rel, 200, "b_rel={b_rel}");
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&b_rel).unwrap()["count"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+
+    // 8. Create second concept & exercise POST /v1/multimodal/correct!
+    let (_, b_c2) = http_req(
+        &addr,
+        "POST",
+        "/v1/multimodal/observe",
+        &tok_rw,
+        Some(&serde_json::json!({
+            "event_id": "mm-c2",
+            "sensor": {"sample_id": "sc2", "sensor_id": "th-z", "value": 95.0, "unit": "C", "uncertainty": 0.2}
+        })),
+    );
+    let c2 = serde_json::from_str::<serde_json::Value>(&b_c2).unwrap()["concept_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (c_cor_ro, _) = http_req(
+        &addr,
+        "POST",
+        "/v1/multimodal/correct",
+        &tok_ro,
+        Some(
+            &serde_json::json!({"form_surface": "nema", "old_concept_id": cid, "new_concept_id": c2}),
+        ),
+    );
+    assert_eq!(c_cor_ro, 403);
+    let (c_cor, _) = http_req(
+        &addr,
+        "POST",
+        "/v1/multimodal/correct",
+        &tok_rw,
+        Some(
+            &serde_json::json!({"form_surface": "nema", "old_concept_id": cid, "new_concept_id": c2, "reason": "misbound"}),
+        ),
+    );
+    assert_eq!(c_cor, 200);
+    let (_, b_q2) = http_req(
+        &addr,
+        "POST",
+        "/v1/multimodal/query",
+        &tok_ro,
+        Some(&serde_json::json!({"modality": "text", "text": "nema"})),
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&b_q2).unwrap()["concept_id"],
+        c2
+    );
+
+    srv.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p5_in_tx_revocation_cross_process_grant_and_trusted_effect_verification() {
+    let dir = temp_dir("auth_eff");
+    let auth = AuthService::new("test-secret-p5-auth");
+    let key = SessionKey {
+        tenant_id: "t-p5".into(),
+        workspace_id: "w-p5".into(),
+        principal_id: "carol".into(),
+    };
+    let tok = mint(
+        &auth,
+        key.clone(),
+        &["kb.read", "kb.write", "learning.write"],
+        60_000,
+    );
+    let docs = AtomicDocumentStore::open_or_create(dir.join("documents.json")).unwrap();
+    let state = Arc::new(NodeServerState::new(auth, docs, dir.clone()));
+    let srv = NodeServer::bind("127.0.0.1:0", state.clone()).unwrap();
+    let addr = srv.local_addr().to_string();
+
+    // Cross-process revocation injected INSIDE pre_commit_hook (after feature extraction,
+    // right before durable graph publication) MUST fail with 403 and persist zero concepts!
+    let auth_path = dir.join("auth_state.json");
+    let key_clone = key.clone();
+    *state.pre_commit_hook.lock().unwrap() = Some(Arc::new(move || {
+        let mut peer_auth = AuthService::new("test-secret-p5-auth");
+        let _ = peer_auth.load_and_merge_state(&auth_path);
+        peer_auth.revoke_principal(key_clone.clone());
+        peer_auth.save_state_to_file(&auth_path).unwrap();
+    }));
+
+    let (code, body) = http_req(
+        &addr,
+        "POST",
+        "/v1/multimodal/observe",
+        &tok,
+        Some(&serde_json::json!({
+            "event_id": "revoked-in-tx",
+            "sensor": {"sample_id": "sr1", "sensor_id": "th1", "value": 42.0, "unit": "C", "uncertainty": 0.1}
+        })),
+    );
+    assert_eq!(code, 403, "body={body}");
+    *state.pre_commit_hook.lock().unwrap() = None;
+    srv.shutdown();
+
+    // Verify zero concepts were committed on disk!
+    let ro_grant = state
+        .issue_local_grant(
+            SessionKey {
+                tenant_id: "t-p5".into(),
+                workspace_id: "w-p5".into(),
+                principal_id: "auditor".into(),
+            },
+            BTreeSet::from(["kb.read".to_string()]),
+            false,
+            60_000,
+        )
+        .unwrap();
+    let snap = state
+        .open_workspace_for_grant(&ro_grant)
+        .unwrap()
+        .read_view()
+        .snapshot()
+        .unwrap();
+    assert_eq!(snap.nodes_of_type("concept_node").len(), 0);
+
+    // Phase 5 #39–45: Trusted runtime observation effect verification (no caller bool!).
+    let owner = DeviceDispatchOwner::open(dir.join("effects.json")).unwrap();
+    let gen = owner.grant_device("valve-1", "t-p5/w-p5", "carol");
+    let now = 10_000u64;
+    let payload_json = r#"{"cmd":"open"}"#.to_string();
+    let intent = EffectIntent {
+        operation_id: "op-unbound".into(),
+        actuator_id: "valve-1".into(),
+        partition_key: "t-p5/w-p5".into(),
+        principal_id: "carol".into(),
+        payload_digest: EffectIntent::compute_payload_digest(&payload_json),
+        payload_json: payload_json.clone(),
+        deadline_ms: now + 5_000,
+        simulated: false,
+    };
+    owner
+        .dispatch(&intent, now, None, &|_| {
+            TransportOutcome::AckReported("ack".into())
+        })
+        .unwrap();
+    let obs_ok = TrustedObservationRecord {
+        observation_id: "obs-v1".into(),
+        partition_key: "t-p5/w-p5".into(),
+        actuator_id: "valve-1".into(),
+        device_generation: gen,
+        source_id: "flow-sensor-1".into(),
+        observed_at_ms: now + 50,
+        allowed_use: "live_verification".into(),
+        observed_postcondition_digest: "post-open-ok".into(),
+        simulated: false,
+    };
+    assert!(
+        owner
+            .reconcile_from_trusted_observation("op-unbound", &obs_ok, "post-open-ok")
+            .is_err(),
+        "unbound effect intent must fail trusted-observation verification"
+    );
+
+    let intent_bound = EffectIntent {
+        operation_id: "op-bound".into(),
+        ..intent
+    };
+    owner
+        .dispatch_with_postcondition(&intent_bound, Some("post-open-ok"), now, None, &|_| {
+            TransportOutcome::AckReported("ack".into())
+        })
+        .unwrap();
+
+    // Reject pre-operation timestamp, simulated, self_output, wrong postcondition expectation.
+    let mut pre_op = obs_ok.clone();
+    pre_op.observed_at_ms = now - 1;
+    assert!(owner
+        .reconcile_from_trusted_observation("op-bound", &pre_op, "post-open-ok")
+        .is_err());
+    let mut sim_obs = obs_ok.clone();
+    sim_obs.simulated = true;
+    assert!(owner
+        .reconcile_from_trusted_observation("op-bound", &sim_obs, "post-open-ok")
+        .is_err());
+    let mut self_obs = obs_ok.clone();
+    self_obs.allowed_use = "self_output".into();
+    assert!(owner
+        .reconcile_from_trusted_observation("op-bound", &self_obs, "post-open-ok")
+        .is_err());
+    assert!(owner
+        .reconcile_from_trusted_observation("op-bound", &obs_ok, "wrong-digest")
+        .is_err());
+
+    // Valid matching trusted observation derives Verified + single reward emission!
+    let verified = owner
+        .reconcile_from_trusted_observation("op-bound", &obs_ok, "post-open-ok")
+        .unwrap();
+    assert_eq!(verified.state, EffectLifecycleState::Verified);
+    assert!(verified.reward_emitted);
+
+    // Duplicate observation_id rejected on any subsequent effect!
+    let intent_2 = EffectIntent {
+        operation_id: "op-bound-2".into(),
+        ..intent_bound
+    };
+    owner
+        .dispatch_with_postcondition(&intent_2, Some("post-open-bad"), now, None, &|_| {
+            TransportOutcome::AckReported("ack".into())
+        })
+        .unwrap();
+    assert!(owner
+        .reconcile_from_trusted_observation("op-bound-2", &obs_ok, "post-open-bad")
+        .is_err());
+    // Non-matching observation derives Failed (reward_emitted == false)!
+    let obs_mismatch = TrustedObservationRecord {
+        observation_id: "obs-v2".into(),
+        observed_postcondition_digest: "still-closed".into(),
+        ..obs_ok
+    };
+    let failed = owner
+        .reconcile_from_trusted_observation("op-bound-2", &obs_mismatch, "post-open-bad")
+        .unwrap();
+    assert_eq!(failed.state, EffectLifecycleState::Failed);
+    assert!(!failed.reward_emitted);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

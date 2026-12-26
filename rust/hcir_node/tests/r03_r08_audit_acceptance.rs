@@ -384,7 +384,10 @@ fn r05_r06_r07_replay_conflict_admission_per_modality_counts_and_sound_first() {
                     unit: "C".into(),
                     reference_frame: "lab".into(),
                     calibration_rev: 1,
-                    uncertainty: 0.05,
+                    // Phase 2 forbids silently merging a 141σ sensor contradiction under visual
+                    // precedence; use realistic wide uncertainty so 10°C and 20°C overlap
+                    // while still verifying per-modality mean = (10+20)/2 = 15 (not /21).
+                    uncertainty: 5.0,
                 },
                 clock_domain: "mono".into(),
             }),
@@ -435,7 +438,10 @@ fn r05_r06_r07_replay_conflict_admission_per_modality_counts_and_sound_first() {
                     unit: "C".into(),
                     reference_frame: "lab".into(),
                     calibration_rev: 1,
-                    uncertainty: 0.05,
+                    // Phase 2 forbids silently merging a 141σ sensor contradiction under visual
+                    // precedence; use realistic wide uncertainty so 10°C and 20°C overlap
+                    // while still verifying per-modality mean = (10+20)/2 = 15 (not /21).
+                    uncertainty: 5.0,
                 },
                 clock_domain: "mono".into(),
             }),

@@ -1,38 +1,43 @@
-//! Section 3 & R05–R07 production-path multimodal grounding cycle.
+//! Phases 2–6 / Section 3 production-path multimodal evidence fusion & continuous learning.
 //!
-//! Architectural guarantees:
-//! - **R05 Replay identity & exact correction:** `SeenEventsLedger` binds every `event_id`
-//!   to `(op_kind, schema_version, payload_digest, result_concept_id)`. Exact retries
-//!   return the prior result with zero mutation; changed payload or op kind returns an
-//!   explicit `idempotency_conflict`. Corrections reject ambiguity and transitively
-//!   suspend every dependent `skill_node` via `DEPENDS_ON`.
-//! - **R06 Evidence admission before assignment:** Clock domains (explicit, never derived
-//!   from spatial `reference_frame`), checked timestamp deltas, units, calibration, and
-//!   uncertainty are validated BEFORE concept scoring or prototype updates. Out-of-window
-//!   observations may be saved as standalone nodes, never touching the paired concept.
-//!   Per-modality counters (`visual_count`, `audio_count`, `sensor_count`) prevent visual
-//!   streams from diluting sensor averages.
-//! - **R07 Independent concept acquisition:** Any nonempty subset of visual, audio, sensor,
-//!   or text observations (`MultimodalBatch`) can create a stable opaque concept from empty
-//!   state. Unnamed sounds match `concept_node.audio_prototype` directly before any label
-//!   exists. Zero labels, filenames, or answer keys are passed to the learner.
+//! Guarantees:
+//! - **Phase 2 (True Evidence Fusion):** `score_concept_hypotheses` independently evaluates
+//!   every active concept across ALL available & admitted modalities with equal default
+//!   weights (zero fixed visual precedence!). Unavailable modalities are neutral (absent
+//!   from denominator, never negative). Ambiguous or heavily contradicted inputs yield
+//!   competing `ConceptHypothesis` records and provisional concept formation.
+//! - **Phase 3 (Continuous Learning):** Bounded multi-prototype visual/audio exemplars
+//!   (`MAX_VISUAL_PROTOTYPES = 6`, `MAX_AUDIO_PROTOTYPES = 6`), per-modality counters,
+//!   calibrated evidence confidence (`independent_sources`, modality diversity, prediction
+//!   accuracy, contradiction penalty), reversible merge/split, controlled forgetting, and
+//!   strict self-output non-reinforcement (`allowed_use == "self_output"` rejected).
+//! - **Phase 4–5 (Universal Ingress & In-Tx Authority):** Sensor sequences (`sensors`),
+//!   authoritative `allowed_use` gate, rejection of batches with zero valid admitted
+//!   observations, empty-attachment rejection, full-metadata replay digests, and optional
+//!   in-transaction `pre_commit_guard` revalidating live grant/epoch/policy right inside
+//!   the M1 publication lock.
+//! - **Phase 6 (Developmental Language):** Unsupervised acoustic segment codes, grapheme
+//!   bigram discovery, contextual pronunciations (`HAS_PRONUNCIATION`), unseen symbols,
+//!   and separation of transcription, spoken concept ID, and environmental sound matching.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use hbllm_hcir_codec::lower_to_meaning_ir;
-use hbllm_hcir_graph::GraphState;
+use hbllm_hcir_graph::{FastEdge, GraphState};
 use hbllm_hcir_kernel::{KernelError, ReadView, WorkspaceRuntime};
 use hbllm_perception_rs::ffi::NativePerceptionCore;
 use serde::{Deserialize, Serialize};
 
 use crate::mind_graph::{
-    co_occurs_edge, concept_node_id, concept_to_node, form_node_id, form_to_node,
-    lookup_concepts_for_audio, lookup_concepts_for_form, lookup_concepts_for_sensor,
-    lookup_concepts_for_unnamed_audio, lookup_concepts_for_visual, lookup_forms_for_concept,
-    named_by_edge, node_to_concept, node_to_form, normalize_sensor_unit_value, observation_to_node,
-    observed_as_edge, supersede_named_by_edge, traverse_dependent_skills, ConceptRecord,
-    FormRecord, MultimodalObservationRecord, EDGE_TYPE_NAMED_BY, NODE_TYPE_CONCEPT, NODE_TYPE_FORM,
-    VALIDITY_ACTIVE,
+    co_occurs_edge, compute_calibrated_confidence, concept_node_id, concept_to_node,
+    forget_concept_in_graph, form_node_id, form_to_node, lookup_concepts_for_audio,
+    lookup_concepts_for_form, lookup_concepts_for_sensor, lookup_concepts_for_unnamed_audio,
+    lookup_concepts_for_visual, lookup_forms_for_concept, merge_concepts_in_graph, named_by_edge,
+    node_to_concept, node_to_form, normalize_sensor_unit_value, observation_to_node,
+    observed_as_edge, split_concept_in_graph, supersede_named_by_edge, traverse_dependent_skills,
+    unmerge_concept_in_graph, ConceptRecord, FormRecord, MultimodalObservationRecord,
+    EDGE_TYPE_HAS_PRONUNCIATION, EDGE_TYPE_NAMED_BY, MAX_AUDIO_PROTOTYPES, MAX_VISUAL_PROTOTYPES,
+    MIND_SCHEMA_VERSION, NODE_TYPE_CONCEPT, NODE_TYPE_FORM, VALIDITY_ACTIVE,
 };
 use crate::modalities::SensorSample;
 
@@ -40,21 +45,69 @@ use crate::modalities::SensorSample;
 pub const MULTIMODAL_DEDUP_EXT_KEY: &str = "hcir.mm.seen_events.v1";
 pub const MM_OBS_SCHEMA_VERSION: &str = "hcir.mm.obs.v1";
 
+/// Modality weights — defaults are strictly equal (`1.0`) so NO modality has fixed precedence.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModalityWeights {
+    pub visual: f64,
+    pub audio: f64,
+    pub sensor: f64,
+    pub text: f64,
+}
+
+impl Default for ModalityWeights {
+    fn default() -> Self {
+        Self {
+            visual: 1.0,
+            audio: 1.0,
+            sensor: 1.0,
+            text: 1.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MultimodalLearnerConfig {
     pub visual_match_cosine: f32,
+    pub visual_contradict_cosine: f32,
     pub audio_max_dtw: f32,
+    pub audio_contradict_dtw: f32,
     pub sync_window_ms: i64,
+    pub weights: ModalityWeights,
+    pub fusion_admit_threshold: f64,
+    pub ambiguity_margin: f64,
 }
 
 impl Default for MultimodalLearnerConfig {
     fn default() -> Self {
         Self {
             visual_match_cosine: 0.92,
+            visual_contradict_cosine: 0.72,
             audio_max_dtw: 0.28,
+            audio_contradict_dtw: 0.42,
             sync_window_ms: 1_500,
+            weights: ModalityWeights::default(),
+            fusion_admit_threshold: 0.55,
+            ambiguity_margin: 0.08,
         }
     }
+}
+
+/// Authoritative permitted-use check (`Phase 3 #26`, `Phase 4 #30`).
+/// Self-generated outputs, fictional/non-executable/tainted payloads MUST NOT reinforce beliefs.
+pub fn is_permitted_for_learning(allowed_use: &str, provenance: &str) -> bool {
+    if matches!(
+        allowed_use,
+        "self_output" | "non_executable" | "fictional" | "tainted" | "diagnostic_only"
+    ) {
+        return false;
+    }
+    if provenance.starts_with("self:") || provenance == "model_output" {
+        return false;
+    }
+    matches!(
+        allowed_use,
+        "learning" | "observation" | "naming" | "live_verification"
+    )
 }
 
 /// Raw image buffer stimulus — carries NO label, class ID, or filename.
@@ -99,7 +152,7 @@ pub struct RawTextStimulus {
 }
 
 /// Versioned nonempty observation batch supporting sound-first, sensor-first, text-first,
-/// vision-first, or synchronized multimodal acquisition (`R07`).
+/// vision-first, sensor sequences (`sensors`), or synchronized multimodal acquisition (`Phase 4`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MultimodalBatch {
     pub event_id: String,
@@ -107,6 +160,7 @@ pub struct MultimodalBatch {
     pub vision: Option<RawVisionStimulus>,
     pub audio: Option<RawAudioStimulus>,
     pub sensor: Option<RawSensorStimulus>,
+    pub sensors: Vec<RawSensorStimulus>,
     pub text: Option<RawTextStimulus>,
     pub provenance: String,
     pub allowed_use: String,
@@ -120,6 +174,7 @@ impl Default for MultimodalBatch {
             vision: None,
             audio: None,
             sensor: None,
+            sensors: Vec::new(),
             text: None,
             provenance: "sensor_stream".to_string(),
             allowed_use: "learning".to_string(),
@@ -146,6 +201,30 @@ pub struct DelayedNamingEvent {
     pub language_tag: String,
     pub context_key: Option<String>,
     pub provenance: String,
+}
+
+/// Explainable competing concept hypothesis emitted by evidence fusion (`Phase 2 #11/#15`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConceptHypothesis {
+    pub concept_id: String,
+    pub total_score: f64,
+    pub modality_scores: BTreeMap<String, f64>,
+    pub contradictions: Vec<String>,
+    pub temporal_factor: f64,
+    pub context_factor: f64,
+    pub source_diversity_factor: f64,
+    pub explanation: String,
+}
+
+/// Full outcome of `observe_batch_fused`, exposing competing hypotheses & provisional status.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FusionOutcome {
+    pub concept_id: String,
+    pub replayed: bool,
+    pub provisional: bool,
+    pub ambiguous: bool,
+    pub competing_hypotheses: Vec<ConceptHypothesis>,
+    pub explanation: String,
 }
 
 /// Evidence-linked prediction or explicit abstention returned by multimodal queries.
@@ -293,207 +372,6 @@ fn active_text_names(graph: &GraphState, concept_id: &str) -> Vec<String> {
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn canonical_batch_digest(
-    op_kind: &str,
-    schema_version: &str,
-    vis_digest: Option<(&RawVisionStimulus, &str)>,
-    aud_digest: Option<(&RawAudioStimulus, &str)>,
-    sensor: Option<&RawSensorStimulus>,
-    text: Option<&RawTextStimulus>,
-    provenance: &str,
-    allowed_use: &str,
-) -> String {
-    let val = serde_json::json!({
-        "op_kind": op_kind,
-        "schema_version": schema_version,
-        "vision": vis_digest.map(|(v, d)| serde_json::json!({
-            "obs_id": v.obs_id, "source_id": v.source_id, "t": v.acquisition_ms,
-            "clk": v.clock_domain, "w": v.width, "h": v.height, "digest": d,
-        })),
-        "audio": aud_digest.map(|(a, d)| serde_json::json!({
-            "obs_id": a.obs_id, "source_id": a.source_id, "t": a.acquisition_ms,
-            "clk": a.clock_domain, "digest": d,
-        })),
-        "sensor": sensor.map(|s| serde_json::json!({
-            "sample": s.sample, "clk": s.clock_domain,
-        })),
-        "text": text.map(|t| serde_json::json!({
-            "obs_id": t.obs_id, "source_id": t.source_id, "t": t.acquisition_ms,
-            "clk": t.clock_domain, "text": t.text, "lang": t.language_tag, "ctx": t.context_key,
-        })),
-        "provenance": provenance,
-        "allowed_use": allowed_use,
-    });
-    blake3::hash(&serde_json::to_vec(&val).unwrap_or_default())
-        .to_hex()
-        .to_string()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn assign_or_create_concept_admitted(
-    graph: &GraphState,
-    visual_desc: Option<&[f32]>,
-    audio_frames: Option<&[Vec<f32>]>,
-    sensor: Option<&SensorSample>,
-    text: Option<&RawTextStimulus>,
-    timestamp_ms: i64,
-    origin_digest: &str,
-    rev: u64,
-    cfg: &MultimodalLearnerConfig,
-) -> Result<(ConceptRecord, f64, bool), String> {
-    let mut best: Option<(ConceptRecord, f32)> = None;
-    let core = NativePerceptionCore;
-
-    if let Some(vdesc) = visual_desc {
-        for node in graph.nodes_of_type(NODE_TYPE_CONCEPT) {
-            let concept = node_to_concept(node)?;
-            if !concept.visual_prototype.is_empty() {
-                let sim = cosine_f32(vdesc, &concept.visual_prototype);
-                if sim >= cfg.visual_match_cosine && best.as_ref().is_none_or(|(_, s)| sim > *s) {
-                    best = Some((concept, sim));
-                }
-            }
-        }
-    } else if let Some(frames) = audio_frames {
-        for node in graph.nodes_of_type(NODE_TYPE_CONCEPT) {
-            let concept = node_to_concept(node)?;
-            if !concept.audio_prototype.is_empty() {
-                let dist = core.speech_dtw_distance(frames, &concept.audio_prototype, 0.35)?;
-                if dist <= cfg.audio_max_dtw {
-                    let sim = (1.0 - dist).clamp(0.0, 1.0);
-                    if best.as_ref().is_none_or(|(_, s)| sim > *s) {
-                        best = Some((concept, sim));
-                    }
-                }
-            }
-        }
-    } else if let Some(s) = sensor {
-        if let Some(val) = s.value {
-            if val.is_finite() && s.uncertainty.is_finite() && s.uncertainty >= 0.0 {
-                let matches = lookup_concepts_for_sensor(graph, &s.unit, val, s.uncertainty);
-                if let Some((cid, z)) = matches.first() {
-                    if let Some(node) = graph.get_node(cid) {
-                        let concept = node_to_concept(node)?;
-                        best = Some((concept, (1.0 / (1.0 + *z)) as f32));
-                    }
-                }
-            }
-        }
-    } else if let Some(t) = text {
-        let matches = lookup_concepts_for_form(graph, &t.text, t.context_key.as_deref());
-        if matches.len() == 1 {
-            if let Some(node) = graph.get_node(&matches[0].0) {
-                let concept = node_to_concept(node)?;
-                best = Some((concept, matches[0].1 as f32));
-            }
-        }
-    }
-
-    if let Some((mut concept, sim)) = best {
-        if let Some(vdesc) = visual_desc {
-            if concept.visual_prototype.is_empty() {
-                concept.visual_prototype = vdesc.to_vec();
-            } else {
-                concept.visual_prototype =
-                    blend_and_normalize(&concept.visual_prototype, vdesc, concept.visual_count);
-            }
-            concept.visual_count = concept.visual_count.saturating_add(1);
-        }
-        if let Some(frames) = audio_frames {
-            if concept.audio_prototype.is_empty() {
-                concept.audio_prototype = frames.to_vec();
-            }
-            concept.audio_count = concept.audio_count.saturating_add(1);
-        }
-        if let Some(s) = sensor {
-            if let Some(val) = s.value {
-                if val.is_finite() && s.uncertainty.is_finite() && s.uncertainty >= 0.0 {
-                    match (&concept.sensor_unit, concept.sensor_mean) {
-                        (Some(cu), Some(cm)) => {
-                            let (ck, c_si, c_si_u) = normalize_sensor_unit_value(
-                                cu,
-                                cm,
-                                concept.sensor_uncertainty.unwrap_or(0.0),
-                            );
-                            let (sk, s_si, s_si_u) =
-                                normalize_sensor_unit_value(&s.unit, val, s.uncertainty);
-                            if ck == sk && (ck != "custom" || cu == &s.unit) {
-                                // R06: weight strictly by per-modality `sensor_count` (never diluted by visual-only events!).
-                                let n = concept.sensor_count.max(1) as f64;
-                                let next_si = (c_si * n + s_si) / (n + 1.0);
-                                let next_val = match cu.as_str() {
-                                    "C" => next_si - 273.15,
-                                    "F" => (next_si - 273.15) * (9.0 / 5.0) + 32.0,
-                                    "cm" => next_si * 100.0,
-                                    "mm" => next_si * 1_000.0,
-                                    "kPa" => next_si * 0.001,
-                                    _ => next_si,
-                                };
-                                let next_unc_si = c_si_u.hypot(s_si_u);
-                                let next_unc = match cu.as_str() {
-                                    "F" => next_unc_si * (9.0 / 5.0),
-                                    "cm" => next_unc_si * 100.0,
-                                    "mm" => next_unc_si * 1_000.0,
-                                    "kPa" => next_unc_si * 0.001,
-                                    _ => next_unc_si,
-                                };
-                                concept.sensor_mean = Some(next_val);
-                                concept.sensor_uncertainty = Some(next_unc);
-                                concept.sensor_count = concept.sensor_count.saturating_add(1);
-                            }
-                        }
-                        (None, None) => {
-                            concept.sensor_unit = Some(s.unit.clone());
-                            concept.sensor_mean = Some(val);
-                            concept.sensor_uncertainty = Some(s.uncertainty);
-                            concept.sensor_count = 1;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        concept.member_count = concept.member_count.saturating_add(1);
-        concept.confidence =
-            (1.0 - 0.5_f64.powi(concept.member_count.min(16) as i32)).clamp(0.0, 0.999);
-        concept.last_observed_ms = timestamp_ms;
-        return Ok((concept, f64::from(sim), false));
-    }
-
-    // R07: opaque modality-independent concept identity derived from origin digest + rev.
-    let origin_hash = blake3::hash(format!("concept-origin:{rev}:{origin_digest}").as_bytes())
-        .to_hex()
-        .to_string();
-    let cid = format!("c_{}", &origin_hash[..12]);
-    let (sensor_unit, sensor_mean, sensor_uncertainty, sensor_count) = match sensor {
-        Some(s)
-            if s.value.is_some_and(f64::is_finite)
-                && s.uncertainty.is_finite()
-                && s.uncertainty >= 0.0 =>
-        {
-            (Some(s.unit.clone()), s.value, Some(s.uncertainty), 1)
-        }
-        _ => (None, None, None, 0),
-    };
-    let rec = ConceptRecord {
-        concept_id: cid,
-        member_count: 1,
-        visual_count: u64::from(visual_desc.is_some()),
-        audio_count: u64::from(audio_frames.is_some()),
-        sensor_count,
-        confidence: 0.5,
-        visual_prototype: visual_desc.map(|v| v.to_vec()).unwrap_or_default(),
-        audio_prototype: audio_frames.map(|f| f.to_vec()).unwrap_or_default(),
-        sensor_unit,
-        sensor_mean,
-        sensor_uncertainty,
-        created_ms: timestamp_ms,
-        last_observed_ms: timestamp_ms,
-    };
-    Ok((rec, 1.0, true))
-}
-
 fn mean_mfcc(mfccs: &[Vec<f32>]) -> Vec<f32> {
     let mean_len = mfccs.first().map(|v| v.len()).unwrap_or(0);
     let mut mean_vec = vec![0.0f32; mean_len];
@@ -511,17 +389,539 @@ fn mean_mfcc(mfccs: &[Vec<f32>]) -> Vec<f32> {
     mean_vec
 }
 
+fn canonical_batch_digest(
+    batch: &MultimodalBatch,
+    vis_digest: Option<(&RawVisionStimulus, &str)>,
+    aud_digest: Option<(&RawAudioStimulus, &str)>,
+) -> String {
+    let sensors_val: Vec<serde_json::Value> = batch
+        .sensors
+        .iter()
+        .map(|s| serde_json::json!({"sample": s.sample, "clk": s.clock_domain}))
+        .collect();
+    let val = serde_json::json!({
+        "op_kind": "observe_batch",
+        "schema_version": batch.schema_version,
+        "vision": vis_digest.map(|(v, d)| serde_json::json!({
+            "obs_id": v.obs_id, "source_id": v.source_id, "t": v.acquisition_ms,
+            "clk": v.clock_domain, "w": v.width, "h": v.height, "digest": d,
+        })),
+        "audio": aud_digest.map(|(a, d)| serde_json::json!({
+            "obs_id": a.obs_id, "source_id": a.source_id, "t": a.acquisition_ms,
+            "clk": a.clock_domain, "digest": d,
+        })),
+        "sensor": batch.sensor.as_ref().map(|s| serde_json::json!({
+            "sample": s.sample, "clk": s.clock_domain,
+        })),
+        "sensors": sensors_val,
+        "text": batch.text.as_ref().map(|t| serde_json::json!({
+            "obs_id": t.obs_id, "source_id": t.source_id, "t": t.acquisition_ms,
+            "clk": t.clock_domain, "text": t.text, "lang": t.language_tag, "ctx": t.context_key,
+        })),
+        "provenance": batch.provenance,
+        "allowed_use": batch.allowed_use,
+    });
+    blake3::hash(&serde_json::to_vec(&val).unwrap_or_default())
+        .to_hex()
+        .to_string()
+}
+
+struct AdmittedEvidence<'a> {
+    visual: Option<(&'a [f32], i64, &'a str)>,
+    audio: Option<(&'a [Vec<f32>], i64, &'a str)>,
+    sensors: Vec<(&'a SensorSample, i64)>,
+    text: Option<(&'a RawTextStimulus, i64)>,
+}
+
+/// Phase 2 true modality-neutral evidence fusion: evaluates EVERY active concept
+/// against EVERY available & admitted modality (no fixed visual precedence!).
+/// Unavailable modalities are omitted from denominator (never negative evidence).
+fn score_concept_hypotheses(
+    graph: &GraphState,
+    ev: &AdmittedEvidence<'_>,
+    cfg: &MultimodalLearnerConfig,
+) -> Result<Vec<ConceptHypothesis>, String> {
+    let core = NativePerceptionCore;
+    let mut hypotheses = Vec::new();
+    let sync_denom = cfg.sync_window_ms.max(1) as f64;
+
+    for node in graph.nodes_of_type(NODE_TYPE_CONCEPT) {
+        if node.lifecycle != VALIDITY_ACTIVE {
+            continue;
+        }
+        let concept = node_to_concept(node)?;
+        let cid = concept_node_id(&concept.concept_id);
+        let mut modality_scores: BTreeMap<String, f64> = BTreeMap::new();
+        let mut contradictions: Vec<String> = Vec::new();
+        let mut weighted_sum = 0.0f64;
+        let mut weight_total = 0.0f64;
+        let mut temporal_sum = 0.0f64;
+        let mut temporal_cnt = 0usize;
+        let mut context_factor = 1.0f64;
+
+        // 1. Visual modality (max across bounded multi-prototypes)
+        if let Some((vdesc, dt, _src)) = ev.visual {
+            let v_protos = if concept.visual_prototypes.is_empty() {
+                std::slice::from_ref(&concept.visual_prototype)
+            } else {
+                concept.visual_prototypes.as_slice()
+            };
+            let best_sim = v_protos
+                .iter()
+                .filter(|p| !p.is_empty())
+                .map(|p| cosine_f32(vdesc, p))
+                .fold(f32::NEG_INFINITY, f32::max);
+            if best_sim.is_finite() {
+                let t_fac = (1.0 - 0.15 * (dt.abs() as f64 / sync_denom)).clamp(0.5, 1.0);
+                temporal_sum += t_fac;
+                temporal_cnt += 1;
+                let w = cfg.weights.visual;
+                let score = if best_sim >= cfg.visual_match_cosine {
+                    let span = (1.0 - cfg.visual_match_cosine).max(1e-4);
+                    (0.60 + 0.40 * ((best_sim - cfg.visual_match_cosine) / span)).clamp(0.0, 1.0)
+                        as f64
+                } else {
+                    if best_sim < cfg.visual_contradict_cosine {
+                        contradictions.push(format!("visual_mismatch(cos={best_sim:.3})"));
+                    }
+                    (best_sim.max(0.0) * 0.45) as f64
+                };
+                modality_scores.insert("visual".to_string(), score);
+                weighted_sum += w * score * t_fac;
+                weight_total += w;
+            }
+        }
+
+        // 2. Audio modality (min DTW across bounded multi-prototypes)
+        if let Some((frames, dt, _src)) = ev.audio {
+            let a_protos = if concept.audio_prototypes.is_empty() {
+                if concept.audio_prototype.is_empty() {
+                    &[]
+                } else {
+                    std::slice::from_ref(&concept.audio_prototype)
+                }
+            } else {
+                concept.audio_prototypes.as_slice()
+            };
+            let mut best_dist: Option<f32> = None;
+            for ap in a_protos {
+                if ap.is_empty() {
+                    continue;
+                }
+                let d = core.speech_dtw_distance(frames, ap, 0.35)?;
+                if best_dist.is_none_or(|cur| d < cur) {
+                    best_dist = Some(d);
+                }
+            }
+            if let Some(dist) = best_dist {
+                let t_fac = (1.0 - 0.15 * (dt.abs() as f64 / sync_denom)).clamp(0.5, 1.0);
+                temporal_sum += t_fac;
+                temporal_cnt += 1;
+                let w = cfg.weights.audio;
+                let score = if dist <= cfg.audio_max_dtw {
+                    (0.65 + 0.35 * (1.0 - (dist / cfg.audio_max_dtw.max(1e-4)))).clamp(0.0, 1.0)
+                        as f64
+                } else {
+                    if dist > cfg.audio_contradict_dtw {
+                        contradictions.push(format!("audio_mismatch(dtw={dist:.3})"));
+                    }
+                    (1.0 - dist.min(1.0)) as f64 * 0.40
+                };
+                modality_scores.insert("audio".to_string(), score);
+                weighted_sum += w * score * t_fac;
+                weight_total += w;
+            }
+        }
+
+        // 3. Sensor modality (calibrated SI-normalized match across admitted samples)
+        if !ev.sensors.is_empty() {
+            if let (Some(cu), Some(cm)) = (concept.sensor_unit.as_deref(), concept.sensor_mean) {
+                let c_unc = concept.sensor_uncertainty.unwrap_or(0.0);
+                let (ck, c_si, c_si_unc) = normalize_sensor_unit_value(cu, cm, c_unc);
+                let mut best_s_score: Option<(f64, f64)> = None;
+                for (sample, dt) in &ev.sensors {
+                    let Some(val) = sample.value else {
+                        continue;
+                    };
+                    let (sk, s_si, s_si_unc) =
+                        normalize_sensor_unit_value(&sample.unit, val, sample.uncertainty);
+                    if ck != sk || (ck == "custom" && cu != sample.unit) {
+                        continue;
+                    }
+                    let band = s_si_unc.hypot(c_si_unc).max(1e-9);
+                    let z = (s_si - c_si).abs() / band;
+                    let s_score = if z <= 2.5 {
+                        (1.0 / (1.0 + z * 0.25)).clamp(0.55, 1.0)
+                    } else {
+                        if z > 4.5 {
+                            contradictions.push(format!("sensor_mismatch(z={z:.2})"));
+                        }
+                        (1.0 / (1.0 + z)).clamp(0.0, 0.40)
+                    };
+                    let t_fac = (1.0 - 0.15 * (dt.abs() as f64 / sync_denom)).clamp(0.5, 1.0);
+                    if best_s_score.is_none_or(|(cur, _)| s_score > cur) {
+                        best_s_score = Some((s_score, t_fac));
+                    }
+                }
+                if let Some((score, t_fac)) = best_s_score {
+                    temporal_sum += t_fac;
+                    temporal_cnt += 1;
+                    let w = cfg.weights.sensor;
+                    modality_scores.insert("sensor".to_string(), score);
+                    weighted_sum += w * score * t_fac;
+                    weight_total += w;
+                }
+            }
+        }
+
+        // 4. Text / contextual modality
+        if let Some((txt, dt)) = ev.text {
+            let matches = lookup_concepts_for_form(graph, &txt.text, txt.context_key.as_deref());
+            let any_form = lookup_concepts_for_form(graph, &txt.text, None);
+            let t_fac = (1.0 - 0.10 * (dt.abs() as f64 / sync_denom)).clamp(0.6, 1.0);
+            let w = cfg.weights.text;
+            if let Some((_, conf, _)) = matches.iter().find(|(c, _, _)| c == &cid) {
+                let score = (0.70 + 0.30 * conf).clamp(0.0, 1.0);
+                if let Some(ref ctx) = txt.context_key {
+                    if concept.context_tags.contains(ctx) {
+                        context_factor = 1.08;
+                    }
+                }
+                temporal_sum += t_fac;
+                temporal_cnt += 1;
+                modality_scores.insert("text".to_string(), score);
+                weighted_sum += w * score * t_fac;
+                weight_total += w;
+            } else if any_form.iter().any(|(c, _, _)| c == &cid) && txt.context_key.is_some() {
+                // Same spelling, conflicting context tag -> reduce score!
+                context_factor = 0.78;
+                contradictions.push("context_mismatch".to_string());
+                modality_scores.insert("text".to_string(), 0.25);
+                weighted_sum += w * 0.25 * t_fac;
+                weight_total += w;
+            }
+        }
+
+        if weight_total <= 0.0 {
+            continue;
+        }
+        let base_score = weighted_sum / weight_total;
+        let contra_pen = 0.22 * contradictions.len() as f64;
+        let acc_factor = if concept.prediction_total > 0 {
+            0.90 + 0.15
+                * ((concept.prediction_hits as f64 + 1.0) / (concept.prediction_total as f64 + 2.0))
+        } else {
+            1.0
+        };
+        let src_div = 1.0 + 0.03 * (concept.independent_sources.len().min(5) as f64);
+        let total_score =
+            ((base_score * context_factor * acc_factor * src_div) - contra_pen).clamp(0.0, 1.0);
+        let temporal_factor = if temporal_cnt > 0 {
+            temporal_sum / temporal_cnt as f64
+        } else {
+            1.0
+        };
+        let explanation = format!(
+            "modalities={modality_scores:?} contra={} base={base_score:.3} ctx={context_factor:.2} total={total_score:.3}",
+            contradictions.len()
+        );
+        hypotheses.push(ConceptHypothesis {
+            concept_id: cid,
+            total_score,
+            modality_scores,
+            contradictions,
+            temporal_factor,
+            context_factor,
+            source_diversity_factor: src_div,
+            explanation,
+        });
+    }
+
+    hypotheses.sort_by(|a, b| {
+        b.total_score
+            .total_cmp(&a.total_score)
+            .then_with(|| a.concept_id.cmp(&b.concept_id))
+    });
+    Ok(hypotheses)
+}
+
+fn update_concept_with_admitted(
+    concept: &mut ConceptRecord,
+    ev: &AdmittedEvidence<'_>,
+    has_contradiction: bool,
+    timestamp_ms: i64,
+    ambiguous: bool,
+) {
+    if let Some((vdesc, _, src)) = ev.visual {
+        concept.independent_sources.insert(src.to_string());
+        if concept.visual_prototypes.is_empty() {
+            if !concept.visual_prototype.is_empty() {
+                concept
+                    .visual_prototypes
+                    .push(concept.visual_prototype.clone());
+            } else {
+                concept.visual_prototype = vdesc.to_vec();
+                concept.visual_prototypes.push(vdesc.to_vec());
+            }
+        }
+        // Bounded adaptive multi-prototype visual update (preserves viewpoints/lighting!).
+        let mut best_idx = 0usize;
+        let mut best_sim = f32::NEG_INFINITY;
+        for (idx, p) in concept.visual_prototypes.iter().enumerate() {
+            let s = cosine_f32(vdesc, p);
+            if s > best_sim {
+                best_sim = s;
+                best_idx = idx;
+            }
+        }
+        if best_sim < 0.985 && concept.visual_prototypes.len() < MAX_VISUAL_PROTOTYPES {
+            concept.visual_prototypes.push(vdesc.to_vec());
+        } else if !concept.visual_prototypes.is_empty() {
+            let blended = blend_and_normalize(
+                &concept.visual_prototypes[best_idx],
+                vdesc,
+                concept.visual_count,
+            );
+            concept.visual_prototypes[best_idx] = blended.clone();
+            if best_idx == 0 {
+                concept.visual_prototype = blended;
+            }
+        }
+        concept.visual_count = concept.visual_count.saturating_add(1);
+    }
+
+    if let Some((frames, _, src)) = ev.audio {
+        concept.independent_sources.insert(src.to_string());
+        if concept.audio_prototypes.is_empty() && !concept.audio_prototype.is_empty() {
+            concept
+                .audio_prototypes
+                .push(concept.audio_prototype.clone());
+        }
+        let core = NativePerceptionCore;
+        let min_d = concept
+            .audio_prototypes
+            .iter()
+            .filter_map(|ap| core.speech_dtw_distance(frames, ap, 0.35).ok())
+            .fold(f32::INFINITY, f32::min);
+        if concept.audio_prototypes.is_empty() {
+            concept.audio_prototype = frames.to_vec();
+            concept.audio_prototypes.push(frames.to_vec());
+        } else if min_d > 0.025 && concept.audio_prototypes.len() < MAX_AUDIO_PROTOTYPES {
+            // Preserve speaker/pronunciation/environmental variation (`Phase 3 #18-#20`)!
+            concept.audio_prototypes.push(frames.to_vec());
+        }
+        concept.audio_count = concept.audio_count.saturating_add(1);
+    }
+
+    for (s, _) in &ev.sensors {
+        let Some(val) = s.value else {
+            continue;
+        };
+        if !val.is_finite() || !s.uncertainty.is_finite() || s.uncertainty < 0.0 {
+            continue;
+        }
+        concept.independent_sources.insert(s.sensor_id.clone());
+        match (&concept.sensor_unit, concept.sensor_mean) {
+            (Some(cu), Some(cm)) => {
+                let (ck, c_si, c_si_u) =
+                    normalize_sensor_unit_value(cu, cm, concept.sensor_uncertainty.unwrap_or(0.0));
+                let (sk, s_si, s_si_u) = normalize_sensor_unit_value(&s.unit, val, s.uncertainty);
+                if ck == sk && (ck != "custom" || cu == &s.unit) {
+                    let n = concept.sensor_count.max(1) as f64;
+                    let next_si = (c_si * n + s_si) / (n + 1.0);
+                    let next_val = match cu.as_str() {
+                        "C" => next_si - 273.15,
+                        "F" => (next_si - 273.15) * (9.0 / 5.0) + 32.0,
+                        "cm" => next_si * 100.0,
+                        "mm" => next_si * 1_000.0,
+                        "kPa" => next_si * 0.001,
+                        _ => next_si,
+                    };
+                    let next_unc_si = c_si_u.hypot(s_si_u);
+                    let next_unc = match cu.as_str() {
+                        "F" => next_unc_si * (9.0 / 5.0),
+                        "cm" => next_unc_si * 100.0,
+                        "mm" => next_unc_si * 1_000.0,
+                        "kPa" => next_unc_si * 0.001,
+                        _ => next_unc_si,
+                    };
+                    concept.sensor_mean = Some(next_val);
+                    concept.sensor_uncertainty = Some(next_unc);
+                    concept.sensor_count = concept.sensor_count.saturating_add(1);
+                }
+            }
+            (None, None) => {
+                concept.sensor_unit = Some(s.unit.clone());
+                concept.sensor_mean = Some(val);
+                concept.sensor_uncertainty = Some(s.uncertainty);
+                concept.sensor_count = 1;
+            }
+            _ => {}
+        }
+    }
+
+    if let Some((t, _)) = ev.text {
+        concept.independent_sources.insert(t.source_id.clone());
+        if let Some(ref ctx) = t.context_key {
+            concept.context_tags.insert(ctx.clone());
+        }
+    }
+
+    if has_contradiction {
+        concept.contradiction_count = concept.contradiction_count.saturating_add(1);
+    }
+    concept.provisional = ambiguous;
+    concept.member_count = concept.member_count.saturating_add(1);
+    concept.confidence = compute_calibrated_confidence(concept);
+    concept.last_observed_ms = timestamp_ms;
+}
+
+/// Top-level attachment metadata hashed into replay identity (`Phase 4 #33`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttachmentMeta<'a> {
+    pub source_id: &'a str,
+    pub clock_domain: &'a str,
+    pub acquisition_ms: i64,
+    pub allowed_use: &'a str,
+}
+
+impl<'a> Default for AttachmentMeta<'a> {
+    fn default() -> Self {
+        Self {
+            source_id: "default",
+            clock_domain: "mono",
+            acquisition_ms: 0,
+            allowed_use: "naming",
+        }
+    }
+}
+
 /// Stateless production multimodal learner operating exclusively through `WorkspaceRuntime`.
 pub struct MultimodalCycleLearner;
 
 impl MultimodalCycleLearner {
-    /// Observe any nonempty combination of visual, audio, sensor, or text evidence (`R05`–`R07`).
-    /// Returns `(concept_id, replayed)`.
-    pub fn observe_batch(
+    /// Read-only hypothesis inspection across all active concepts using the exact same
+    /// modality-neutral fusion scorer (`Phase 2 #11/#15`, `Phase 4 #35`).
+    pub fn inspect_hypotheses(
+        view: &ReadView,
+        batch: &MultimodalBatch,
+        cfg: &MultimodalLearnerConfig,
+    ) -> Result<Vec<ConceptHypothesis>, String> {
+        let graph = view.snapshot().map_err(|e| format!("{e:?}"))?;
+        let core = NativePerceptionCore;
+        let vis_extracted = match batch.vision {
+            Some(ref v) => Some((
+                v,
+                core.visual_descriptor_from_rgba(&v.rgba, v.width, v.height)?,
+            )),
+            None => None,
+        };
+        let aud_extracted = match batch.audio {
+            Some(ref a) => {
+                let frames = core.speech_frames_from_wav_robust(&a.wav_bytes, true)?;
+                if frames.is_empty() {
+                    return Err("empty speech frames extracted from WAV".to_string());
+                }
+                let mfccs: Vec<Vec<f32>> = frames.into_iter().map(|f| f.mfcc_cmvn).collect();
+                Some((a, mfccs))
+            }
+            None => None,
+        };
+        let mut all_sensors: Vec<&RawSensorStimulus> = Vec::new();
+        if let Some(ref s) = batch.sensor {
+            all_sensors.push(s);
+        }
+        for s in &batch.sensors {
+            all_sensors.push(s);
+        }
+        if vis_extracted.is_none()
+            && aud_extracted.is_none()
+            && all_sensors.is_empty()
+            && batch.text.is_none()
+        {
+            return Err("empty query batch".to_string());
+        }
+        let (anchor_ms, anchor_clk) = if let Some((v, _)) = &vis_extracted {
+            (v.acquisition_ms, v.clock_domain.as_str())
+        } else if let Some((a, _)) = &aud_extracted {
+            (a.acquisition_ms, a.clock_domain.as_str())
+        } else if let Some(s) = all_sensors.first() {
+            (s.sample.timestamp_ms, s.clock_domain.as_str())
+        } else {
+            let t = batch.text.as_ref().expect("nonempty checked");
+            (t.acquisition_ms, t.clock_domain.as_str())
+        };
+        let vis_admitted = vis_extracted.as_ref().and_then(|(v, desc)| {
+            within_sync_window(
+                anchor_ms,
+                anchor_clk,
+                v.acquisition_ms,
+                &v.clock_domain,
+                cfg.sync_window_ms,
+            )
+            .map(|dt| (desc.as_slice(), dt, v.source_id.as_str()))
+        });
+        let aud_admitted = aud_extracted.as_ref().and_then(|(a, mfccs)| {
+            within_sync_window(
+                anchor_ms,
+                anchor_clk,
+                a.acquisition_ms,
+                &a.clock_domain,
+                cfg.sync_window_ms,
+            )
+            .map(|dt| (mfccs.as_slice(), dt, a.source_id.as_str()))
+        });
+        let mut sensors_admitted: Vec<(&SensorSample, i64)> = Vec::new();
+        for s in &all_sensors {
+            let Some(val) = s.sample.value else {
+                continue;
+            };
+            if !val.is_finite() || !s.sample.uncertainty.is_finite() || s.sample.uncertainty < 0.0 {
+                continue;
+            }
+            if let Some(dt) = within_sync_window(
+                anchor_ms,
+                anchor_clk,
+                s.sample.timestamp_ms,
+                &s.clock_domain,
+                cfg.sync_window_ms,
+            ) {
+                sensors_admitted.push((&s.sample, dt));
+            }
+        }
+        let text_admitted = batch.text.as_ref().and_then(|t| {
+            within_sync_window(
+                anchor_ms,
+                anchor_clk,
+                t.acquisition_ms,
+                &t.clock_domain,
+                cfg.sync_window_ms,
+            )
+            .map(|dt| (t, dt))
+        });
+        if vis_admitted.is_none()
+            && aud_admitted.is_none()
+            && sensors_admitted.is_empty()
+            && text_admitted.is_none()
+        {
+            return Err("no admitted query observations".to_string());
+        }
+        let ev = AdmittedEvidence {
+            visual: vis_admitted,
+            audio: aud_admitted,
+            sensors: sensors_admitted,
+            text: text_admitted,
+        };
+        score_concept_hypotheses(&graph, &ev, cfg)
+    }
+
+    /// Observe any nonempty batch through true modality-neutral evidence fusion (`Phases 2–5`).
+    pub fn observe_batch_fused(
         runtime: &mut WorkspaceRuntime,
         batch: &MultimodalBatch,
         cfg: &MultimodalLearnerConfig,
-    ) -> Result<(String, bool), String> {
+        pre_commit_guard: Option<&dyn Fn() -> Result<(), KernelError>>,
+    ) -> Result<FusionOutcome, String> {
         if batch.event_id.trim().is_empty() {
             return Err("batch event_id must be non-empty".to_string());
         }
@@ -531,9 +931,16 @@ impl MultimodalCycleLearner {
                 batch.schema_version
             ));
         }
+        if !is_permitted_for_learning(&batch.allowed_use, &batch.provenance) {
+            return Err(format!(
+                "policy_denied: allowed_use={:?} provenance={:?} cannot reinforce beliefs",
+                batch.allowed_use, batch.provenance
+            ));
+        }
         if batch.vision.is_none()
             && batch.audio.is_none()
             && batch.sensor.is_none()
+            && batch.sensors.is_empty()
             && batch.text.is_none()
         {
             return Err("empty multimodal batch rejected".to_string());
@@ -561,23 +968,25 @@ impl MultimodalCycleLearner {
             None => None,
         };
 
+        let mut all_sensors: Vec<&RawSensorStimulus> = Vec::new();
+        if let Some(ref s) = batch.sensor {
+            all_sensors.push(s);
+        }
+        for s in &batch.sensors {
+            all_sensors.push(s);
+        }
+
         let batch_digest = canonical_batch_digest(
-            "observe_batch",
-            &batch.schema_version,
+            batch,
             vis_extracted.as_ref().map(|(v, _, d)| (*v, d.as_str())),
             aud_extracted.as_ref().map(|(a, _, d)| (*a, d.as_str())),
-            batch.sensor.as_ref(),
-            batch.text.as_ref(),
-            &batch.provenance,
-            &batch.allowed_use,
         );
 
-        // Anchor clock & timestamp come from the first present modality.
         let (anchor_ms, anchor_clk, anchor_obs_id) = if let Some((v, _, _)) = &vis_extracted {
             (v.acquisition_ms, v.clock_domain.as_str(), v.obs_id.as_str())
         } else if let Some((a, _, _)) = &aud_extracted {
             (a.acquisition_ms, a.clock_domain.as_str(), a.obs_id.as_str())
-        } else if let Some(ref s) = batch.sensor {
+        } else if let Some(s) = all_sensors.first() {
             (
                 s.sample.timestamp_ms,
                 s.clock_domain.as_str(),
@@ -588,7 +997,6 @@ impl MultimodalCycleLearner {
             (t.acquisition_ms, t.clock_domain.as_str(), t.obs_id.as_str())
         };
 
-        // R06: Decide admission strictly BEFORE concept lookup, scoring, or prototype mutation!
         let vis_admitted = vis_extracted.as_ref().and_then(|(v, desc, _)| {
             within_sync_window(
                 anchor_ms,
@@ -597,7 +1005,7 @@ impl MultimodalCycleLearner {
                 &v.clock_domain,
                 cfg.sync_window_ms,
             )
-            .map(|dt| (desc.as_slice(), dt))
+            .map(|dt| (desc.as_slice(), dt, v.source_id.as_str()))
         });
         let aud_admitted = aud_extracted.as_ref().and_then(|(a, mfccs, _)| {
             within_sync_window(
@@ -607,22 +1015,26 @@ impl MultimodalCycleLearner {
                 &a.clock_domain,
                 cfg.sync_window_ms,
             )
-            .map(|dt| (mfccs.as_slice(), dt))
+            .map(|dt| (mfccs.as_slice(), dt, a.source_id.as_str()))
         });
-        let sensor_admitted = batch.sensor.as_ref().and_then(|s| {
-            let val = s.sample.value?;
+        let mut sensors_admitted: Vec<(&SensorSample, i64)> = Vec::new();
+        for s in &all_sensors {
+            let Some(val) = s.sample.value else {
+                continue;
+            };
             if !val.is_finite() || !s.sample.uncertainty.is_finite() || s.sample.uncertainty < 0.0 {
-                return None;
+                continue;
             }
-            within_sync_window(
+            if let Some(dt) = within_sync_window(
                 anchor_ms,
                 anchor_clk,
                 s.sample.timestamp_ms,
                 &s.clock_domain,
                 cfg.sync_window_ms,
-            )
-            .map(|dt| (&s.sample, dt))
-        });
+            ) {
+                sensors_admitted.push((&s.sample, dt));
+            }
+        }
         let text_admitted = batch.text.as_ref().and_then(|t| {
             within_sync_window(
                 anchor_ms,
@@ -634,10 +1046,30 @@ impl MultimodalCycleLearner {
             .map(|dt| (t, dt))
         });
 
+        // Phase 4 #31: reject batches with ZERO valid admitted observations (e.g. missing/NaN sensor-only!).
+        if vis_admitted.is_none()
+            && aud_admitted.is_none()
+            && sensors_admitted.is_empty()
+            && text_admitted.is_none()
+        {
+            return Err("no_admitted_observations: all observations missing, invalid, or outside sync window".to_string());
+        }
+
+        let ev = AdmittedEvidence {
+            visual: vis_admitted,
+            audio: aud_admitted,
+            sensors: sensors_admitted.clone(),
+            text: text_admitted,
+        };
+
         runtime
             .transact_graph_and_extension_with_rev(
                 MULTIMODAL_DEDUP_EXT_KEY,
                 |rev, graph, prev_ext| {
+                    // Phase 5 #37: revalidate live grant/permission inside the M1 commit lock!
+                    if let Some(guard) = pre_commit_guard {
+                        guard()?;
+                    }
                     let mut ledger = parse_seen_ledger(prev_ext)?;
                     if let Some(existing_cid) = check_replay_entry(
                         &ledger,
@@ -645,21 +1077,88 @@ impl MultimodalCycleLearner {
                         "observe_batch",
                         &batch_digest,
                     )? {
-                        return Ok((None, (existing_cid, true)));
+                        return Ok((
+                            None,
+                            FusionOutcome {
+                                concept_id: existing_cid,
+                                replayed: true,
+                                provisional: false,
+                                ambiguous: false,
+                                competing_hypotheses: Vec::new(),
+                                explanation: "replayed_exact_event".to_string(),
+                            },
+                        ));
                     }
 
-                    let (concept, sim, _created) = assign_or_create_concept_admitted(
-                        graph,
-                        vis_admitted.map(|(d, _)| d),
-                        aud_admitted.map(|(m, _)| m),
-                        sensor_admitted.map(|(s, _)| s),
-                        text_admitted.map(|(t, _)| t),
-                        anchor_ms,
-                        &batch_digest,
-                        rev,
-                        cfg,
-                    )
-                    .map_err(KernelError::Codec)?;
+                    let hyps =
+                        score_concept_hypotheses(graph, &ev, cfg).map_err(KernelError::Codec)?;
+                    let top = hyps.first();
+                    let second = hyps.get(1);
+                    let clear_winner = top.is_some_and(|t| {
+                        t.total_score >= cfg.fusion_admit_threshold
+                            && second.is_none_or(|s| {
+                                t.total_score - s.total_score >= cfg.ambiguity_margin
+                            })
+                    });
+                    let ambiguous = top.is_some_and(|t| {
+                        t.total_score >= cfg.fusion_admit_threshold
+                            && second.is_some_and(|s| {
+                                t.total_score - s.total_score < cfg.ambiguity_margin
+                            })
+                    });
+
+                    let (concept, sim, explanation, provisional) = if clear_winner {
+                        let win = top.expect("checked");
+                        let existing_node = graph
+                            .get_node(&win.concept_id)
+                            .ok_or(KernelError::Conflict)?;
+                        let mut rec = node_to_concept(existing_node).map_err(KernelError::Codec)?;
+                        update_concept_with_admitted(
+                            &mut rec,
+                            &ev,
+                            !win.contradictions.is_empty(),
+                            anchor_ms,
+                            false,
+                        );
+                        (rec, win.total_score, win.explanation.clone(), false)
+                    } else {
+                        let origin_hash =
+                            blake3::hash(format!("concept-origin:{rev}:{batch_digest}").as_bytes())
+                                .to_hex()
+                                .to_string();
+                        let mut rec = ConceptRecord {
+                            concept_id: format!("c_{}", &origin_hash[..12]),
+                            member_count: 0,
+                            visual_count: 0,
+                            audio_count: 0,
+                            sensor_count: 0,
+                            confidence: 0.4,
+                            visual_prototype: Vec::new(),
+                            visual_prototypes: Vec::new(),
+                            audio_prototype: Vec::new(),
+                            audio_prototypes: Vec::new(),
+                            sensor_unit: None,
+                            sensor_mean: None,
+                            sensor_uncertainty: None,
+                            context_tags: BTreeSet::new(),
+                            independent_sources: BTreeSet::new(),
+                            contradiction_count: 0,
+                            prediction_hits: 0,
+                            prediction_total: 0,
+                            provisional: ambiguous,
+                            merged_into: None,
+                            split_from: None,
+                            created_ms: anchor_ms,
+                            last_observed_ms: anchor_ms,
+                        };
+                        update_concept_with_admitted(&mut rec, &ev, false, anchor_ms, ambiguous);
+                        let why = if ambiguous {
+                            "provisional_concept_created_due_to_ambiguous_competing_hypotheses"
+                        } else {
+                            "new_concept_created_no_hypothesis_above_fusion_threshold"
+                        };
+                        (rec, 1.0, why.to_string(), ambiguous)
+                    };
 
                     let mut next = graph
                         .with_node_added(concept_to_node(&concept).map_err(KernelError::Codec)?);
@@ -680,7 +1179,7 @@ impl MultimodalCycleLearner {
                         })
                         .map_err(KernelError::Codec)?;
                         next = next.with_node_added(node);
-                        if let Some((_, dt)) = vis_admitted {
+                        if let Some((_, dt, _)) = vis_admitted {
                             next = next.with_edge_added(observed_as_edge(
                                 &v.obs_id,
                                 &concept.concept_id,
@@ -714,7 +1213,7 @@ impl MultimodalCycleLearner {
                         })
                         .map_err(KernelError::Codec)?;
                         next = next.with_node_added(node);
-                        if let Some((_, dt)) = aud_admitted {
+                        if let Some((_, dt, _)) = aud_admitted {
                             next = next.with_edge_added(observed_as_edge(
                                 &a.obs_id,
                                 &concept.concept_id,
@@ -732,7 +1231,7 @@ impl MultimodalCycleLearner {
                         }
                     }
 
-                    if let Some(ref s) = batch.sensor {
+                    for s in &all_sensors {
                         let s_digest = blake3::hash(
                             serde_json::to_vec(&s.sample).unwrap_or_default().as_slice(),
                         )
@@ -753,7 +1252,10 @@ impl MultimodalCycleLearner {
                         })
                         .map_err(KernelError::Codec)?;
                         next = next.with_node_added(node);
-                        if let Some((_, dt)) = sensor_admitted {
+                        if let Some((_, dt)) = sensors_admitted
+                            .iter()
+                            .find(|(adm, _)| adm.sample_id == s.sample.sample_id)
+                        {
                             next = next.with_edge_added(observed_as_edge(
                                 &s.sample.sample_id,
                                 &concept.concept_id,
@@ -764,7 +1266,7 @@ impl MultimodalCycleLearner {
                                 next = next.with_edge_added(co_occurs_edge(
                                     anchor_obs_id,
                                     &s.sample.sample_id,
-                                    dt,
+                                    *dt,
                                     rev,
                                 ));
                             }
@@ -845,16 +1347,36 @@ impl MultimodalCycleLearner {
                     let encoded = serde_json::to_string(&ledger)
                         .map_err(|e| KernelError::Codec(e.to_string()))?;
                     *graph = next;
-                    Ok((Some(encoded), (cid, false)))
+                    Ok((
+                        Some(encoded),
+                        FusionOutcome {
+                            concept_id: cid,
+                            replayed: false,
+                            provisional,
+                            ambiguous,
+                            competing_hypotheses: hyps.into_iter().take(5).collect(),
+                            explanation,
+                        },
+                    ))
                 },
             )
             .map_err(|e| format!("{e:?}"))
     }
 
-    /// Attach a delayed written form, spoken WAV, or first visual observation directly to an
-    /// existing opaque `concept_id` (preserves original sound-first/sensor-first identity; `R07`).
+    /// Observe any nonempty batch returning `(concept_id, replayed)`.
+    pub fn observe_batch(
+        runtime: &mut WorkspaceRuntime,
+        batch: &MultimodalBatch,
+        cfg: &MultimodalLearnerConfig,
+    ) -> Result<(String, bool), String> {
+        let out = Self::observe_batch_fused(runtime, batch, cfg, None)?;
+        Ok((out.concept_id, out.replayed))
+    }
+
+    /// Attach delayed forms/views directly to an existing concept with optional in-tx commit guard.
+    /// Rejects empty attachment events (`Phase 4 #34`) and hashes ALL metadata (`#33`).
     #[allow(clippy::too_many_arguments)]
-    pub fn attach_to_concept(
+    pub fn attach_to_concept_guarded(
         runtime: &mut WorkspaceRuntime,
         event_id: &str,
         concept_id: &str,
@@ -864,9 +1386,20 @@ impl MultimodalCycleLearner {
         language_tag: &str,
         context_key: Option<&str>,
         provenance: &str,
+        meta: &AttachmentMeta<'_>,
+        pre_commit_guard: Option<&dyn Fn() -> Result<(), KernelError>>,
     ) -> Result<(String, bool), String> {
         if event_id.trim().is_empty() {
             return Err("event_id must be non-empty".to_string());
+        }
+        if vision.is_none() && written_form.is_none() && spoken_wav.is_none() {
+            return Err("empty attachment event rejected".to_string());
+        }
+        if !is_permitted_for_learning(meta.allowed_use, provenance) {
+            return Err(format!(
+                "policy_denied: allowed_use={:?} provenance={provenance:?} cannot reinforce concept attachment",
+                meta.allowed_use
+            ));
         }
         let core = NativePerceptionCore;
         let vis_ex = match vision {
@@ -893,12 +1426,22 @@ impl MultimodalCycleLearner {
             &serde_json::to_vec(&serde_json::json!({
                 "op_kind": "attach_to_concept",
                 "concept_id": concept_node_id(concept_id),
-                "vis": vis_ex.as_ref().map(|(_, _, h)| h),
+                "vis": vis_ex.as_ref().map(|(v, _, h)| serde_json::json!({
+                    "obs_id": v.obs_id, "src": v.source_id, "t": v.acquisition_ms,
+                    "clk": v.clock_domain, "w": v.width, "h": v.height, "digest": h,
+                })),
                 "written": written_form,
-                "spoken": spk_ex.as_ref().map(|(_, _, h)| h),
+                "spoken": spk_ex.as_ref().map(|(a, _, h)| serde_json::json!({
+                    "obs_id": a.obs_id, "src": a.source_id, "t": a.acquisition_ms,
+                    "clk": a.clock_domain, "digest": h,
+                })),
                 "lang": language_tag,
                 "ctx": context_key,
                 "prov": provenance,
+                "source_id": meta.source_id,
+                "clock_domain": meta.clock_domain,
+                "acquisition_ms": meta.acquisition_ms,
+                "allowed_use": meta.allowed_use,
             }))
             .unwrap_or_default(),
         )
@@ -916,6 +1459,9 @@ impl MultimodalCycleLearner {
             .transact_graph_and_extension_with_rev(
                 MULTIMODAL_DEDUP_EXT_KEY,
                 |rev, graph, prev_ext| {
+                    if let Some(guard) = pre_commit_guard {
+                        guard()?;
+                    }
                     let mut ledger = parse_seen_ledger(prev_ext)?;
                     if let Some(prev) =
                         check_replay_entry(&ledger, &eid_s, "attach_to_concept", &payload_digest)?
@@ -929,15 +1475,13 @@ impl MultimodalCycleLearner {
                     let mut next = graph.clone();
 
                     if let Some((v, ref desc, ref dig)) = vis_ex {
-                        concept.visual_prototype = if concept.visual_prototype.is_empty() {
-                            desc.clone()
-                        } else {
-                            blend_and_normalize(
-                                &concept.visual_prototype,
-                                desc,
-                                concept.visual_count,
-                            )
-                        };
+                        concept.independent_sources.insert(v.source_id.clone());
+                        if concept.visual_prototypes.len() < MAX_VISUAL_PROTOTYPES {
+                            concept.visual_prototypes.push(desc.clone());
+                        }
+                        if concept.visual_prototype.is_empty() {
+                            concept.visual_prototype = desc.clone();
+                        }
                         concept.visual_count = concept.visual_count.saturating_add(1);
                         let onode = observation_to_node(&MultimodalObservationRecord {
                             obs_id: v.obs_id.clone(),
@@ -982,8 +1526,19 @@ impl MultimodalCycleLearner {
                             &prov_s,
                             rev,
                         ));
+                        if let Some(ref ctx) = ctx_s {
+                            concept.context_tags.insert(ctx.clone());
+                        }
                     }
                     if let Some((a, ref mfccs, ref dig)) = spk_ex {
+                        concept.independent_sources.insert(a.source_id.clone());
+                        if concept.audio_prototypes.len() < MAX_AUDIO_PROTOTYPES {
+                            concept.audio_prototypes.push(mfccs.clone());
+                        }
+                        if concept.audio_prototype.is_empty() {
+                            concept.audio_prototype = mfccs.clone();
+                        }
+                        concept.audio_count = concept.audio_count.saturating_add(1);
                         let fid = form_node_id("speech", dig);
                         let surface_label = w_s
                             .clone()
@@ -1005,6 +1560,31 @@ impl MultimodalCycleLearner {
                             &prov_s,
                             rev,
                         ));
+                        // Phase 6 #49: co-presented written + spoken forms teach HAS_PRONUNCIATION.
+                        if let Some(ref wf) = w_s {
+                            let txt_fid = form_node_id("text", wf);
+                            let mut pprops = std::collections::HashMap::from([
+                                (
+                                    "schema_version".to_string(),
+                                    MIND_SCHEMA_VERSION.to_string(),
+                                ),
+                                ("validity_state".to_string(), VALIDITY_ACTIVE.to_string()),
+                                ("provenance".to_string(), prov_s.clone()),
+                                ("event_id".to_string(), eid_s.clone()),
+                            ]);
+                            if let Some(ref c) = ctx_s {
+                                pprops.insert("context_key".to_string(), c.clone());
+                            }
+                            next = next.with_edge_added(FastEdge {
+                                id: format!("edge:pron:{txt_fid}:{fid}:{rev}"),
+                                edge_type: EDGE_TYPE_HAS_PRONUNCIATION.to_string(),
+                                sources: vec![txt_fid],
+                                targets: vec![fid.clone()],
+                                weight: 1.0,
+                                properties: pprops,
+                                created_at: rev as f64,
+                            });
+                        }
                         let onode = observation_to_node(&MultimodalObservationRecord {
                             obs_id: a.obs_id.clone(),
                             source_id: a.source_id.clone(),
@@ -1021,6 +1601,7 @@ impl MultimodalCycleLearner {
                         .map_err(KernelError::Codec)?;
                         next = next.with_node_added(onode);
                     }
+                    concept.confidence = compute_calibrated_confidence(&concept);
                     next = next
                         .with_node_added(concept_to_node(&concept).map_err(KernelError::Codec)?);
                     ledger.events.insert(
@@ -1041,8 +1622,214 @@ impl MultimodalCycleLearner {
             .map_err(|e| format!("{e:?}"))
     }
 
-    /// Backwards-compatible wrapper delegating to `observe_batch`.
-    /// Note: uses explicit `"mono"` clock domain on legacy `SensorSample` (never `reference_frame`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_to_concept(
+        runtime: &mut WorkspaceRuntime,
+        event_id: &str,
+        concept_id: &str,
+        vision: Option<&RawVisionStimulus>,
+        written_form: Option<&str>,
+        spoken_wav: Option<&RawAudioStimulus>,
+        language_tag: &str,
+        context_key: Option<&str>,
+        provenance: &str,
+    ) -> Result<(String, bool), String> {
+        Self::attach_to_concept_guarded(
+            runtime,
+            event_id,
+            concept_id,
+            vision,
+            written_form,
+            spoken_wav,
+            language_tag,
+            context_key,
+            provenance,
+            &AttachmentMeta::default(),
+            None,
+        )
+    }
+
+    /// Associate an additional contextual pronunciation with an existing written form (`Phase 6 #49`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_pronunciation_variant(
+        runtime: &mut WorkspaceRuntime,
+        event_id: &str,
+        written_surface: &str,
+        spoken_wav: &RawAudioStimulus,
+        language_tag: &str,
+        context_key: Option<&str>,
+        provenance: &str,
+    ) -> Result<String, String> {
+        let frames =
+            NativePerceptionCore.speech_frames_from_wav_robust(&spoken_wav.wav_bytes, true)?;
+        if frames.is_empty() {
+            return Err("empty speech frames".to_string());
+        }
+        let mfccs: Vec<Vec<f32>> = frames.into_iter().map(|f| f.mfcc_cmvn).collect();
+        let adig = blake3::hash(&spoken_wav.wav_bytes).to_hex().to_string();
+        let txt_fid = form_node_id("text", written_surface);
+        let spk_fid = form_node_id("speech", &adig);
+        let wf = written_surface.to_string();
+        let lang = language_tag.to_string();
+        let ctx = context_key.map(str::to_string);
+        let prov = provenance.to_string();
+        let eid = event_id.to_string();
+        let spk_surface = format!("{wf}@{adig_short}", adig_short = &adig[..8]);
+        runtime
+            .transact_graph_and_extension_with_rev(
+                MULTIMODAL_DEDUP_EXT_KEY,
+                |rev, graph, _prev_ext| {
+                    let ir = lower_to_meaning_ir(&wf, Some(&lang));
+                    let script = ir
+                        .tokens
+                        .first()
+                        .map(|t| format!("{:?}", t.script))
+                        .unwrap_or_else(|| "Unknown".to_string());
+                    let txt_node = form_to_node(&FormRecord {
+                        form_id: txt_fid.clone(),
+                        modality: "text".to_string(),
+                        surface: wf.clone(),
+                        language_tag: lang.clone(),
+                        script_tag: script,
+                        mfcc_frames: Vec::new(),
+                    })
+                    .map_err(KernelError::Codec)?;
+                    let spk_node = form_to_node(&FormRecord {
+                        form_id: spk_fid.clone(),
+                        modality: "speech".to_string(),
+                        surface: spk_surface,
+                        language_tag: lang.clone(),
+                        script_tag: "Acoustic".to_string(),
+                        mfcc_frames: mfccs,
+                    })
+                    .map_err(KernelError::Codec)?;
+                    let mut props = std::collections::HashMap::from([
+                        (
+                            "schema_version".to_string(),
+                            MIND_SCHEMA_VERSION.to_string(),
+                        ),
+                        ("validity_state".to_string(), VALIDITY_ACTIVE.to_string()),
+                        ("provenance".to_string(), prov),
+                        ("event_id".to_string(), eid),
+                    ]);
+                    if let Some(c) = ctx {
+                        props.insert("context_key".to_string(), c);
+                    }
+                    let edge = FastEdge {
+                        id: format!("edge:pron:{txt_fid}:{spk_fid}:{rev}"),
+                        edge_type: EDGE_TYPE_HAS_PRONUNCIATION.to_string(),
+                        sources: vec![txt_fid.clone()],
+                        targets: vec![spk_fid.clone()],
+                        weight: 1.0,
+                        properties: props,
+                        created_at: rev as f64,
+                    };
+                    *graph = graph
+                        .with_node_added(txt_node)
+                        .with_node_added(spk_node)
+                        .with_edge_added(edge);
+                    Ok((None, spk_fid))
+                },
+            )
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    pub fn record_prediction_outcome(
+        runtime: &mut WorkspaceRuntime,
+        concept_id: &str,
+        hit: bool,
+    ) -> Result<f64, String> {
+        let cid = concept_node_id(concept_id);
+        runtime
+            .transact_graph_and_extension(MULTIMODAL_DEDUP_EXT_KEY, |graph, _| {
+                let node = graph
+                    .get_node(&cid)
+                    .ok_or_else(|| KernelError::Codec(format!("concept {cid} not found")))?;
+                let mut rec = node_to_concept(node).map_err(KernelError::Codec)?;
+                rec.prediction_total = rec.prediction_total.saturating_add(1);
+                if hit {
+                    rec.prediction_hits = rec.prediction_hits.saturating_add(1);
+                } else {
+                    rec.contradiction_count = rec.contradiction_count.saturating_add(1);
+                }
+                rec.confidence = compute_calibrated_confidence(&rec);
+                let conf = rec.confidence;
+                *graph = graph.with_node_added(concept_to_node(&rec).map_err(KernelError::Codec)?);
+                Ok((None, conf))
+            })
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    pub fn record_contradiction(
+        runtime: &mut WorkspaceRuntime,
+        concept_id: &str,
+    ) -> Result<f64, String> {
+        Self::record_prediction_outcome(runtime, concept_id, false)
+    }
+
+    pub fn merge_concepts(
+        runtime: &mut WorkspaceRuntime,
+        cid_a: &str,
+        cid_b: &str,
+        reason: &str,
+    ) -> Result<String, String> {
+        let a = cid_a.to_string();
+        let b = cid_b.to_string();
+        let r = reason.to_string();
+        runtime
+            .transact_graph_and_extension_with_rev(MULTIMODAL_DEDUP_EXT_KEY, |rev, graph, _| {
+                let (next, mid) =
+                    merge_concepts_in_graph(graph, &a, &b, &r, rev).map_err(KernelError::Codec)?;
+                *graph = next;
+                Ok((None, mid))
+            })
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    pub fn unmerge_concept(runtime: &mut WorkspaceRuntime, merged_cid: &str) -> Result<(), String> {
+        let m = merged_cid.to_string();
+        runtime
+            .transact_graph_and_extension_with_rev(MULTIMODAL_DEDUP_EXT_KEY, |rev, graph, _| {
+                *graph = unmerge_concept_in_graph(graph, &m, rev).map_err(KernelError::Codec)?;
+                Ok((None, ()))
+            })
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    pub fn split_concept(
+        runtime: &mut WorkspaceRuntime,
+        parent_cid: &str,
+        obs_ids_for_child: &BTreeSet<String>,
+        reason: &str,
+    ) -> Result<String, String> {
+        let p = parent_cid.to_string();
+        let obs = obs_ids_for_child.clone();
+        let r = reason.to_string();
+        runtime
+            .transact_graph_and_extension_with_rev(MULTIMODAL_DEDUP_EXT_KEY, |rev, graph, _| {
+                let (next, child) =
+                    split_concept_in_graph(graph, &p, &obs, &r, rev).map_err(KernelError::Codec)?;
+                *graph = next;
+                Ok((None, child))
+            })
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    pub fn forget_concept(
+        runtime: &mut WorkspaceRuntime,
+        concept_id: &str,
+        reason: &str,
+    ) -> Result<(), String> {
+        let c = concept_id.to_string();
+        let r = reason.to_string();
+        runtime
+            .transact_graph_and_extension_with_rev(MULTIMODAL_DEDUP_EXT_KEY, |rev, graph, _| {
+                *graph = forget_concept_in_graph(graph, &c, &r, rev).map_err(KernelError::Codec)?;
+                Ok((None, ()))
+            })
+            .map_err(|e| format!("{e:?}"))
+    }
+
     pub fn observe_unlabeled(
         runtime: &mut WorkspaceRuntime,
         ep: &RawUnlabeledEpisode,
@@ -1060,6 +1847,7 @@ impl MultimodalCycleLearner {
                     sample,
                     clock_domain: vis_clk,
                 }),
+                sensors: Vec::new(),
                 text: None,
                 provenance: "unlabeled_episode".to_string(),
                 allowed_use: "learning".to_string(),
@@ -1068,7 +1856,6 @@ impl MultimodalCycleLearner {
         )
     }
 
-    /// Bind delayed arbitrary written and/or spoken forms to the visual concept currently shown.
     pub fn bind_delayed_name(
         runtime: &mut WorkspaceRuntime,
         ev: &DelayedNamingEvent,
@@ -1081,7 +1868,6 @@ impl MultimodalCycleLearner {
         let visual_desc =
             core.visual_descriptor_from_rgba(&ev.vision.rgba, ev.vision.width, ev.vision.height)?;
         let vis_digest = blake3::hash(&ev.vision.rgba).to_hex().to_string();
-
         let spoken_extracted = match ev.spoken_wav {
             Some(ref a) => {
                 let frames = core.speech_frames_from_wav_robust(&a.wav_bytes, true)?;
@@ -1090,18 +1876,23 @@ impl MultimodalCycleLearner {
                 }
                 let mfccs: Vec<Vec<f32>> = frames.into_iter().map(|f| f.mfcc_cmvn).collect();
                 let adig = blake3::hash(&a.wav_bytes).to_hex().to_string();
-                Some((mfccs, adig))
+                Some((a, mfccs, adig))
             }
             None => None,
         };
-
         let payload_digest = blake3::hash(
             &serde_json::to_vec(&serde_json::json!({
                 "op_kind": "bind_delayed_name",
-                "vis": vis_digest,
-                "obs_id": ev.vision.obs_id,
+                "vis": {
+                    "obs_id": ev.vision.obs_id, "src": ev.vision.source_id,
+                    "t": ev.vision.acquisition_ms, "clk": ev.vision.clock_domain,
+                    "w": ev.vision.width, "h": ev.vision.height, "digest": vis_digest,
+                },
                 "written": ev.written_form,
-                "spoken": spoken_extracted.as_ref().map(|(_, d)| d),
+                "spoken": spoken_extracted.as_ref().map(|(a, _, d)| serde_json::json!({
+                    "obs_id": a.obs_id, "src": a.source_id, "t": a.acquisition_ms,
+                    "clk": a.clock_domain, "digest": d,
+                })),
                 "lang": ev.language_tag,
                 "ctx": ev.context_key,
                 "prov": ev.provenance,
@@ -1125,19 +1916,70 @@ impl MultimodalCycleLearner {
                         return Ok((None, (existing_cid, true)));
                     }
 
-                    let mfcc_ref = spoken_extracted.as_ref().map(|(m, _)| m.as_slice());
-                    let (concept, sim, _created) = assign_or_create_concept_admitted(
-                        graph,
-                        Some(&visual_desc),
-                        mfcc_ref,
-                        None,
-                        None,
+                    let ev_admitted = AdmittedEvidence {
+                        visual: Some((visual_desc.as_slice(), 0, ev.vision.source_id.as_str())),
+                        audio: spoken_extracted
+                            .as_ref()
+                            .map(|(a, m, _)| (m.as_slice(), 0, a.source_id.as_str())),
+                        sensors: Vec::new(),
+                        text: None,
+                    };
+                    let hyps = score_concept_hypotheses(graph, &ev_admitted, cfg)
+                        .map_err(KernelError::Codec)?;
+                    let (mut concept, sim) = match hyps.first() {
+                        Some(win) if win.total_score >= cfg.fusion_admit_threshold => {
+                            let node = graph
+                                .get_node(&win.concept_id)
+                                .ok_or(KernelError::Conflict)?;
+                            let rec = node_to_concept(node).map_err(KernelError::Codec)?;
+                            (rec, win.total_score)
+                        }
+                        _ => {
+                            let origin_hash = blake3::hash(
+                                format!("concept-origin:{rev}:{payload_digest}").as_bytes(),
+                            )
+                            .to_hex()
+                            .to_string();
+                            (
+                                ConceptRecord {
+                                    concept_id: format!("c_{}", &origin_hash[..12]),
+                                    member_count: 0,
+                                    visual_count: 0,
+                                    audio_count: 0,
+                                    sensor_count: 0,
+                                    confidence: 0.4,
+                                    visual_prototype: Vec::new(),
+                                    visual_prototypes: Vec::new(),
+                                    audio_prototype: Vec::new(),
+                                    audio_prototypes: Vec::new(),
+                                    sensor_unit: None,
+                                    sensor_mean: None,
+                                    sensor_uncertainty: None,
+                                    context_tags: BTreeSet::new(),
+                                    independent_sources: BTreeSet::new(),
+                                    contradiction_count: 0,
+                                    prediction_hits: 0,
+                                    prediction_total: 0,
+                                    provisional: false,
+                                    merged_into: None,
+                                    split_from: None,
+                                    created_ms: ev.vision.acquisition_ms,
+                                    last_observed_ms: ev.vision.acquisition_ms,
+                                },
+                                1.0,
+                            )
+                        }
+                    };
+                    update_concept_with_admitted(
+                        &mut concept,
+                        &ev_admitted,
+                        false,
                         ev.vision.acquisition_ms,
-                        &payload_digest,
-                        rev,
-                        cfg,
-                    )
-                    .map_err(KernelError::Codec)?;
+                        false,
+                    );
+                    if let Some(ref ctx) = ev.context_key {
+                        concept.context_tags.insert(ctx.clone());
+                    }
 
                     let mut next = graph
                         .with_node_added(concept_to_node(&concept).map_err(KernelError::Codec)?);
@@ -1191,7 +2033,7 @@ impl MultimodalCycleLearner {
                         ));
                     }
 
-                    if let Some((ref mfccs, ref adig)) = spoken_extracted {
+                    if let Some((_, ref mfccs, ref adig)) = spoken_extracted {
                         let fid = form_node_id("speech", adig);
                         let spk_surface = ev
                             .written_form
@@ -1260,23 +2102,20 @@ impl MultimodalCycleLearner {
                 reason: "no visual prototype above cosine threshold".to_string(),
             });
         };
-        let names = active_text_names(&graph, cid);
-        let evidence_obs_ids = evidence_for_concept(&graph, cid);
         Ok(GroundedPrediction {
             query_id: query_id.to_string(),
             modality: "visual".to_string(),
             concept_id: Some(cid.clone()),
-            names,
+            names: active_text_names(&graph, cid),
             matched_form: None,
             confidence: f64::from(*sim),
             ambiguous_candidates: matches.iter().skip(1).map(|(c, _)| c.clone()).collect(),
-            evidence_obs_ids,
+            evidence_obs_ids: evidence_for_concept(&graph, cid),
             abstained: false,
             reason: "matched stored visual prototype".to_string(),
         })
     }
 
-    /// Match an unnamed acoustic sound directly against `concept_node.audio_prototype` (`R07`).
     pub fn query_unnamed_audio(
         view: &ReadView,
         query_id: &str,
@@ -1315,8 +2154,6 @@ impl MultimodalCycleLearner {
         })
     }
 
-    /// Audio query returning the **actual acoustically matched spoken form** (never an
-    /// unrelated synonym!) and falling back to unnamed environmental sound prototype matching.
     pub fn query_audio_only(
         view: &ReadView,
         query_id: &str,
@@ -1328,7 +2165,6 @@ impl MultimodalCycleLearner {
         let frames = core.speech_frames_from_wav_robust(wav_bytes, true)?;
         let mfccs: Vec<Vec<f32>> = frames.into_iter().map(|f| f.mfcc_cmvn).collect();
 
-        // Find exact best matching speech form node (keeps spoken form distinct from synonyms!).
         let mut best_form: Option<(String, String, f32)> = None;
         for edge in graph.edges.values() {
             if edge.edge_type != EDGE_TYPE_NAMED_BY {
@@ -1477,11 +2313,6 @@ impl MultimodalCycleLearner {
         })
     }
 
-    /// Correct a mistaken `NAMED_BY` association atomically (`R05`):
-    /// - Rejects ambiguous matches if more than one active edge matches.
-    /// - Marks old edge `SUPERSEDED`, adds replacement + `SUPERSEDES` edge.
-    /// - Transitively traverses `DEPENDS_ON` edges to suspend EVERY invalidated `skill_node`
-    ///   (plus any explicitly supplied `dependent_skill_id`), leaving unaffected senses active.
     #[allow(clippy::too_many_arguments)]
     pub fn correct_name_binding(
         runtime: &mut WorkspaceRuntime,
@@ -1492,6 +2323,31 @@ impl MultimodalCycleLearner {
         reason: &str,
         provenance: &str,
         dependent_skill_id: Option<&str>,
+    ) -> Result<(), String> {
+        Self::correct_name_binding_guarded(
+            runtime,
+            form_surface,
+            old_concept_id,
+            new_concept_id,
+            context_key,
+            reason,
+            provenance,
+            dependent_skill_id,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn correct_name_binding_guarded(
+        runtime: &mut WorkspaceRuntime,
+        form_surface: &str,
+        old_concept_id: &str,
+        new_concept_id: &str,
+        context_key: Option<&str>,
+        reason: &str,
+        provenance: &str,
+        dependent_skill_id: Option<&str>,
+        pre_commit_guard: Option<&dyn Fn() -> Result<(), KernelError>>,
     ) -> Result<(), String> {
         let form_s = form_surface.to_string();
         let old_cid = concept_node_id(old_concept_id);
@@ -1504,6 +2360,9 @@ impl MultimodalCycleLearner {
             .transact_graph_and_extension_with_rev(
                 MULTIMODAL_DEDUP_EXT_KEY,
                 |rev, graph, _prev_ext| {
+                    if let Some(guard) = pre_commit_guard {
+                        guard()?;
+                    }
                     let target_form_ids: BTreeSet<String> = graph
                         .nodes_of_type(NODE_TYPE_FORM)
                         .into_iter()

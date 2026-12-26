@@ -109,11 +109,13 @@ fn run() -> Result<String, String> {
             "runtime": "pure-rust",
             "python_required": false,
             "abi_version": cfg.abi_version,
+            "build_sha": env!("HBLLM_BUILD_SHA"),
             "llm_dependency": "none",
         }))
         .map_err(|e| e.to_string()),
         "diagnostics" => serde_json::to_string_pretty(&serde_json::json!({
             "runtime": "hbllm-node",
+            "build_sha": env!("HBLLM_BUILD_SHA"),
             "crates": [
                 "hbllm_hcir_graph",
                 "hbllm_hcir_codec",

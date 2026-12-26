@@ -257,7 +257,332 @@ pub fn route_catalog() -> Vec<RouteDescriptor> {
             transport: "http",
             description: "Section 7 UDCL experiment report",
         },
+        RouteDescriptor {
+            method: "POST",
+            path: "/v1/multimodal/observe",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Universal modality-neutral multimodal observation ingress",
+        },
+        RouteDescriptor {
+            method: "POST",
+            path: "/v1/multimodal/attach",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Guarded delayed naming and cross-modal attachment",
+        },
+        RouteDescriptor {
+            method: "POST",
+            path: "/v1/multimodal/query",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Retrieve concepts by visual, audio, sensor, text, or fused evidence",
+        },
+        RouteDescriptor {
+            method: "POST",
+            path: "/v1/multimodal/hypotheses",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Inspect competing fusion hypotheses with per-modality explanations",
+        },
+        RouteDescriptor {
+            method: "POST",
+            path: "/v1/multimodal/correct",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Guarded superseding correction of concept-form associations",
+        },
+        RouteDescriptor {
+            method: "GET",
+            path: "/v1/multimodal/concepts",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "List concepts with calibrated confidence and prototype counts",
+        },
+        RouteDescriptor {
+            method: "GET",
+            path: "/v1/multimodal/evidence",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Inspect linked multimodal observation evidence records",
+        },
+        RouteDescriptor {
+            method: "GET",
+            path: "/v1/multimodal/relationships",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Query learned concept, form, pronunciation, and lineage relationships",
+        },
     ]
+}
+
+fn parse_query_map(query: Option<&str>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Some(q) = query else {
+        return out;
+    };
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if !k.is_empty() {
+                out.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn parse_sensor_stimulus(
+    obj: &serde_json::Value,
+    fallback_id: &str,
+    default_clk: &str,
+    default_ms: i64,
+) -> Result<hbllm_hcir_cognition::RawSensorStimulus, String> {
+    let map = obj
+        .as_object()
+        .ok_or("sensor entry must be a JSON object")?;
+    let unit = map
+        .get("unit")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim();
+    if unit.is_empty() {
+        return Err("sensor entry requires non-empty unit".to_string());
+    }
+    let uncertainty = match map.get("uncertainty") {
+        None | Some(serde_json::Value::Null) => 0.0,
+        Some(v) => v
+            .as_f64()
+            .ok_or("sensor uncertainty must be finite number")?,
+    };
+    if !uncertainty.is_finite() || uncertainty < 0.0 {
+        return Err("sensor uncertainty must be finite and >= 0".to_string());
+    }
+    let value = match map.get("value") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => {
+            let f = v.as_f64().ok_or("sensor value must be numeric or null")?;
+            if !f.is_finite() {
+                return Err("sensor value must be finite".to_string());
+            }
+            Some(f)
+        }
+    };
+    let sample_id = map
+        .get("sample_id")
+        .or_else(|| map.get("obs_id"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_id)
+        .to_string();
+    let sensor_id = map
+        .get("sensor_id")
+        .or_else(|| map.get("source_id"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("sensor")
+        .to_string();
+    let timestamp_ms = map
+        .get("timestamp_ms")
+        .or_else(|| map.get("acquisition_ms"))
+        .and_then(|x| x.as_i64())
+        .unwrap_or(default_ms);
+    let reference_frame = map
+        .get("reference_frame")
+        .and_then(|x| x.as_str())
+        .unwrap_or("body")
+        .to_string();
+    let calibration_rev = map
+        .get("calibration_rev")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(1);
+    let clock_domain = map
+        .get("clock_domain")
+        .and_then(|x| x.as_str())
+        .unwrap_or(default_clk)
+        .to_string();
+    Ok(hbllm_hcir_cognition::RawSensorStimulus {
+        sample: hbllm_hcir_cognition::SensorSample {
+            sample_id,
+            sensor_id,
+            value,
+            timestamp_ms,
+            unit: unit.to_string(),
+            reference_frame,
+            calibration_rev,
+            uncertainty,
+        },
+        clock_domain,
+    })
+}
+
+fn parse_multimodal_batch_json(
+    v: &serde_json::Value,
+    default_event_id: &str,
+) -> Result<hbllm_hcir_cognition::MultimodalBatch, String> {
+    let event_id = v
+        .get("event_id")
+        .and_then(|x| x.as_str())
+        .unwrap_or(default_event_id);
+    let obs_id = v.get("obs_id").and_then(|x| x.as_str()).unwrap_or(event_id);
+    let source_id = v
+        .get("source_id")
+        .and_then(|x| x.as_str())
+        .unwrap_or("http");
+    let clk = v
+        .get("clock_domain")
+        .and_then(|x| x.as_str())
+        .unwrap_or("mono");
+    // Phase 4 #32: deterministic default when omitted (NEVER inject server now_ms()!).
+    let acq_ms = v
+        .get("acquisition_ms")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(0);
+    let mut batch = hbllm_hcir_cognition::MultimodalBatch {
+        event_id: event_id.to_string(),
+        schema_version: v
+            .get("schema_version")
+            .and_then(|x| x.as_str())
+            .unwrap_or(hbllm_hcir_cognition::MM_OBS_SCHEMA_VERSION)
+            .to_string(),
+        provenance: v
+            .get("provenance")
+            .and_then(|x| x.as_str())
+            .unwrap_or("http_ingress")
+            .to_string(),
+        allowed_use: v
+            .get("allowed_use")
+            .and_then(|x| x.as_str())
+            .unwrap_or("learning")
+            .to_string(),
+        ..hbllm_hcir_cognition::MultimodalBatch::default()
+    };
+    if let Some(ab64) = v.get("audio_base64").and_then(|x| x.as_str()) {
+        let wav = base64_decode(ab64)?;
+        batch.audio = Some(hbllm_hcir_cognition::RawAudioStimulus {
+            obs_id: v
+                .get("audio_obs_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or(obs_id)
+                .to_string(),
+            source_id: v
+                .get("audio_source_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or(source_id)
+                .to_string(),
+            acquisition_ms: v
+                .get("audio_acquisition_ms")
+                .and_then(|x| x.as_i64())
+                .unwrap_or(acq_ms),
+            clock_domain: v
+                .get("audio_clock_domain")
+                .and_then(|x| x.as_str())
+                .unwrap_or(clk)
+                .to_string(),
+            wav_bytes: wav,
+        });
+    }
+    if let Some(vb64) = v.get("vision_rgba_base64").and_then(|x| x.as_str()) {
+        let rgba = base64_decode(vb64)?;
+        let w = v.get("vision_width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        let h = v.get("vision_height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        batch.vision = Some(hbllm_hcir_cognition::RawVisionStimulus {
+            obs_id: v
+                .get("vision_obs_id")
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{obs_id}:v")),
+            source_id: v
+                .get("vision_source_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or(source_id)
+                .to_string(),
+            acquisition_ms: v
+                .get("vision_acquisition_ms")
+                .and_then(|x| x.as_i64())
+                .unwrap_or(acq_ms),
+            clock_domain: v
+                .get("vision_clock_domain")
+                .and_then(|x| x.as_str())
+                .unwrap_or(clk)
+                .to_string(),
+            width: w,
+            height: h,
+            rgba,
+        });
+    }
+    if let Some(s_val) = v.get("sensor") {
+        if !s_val.is_null() {
+            batch.sensor = Some(parse_sensor_stimulus(
+                s_val,
+                &format!("{obs_id}:s"),
+                clk,
+                acq_ms,
+            )?);
+        }
+    }
+    if let Some(arr_val) = v.get("sensors") {
+        let arr = arr_val
+            .as_array()
+            .ok_or("sensors field must be a JSON array")?;
+        for (i, item) in arr.iter().enumerate() {
+            batch.sensors.push(parse_sensor_stimulus(
+                item,
+                &format!("{obs_id}:s{i}"),
+                clk,
+                acq_ms,
+            )?);
+        }
+    }
+    if let Some(txt) = v.get("text").and_then(|x| x.as_str()) {
+        batch.text = Some(hbllm_hcir_cognition::RawTextStimulus {
+            obs_id: v
+                .get("text_obs_id")
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{obs_id}:t")),
+            source_id: v
+                .get("text_source_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or(source_id)
+                .to_string(),
+            acquisition_ms: v
+                .get("text_acquisition_ms")
+                .and_then(|x| x.as_i64())
+                .unwrap_or(acq_ms),
+            clock_domain: v
+                .get("text_clock_domain")
+                .and_then(|x| x.as_str())
+                .unwrap_or(clk)
+                .to_string(),
+            text: txt.to_string(),
+            language_tag: v
+                .get("language_tag")
+                .and_then(|x| x.as_str())
+                .unwrap_or("und")
+                .to_string(),
+            context_key: v
+                .get("context_key")
+                .and_then(|x| x.as_str())
+                .map(str::to_string),
+        });
+    }
+    Ok(batch)
+}
+
+fn is_auth_or_policy_err(msg: &str) -> bool {
+    msg == "Denied"
+        || msg.starts_with("policy_denied")
+        || msg.starts_with("self-generated")
+        || msg.starts_with("unauthorized")
+        || msg.starts_with("forbidden")
 }
 
 // ── Minimal RFC 6455 WebSocket Text Frame Codec ─────────────────────────────
@@ -638,6 +963,34 @@ impl NodeServerState {
             .device_transport
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = transport;
+    }
+
+    /// Revalidate live grant, epoch, permission, and policy inside an M1 commit lock
+    /// without re-entering `self.host.revoke(...)` (strict lock ordering; `Phase 5 #37`).
+    pub(crate) fn check_in_tx_learning_guard(
+        &self,
+        grant: &VerifiedGrant,
+        perm: OperationPermission,
+    ) -> Result<(), hbllm_hcir_kernel::KernelError> {
+        let hook = self
+            .pre_commit_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(h) = hook {
+            h();
+        }
+        if !self.policy_allows_turns {
+            return Err(hbllm_hcir_kernel::KernelError::Denied);
+        }
+        require_permission(grant, perm).map_err(|_| hbllm_hcir_kernel::KernelError::Denied)?;
+        let auth_path = self.data_dir.join("auth_state.json");
+        let mut auth = self.auth.lock().unwrap_or_else(|e| e.into_inner());
+        if auth.load_and_merge_state(&auth_path).is_err() {
+            return Err(hbllm_hcir_kernel::KernelError::Denied);
+        }
+        auth.check_grant_live(grant, now_ms())
+            .map_err(|_| hbllm_hcir_kernel::KernelError::Denied)
     }
 
     fn next_seq(&self) -> u64 {
@@ -1574,100 +1927,32 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     )
                 }
             };
-            let event_id = v.get("event_id").and_then(|x| x.as_str()).unwrap_or("");
-            let obs_id = v.get("obs_id").and_then(|x| x.as_str()).unwrap_or(event_id);
-            let source_id = v
-                .get("source_id")
-                .and_then(|x| x.as_str())
-                .unwrap_or("http");
-            let clk = v
-                .get("clock_domain")
-                .and_then(|x| x.as_str())
-                .unwrap_or("mono");
-            let acq_ms = v
-                .get("acquisition_ms")
-                .and_then(|x| x.as_i64())
-                .unwrap_or(now_ms() as i64);
-            let mut batch = hbllm_hcir_cognition::MultimodalBatch {
-                event_id: event_id.to_string(),
-                schema_version: v
-                    .get("schema_version")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or(hbllm_hcir_cognition::MM_OBS_SCHEMA_VERSION)
-                    .to_string(),
-                provenance: v
-                    .get("provenance")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("http_ingress")
-                    .to_string(),
-                allowed_use: v
-                    .get("allowed_use")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("learning")
-                    .to_string(),
-                ..hbllm_hcir_cognition::MultimodalBatch::default()
+            let batch = match parse_multimodal_batch_json(&v, "") {
+                Ok(b) => b,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
             };
-            if let Some(ab64) = v.get("audio_base64").and_then(|x| x.as_str()) {
-                let wav = match base64_decode(ab64) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        return write_json(
-                            &mut stream,
-                            400,
-                            "Bad Request",
-                            &serde_json::json!({"error": e}),
+            if !hbllm_hcir_cognition::is_permitted_for_learning(
+                &batch.allowed_use,
+                &batch.provenance,
+            ) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({
+                        "error": format!(
+                            "policy_denied: allowed_use={:?} provenance={:?} cannot reinforce beliefs",
+                            batch.allowed_use, batch.provenance
                         )
-                    }
-                };
-                batch.audio = Some(hbllm_hcir_cognition::RawAudioStimulus {
-                    obs_id: obs_id.to_string(),
-                    source_id: source_id.to_string(),
-                    acquisition_ms: acq_ms,
-                    clock_domain: clk.to_string(),
-                    wav_bytes: wav,
-                });
-            }
-            if let Some(vb64) = v.get("vision_rgba_base64").and_then(|x| x.as_str()) {
-                let rgba = match base64_decode(vb64) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        return write_json(
-                            &mut stream,
-                            400,
-                            "Bad Request",
-                            &serde_json::json!({"error": e}),
-                        )
-                    }
-                };
-                let w = v.get("vision_width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                let h = v.get("vision_height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                batch.vision = Some(hbllm_hcir_cognition::RawVisionStimulus {
-                    obs_id: format!("{obs_id}:v"),
-                    source_id: source_id.to_string(),
-                    acquisition_ms: acq_ms,
-                    clock_domain: clk.to_string(),
-                    width: w,
-                    height: h,
-                    rgba,
-                });
-            }
-            if let Some(txt) = v.get("text").and_then(|x| x.as_str()) {
-                batch.text = Some(hbllm_hcir_cognition::RawTextStimulus {
-                    obs_id: format!("{obs_id}:t"),
-                    source_id: source_id.to_string(),
-                    acquisition_ms: acq_ms,
-                    clock_domain: clk.to_string(),
-                    text: txt.to_string(),
-                    language_tag: v
-                        .get("language_tag")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("und")
-                        .to_string(),
-                    context_key: v
-                        .get("context_key")
-                        .and_then(|x| x.as_str())
-                        .map(str::to_string),
-                });
+                    }),
+                );
             }
             let mut port = match state.open_workspace_for_grant(&claims) {
                 Ok(p) => p,
@@ -1680,16 +1965,27 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     )
                 }
             };
-            match hbllm_hcir_cognition::MultimodalCycleLearner::observe_batch(
+            let guard =
+                || state.check_in_tx_learning_guard(&claims, OperationPermission::LearningWrite);
+            let res = hbllm_hcir_cognition::MultimodalCycleLearner::observe_batch_fused(
                 port.runtime_mut(),
                 &batch,
                 &hbllm_hcir_cognition::MultimodalLearnerConfig::default(),
-            ) {
-                Ok((concept_id, replayed)) => write_json(
+                Some(&guard),
+            );
+            let _ = state.sync_auth_and_host();
+            match res {
+                Ok(out) => write_json(
                     &mut stream,
                     200,
                     "OK",
-                    &serde_json::json!({"concept_id": concept_id, "replayed": replayed}),
+                    &serde_json::to_value(out).unwrap_or_default(),
+                ),
+                Err(e) if is_auth_or_policy_err(&e) => write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
                 ),
                 Err(e) => write_json(
                     &mut stream,
@@ -1742,13 +2038,57 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 .get("provenance")
                 .and_then(|x| x.as_str())
                 .unwrap_or("http_attach");
+            let allowed_use = v
+                .get("allowed_use")
+                .and_then(|x| x.as_str())
+                .unwrap_or("naming");
+            if !hbllm_hcir_cognition::is_permitted_for_learning(allowed_use, prov) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({
+                        "error": format!(
+                            "policy_denied: allowed_use={allowed_use:?} provenance={prov:?} cannot attach to concept"
+                        )
+                    }),
+                );
+            }
+            let source_id = v
+                .get("source_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("http");
+            let clk = v
+                .get("clock_domain")
+                .and_then(|x| x.as_str())
+                .unwrap_or("mono");
+            // Phase 4 #32/#33: deterministic default timestamp when omitted (never now_ms()!).
+            let acq_ms = v
+                .get("acquisition_ms")
+                .and_then(|x| x.as_i64())
+                .unwrap_or(0);
             let vis = match v.get("vision_rgba_base64").and_then(|x| x.as_str()) {
                 Some(b64) => match base64_decode(b64) {
                     Ok(rgba) => Some(hbllm_hcir_cognition::RawVisionStimulus {
-                        obs_id: format!("{event_id}:v"),
-                        source_id: "http".to_string(),
-                        acquisition_ms: now_ms() as i64,
-                        clock_domain: "mono".to_string(),
+                        obs_id: v
+                            .get("vision_obs_id")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("{event_id}:v")),
+                        source_id: v
+                            .get("vision_source_id")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or(source_id)
+                            .to_string(),
+                        acquisition_ms: v
+                            .get("vision_acquisition_ms")
+                            .and_then(|x| x.as_i64())
+                            .unwrap_or(acq_ms),
+                        clock_domain: v
+                            .get("vision_clock_domain")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or(clk)
+                            .to_string(),
                         width: v.get("vision_width").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
                         height: v.get("vision_height").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
                         rgba,
@@ -1767,10 +2107,25 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
             let spk = match v.get("spoken_base64").and_then(|x| x.as_str()) {
                 Some(b64) => match base64_decode(b64) {
                     Ok(wav_bytes) => Some(hbllm_hcir_cognition::RawAudioStimulus {
-                        obs_id: format!("{event_id}:a"),
-                        source_id: "http".to_string(),
-                        acquisition_ms: now_ms() as i64,
-                        clock_domain: "mono".to_string(),
+                        obs_id: v
+                            .get("spoken_obs_id")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("{event_id}:a")),
+                        source_id: v
+                            .get("spoken_source_id")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or(source_id)
+                            .to_string(),
+                        acquisition_ms: v
+                            .get("spoken_acquisition_ms")
+                            .and_then(|x| x.as_i64())
+                            .unwrap_or(acq_ms),
+                        clock_domain: v
+                            .get("spoken_clock_domain")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or(clk)
+                            .to_string(),
                         wav_bytes,
                     }),
                     Err(e) => {
@@ -1795,7 +2150,15 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     )
                 }
             };
-            match hbllm_hcir_cognition::MultimodalCycleLearner::attach_to_concept(
+            let guard =
+                || state.check_in_tx_learning_guard(&claims, OperationPermission::LearningWrite);
+            let attach_meta = hbllm_hcir_cognition::AttachmentMeta {
+                source_id,
+                clock_domain: clk,
+                acquisition_ms: acq_ms,
+                allowed_use,
+            };
+            let res = hbllm_hcir_cognition::MultimodalCycleLearner::attach_to_concept_guarded(
                 port.runtime_mut(),
                 event_id,
                 concept_id,
@@ -1805,12 +2168,22 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 lang,
                 ctx,
                 prov,
-            ) {
+                &attach_meta,
+                Some(&guard),
+            );
+            let _ = state.sync_auth_and_host();
+            match res {
                 Ok((cid, replayed)) => write_json(
                     &mut stream,
                     200,
                     "OK",
                     &serde_json::json!({"concept_id": cid, "replayed": replayed}),
+                ),
+                Err(e) if is_auth_or_policy_err(&e) => write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
                 ),
                 Err(e) => write_json(
                     &mut stream,
@@ -1819,6 +2192,591 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     &serde_json::json!({"error": e}),
                 ),
             }
+        }
+        ("POST", "/v1/multimodal/query") => {
+            let claims = match verify_auth(false) {
+                Ok(c) => c,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
+            if let Err(e) = require_permission(&claims, OperationPermission::StateRead) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                );
+            }
+            let v = match parse_json_object(&body, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
+            let port = match state.open_workspace_for_grant(&claims) {
+                Ok(p) => p,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let rv = port.read_view();
+            let qid = v
+                .get("query_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("http-q");
+            let modality = v
+                .get("modality")
+                .and_then(|x| x.as_str())
+                .unwrap_or("fused");
+            let cfg = hbllm_hcir_cognition::MultimodalLearnerConfig::default();
+            let res: Result<serde_json::Value, String> = match modality {
+                "text" => {
+                    let surface = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                    let ctx = v.get("context_key").and_then(|x| x.as_str());
+                    hbllm_hcir_cognition::MultimodalCycleLearner::query_text_only(
+                        &rv, qid, surface, ctx,
+                    )
+                    .map(|p| serde_json::to_value(p).unwrap_or_default())
+                }
+                "visual" => {
+                    let b64 = v
+                        .get("vision_rgba_base64")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    let w = v.get("vision_width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                    let h = v.get("vision_height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                    base64_decode(b64).and_then(|rgba| {
+                        hbllm_hcir_cognition::MultimodalCycleLearner::query_visual(
+                            &rv, qid, &rgba, w, h, &cfg,
+                        )
+                        .map(|p| serde_json::to_value(p).unwrap_or_default())
+                    })
+                }
+                "audio" => {
+                    let b64 = v.get("audio_base64").and_then(|x| x.as_str()).unwrap_or("");
+                    base64_decode(b64).and_then(|wav| {
+                        hbllm_hcir_cognition::MultimodalCycleLearner::query_audio_only(
+                            &rv, qid, &wav, &cfg,
+                        )
+                        .map(|p| serde_json::to_value(p).unwrap_or_default())
+                    })
+                }
+                "audio_unnamed" => {
+                    let b64 = v.get("audio_base64").and_then(|x| x.as_str()).unwrap_or("");
+                    base64_decode(b64).and_then(|wav| {
+                        hbllm_hcir_cognition::MultimodalCycleLearner::query_unnamed_audio(
+                            &rv, qid, &wav, &cfg,
+                        )
+                        .map(|p| serde_json::to_value(p).unwrap_or_default())
+                    })
+                }
+                "sensor" => match v.get("sensor") {
+                    Some(s_val) => parse_sensor_stimulus(s_val, qid, "mono", 0).and_then(|s| {
+                        hbllm_hcir_cognition::MultimodalCycleLearner::query_sensor_only(
+                            &rv, qid, &s.sample,
+                        )
+                        .map(|p| serde_json::to_value(p).unwrap_or_default())
+                    }),
+                    None => Err("sensor field required for modality=sensor".to_string()),
+                },
+                "fused" => parse_multimodal_batch_json(&v, qid).and_then(|batch| {
+                    let hyps = hbllm_hcir_cognition::MultimodalCycleLearner::inspect_hypotheses(
+                        &rv, &batch, &cfg,
+                    )?;
+                    let top = hyps.first();
+                    let second = hyps.get(1);
+                    let ambiguous = top.is_some_and(|t| {
+                        t.total_score >= cfg.fusion_admit_threshold
+                            && second.is_some_and(|s| {
+                                t.total_score - s.total_score < cfg.ambiguity_margin
+                            })
+                    });
+                    let accepted =
+                        top.filter(|t| t.total_score >= cfg.fusion_admit_threshold && !ambiguous);
+                    Ok(serde_json::json!({
+                        "query_id": qid,
+                        "modality": "fused",
+                        "concept_id": accepted.map(|h| h.concept_id.clone()),
+                        "confidence": accepted.map(|h| h.total_score).unwrap_or(0.0),
+                        "abstained": accepted.is_none(),
+                        "ambiguous": ambiguous,
+                        "hypotheses": hyps,
+                    }))
+                }),
+                other => Err(format!("unsupported query modality {other:?}")),
+            };
+            match res {
+                Ok(out) => write_json(&mut stream, 200, "OK", &out),
+                Err(e) => write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({"error": e}),
+                ),
+            }
+        }
+        ("POST", "/v1/multimodal/hypotheses") => {
+            let claims = match verify_auth(false) {
+                Ok(c) => c,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
+            if let Err(e) = require_permission(&claims, OperationPermission::StateRead) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                );
+            }
+            let v = match parse_json_object(&body, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
+            let batch = match parse_multimodal_batch_json(&v, "hyp-inspect") {
+                Ok(b) => b,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let port = match state.open_workspace_for_grant(&claims) {
+                Ok(p) => p,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let rv = port.read_view();
+            match hbllm_hcir_cognition::MultimodalCycleLearner::inspect_hypotheses(
+                &rv,
+                &batch,
+                &hbllm_hcir_cognition::MultimodalLearnerConfig::default(),
+            ) {
+                Ok(hyps) => write_json(
+                    &mut stream,
+                    200,
+                    "OK",
+                    &serde_json::json!({"hypotheses": hyps, "count": hyps.len()}),
+                ),
+                Err(e) => write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({"error": e}),
+                ),
+            }
+        }
+        ("POST", "/v1/multimodal/correct") => {
+            let claims = match verify_auth(false) {
+                Ok(c) => c,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
+            if let Err(e) = require_permission(&claims, OperationPermission::LearningWrite) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                );
+            }
+            let v = match parse_json_object(&body, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
+            let form_surface = v.get("form_surface").and_then(|x| x.as_str()).unwrap_or("");
+            let old_cid = v
+                .get("old_concept_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            let new_cid = v
+                .get("new_concept_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            if form_surface.is_empty() || old_cid.is_empty() || new_cid.is_empty() {
+                return write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({"error": "form_surface, old_concept_id, and new_concept_id required"}),
+                );
+            }
+            let ctx = v.get("context_key").and_then(|x| x.as_str());
+            let reason = v
+                .get("reason")
+                .and_then(|x| x.as_str())
+                .unwrap_or("explicit_correction");
+            let prov = v
+                .get("provenance")
+                .and_then(|x| x.as_str())
+                .unwrap_or("http_correct");
+            let skill_id = v.get("dependent_skill_id").and_then(|x| x.as_str());
+            let mut port = match state.open_workspace_for_grant(&claims) {
+                Ok(p) => p,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let guard =
+                || state.check_in_tx_learning_guard(&claims, OperationPermission::LearningWrite);
+            let res = hbllm_hcir_cognition::MultimodalCycleLearner::correct_name_binding_guarded(
+                port.runtime_mut(),
+                form_surface,
+                old_cid,
+                new_cid,
+                ctx,
+                reason,
+                prov,
+                skill_id,
+                Some(&guard),
+            );
+            let _ = state.sync_auth_and_host();
+            match res {
+                Ok(()) => write_json(
+                    &mut stream,
+                    200,
+                    "OK",
+                    &serde_json::json!({
+                        "corrected": true,
+                        "form_surface": form_surface,
+                        "old_concept_id": old_cid,
+                        "new_concept_id": new_cid,
+                    }),
+                ),
+                Err(e) if is_auth_or_policy_err(&e) => write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                ),
+                Err(e) => write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({"error": e}),
+                ),
+            }
+        }
+        ("GET", "/v1/multimodal/concepts") => {
+            let claims = match verify_auth(false) {
+                Ok(c) => c,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
+            if let Err(e) = require_permission(&claims, OperationPermission::StateRead) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                );
+            }
+            let qp = parse_query_map(query);
+            let include_inactive = qp
+                .get("include_inactive")
+                .is_some_and(|v| v == "true" || v == "1");
+            let port = match state.open_workspace_for_grant(&claims) {
+                Ok(p) => p,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let snap = match port.read_view().snapshot() {
+                Ok(s) => s,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": format!("{e:?}")}),
+                    )
+                }
+            };
+            let mut items = Vec::new();
+            for node in snap.nodes_of_type(hbllm_hcir_cognition::NODE_TYPE_CONCEPT) {
+                if !include_inactive && node.lifecycle != hbllm_hcir_cognition::VALIDITY_ACTIVE {
+                    continue;
+                }
+                if let Ok(rec) = hbllm_hcir_cognition::node_to_concept(node) {
+                    let cid = hbllm_hcir_cognition::concept_node_id(&rec.concept_id);
+                    let forms: Vec<serde_json::Value> =
+                        hbllm_hcir_cognition::lookup_forms_for_concept(&snap, &cid)
+                            .into_iter()
+                            .map(|f| {
+                                serde_json::json!({
+                                    "form_id": f.form_id,
+                                    "modality": f.modality,
+                                    "surface": f.surface,
+                                    "language_tag": f.language_tag,
+                                    "script_tag": f.script_tag,
+                                })
+                            })
+                            .collect();
+                    items.push(serde_json::json!({
+                        "concept_id": cid,
+                        "lifecycle": node.lifecycle,
+                        "confidence": rec.confidence,
+                        "provisional": rec.provisional,
+                        "member_count": rec.member_count,
+                        "visual_count": rec.visual_count,
+                        "audio_count": rec.audio_count,
+                        "sensor_count": rec.sensor_count,
+                        "visual_prototype_count": rec.visual_prototypes.len().max(usize::from(!rec.visual_prototype.is_empty())),
+                        "audio_prototype_count": rec.audio_prototypes.len().max(usize::from(!rec.audio_prototype.is_empty())),
+                        "sensor_unit": rec.sensor_unit,
+                        "sensor_mean": rec.sensor_mean,
+                        "sensor_uncertainty": rec.sensor_uncertainty,
+                        "independent_sources": rec.independent_sources,
+                        "contradiction_count": rec.contradiction_count,
+                        "prediction_hits": rec.prediction_hits,
+                        "prediction_total": rec.prediction_total,
+                        "merged_into": rec.merged_into,
+                        "split_from": rec.split_from,
+                        "forms": forms,
+                    }));
+                }
+            }
+            write_json(
+                &mut stream,
+                200,
+                "OK",
+                &serde_json::json!({"concepts": items, "count": items.len()}),
+            )
+        }
+        ("GET", "/v1/multimodal/evidence") => {
+            let claims = match verify_auth(false) {
+                Ok(c) => c,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
+            if let Err(e) = require_permission(&claims, OperationPermission::StateRead) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                );
+            }
+            let qp = parse_query_map(query);
+            let filter_cid = qp
+                .get("concept_id")
+                .map(|c| hbllm_hcir_cognition::concept_node_id(c));
+            let port = match state.open_workspace_for_grant(&claims) {
+                Ok(p) => p,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let snap = match port.read_view().snapshot() {
+                Ok(s) => s,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": format!("{e:?}")}),
+                    )
+                }
+            };
+            let allowed_obs: Option<BTreeSet<String>> = filter_cid.as_ref().map(|cid| {
+                snap.edges
+                    .values()
+                    .filter(|e| e.edge_type == hbllm_hcir_cognition::EDGE_TYPE_OBSERVED_AS)
+                    .filter(|e| e.targets.first().map(String::as_str) == Some(cid.as_str()))
+                    .filter_map(|e| e.sources.first().cloned())
+                    .collect()
+            });
+            let mut records = Vec::new();
+            for node in snap.nodes_of_type(hbllm_hcir_cognition::NODE_TYPE_OBSERVATION) {
+                if allowed_obs
+                    .as_ref()
+                    .is_some_and(|set| !set.contains(&node.id))
+                {
+                    continue;
+                }
+                if let Ok(rec) = hbllm_hcir_cognition::node_to_observation(node) {
+                    records.push(serde_json::json!({
+                        "obs_id": rec.obs_id,
+                        "source_id": rec.source_id,
+                        "modality": rec.modality,
+                        "acquisition_ms": rec.acquisition_ms,
+                        "clock_domain": rec.clock_domain,
+                        "unit": rec.unit,
+                        "uncertainty": rec.uncertainty,
+                        "sensor_value": rec.sensor_value,
+                        "payload_digest": rec.payload_digest,
+                        "allowed_use": rec.allowed_use,
+                    }));
+                }
+            }
+            write_json(
+                &mut stream,
+                200,
+                "OK",
+                &serde_json::json!({"evidence": records, "count": records.len()}),
+            )
+        }
+        ("GET", "/v1/multimodal/relationships") => {
+            let claims = match verify_auth(false) {
+                Ok(c) => c,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
+            if let Err(e) = require_permission(&claims, OperationPermission::StateRead) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                );
+            }
+            let qp = parse_query_map(query);
+            let filter_cid = qp
+                .get("concept_id")
+                .map(|c| hbllm_hcir_cognition::concept_node_id(c));
+            let port = match state.open_workspace_for_grant(&claims) {
+                Ok(p) => p,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let snap = match port.read_view().snapshot() {
+                Ok(s) => s,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": format!("{e:?}")}),
+                    )
+                }
+            };
+            let mut edges = Vec::new();
+            for e in snap.edges.values() {
+                if !matches!(
+                    e.edge_type.as_str(),
+                    hbllm_hcir_cognition::EDGE_TYPE_NAMED_BY
+                        | hbllm_hcir_cognition::EDGE_TYPE_OBSERVED_AS
+                        | hbllm_hcir_cognition::EDGE_TYPE_CO_OCCURS_WITH
+                        | hbllm_hcir_cognition::EDGE_TYPE_MERGED_INTO
+                        | hbllm_hcir_cognition::EDGE_TYPE_SPLIT_FROM
+                        | hbllm_hcir_cognition::EDGE_TYPE_HAS_PRONUNCIATION
+                        | hbllm_hcir_cognition::EDGE_TYPE_SUPERSEDES
+                        | hbllm_hcir_cognition::EDGE_TYPE_DEPENDS_ON
+                ) {
+                    continue;
+                }
+                if let Some(ref cid) = filter_cid {
+                    let touches =
+                        e.sources.iter().any(|s| s == cid) || e.targets.iter().any(|t| t == cid);
+                    if !touches {
+                        continue;
+                    }
+                }
+                edges.push(serde_json::json!({
+                    "id": e.id,
+                    "edge_type": e.edge_type,
+                    "sources": e.sources,
+                    "targets": e.targets,
+                    "weight": e.weight,
+                    "properties": e.properties,
+                }));
+            }
+            write_json(
+                &mut stream,
+                200,
+                "OK",
+                &serde_json::json!({"relationships": edges, "count": edges.len()}),
+            )
         }
         ("GET", "/v1/studio/graph") => {
             let claims = match verify_auth(false) {
