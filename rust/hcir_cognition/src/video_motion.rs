@@ -1,33 +1,32 @@
-//! Pure-Rust video-to-event vertical slice (`MT01–MT15`, zero Python, zero `unsafe`).
+//! Continuous pure-Rust video-to-event pipeline (`MT01–MT15`, Hardening Pass Phases 1–4).
 //!
-//! Pipeline:
-//! - **MT01–02:** Bounded timed-frame packet validation (`VideoClipPacket`) + optional
-//!   fail-closed `ffmpeg` container demuxer (`demux_video_with_ffmpeg`, returning
-//!   [`VideoError::ProviderUnavailable`] when absent). Zero node per redundant frame.
-//! - **MT03–04:** Coarse global camera-motion translation compensation, shifted pixel
-//!   foreground differencing, 4-connected BFS blob extraction, cut detection, and
-//!   anonymous `image_2d` tracking through occlusion, crossing, and reappearance
-//!   (explicit `interpolated` flag & growing `uncertainty_px`, zero uncalibrated depth).
-//! - **MT05–06:** Cut-free kinematic fitting reusing `hbllm_perception_rs::motion_primitives`
-//!   (`extract_motion_segments`, `synthesize_motion_track`, `compute_trajectory_residual`)
-//!   persisted as typed `motion_track_node`, `motion_interval_node`, `motion_event_node`,
-//!   and `motion_pattern_node` nodes with `source_frame_digests`.
-//! - **MT07–08:** Event detection (`start`, `stop`, `direction_change`, `occlusion`,
-//!   `reappearance`, `contact_candidate`) with strict clock-mapped audiovisual & sensor
-//!   correlation (`CORRELATES_WITH`, never causal claims; shifted sound never links!).
-//! - **MT09–10:** Prefix-only suffix prediction + translation-invariant unnamed action
-//!   pattern extraction, delayed naming via `MultimodalCycleLearner`, and viewpoint-shifted
-//!   retrieval after restart (marked `proposed_procedure_pending_verification`).
-//! - **MT11–13:** Trajectory reconstruction with residual & frame evidence + simulated
-//!   constrained plans routed through `DeviceDispatchOwner` (zero live actuation!).
-//! - **MT14–15:** Chunked `VideoStreamSession` with persistent frame deduplication across
-//!   reconnects, bounded backpressure, cancellation flag, and full raw+derived erasure.
+//! Guarantees:
+//! - **Persistent `VideoStreamState`:** Scoped per-stream state (`stream_generation`,
+//!   `scene_generation`, `active_tracks`, `next_track_num`, `bg_rgba`, `prev_gray`,
+//!   `cum_shift_from_bg`, `seen_digests`, `seq_to_digest`, `job_state`, `retention_policy`)
+//!   persisted atomically inside `WorkspaceRuntime` (zero `tenant_id` args!).
+//! - **Cross-packet & cross-restart continuity:** Splitting one recording across single,
+//!   multiple, irregular, or restart-separated packets preserves identities and intervals.
+//! - **Strict deduplication & conflict rejection:** Within-packet, prior-committed, and
+//!   concurrent replays are idempotent; same `frame_seq` with different bytes fails
+//!   atomically with zero partial mutation.
+//! - **Scene transitions:** Confirmed cuts finalize trajectories, close intervals,
+//!   increment `scene_generation`, reset background & camera shift, and never associate
+//!   objects across unrelated scenes.
+//! - **Streaming bounded FFmpeg decoding:** Frame-by-frame pipe reads enforcing
+//!   `max_decoded_bytes`, `max_frames`, `timeout_ms`, live cancellation, child reaping,
+//!   and explicit `ProviderUnavailable` when absent, reporting `ResourceUsage`.
+//! - **Complete erasure & shared-concept recomputation:** Scrubs raw digests, tracks,
+//!   intervals, events, patterns, edges, stream checkpoints, and transitively suspends
+//!   dependent skills while preserving & recomputing concepts shared with surviving streams.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use hbllm_hcir_graph::{FastEdge, FastNode, GraphState};
 use hbllm_hcir_kernel::{KernelError, ReadView, WorkspaceRuntime};
@@ -39,29 +38,41 @@ use hbllm_perception_rs::motion_primitives::{
 use serde::{Deserialize, Serialize};
 
 use crate::mind_graph::{
-    concept_node_id, concept_to_node, observed_as_edge, ConceptRecord, EDGE_TYPE_CO_OCCURS_WITH,
-    EDGE_TYPE_DERIVED_FROM, MIND_SCHEMA_VERSION, VALIDITY_ACTIVE, VALIDITY_ERASED,
+    compute_calibrated_confidence, concept_to_node, node_to_concept, node_to_observation,
+    traverse_dependent_skills, EDGE_TYPE_CO_OCCURS_WITH, EDGE_TYPE_DERIVED_FROM,
+    EDGE_TYPE_OBSERVED_AS, MIND_SCHEMA_VERSION, NODE_TYPE_CONCEPT, VALIDITY_ACTIVE,
+    VALIDITY_ERASED,
 };
 use crate::multimodal_cycle::{is_permitted_for_learning, RawAudioStimulus, RawSensorStimulus};
+use crate::video_pattern::{
+    build_ordered_motion_pattern, consolidate_motion_pattern_into_graph, match_ordered_pattern,
+    MotionConsolidationContext, MotionMatchConfig, OrderedMotionPattern, PatternMatchResult,
+};
 
 pub const NODE_TYPE_MOTION_TRACK: &str = "motion_track_node";
 pub const NODE_TYPE_MOTION_INTERVAL: &str = "motion_interval_node";
 pub const NODE_TYPE_MOTION_EVENT: &str = "motion_event_node";
 pub const NODE_TYPE_MOTION_PATTERN: &str = "motion_pattern_node";
 pub const VIDEO_DEDUP_EXT_KEY: &str = "hcir.video_dedup.v1";
-pub const VIDEO_SCHEMA_VERSION: &str = "hbllm.video_motion.v1";
+pub const VIDEO_STATE_EXT_KEY: &str = "hcir.video_state.v1";
+pub const VIDEO_SCHEMA_VERSION: &str = "hbllm.video_motion.v2";
 pub const MAX_DEFAULT_FRAMES: usize = 240;
 pub const MAX_DEFAULT_DIM: u32 = 512;
+pub const MAX_DEFAULT_DECODED_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum VideoError {
     ProviderUnavailable(String),
     LimitExceeded(String),
     InvalidFrame(String),
+    InvalidState(String),
+    UnknownJob(String),
+    Conflict(String),
     PolicyDenied(String),
     Cancelled,
     Backpressure(String),
     UnsupportedCapability(String),
+    Timeout(String),
     Storage(String),
 }
 
@@ -72,6 +83,43 @@ impl std::fmt::Display for VideoError {
 }
 
 impl std::error::Error for VideoError {}
+
+/// Explicit video stream/job lifecycle state machine (`Phase 2 #7`, `V09`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoJobState {
+    #[default]
+    Pending,
+    Running,
+    CancellationRequested,
+    Cancelled,
+    Completed,
+    Failed,
+    Erased,
+}
+
+/// Measured resource usage emitted by bounded streaming decoding (`Phase 1 #5`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ResourceUsage {
+    pub peak_buffer_bytes: usize,
+    pub total_bytes_read: usize,
+    pub frames_decoded: usize,
+    pub decode_ms: u64,
+}
+
+/// Options for bounded streaming `ffmpeg` decoding (`Phase 1 #5`, `V07`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StreamingDecodeOptions {
+    pub fps: f64,
+    pub max_frames: usize,
+    pub width: u32,
+    pub height: u32,
+    pub max_decoded_bytes: usize,
+    pub timeout_ms: u64,
+    pub pts_offset_ms: i64,
+    pub stream_id: String,
+    pub source_clock: String,
+}
 
 /// Single bounded timed RGBA video frame (`MT01`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -97,7 +145,7 @@ impl VideoFramePixel {
     }
 }
 
-/// Versioned bounded clip/stream submission packet (`MT01`, public contract).
+/// Versioned bounded clip/stream submission packet (`MT01`, `Phase 4 #16`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VideoClipPacket {
     pub stream_id: String,
@@ -116,6 +164,20 @@ pub struct VideoClipPacket {
     pub audio: Vec<RawAudioStimulus>,
     #[serde(default)]
     pub sensors: Vec<RawSensorStimulus>,
+    /// Existing scoped workspace observation IDs to correlate with events (`Phase 4 #16`, `V20`).
+    #[serde(default)]
+    pub audio_obs_refs: Vec<String>,
+    #[serde(default)]
+    pub sensor_obs_refs: Vec<String>,
+    /// Optional explicit end-of-stream marker transitioning job to `Completed` (vs `Running`).
+    #[serde(default = "default_finalize_true")]
+    pub finalize_stream: bool,
+    #[serde(default)]
+    pub retention_policy: String,
+}
+
+fn default_finalize_true() -> bool {
+    true
 }
 
 impl Default for VideoClipPacket {
@@ -135,11 +197,15 @@ impl Default for VideoClipPacket {
             frames: Vec::new(),
             audio: Vec::new(),
             sensors: Vec::new(),
+            audio_obs_refs: Vec::new(),
+            sensor_obs_refs: Vec::new(),
+            finalize_stream: true,
+            retention_policy: "retain_until_erased".to_string(),
         }
     }
 }
 
-/// Deterministic pixel-tracking, cut-detection, and AV-sync configuration.
+/// Deterministic pixel-tracking, cut-detection, AV-sync, and consolidation configuration.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VideoStreamConfig {
     pub fg_threshold: f32,
@@ -154,6 +220,7 @@ pub struct VideoStreamConfig {
     pub max_camera_shift_px: i32,
     pub max_buffered_frames: usize,
     pub chunk_size: usize,
+    pub match_cfg: MotionMatchConfig,
 }
 
 impl Default for VideoStreamConfig {
@@ -171,11 +238,12 @@ impl Default for VideoStreamConfig {
             max_camera_shift_px: 12,
             max_buffered_frames: 120,
             chunk_size: 32,
+            match_cfg: MotionMatchConfig::default(),
         }
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TrackSample2D {
     pub pts_ms: i64,
     pub frame_seq: u64,
@@ -189,7 +257,7 @@ pub struct TrackSample2D {
     pub frame_digest: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MotionIntervalRecord {
     pub interval_id: String,
     pub track_id: String,
@@ -208,7 +276,7 @@ pub struct MotionIntervalRecord {
     pub coordinate_frame: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MotionEventRecord {
     pub event_id: String,
     pub stream_id: String,
@@ -220,7 +288,7 @@ pub struct MotionEventRecord {
     pub correlated_sensor_obs_ids: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MotionTrackRecord {
     pub track_id: String,
     pub stream_id: String,
@@ -235,38 +303,250 @@ pub struct MotionTrackRecord {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MotionPatternSignature {
-    pub pattern_id: String,
-    pub concept_id: String,
-    pub segment_kinds: Vec<String>,
-    pub event_kinds: Vec<String>,
-    pub heading_buckets: Vec<i8>,
-    pub proposed_procedure_pending_verification: bool,
+struct ActiveTrackState {
+    track_id: String,
+    samples: Vec<TrackSample2D>,
+    vx_px_s: f64,
+    vy_px_s: f64,
+    last_rgb: [f32; 3],
+    last_radius: f64,
+    missed_frames: usize,
+    occlusion_recoveries: usize,
+}
+
+/// Persistent per-scoped-stream state atomically checkpointed with graph commits (`Phase 1 #1`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VideoStreamState {
+    pub stream_id: String,
+    pub stream_generation: u64,
+    pub scene_generation: u32,
+    pub source_id: String,
+    pub clock_domain: String,
+    pub width: u32,
+    pub height: u32,
+    pub last_seq: Option<u64>,
+    pub last_pts_ms: Option<i64>,
+    pub next_track_num: u64,
+    pub next_event_num: u64,
+    active_tracks: Vec<ActiveTrackState>,
+    prev_gray: Vec<u8>,
+    bg_rgba: Vec<u8>,
+    cum_shift_from_bg: (i32, i32),
+    pub seen_frame_digests: BTreeSet<String>,
+    pub seq_to_digest: BTreeMap<u64, String>,
+    pub checkpoint_seq: u64,
+    pub job_state: VideoJobState,
+    pub retention_policy: String,
+    pub last_error: Option<String>,
+    pub last_resource_usage: Option<ResourceUsage>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct VideoStateStore {
+    streams: BTreeMap<String, VideoStreamState>,
+    erased_streams: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VideoIngestReport {
     pub stream_id: String,
+    pub job_state: VideoJobState,
+    pub stream_generation: u64,
+    pub scene_generation: u32,
     pub frames_processed: usize,
     pub frames_deduplicated: usize,
     pub cuts_detected: usize,
     pub camera_shifts_px: Vec<(i32, i32)>,
     pub tracks: Vec<MotionTrackRecord>,
     pub events: Vec<MotionEventRecord>,
-    pub pattern: Option<MotionPatternSignature>,
+    pub pattern: Option<OrderedMotionPattern>,
+    pub consolidated_existing_concept: bool,
     pub cancelled: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct VideoDedupLedger {
-    /// Per-stream seen frame digests & checkpointed max sequence.
-    seen_frames: BTreeMap<String, BTreeSet<String>>,
-    last_seq: BTreeMap<String, u64>,
-    erased_streams: BTreeSet<String>,
+/// Bounded streaming FFmpeg decoder reading one frame at a time (`Phase 1 #5`, `V07`, `V21`).
+/// Never collects whole decoded stdout in memory; enforces `max_decoded_bytes`, `timeout_ms`,
+/// and live `cancelled`, reaping the child process cleanly on exit/abort.
+pub fn decode_video_streaming(
+    video_path: &Path,
+    ffmpeg_bin: Option<&str>,
+    opts: &StreamingDecodeOptions,
+    cancelled: &AtomicBool,
+) -> Result<(VideoClipPacket, ResourceUsage), VideoError> {
+    if !video_path.is_file() {
+        return Err(VideoError::InvalidFrame(format!(
+            "video file not found: {}",
+            video_path.display()
+        )));
+    }
+    if opts.max_frames == 0 || opts.max_frames > MAX_DEFAULT_FRAMES * 4 {
+        return Err(VideoError::LimitExceeded(format!(
+            "max_frames {} out of bounds",
+            opts.max_frames
+        )));
+    }
+    if opts.width == 0
+        || opts.height == 0
+        || opts.width > MAX_DEFAULT_DIM
+        || opts.height > MAX_DEFAULT_DIM
+    {
+        return Err(VideoError::LimitExceeded(format!(
+            "dimensions {}x{} out of bounds",
+            opts.width, opts.height
+        )));
+    }
+    let frame_bytes = (opts.width as usize)
+        .checked_mul(opts.height as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| VideoError::InvalidFrame("frame byte size overflow".to_string()))?;
+    if opts.max_decoded_bytes < frame_bytes {
+        return Err(VideoError::LimitExceeded(format!(
+            "max_decoded_bytes {} smaller than one frame ({frame_bytes} bytes)",
+            opts.max_decoded_bytes
+        )));
+    }
+    let bin = ffmpeg_bin.unwrap_or("ffmpeg");
+    let probe = Command::new(bin).arg("-version").output();
+    if probe.is_err() || !probe.as_ref().is_ok_and(|o| o.status.success()) {
+        return Err(VideoError::ProviderUnavailable(format!(
+            "provider_unavailable: ffmpeg binary {bin:?} not found or not executable"
+        )));
+    }
+    let eff_fps = opts.fps.clamp(0.5, 60.0);
+    let t0 = Instant::now();
+    let deadline = t0 + Duration::from_millis(opts.timeout_ms.max(100));
+    let mut child = Command::new(bin)
+        .args([
+            "-v",
+            "error",
+            "-i",
+            &video_path.to_string_lossy(),
+            "-vf",
+            &format!("fps={eff_fps},scale={}:{}", opts.width, opts.height),
+            "-frames:v",
+            &opts.max_frames.to_string(),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| VideoError::ProviderUnavailable(format!("ffmpeg spawn failed: {e}")))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| VideoError::ProviderUnavailable("ffmpeg stdout unavailable".to_string()))?;
+    let mut frames = Vec::new();
+    let mut frame_buf = vec![0u8; frame_bytes];
+    let mut total_bytes = 0usize;
+    let peak_buf = frame_bytes;
+
+    let cleanup = |mut c: std::process::Child| {
+        let _ = c.kill();
+        let _ = c.wait();
+    };
+
+    for idx in 0..opts.max_frames {
+        if cancelled.load(Ordering::SeqCst) {
+            cleanup(child);
+            return Err(VideoError::Cancelled);
+        }
+        if Instant::now() > deadline {
+            cleanup(child);
+            return Err(VideoError::Timeout(format!(
+                "ffmpeg decode exceeded {} ms",
+                opts.timeout_ms
+            )));
+        }
+        let mut read_so_far = 0usize;
+        let mut eof = false;
+        while read_so_far < frame_bytes {
+            match stdout.read(&mut frame_buf[read_so_far..]) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => read_so_far += n,
+                Err(e) => {
+                    cleanup(child);
+                    return Err(VideoError::InvalidFrame(format!("ffmpeg read failed: {e}")));
+                }
+            }
+        }
+        if eof && read_so_far == 0 {
+            break;
+        }
+        if read_so_far < frame_bytes {
+            cleanup(child);
+            return Err(VideoError::InvalidFrame(
+                "truncated video frame from decoder".to_string(),
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(frame_bytes);
+        if total_bytes > opts.max_decoded_bytes {
+            cleanup(child);
+            return Err(VideoError::LimitExceeded(format!(
+                "decoded bytes {total_bytes} exceeded max_decoded_bytes {}",
+                opts.max_decoded_bytes
+            )));
+        }
+        let pts_ms = opts
+            .pts_offset_ms
+            .saturating_add(((idx as f64 / eff_fps) * 1000.0).round() as i64);
+        frames.push(VideoFramePixel {
+            pts_ms,
+            frame_seq: idx as u64,
+            keyframe: idx == 0,
+            discontinuity: false,
+            width: opts.width,
+            height: opts.height,
+            rgba: frame_buf.clone(),
+        });
+    }
+    let status = child
+        .wait()
+        .map_err(|e| VideoError::ProviderUnavailable(format!("ffmpeg wait failed: {e}")))?;
+    if !status.success() && frames.is_empty() {
+        return Err(VideoError::InvalidFrame(format!(
+            "ffmpeg exited non-zero: {status}"
+        )));
+    }
+    if frames.is_empty() {
+        return Err(VideoError::InvalidFrame(
+            "decoded video produced zero frames".to_string(),
+        ));
+    }
+    let usage = ResourceUsage {
+        peak_buffer_bytes: peak_buf,
+        total_bytes_read: total_bytes,
+        frames_decoded: frames.len(),
+        decode_ms: t0.elapsed().as_millis() as u64,
+    };
+    Ok((
+        VideoClipPacket {
+            stream_id: opts.stream_id.clone(),
+            time_base_num: 1,
+            time_base_den: 1000,
+            source_clock: opts.source_clock.clone(),
+            source_id: format!("ffmpeg:{bin}"),
+            media_format: "ffmpeg_raw_rgba".to_string(),
+            allowed_use: "learning".to_string(),
+            provenance: "ffmpeg_streaming_demux".to_string(),
+            max_frames: opts.max_frames,
+            max_width: opts.width,
+            max_height: opts.height,
+            frames,
+            ..Default::default()
+        },
+        usage,
+    ))
 }
 
-/// Optional fail-closed container demuxer via `ffmpeg` (`MT01–02`).
-/// Returns [`VideoError::ProviderUnavailable`] cleanly if `ffmpeg` is missing.
+/// Convenience wrapper delegating strictly to [`decode_video_streaming`] (zero whole-output buffering).
 #[allow(clippy::too_many_arguments)]
 pub fn demux_video_with_ffmpeg(
     video_path: &Path,
@@ -278,91 +558,24 @@ pub fn demux_video_with_ffmpeg(
     stream_id: &str,
     source_clock: &str,
 ) -> Result<VideoClipPacket, VideoError> {
-    if !video_path.is_file() {
-        return Err(VideoError::InvalidFrame(format!(
-            "video file not found: {}",
-            video_path.display()
-        )));
-    }
-    if max_frames == 0 || max_frames > MAX_DEFAULT_FRAMES * 4 {
-        return Err(VideoError::LimitExceeded(format!(
-            "max_frames {max_frames} out of allowed bounds"
-        )));
-    }
-    if width == 0 || height == 0 || width > MAX_DEFAULT_DIM || height > MAX_DEFAULT_DIM {
-        return Err(VideoError::LimitExceeded(format!(
-            "dimensions {width}x{height} out of allowed bounds"
-        )));
-    }
-    let bin = ffmpeg_bin.unwrap_or("ffmpeg");
-    let probe = Command::new(bin).arg("-version").output();
-    if probe.is_err() || !probe.as_ref().is_ok_and(|o| o.status.success()) {
-        return Err(VideoError::ProviderUnavailable(format!(
-            "provider_unavailable: ffmpeg binary {bin:?} not found or not executable"
-        )));
-    }
-    let eff_fps = fps.clamp(0.5, 60.0);
-    let out = Command::new(bin)
-        .args([
-            "-v",
-            "error",
-            "-i",
-            &video_path.to_string_lossy(),
-            "-vf",
-            &format!("fps={eff_fps},scale={width}:{height}"),
-            "-frames:v",
-            &max_frames.to_string(),
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "-",
-        ])
-        .output()
-        .map_err(|e| VideoError::ProviderUnavailable(format!("ffmpeg invoke failed: {e}")))?;
-    if !out.status.success() {
-        return Err(VideoError::InvalidFrame(format!(
-            "ffmpeg decode failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    let frame_bytes = (width as usize) * (height as usize) * 4;
-    if frame_bytes == 0 || out.stdout.len() < frame_bytes {
-        return Err(VideoError::InvalidFrame(
-            "decoded video produced zero frames".to_string(),
-        ));
-    }
-    let n_frames = (out.stdout.len() / frame_bytes).min(max_frames);
-    let mut frames = Vec::with_capacity(n_frames);
-    for i in 0..n_frames {
-        let start = i * frame_bytes;
-        let pts_ms = ((i as f64 / eff_fps) * 1000.0).round() as i64;
-        frames.push(VideoFramePixel {
-            pts_ms,
-            frame_seq: i as u64,
-            keyframe: i == 0,
-            discontinuity: false,
+    let cancel = AtomicBool::new(false);
+    let (pkt, _) = decode_video_streaming(
+        video_path,
+        ffmpeg_bin,
+        &StreamingDecodeOptions {
+            fps,
+            max_frames,
             width,
             height,
-            rgba: out.stdout[start..start + frame_bytes].to_vec(),
-        });
-    }
-    Ok(VideoClipPacket {
-        stream_id: stream_id.to_string(),
-        time_base_num: 1,
-        time_base_den: 1000,
-        source_clock: source_clock.to_string(),
-        source_id: format!("ffmpeg:{bin}"),
-        media_format: "ffmpeg_raw_rgba".to_string(),
-        allowed_use: "learning".to_string(),
-        provenance: "ffmpeg_demux".to_string(),
-        max_frames,
-        max_width: width,
-        max_height: height,
-        frames,
-        audio: Vec::new(),
-        sensors: Vec::new(),
-    })
+            max_decoded_bytes: MAX_DEFAULT_DECODED_BYTES,
+            timeout_ms: 15_000,
+            pts_offset_ms: 0,
+            stream_id: stream_id.to_string(),
+            source_clock: source_clock.to_string(),
+        },
+        &cancel,
+    )?;
+    Ok(pkt)
 }
 
 /// Validate packet bounds, policy eligibility, and frame dimensions (`MT01`).
@@ -429,8 +642,6 @@ fn to_gray(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
     g
 }
 
-/// Estimate global camera-motion translation `(dx, dy)` between `prev` and `curr`
-/// via coarse-to-fine SAD search (handles camera pan without faking moving objects; `MT03`).
 fn estimate_camera_shift(
     prev: &[u8],
     curr: &[u8],
@@ -497,7 +708,6 @@ struct Blob2D {
     area: usize,
 }
 
-/// Extract connected foreground blobs comparing camera-compensated `bg` and `curr` (`MT03`).
 fn detect_foreground_blobs(
     bg_rgba: &[u8],
     curr_rgba: &[u8],
@@ -598,18 +808,6 @@ fn detect_foreground_blobs(
     (blobs, fg_fraction)
 }
 
-#[derive(Clone, Debug)]
-struct ActiveTrackState {
-    track_id: String,
-    samples: Vec<TrackSample2D>,
-    vx_px_s: f64,
-    vy_px_s: f64,
-    last_rgb: [f32; 3],
-    last_radius: f64,
-    missed_frames: usize,
-    occlusion_recoveries: usize,
-}
-
 fn color_dist(a: [f32; 3], b: [f32; 3]) -> f64 {
     let dr = (a[0] - b[0]) as f64;
     let dg = (a[1] - b[1]) as f64;
@@ -617,67 +815,18 @@ fn color_dist(a: [f32; 3], b: [f32; 3]) -> f64 {
     (dr * dr + dg * dg + db * db).sqrt()
 }
 
-fn heading_bucket(vx: f64, vy: f64) -> i8 {
-    let spd = vx.hypot(vy);
-    if spd < 1.0 {
-        return -1;
-    }
-    let ang = vy.atan2(vx); // [-pi, pi]
-    let norm = (ang + std::f64::consts::PI) / (2.0 * std::f64::consts::PI);
-    ((norm * 8.0).floor() as i8).rem_euclid(8)
-}
-
-/// Extract translation-invariant unnamed action pattern signature (`MT10`).
-pub fn extract_motion_pattern_signature(
-    stream_id: &str,
-    tracks: &[MotionTrackRecord],
-    events: &[MotionEventRecord],
-    concept_id: &str,
-) -> MotionPatternSignature {
-    let mut seg_kinds = Vec::new();
-    let mut headings = Vec::new();
-    for tr in tracks {
-        for iv in &tr.intervals {
-            if seg_kinds.last().map(String::as_str) != Some(iv.kind.as_str()) {
-                seg_kinds.push(iv.kind.clone());
-            }
-            if iv.kind == "translate" {
-                headings.push(heading_bucket(iv.vx, iv.vy));
-            }
-        }
-    }
-    let mut ev_kinds = Vec::new();
-    for ev in events {
-        if ev_kinds.last().map(String::as_str) != Some(ev.kind.as_str()) {
-            ev_kinds.push(ev.kind.clone());
-        }
-    }
-    let sig_digest = blake3::hash(format!("{seg_kinds:?}|{ev_kinds:?}|{stream_id}").as_bytes())
-        .to_hex()
-        .to_string();
-    MotionPatternSignature {
-        pattern_id: format!("pat_{}", &sig_digest[..12]),
-        concept_id: concept_node_id(concept_id),
-        segment_kinds: seg_kinds,
-        event_kinds: ev_kinds,
-        heading_buckets: headings,
-        proposed_procedure_pending_verification: true,
-    }
-}
-
-/// Prefix-only next-location prediction (`MT09`): fits kinematic segments strictly on
-/// `samples[..prefix_len]` and synthesizes positions for `future_pts_ms` without peeking!
+/// Prefix-only next-location prediction (`MT09`, `V22`): fits strictly on `prefix_samples`.
 pub fn predict_track_suffix(
-    samples: &[TrackSample2D],
+    prefix_samples: &[TrackSample2D],
     prefix_len: usize,
     future_pts_ms: &[i64],
     speed_threshold: f64,
     accel_threshold: f64,
 ) -> Result<Vec<(i64, f64, f64)>, String> {
-    if prefix_len < 2 || prefix_len > samples.len() {
-        return Err("prefix_len must be in [2, samples.len()]".to_string());
+    if prefix_len < 2 || prefix_len > prefix_samples.len() {
+        return Err("prefix_len must be in [2, prefix_samples.len()]".to_string());
     }
-    let measured: Vec<&TrackSample2D> = samples[..prefix_len]
+    let measured: Vec<&TrackSample2D> = prefix_samples[..prefix_len]
         .iter()
         .filter(|s| !s.interpolated)
         .collect();
@@ -710,7 +859,6 @@ pub fn predict_track_suffix(
 /// `(poses_ms_xy, position_residual, velocity_residual, source_frame_digests)`.
 pub type ReconstructedTrack = (Vec<(i64, f64, f64)>, f64, f64, Vec<String>);
 
-/// Reconstruct a track's path from persisted segments with residuals & frame evidence (`MT11`).
 pub fn reconstruct_track_with_evidence(
     track: &MotionTrackRecord,
 ) -> Result<ReconstructedTrack, String> {
@@ -771,7 +919,7 @@ pub fn reconstruct_track_with_evidence(
 #[allow(clippy::too_many_arguments)]
 pub fn plan_simulated_from_pattern(
     owner: &DeviceDispatchOwner,
-    pattern: &MotionPatternSignature,
+    pattern: &OrderedMotionPattern,
     operation_id: &str,
     actuator_id: &str,
     partition_key: &str,
@@ -779,17 +927,18 @@ pub fn plan_simulated_from_pattern(
     supported_capabilities: &BTreeSet<String>,
     now_ms: u64,
 ) -> Result<EffectRecord, VideoError> {
-    for kind in &pattern.segment_kinds {
-        if !supported_capabilities.contains(kind) {
+    for seg in &pattern.ordered_segments {
+        if !supported_capabilities.contains(&seg.kind) {
             return Err(VideoError::UnsupportedCapability(format!(
-                "capability {kind:?} not supported by actuator {actuator_id:?}"
+                "capability {:?} not supported by actuator {actuator_id:?}",
+                seg.kind
             )));
         }
     }
     let payload_json = serde_json::json!({
         "pattern_id": pattern.pattern_id,
         "concept_id": pattern.concept_id,
-        "steps": pattern.segment_kinds,
+        "steps": pattern.ordered_segments.iter().map(|s| &s.kind).collect::<Vec<_>>(),
         "proposed_procedure_pending_verification": true,
     })
     .to_string();
@@ -814,63 +963,234 @@ pub fn plan_simulated_from_pattern(
         .map_err(VideoError::Storage)
 }
 
-/// Retrieve active unnamed/named motion patterns matching a viewpoint-shifted clip (`MT10`).
+/// Sequence-aware query against active stored motion patterns (`Phase 3 #10`, `V13–V16`).
 pub fn query_motion_pattern(
     view: &ReadView,
-    signature: &MotionPatternSignature,
-) -> Result<Vec<(String, String, f64)>, String> {
+    signature: &OrderedMotionPattern,
+    cfg: &MotionMatchConfig,
+) -> Result<PatternMatchResult, String> {
     let graph = view.snapshot().map_err(|e| format!("{e:?}"))?;
-    let mut hits = Vec::new();
-    for node in graph.nodes_of_type(NODE_TYPE_MOTION_PATTERN) {
-        if node.lifecycle != VALIDITY_ACTIVE {
-            continue;
-        }
-        let stored_segs: Vec<String> = node
-            .properties
-            .get("segment_kinds_json")
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
-        let stored_evs: Vec<String> = node
-            .properties
-            .get("event_kinds_json")
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
-        if stored_segs.is_empty() && stored_evs.is_empty() {
-            continue;
-        }
-        let seg_match = if signature.segment_kinds.is_empty() && stored_segs.is_empty() {
-            1.0
-        } else {
-            let a: BTreeSet<&String> = stored_segs.iter().collect();
-            let b: BTreeSet<&String> = signature.segment_kinds.iter().collect();
-            let inter = a.intersection(&b).count() as f64;
-            let union = a.union(&b).count().max(1) as f64;
-            inter / union
-        };
-        let ev_match = if signature.event_kinds.is_empty() && stored_evs.is_empty() {
-            1.0
-        } else {
-            let a: BTreeSet<&String> = stored_evs.iter().collect();
-            let b: BTreeSet<&String> = signature.event_kinds.iter().collect();
-            let inter = a.intersection(&b).count() as f64;
-            let union = a.union(&b).count().max(1) as f64;
-            inter / union
-        };
-        let score = 0.55 * seg_match + 0.45 * ev_match;
-        if score >= 0.5 {
-            let cid = node
-                .properties
-                .get("concept_id")
-                .cloned()
-                .unwrap_or_default();
-            hits.push((node.id.clone(), cid, score));
-        }
-    }
-    hits.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-    Ok(hits)
+    Ok(match_ordered_pattern(&graph, signature, cfg))
 }
 
-/// Chunked bounded stream processor with reconnect dedup, cancellation, and erasure (`MT14–15`).
+/// Read persisted [`VideoStreamState`] for `stream_id` (excludes scrubbed payloads on `Erased`).
+pub fn get_stream_state(
+    runtime: &WorkspaceRuntime,
+    stream_id: &str,
+) -> Result<Option<VideoStreamState>, VideoError> {
+    let exts = runtime
+        .optional_extensions()
+        .map_err(|e| VideoError::Storage(format!("{e:?}")))?;
+    let Some(raw) = exts.get(VIDEO_STATE_EXT_KEY) else {
+        return Ok(None);
+    };
+    let store: VideoStateStore =
+        serde_json::from_str(raw).map_err(|e| VideoError::Storage(e.to_string()))?;
+    Ok(store.streams.get(stream_id).cloned())
+}
+
+/// Cancel a video job respecting lifecycle rules (`Phase 2 #7`, `V09`):
+/// - Unknown job -> `Err(VideoError::UnknownJob)`
+/// - Completed or Erased job -> `Err(VideoError::InvalidState)` (never relabeled `Cancelled`!)
+pub fn cancel_stream_job(
+    runtime: &mut WorkspaceRuntime,
+    stream_id: &str,
+    pre_commit_guard: Option<&dyn Fn() -> Result<(), KernelError>>,
+) -> Result<VideoJobState, VideoError> {
+    let sid = stream_id.to_string();
+    runtime
+        .transact_graph_and_extension_with_rev(VIDEO_STATE_EXT_KEY, |_rev, _g, prev_ext| {
+            if let Some(guard) = pre_commit_guard {
+                guard()?;
+            }
+            let mut store: VideoStateStore = match prev_ext {
+                Some(raw) => {
+                    serde_json::from_str(raw).map_err(|e| KernelError::Codec(e.to_string()))?
+                }
+                None => {
+                    return Err(KernelError::Codec(format!("unknown_job: {sid}")));
+                }
+            };
+            let Some(st) = store.streams.get_mut(&sid) else {
+                return Err(KernelError::Codec(format!("unknown_job: {sid}")));
+            };
+            if matches!(
+                st.job_state,
+                VideoJobState::Completed | VideoJobState::Erased
+            ) {
+                return Err(KernelError::Codec(format!(
+                    "invalid_state: cannot cancel job {sid:?} in state {:?}",
+                    st.job_state
+                )));
+            }
+            st.job_state = VideoJobState::Cancelled;
+            let new_state = st.job_state;
+            let encoded =
+                serde_json::to_string(&store).map_err(|e| KernelError::Codec(e.to_string()))?;
+            Ok((Some(encoded), new_state))
+        })
+        .map_err(|e| {
+            let s = format!("{e:?}");
+            if s.contains("unknown_job:") {
+                VideoError::UnknownJob(s)
+            } else if s.contains("invalid_state:") {
+                VideoError::InvalidState(s)
+            } else if s.contains("Denied") {
+                VideoError::PolicyDenied(s)
+            } else {
+                VideoError::Storage(s)
+            }
+        })
+}
+
+fn fit_track_record(
+    tr: ActiveTrackState,
+    stream_id: &str,
+    cfg: &VideoStreamConfig,
+) -> Result<Option<MotionTrackRecord>, VideoError> {
+    let measured: Vec<&TrackSample2D> = tr.samples.iter().filter(|s| !s.interpolated).collect();
+    if measured.len() < 2 {
+        return Ok(None);
+    }
+    let t0 = measured[0].pts_ms as f64 / 1000.0;
+    let mut ts = Vec::with_capacity(measured.len());
+    let mut xs = Vec::with_capacity(measured.len());
+    let mut ys = Vec::with_capacity(measured.len());
+    for s in &measured {
+        let mut t = s.pts_ms as f64 / 1000.0 - t0;
+        if let Some(&last_t) = ts.last() {
+            if t <= last_t {
+                t = last_t + 0.001;
+            }
+        }
+        if !t.is_finite() || !s.cx.is_finite() || !s.cy.is_finite() {
+            continue;
+        }
+        ts.push(t);
+        xs.push(s.cx);
+        ys.push(s.cy);
+    }
+    if ts.len() < 2 {
+        return Ok(None);
+    }
+    let zs = vec![0.0; ts.len()];
+    let rots = vec![0.0; ts.len()];
+    let segs = extract_motion_segments(
+        &ts,
+        &xs,
+        &ys,
+        &zs,
+        &rots,
+        cfg.speed_threshold,
+        cfg.accel_threshold,
+    )
+    .map_err(VideoError::InvalidFrame)?;
+    let syn = synthesize_motion_track(&segs, &ts).map_err(VideoError::InvalidFrame)?;
+    let orig: Vec<(f64, f64, f64, f64)> =
+        (0..ts.len()).map(|i| (ts[i], xs[i], ys[i], 0.0)).collect();
+    let rec_pts: Vec<(f64, f64, f64, f64)> = syn.iter().map(|p| (p.0, p.1, p.2, p.3)).collect();
+    let (res_pos, res_vel) =
+        compute_trajectory_residual(&orig, &rec_pts, 100.0).map_err(VideoError::InvalidFrame)?;
+
+    let mut intervals = Vec::new();
+    for (si, seg) in segs.iter().enumerate() {
+        let start_ms = measured[0].pts_ms + (seg.start_s * 1000.0).round() as i64;
+        let end_ms = start_ms + (seg.duration_s * 1000.0).round() as i64;
+        intervals.push(MotionIntervalRecord {
+            interval_id: format!("iv_{}_{si}", tr.track_id),
+            track_id: tr.track_id.clone(),
+            kind: seg.kind.clone(),
+            start_ms,
+            end_ms,
+            cut_epoch: measured[0].cut_epoch,
+            x0: seg.x0,
+            y0: seg.y0,
+            vx: seg.vx,
+            vy: seg.vy,
+            ax: seg.ax,
+            ay: seg.ay,
+            radius: seg.radius,
+            confidence: seg.confidence,
+            coordinate_frame: "image_2d".to_string(),
+        });
+    }
+    let src_digests: Vec<String> = tr
+        .samples
+        .iter()
+        .filter(|s| !s.interpolated)
+        .map(|s| s.frame_digest.clone())
+        .collect();
+    let interp_cnt = tr.samples.iter().filter(|s| s.interpolated).count();
+    Ok(Some(MotionTrackRecord {
+        track_id: tr.track_id,
+        stream_id: stream_id.to_string(),
+        coordinate_frame: "image_2d".to_string(),
+        samples: tr.samples,
+        intervals,
+        source_frame_digests: src_digests,
+        interpolated_count: interp_cnt,
+        occlusion_recoveries: tr.occlusion_recoveries,
+        residual_pos: res_pos,
+        residual_vel: res_vel,
+    }))
+}
+
+fn validate_obs_refs(
+    graph: &GraphState,
+    refs: &[String],
+    expected_modality: &str,
+    expected_clock: &str,
+) -> Result<Vec<(String, i64)>, KernelError> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for raw_id in refs {
+        if raw_id.trim().is_empty() {
+            return Err(KernelError::Codec(
+                "invalid_obs_ref: empty observation reference".to_string(),
+            ));
+        }
+        let nid = crate::mind_graph::observation_node_id(raw_id);
+        if !seen.insert(nid.clone()) {
+            return Err(KernelError::Codec(format!(
+                "invalid_obs_ref: duplicate reference {raw_id:?}"
+            )));
+        }
+        let Some(node) = graph.get_node(&nid) else {
+            return Err(KernelError::Codec(format!(
+                "invalid_obs_ref: missing observation {raw_id:?}"
+            )));
+        };
+        if node.lifecycle != VALIDITY_ACTIVE {
+            return Err(KernelError::Codec(format!(
+                "invalid_obs_ref: inactive observation {raw_id:?} (lifecycle={})",
+                node.lifecycle
+            )));
+        }
+        let rec = node_to_observation(node).map_err(KernelError::Codec)?;
+        if rec.modality != expected_modality {
+            return Err(KernelError::Codec(format!(
+                "invalid_obs_ref: observation {raw_id:?} has modality {:?}, expected {expected_modality:?}",
+                rec.modality
+            )));
+        }
+        if !is_permitted_for_learning(&rec.allowed_use, &rec.source_id) {
+            return Err(KernelError::Codec(format!(
+                "invalid_obs_ref: observation {raw_id:?} allowed_use {:?} not permitted",
+                rec.allowed_use
+            )));
+        }
+        if rec.clock_domain != expected_clock {
+            return Err(KernelError::Codec(format!(
+                "invalid_obs_ref: clock_domain mismatch for {raw_id:?} ({:?} != {expected_clock:?})",
+                rec.clock_domain
+            )));
+        }
+        out.push((rec.obs_id, rec.acquisition_ms));
+    }
+    Ok(out)
+}
+
+/// Continuous bounded stream processor with persistent `VideoStreamState` (`Phases 1–4`).
 pub struct VideoStreamSession {
     cfg: VideoStreamConfig,
     cancelled: Arc<AtomicBool>,
@@ -892,8 +1212,10 @@ impl VideoStreamSession {
         self.cancelled.store(true, Ordering::SeqCst);
     }
 
-    /// Ingest a bounded video clip transactionally into `WorkspaceRuntime`,
-    /// running optional in-transaction `pre_commit_guard` inside the M1 commit lock.
+    /// Ingest a packet into the persistent scoped stream atomically inside `WorkspaceRuntime`.
+    /// Supports continuous multi-packet streaming across restarts, scene cut resets, strict
+    /// within-packet & cross-packet deduplication, same-seq conflict rejection, pre-commit
+    /// cancellation, workspace observation ref validation, and ordered motion consolidation!
     pub fn ingest_clip(
         &self,
         runtime: &mut WorkspaceRuntime,
@@ -912,41 +1234,95 @@ impl VideoStreamSession {
             return Err(VideoError::Cancelled);
         }
 
-        // Check reconnect deduplication state before expensive pixel work.
-        let prev_ledger: VideoDedupLedger = runtime
+        // Load persistent state snapshot for processing; re-verified inside commit lock (`V05`)!
+        let prior_store: VideoStateStore = runtime
             .optional_extensions()
             .ok()
-            .and_then(|exts| exts.get(VIDEO_DEDUP_EXT_KEY).cloned())
+            .and_then(|exts| exts.get(VIDEO_STATE_EXT_KEY).cloned())
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
-        if prev_ledger.erased_streams.contains(&packet.stream_id) {
+        if prior_store.erased_streams.contains(&packet.stream_id) {
             return Err(VideoError::PolicyDenied(format!(
                 "stream {:?} was erased; ingestion rejected",
                 packet.stream_id
             )));
         }
-        let already_seen = prev_ledger
-            .seen_frames
-            .get(&packet.stream_id)
-            .cloned()
-            .unwrap_or_default();
+        let prior_opt = prior_store.streams.get(&packet.stream_id).cloned();
+        let mut st = prior_opt.clone().unwrap_or_else(|| VideoStreamState {
+            stream_id: packet.stream_id.clone(),
+            stream_generation: 0,
+            scene_generation: 0,
+            source_id: packet.source_id.clone(),
+            clock_domain: packet.source_clock.clone(),
+            width: packet.frames[0].width,
+            height: packet.frames[0].height,
+            retention_policy: packet.retention_policy.clone(),
+            job_state: VideoJobState::Pending,
+            ..Default::default()
+        });
+        if matches!(st.job_state, VideoJobState::Erased) {
+            return Err(VideoError::PolicyDenied(format!(
+                "stream {:?} was erased",
+                packet.stream_id
+            )));
+        }
+        if matches!(st.job_state, VideoJobState::Cancelled) {
+            return Err(VideoError::Cancelled);
+        }
 
+        let initial_gen = st.stream_generation;
+        let had_bg = !st.bg_rgba.is_empty();
+        let w = st.width as usize;
+        let h = st.height as usize;
+
+        // Within-packet + cross-packet deduplication & same-seq conflict rejection (`V03`, `V04`).
         let mut unique_frames = Vec::new();
-        let mut new_digests = Vec::new();
+        let mut batch_seq_dig: BTreeMap<u64, String> = BTreeMap::new();
+        let mut batch_seen_dig: BTreeSet<String> = BTreeSet::new();
         let mut frames_deduplicated = 0usize;
+
         for f in &packet.frames {
+            if f.width as usize != w || f.height as usize != h {
+                return Err(VideoError::InvalidFrame(format!(
+                    "resolution mismatch {}x{} != stream {}x{}",
+                    f.width, f.height, w, h
+                )));
+            }
             let dig = f.digest();
-            if already_seen.contains(&dig) {
+            if let Some(prev_d) = st.seq_to_digest.get(&f.frame_seq) {
+                if prev_d != &dig {
+                    return Err(VideoError::Conflict(format!(
+                        "frame_seq_conflict: stream {:?} seq {} already committed with different content",
+                        packet.stream_id, f.frame_seq
+                    )));
+                }
                 frames_deduplicated += 1;
                 continue;
             }
-            unique_frames.push((f, dig.clone()));
-            new_digests.push(dig);
+            if let Some(b_prev) = batch_seq_dig.get(&f.frame_seq) {
+                if b_prev != &dig {
+                    return Err(VideoError::Conflict(format!(
+                        "within_packet_seq_conflict: stream {:?} seq {} appears twice with different content",
+                        packet.stream_id, f.frame_seq
+                    )));
+                }
+                frames_deduplicated += 1;
+                continue;
+            }
+            if st.seen_frame_digests.contains(&dig) || !batch_seen_dig.insert(dig.clone()) {
+                frames_deduplicated += 1;
+                continue;
+            }
+            batch_seq_dig.insert(f.frame_seq, dig.clone());
+            unique_frames.push((f, dig));
         }
 
         if unique_frames.is_empty() {
             return Ok(VideoIngestReport {
                 stream_id: packet.stream_id.clone(),
+                job_state: st.job_state,
+                stream_generation: st.stream_generation,
+                scene_generation: st.scene_generation,
                 frames_processed: 0,
                 frames_deduplicated,
                 cuts_detected: 0,
@@ -954,85 +1330,92 @@ impl VideoStreamSession {
                 tracks: Vec::new(),
                 events: Vec::new(),
                 pattern: None,
+                consolidated_existing_concept: false,
                 cancelled: false,
             });
         }
 
-        // Stage 1: Frame-by-frame camera-motion compensation, blob detection, cut detection, tracking.
-        let w = unique_frames[0].0.width as usize;
-        let h = unique_frames[0].0.height as usize;
-        let bg_rgba = unique_frames[0].0.rgba.clone();
-        let mut prev_gray = to_gray(&bg_rgba, w, h);
-        let mut cum_shift_from_bg = (0i32, 0i32);
-        let mut camera_shifts_px = vec![(0i32, 0i32)];
-        let mut cut_epoch = 0u32;
+        // Order frames deterministically by `(frame_seq, pts_ms)` if packet arrived out of order.
+        unique_frames.sort_by_key(|(f, _)| (f.frame_seq, f.pts_ms));
+
+        let mut camera_shifts_px = Vec::new();
         let mut cuts_detected = 0usize;
-        let mut active_tracks: Vec<ActiveTrackState> = Vec::new();
         let mut finished_tracks: Vec<ActiveTrackState> = Vec::new();
         let mut events: Vec<MotionEventRecord> = Vec::new();
-        let mut next_trk_num = 0u64;
-        let mut prev_pts = unique_frames[0].0.pts_ms;
+        let mut is_bg_init = !had_bg;
+        let mut prev_pts = st.last_pts_ms.unwrap_or(unique_frames[0].0.pts_ms);
 
+        st.job_state = VideoJobState::Running;
         for chunk in unique_frames.chunks(self.cfg.chunk_size.max(1)) {
             if self.cancelled.load(Ordering::SeqCst) {
                 return Err(VideoError::Cancelled);
             }
-            for (idx_in_chunk, (frame, dig)) in chunk.iter().enumerate() {
+            for (frame, dig) in chunk {
                 if self.cancelled.load(Ordering::SeqCst) {
                     return Err(VideoError::Cancelled);
                 }
-                if frame.width as usize != w || frame.height as usize != h {
-                    return Err(VideoError::InvalidFrame(
-                        "mid-stream resolution change unsupported without cut".to_string(),
-                    ));
-                }
                 let curr_gray = to_gray(&frame.rgba, w, h);
-                let is_first = camera_shifts_px.len() == 1
-                    && idx_in_chunk == 0
-                    && frame.frame_seq == unique_frames[0].0.frame_seq;
-                if is_first {
+                st.seen_frame_digests.insert(dig.clone());
+                st.seq_to_digest.insert(frame.frame_seq, dig.clone());
+                st.last_seq = Some(
+                    st.last_seq
+                        .map_or(frame.frame_seq, |l| l.max(frame.frame_seq)),
+                );
+
+                if is_bg_init {
+                    st.bg_rgba = frame.rgba.clone();
+                    st.prev_gray = curr_gray;
+                    st.cum_shift_from_bg = (0, 0);
+                    camera_shifts_px.push((0, 0));
                     prev_pts = frame.pts_ms;
+                    st.last_pts_ms = Some(frame.pts_ms);
+                    is_bg_init = false;
                     continue;
                 }
+
                 let step_shift = estimate_camera_shift(
-                    &prev_gray,
+                    &st.prev_gray,
                     &curr_gray,
                     w,
                     h,
                     self.cfg.max_camera_shift_px,
                 );
-                cum_shift_from_bg.0 += step_shift.0;
-                cum_shift_from_bg.1 += step_shift.1;
+                st.cum_shift_from_bg.0 += step_shift.0;
+                st.cum_shift_from_bg.1 += step_shift.1;
                 camera_shifts_px.push(step_shift);
-                prev_gray = curr_gray;
+                st.prev_gray = curr_gray.clone();
 
                 let (blobs, fg_fraction) = detect_foreground_blobs(
-                    &bg_rgba,
+                    &st.bg_rgba,
                     &frame.rgba,
                     w,
                     h,
-                    cum_shift_from_bg,
+                    st.cum_shift_from_bg,
                     self.cfg.fg_threshold,
                     self.cfg.min_blob_pixels,
                 );
-                let time_gap = frame.pts_ms < prev_pts;
+                let time_backwards = frame.pts_ms < prev_pts;
                 let is_cut =
-                    frame.discontinuity || time_gap || fg_fraction > self.cfg.cut_fg_fraction;
+                    frame.discontinuity || time_backwards || fg_fraction > self.cfg.cut_fg_fraction;
                 let dt_s = ((frame.pts_ms - prev_pts) as f64 / 1000.0).max(0.001);
                 prev_pts = frame.pts_ms;
+                st.last_pts_ms = Some(frame.pts_ms);
 
+                // Phase 1 #4 (`V06`): Scene cut finalizes existing trajectories, resets bg/camera!
                 if is_cut {
-                    cut_epoch += 1;
+                    finished_tracks.append(&mut st.active_tracks);
+                    st.scene_generation = st.scene_generation.saturating_add(1);
                     cuts_detected += 1;
-                    finished_tracks.append(&mut active_tracks);
+                    st.bg_rgba = frame.rgba.clone();
+                    st.prev_gray = curr_gray;
+                    st.cum_shift_from_bg = (0, 0);
                     continue;
                 }
 
-                // Greedy velocity-predicted + RGB-affinity assignment to anonymous tracks.
                 let mut used_blobs = vec![false; blobs.len()];
-                let mut matched_track = vec![false; active_tracks.len()];
+                let mut matched_track = vec![false; st.active_tracks.len()];
                 let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
-                for (ti, tr) in active_tracks.iter().enumerate() {
+                for (ti, tr) in st.active_tracks.iter().enumerate() {
                     let last = tr.samples.last().expect("track non-empty");
                     let pred_x = last.cx + tr.vx_px_s * dt_s;
                     let pred_y = last.cy + tr.vy_px_s * dt_s;
@@ -1052,15 +1435,17 @@ impl VideoStreamSession {
                     }
                     matched_track[ti] = true;
                     used_blobs[bi] = true;
-                    let tr = &mut active_tracks[ti];
+                    let tr = &mut st.active_tracks[ti];
                     let bl = &blobs[bi];
                     let prev_s = tr.samples.last().expect("non-empty").clone();
                     if tr.missed_frames > 0 {
                         tr.occlusion_recoveries += 1;
+                        let eno = st.next_event_num;
+                        st.next_event_num += 1;
                         events.push(MotionEventRecord {
                             event_id: format!(
-                                "ev_{}_reapp_{}_{}",
-                                packet.stream_id, tr.track_id, frame.frame_seq
+                                "ev_{}_s{}_{eno}",
+                                packet.stream_id, st.scene_generation
                             ),
                             stream_id: packet.stream_id.clone(),
                             kind: "reappearance".to_string(),
@@ -1079,10 +1464,12 @@ impl VideoStreamSession {
                         let dot =
                             (tr.vx_px_s * new_vx + tr.vy_px_s * new_vy) / (prev_spd * new_spd);
                         if dot < 0.5 {
+                            let eno = st.next_event_num;
+                            st.next_event_num += 1;
                             events.push(MotionEventRecord {
                                 event_id: format!(
-                                    "ev_{}_dir_{}_{}",
-                                    packet.stream_id, tr.track_id, frame.frame_seq
+                                    "ev_{}_s{}_{eno}",
+                                    packet.stream_id, st.scene_generation
                                 ),
                                 stream_id: packet.stream_id.clone(),
                                 kind: "direction_change".to_string(),
@@ -1096,10 +1483,12 @@ impl VideoStreamSession {
                     } else if prev_spd < self.cfg.speed_threshold
                         && new_spd >= self.cfg.speed_threshold
                     {
+                        let eno = st.next_event_num;
+                        st.next_event_num += 1;
                         events.push(MotionEventRecord {
                             event_id: format!(
-                                "ev_{}_start_{}_{}",
-                                packet.stream_id, tr.track_id, frame.frame_seq
+                                "ev_{}_s{}_{eno}",
+                                packet.stream_id, st.scene_generation
                             ),
                             stream_id: packet.stream_id.clone(),
                             kind: "start".to_string(),
@@ -1112,10 +1501,12 @@ impl VideoStreamSession {
                     } else if prev_spd >= self.cfg.speed_threshold
                         && new_spd < self.cfg.speed_threshold
                     {
+                        let eno = st.next_event_num;
+                        st.next_event_num += 1;
                         events.push(MotionEventRecord {
                             event_id: format!(
-                                "ev_{}_stop_{}_{}",
-                                packet.stream_id, tr.track_id, frame.frame_seq
+                                "ev_{}_s{}_{eno}",
+                                packet.stream_id, st.scene_generation
                             ),
                             stream_id: packet.stream_id.clone(),
                             kind: "stop".to_string(),
@@ -1140,20 +1531,24 @@ impl VideoStreamSession {
                         mean_rgb: bl.mean_rgb,
                         uncertainty_px: 1.5,
                         interpolated: false,
-                        cut_epoch,
+                        cut_epoch: st.scene_generation,
                         frame_digest: dig.clone(),
                     });
                 }
 
-                // Unmatched tracks -> occluded with explicit `interpolated: true` prediction.
                 let mut still_active = Vec::new();
-                for (ti, mut tr) in active_tracks.into_iter().enumerate() {
+                for (ti, mut tr) in std::mem::take(&mut st.active_tracks)
+                    .into_iter()
+                    .enumerate()
+                {
                     if !matched_track[ti] {
                         if tr.missed_frames == 0 {
+                            let eno = st.next_event_num;
+                            st.next_event_num += 1;
                             events.push(MotionEventRecord {
                                 event_id: format!(
-                                    "ev_{}_occ_{}_{}",
-                                    packet.stream_id, tr.track_id, frame.frame_seq
+                                    "ev_{}_s{}_{eno}",
+                                    packet.stream_id, st.scene_generation
                                 ),
                                 stream_id: packet.stream_id.clone(),
                                 kind: "occlusion".to_string(),
@@ -1176,7 +1571,7 @@ impl VideoStreamSession {
                                 mean_rgb: last.mean_rgb,
                                 uncertainty_px: last.uncertainty_px + 2.5,
                                 interpolated: true,
-                                cut_epoch,
+                                cut_epoch: st.scene_generation,
                                 frame_digest: dig.clone(),
                             });
                             still_active.push(tr);
@@ -1187,16 +1582,18 @@ impl VideoStreamSession {
                         still_active.push(tr);
                     }
                 }
-                active_tracks = still_active;
+                st.active_tracks = still_active;
 
-                // Spawn new anonymous tracks for unmatched foreground blobs.
                 for (bi, bl) in blobs.iter().enumerate() {
                     if used_blobs[bi] {
                         continue;
                     }
-                    let tid = format!("trk_{}_{}", packet.stream_id, next_trk_num);
-                    next_trk_num += 1;
-                    active_tracks.push(ActiveTrackState {
+                    let tid = format!(
+                        "trk_{}_s{}_{}",
+                        packet.stream_id, st.scene_generation, st.next_track_num
+                    );
+                    st.next_track_num += 1;
+                    st.active_tracks.push(ActiveTrackState {
                         track_id: tid,
                         samples: vec![TrackSample2D {
                             pts_ms: frame.pts_ms,
@@ -1207,7 +1604,7 @@ impl VideoStreamSession {
                             mean_rgb: bl.mean_rgb,
                             uncertainty_px: 1.5,
                             interpolated: false,
-                            cut_epoch,
+                            cut_epoch: st.scene_generation,
                             frame_digest: dig.clone(),
                         }],
                         vx_px_s: 0.0,
@@ -1219,39 +1616,36 @@ impl VideoStreamSession {
                     });
                 }
 
-                // Pairwise contact candidate detection (distinct anonymous tracks).
-                for i in 0..active_tracks.len() {
-                    for j in (i + 1)..active_tracks.len() {
-                        let a = active_tracks[i].samples.last().expect("non-empty");
-                        let b = active_tracks[j].samples.last().expect("non-empty");
+                for i in 0..st.active_tracks.len() {
+                    for j in (i + 1)..st.active_tracks.len() {
+                        let a = st.active_tracks[i].samples.last().expect("non-empty");
+                        let b = st.active_tracks[j].samples.last().expect("non-empty");
                         if a.interpolated || b.interpolated {
                             continue;
                         }
                         let dist = (a.cx - b.cx).hypot(a.cy - b.cy);
                         let touch = (a.radius_px + b.radius_px) + self.cfg.contact_dist_px as f64;
                         if dist <= touch {
-                            let pair_id = format!(
-                                "ev_{}_contact_{}_{}_{}",
-                                packet.stream_id,
-                                active_tracks[i].track_id,
-                                active_tracks[j].track_id,
-                                frame.frame_seq
-                            );
                             let recent = events.iter().any(|e| {
                                 e.kind == "contact_candidate"
-                                    && e.participants.contains(&active_tracks[i].track_id)
-                                    && e.participants.contains(&active_tracks[j].track_id)
+                                    && e.participants.contains(&st.active_tracks[i].track_id)
+                                    && e.participants.contains(&st.active_tracks[j].track_id)
                                     && (frame.pts_ms - e.pts_ms).abs() < 250
                             });
                             if !recent {
+                                let eno = st.next_event_num;
+                                st.next_event_num += 1;
                                 events.push(MotionEventRecord {
-                                    event_id: pair_id,
+                                    event_id: format!(
+                                        "ev_{}_s{}_{eno}",
+                                        packet.stream_id, st.scene_generation
+                                    ),
                                     stream_id: packet.stream_id.clone(),
                                     kind: "contact_candidate".to_string(),
                                     pts_ms: frame.pts_ms,
                                     participants: vec![
-                                        active_tracks[i].track_id.clone(),
-                                        active_tracks[j].track_id.clone(),
+                                        st.active_tracks[i].track_id.clone(),
+                                        st.active_tracks[j].track_id.clone(),
                                     ],
                                     uncertainty_ms: 50,
                                     correlated_audio_obs_ids: Vec::new(),
@@ -1263,9 +1657,27 @@ impl VideoStreamSession {
                 }
             }
         }
-        finished_tracks.append(&mut active_tracks);
 
-        // Stage 2: Strict clock-mapped AV / sensor correlation (`MT07–08`; shifted sound excluded!).
+        // Snapshot tracks to emit/fit: all finished tracks + current active tracks (finalized if requested).
+        let mut tracks_to_fit = finished_tracks;
+        if packet.finalize_stream {
+            tracks_to_fit.append(&mut st.active_tracks);
+            st.job_state = VideoJobState::Completed;
+        } else {
+            tracks_to_fit.extend(st.active_tracks.iter().cloned());
+            st.job_state = VideoJobState::Running;
+        }
+        st.checkpoint_seq = st.last_seq.unwrap_or(0);
+        st.stream_generation = st.stream_generation.saturating_add(1);
+
+        let mut tracks_out = Vec::new();
+        for tr in tracks_to_fit {
+            if let Some(rec) = fit_track_record(tr, &packet.stream_id, &self.cfg)? {
+                tracks_out.push(rec);
+            }
+        }
+
+        // Inline stimulus clock-mapped correlation (kept distinct from causal claims!).
         for ev in &mut events {
             for a in &packet.audio {
                 if a.clock_domain == packet.source_clock
@@ -1284,133 +1696,74 @@ impl VideoStreamSession {
             }
         }
 
-        // Stage 3: Fit kinematic segments per cut-free track span using `hbllm_perception_rs`.
-        let mut tracks_out = Vec::new();
-        for tr in finished_tracks {
-            let measured: Vec<&TrackSample2D> =
-                tr.samples.iter().filter(|s| !s.interpolated).collect();
-            if measured.len() < 2 {
-                continue;
-            }
-            let t0 = measured[0].pts_ms as f64 / 1000.0;
-            let mut ts = Vec::with_capacity(measured.len());
-            let mut xs = Vec::with_capacity(measured.len());
-            let mut ys = Vec::with_capacity(measured.len());
-            for (idx, s) in measured.iter().enumerate() {
-                let mut t = s.pts_ms as f64 / 1000.0 - t0;
-                if let Some(&last_t) = ts.last() {
-                    if t <= last_t {
-                        t = last_t + 0.001;
-                    }
-                }
-                if !t.is_finite() || !s.cx.is_finite() || !s.cy.is_finite() {
-                    continue;
-                }
-                let _ = idx;
-                ts.push(t);
-                xs.push(s.cx);
-                ys.push(s.cy);
-            }
-            if ts.len() < 2 {
-                continue;
-            }
-            let zs = vec![0.0; ts.len()];
-            let rots = vec![0.0; ts.len()];
-            let segs = extract_motion_segments(
-                &ts,
-                &xs,
-                &ys,
-                &zs,
-                &rots,
-                self.cfg.speed_threshold,
-                self.cfg.accel_threshold,
-            )
-            .map_err(VideoError::InvalidFrame)?;
-            let syn = synthesize_motion_track(&segs, &ts).map_err(VideoError::InvalidFrame)?;
-            let orig: Vec<(f64, f64, f64, f64)> =
-                (0..ts.len()).map(|i| (ts[i], xs[i], ys[i], 0.0)).collect();
-            let rec_pts: Vec<(f64, f64, f64, f64)> =
-                syn.iter().map(|p| (p.0, p.1, p.2, p.3)).collect();
-            let (res_pos, res_vel) = compute_trajectory_residual(&orig, &rec_pts, 100.0)
-                .map_err(VideoError::InvalidFrame)?;
-
-            let mut intervals = Vec::new();
-            for (si, seg) in segs.iter().enumerate() {
-                let start_ms = measured[0].pts_ms + (seg.start_s * 1000.0).round() as i64;
-                let end_ms = start_ms + (seg.duration_s * 1000.0).round() as i64;
-                intervals.push(MotionIntervalRecord {
-                    interval_id: format!("iv_{}_{si}", tr.track_id),
-                    track_id: tr.track_id.clone(),
-                    kind: seg.kind.clone(),
-                    start_ms,
-                    end_ms,
-                    cut_epoch: measured[0].cut_epoch,
-                    x0: seg.x0,
-                    y0: seg.y0,
-                    vx: seg.vx,
-                    vy: seg.vy,
-                    ax: seg.ax,
-                    ay: seg.ay,
-                    radius: seg.radius,
-                    confidence: seg.confidence,
-                    coordinate_frame: "image_2d".to_string(),
-                });
-            }
-            let src_digests: Vec<String> = tr
-                .samples
-                .iter()
-                .filter(|s| !s.interpolated)
-                .map(|s| s.frame_digest.clone())
-                .collect();
-            let interp_cnt = tr.samples.iter().filter(|s| s.interpolated).count();
-            tracks_out.push(MotionTrackRecord {
-                track_id: tr.track_id,
-                stream_id: packet.stream_id.clone(),
-                coordinate_frame: "image_2d".to_string(),
-                samples: tr.samples,
-                intervals,
-                source_frame_digests: src_digests,
-                interpolated_count: interp_cnt,
-                occlusion_recoveries: tr.occlusion_recoveries,
-                residual_pos: res_pos,
-                residual_vel: res_vel,
-            });
-        }
-
-        // Stage 4: Atomically persist typed motion nodes + unnamed provisional pattern + dedup ledger.
         let sid = packet.stream_id.clone();
         let allowed_use = packet.allowed_use.clone();
         let prov = packet.provenance.clone();
-        let max_seq = unique_frames
-            .iter()
-            .map(|(f, _)| f.frame_seq)
-            .max()
-            .unwrap_or(0);
-        let tracks_for_tx = tracks_out.clone();
-        let events_for_tx = events.clone();
+        let src_id = packet.source_id.clone();
+        let src_clock = packet.source_clock.clone();
+        let a_refs = packet.audio_obs_refs.clone();
+        let s_refs = packet.sensor_obs_refs.clone();
+        let av_win = self.cfg.av_sync_window_ms;
+        let match_cfg = self.cfg.match_cfg.clone();
+        let created_ms = unique_frames[0].0.pts_ms;
+        let last_obs_ms = unique_frames.last().map(|(f, _)| f.pts_ms).unwrap_or(0);
+        let cancel_ref = self.cancelled.clone();
+        let st_final = st.clone();
+        let tracks_tx = tracks_out.clone();
+        let mut events_tx = events.clone();
 
-        let pattern_out = runtime
-            .transact_graph_and_extension_with_rev(VIDEO_DEDUP_EXT_KEY, |rev, graph, prev_ext| {
+        // Atomic commit with optimistic stream-generation check, pre-commit cancellation (`V08`),
+        // workspace observation ref validation (`V20`), and motion concept consolidation (`V18`)!
+        let (pattern_out, consolidated, final_events) = runtime
+            .transact_graph_and_extension_with_rev(VIDEO_STATE_EXT_KEY, |rev, graph, prev_ext| {
+                // V08: Check cancellation immediately before commit!
+                if cancel_ref.load(Ordering::SeqCst) {
+                    return Err(KernelError::Codec("video_cancelled".to_string()));
+                }
                 if let Some(guard) = pre_commit_guard {
                     guard()?;
                 }
-                let mut ledger: VideoDedupLedger = match prev_ext {
+                let mut store: VideoStateStore = match prev_ext {
                     Some(raw) => {
                         serde_json::from_str(raw).map_err(|e| KernelError::Codec(e.to_string()))?
                     }
-                    None => VideoDedupLedger::default(),
+                    None => VideoStateStore::default(),
                 };
-                if ledger.erased_streams.contains(&sid) {
+                if store.erased_streams.contains(&sid) {
                     return Err(KernelError::Denied);
                 }
-                let entry = ledger.seen_frames.entry(sid.clone()).or_default();
-                for d in &new_digests {
-                    entry.insert(d.clone());
+                // V05: Optimistic generation check prevents concurrent duplicate/stale clobber!
+                if let Some(cur) = store.streams.get(&sid) {
+                    if cur.job_state == VideoJobState::Cancelled {
+                        return Err(KernelError::Codec("video_cancelled".to_string()));
+                    }
+                    if cur.stream_generation != initial_gen {
+                        return Err(KernelError::Conflict);
+                    }
                 }
-                ledger.last_seq.insert(sid.clone(), max_seq);
+
+                // Phase 4 #16 (`V20`): Validate referenced workspace observations atomically!
+                let resolved_audio = validate_obs_refs(graph, &a_refs, "audio", &src_clock)?;
+                let resolved_sensors = validate_obs_refs(graph, &s_refs, "sensor", &src_clock)?;
+                for ev in &mut events_tx {
+                    for (aoid, ams) in &resolved_audio {
+                        if (*ams - ev.pts_ms).abs() <= av_win
+                            && !ev.correlated_audio_obs_ids.contains(aoid)
+                        {
+                            ev.correlated_audio_obs_ids.push(aoid.clone());
+                        }
+                    }
+                    for (soid, sms) in &resolved_sensors {
+                        if (*sms - ev.pts_ms).abs() <= av_win
+                            && !ev.correlated_sensor_obs_ids.contains(soid)
+                        {
+                            ev.correlated_sensor_obs_ids.push(soid.clone());
+                        }
+                    }
+                }
 
                 let mut next = graph.clone();
-                for tr in &tracks_for_tx {
+                for tr in &tracks_tx {
                     let tnid = format!("mtrack:{}", tr.track_id);
                     let props = HashMap::from([
                         ("schema_version".into(), VIDEO_SCHEMA_VERSION.into()),
@@ -1479,7 +1832,7 @@ impl VideoStreamSession {
                     }
                 }
 
-                for ev in &events_for_tx {
+                for ev in &events_tx {
                     let enid = format!("mevent:{}", ev.event_id);
                     let eprops = HashMap::from([
                         ("schema_version".into(), VIDEO_SCHEMA_VERSION.into()),
@@ -1509,7 +1862,6 @@ impl VideoStreamSession {
                         properties: eprops,
                         created_at: rev as f64,
                     });
-                    // Keep audiovisual correlations strictly as CORRELATES_WITH (not causal!).
                     for aoid in &ev.correlated_audio_obs_ids {
                         next = next.with_edge_added(FastEdge {
                             id: format!("edge:avcorr:{enid}:{aoid}:{rev}"),
@@ -1542,87 +1894,44 @@ impl VideoStreamSession {
                     }
                 }
 
-                // Unnamed action pattern concept (MT10) awaiting delayed naming!
-                let pat_opt = if !tracks_for_tx.is_empty() {
-                    let pat_cid = format!(
-                        "c_mp_{}",
-                        &blake3::hash(format!("mp:{sid}:{rev}").as_bytes()).to_hex()[..10]
-                    );
-                    let pat = extract_motion_pattern_signature(
-                        &sid,
-                        &tracks_for_tx,
-                        &events_for_tx,
-                        &pat_cid,
-                    );
-                    let concept = ConceptRecord {
-                        concept_id: pat_cid.clone(),
-                        member_count: 1,
-                        visual_count: 0,
-                        audio_count: 0,
-                        sensor_count: 0,
-                        confidence: 0.5,
-                        visual_prototype: Vec::new(),
-                        visual_prototypes: Vec::new(),
-                        audio_prototype: Vec::new(),
-                        audio_prototypes: Vec::new(),
-                        sensor_unit: None,
-                        sensor_mean: None,
-                        sensor_uncertainty: None,
-                        context_tags: BTreeSet::from(["motion_pattern".to_string()]),
-                        independent_sources: BTreeSet::from([packet.source_id.clone()]),
-                        contradiction_count: 0,
-                        prediction_hits: 0,
-                        prediction_total: 0,
-                        provisional: true,
-                        merged_into: None,
-                        split_from: None,
-                        created_ms: packet.frames[0].pts_ms,
-                        last_observed_ms: packet.frames.last().map(|f| f.pts_ms).unwrap_or(0),
-                    };
-                    let cnode = concept_to_node(&concept).map_err(KernelError::Codec)?;
-                    let pnid = format!("mpattern:{}", pat.pattern_id);
-                    let pnode = FastNode {
-                        id: pnid.clone(),
-                        node_type: NODE_TYPE_MOTION_PATTERN.into(),
-                        lifecycle: VALIDITY_ACTIVE.into(),
-                        properties: HashMap::from([
-                            ("schema_version".into(), VIDEO_SCHEMA_VERSION.into()),
-                            ("stream_id".into(), sid.clone()),
-                            ("concept_id".into(), pat.concept_id.clone()),
-                            (
-                                "segment_kinds_json".into(),
-                                serde_json::to_string(&pat.segment_kinds).unwrap_or_default(),
-                            ),
-                            (
-                                "event_kinds_json".into(),
-                                serde_json::to_string(&pat.event_kinds).unwrap_or_default(),
-                            ),
-                            (
-                                "proposed_procedure_pending_verification".into(),
-                                "true".into(),
-                            ),
-                            ("validity_state".into(), VALIDITY_ACTIVE.into()),
-                        ]),
-                        created_at: rev as f64,
-                    };
-                    next = next
-                        .with_node_added(cnode)
-                        .with_node_added(pnode)
-                        .with_edge_added(observed_as_edge(&pnid, &pat.concept_id, 1.0, rev));
-                    Some(pat)
+                // Phase 3 #9–11 (`V18`): Build ordered pattern & consolidate into concept graph!
+                let (pat_opt, consol) = if !tracks_tx.is_empty() && packet.finalize_stream {
+                    let mut pat = build_ordered_motion_pattern(&sid, &tracks_tx, &events_tx, "");
+                    let (g2, _cid, did_consolidate) = consolidate_motion_pattern_into_graph(
+                        &next,
+                        &MotionConsolidationContext {
+                            stream_id: &sid,
+                            source_id: &src_id,
+                            created_ms,
+                            last_observed_ms: last_obs_ms,
+                            rev,
+                        },
+                        &mut pat,
+                        &match_cfg,
+                    )
+                    .map_err(KernelError::Codec)?;
+                    next = g2;
+                    (Some(pat), did_consolidate)
                 } else {
-                    None
+                    (None, false)
                 };
 
-                let encoded = serde_json::to_string(&ledger)
-                    .map_err(|e| KernelError::Codec(e.to_string()))?;
+                store.streams.insert(sid.clone(), st_final);
+                let encoded =
+                    serde_json::to_string(&store).map_err(|e| KernelError::Codec(e.to_string()))?;
                 *graph = next;
-                Ok((Some(encoded), pat_opt))
+                Ok((Some(encoded), (pat_opt, consol, events_tx)))
             })
             .map_err(|e| {
                 let s = format!("{e:?}");
-                if s.contains("Denied") {
+                if s.contains("video_cancelled") {
+                    VideoError::Cancelled
+                } else if s.contains("Conflict") {
+                    VideoError::Conflict(s)
+                } else if s.contains("Denied") {
                     VideoError::PolicyDenied(s)
+                } else if s.contains("invalid_obs_ref:") {
+                    VideoError::InvalidFrame(s)
                 } else {
                     VideoError::Storage(s)
                 }
@@ -1630,20 +1939,25 @@ impl VideoStreamSession {
 
         Ok(VideoIngestReport {
             stream_id: packet.stream_id.clone(),
+            job_state: st.job_state,
+            stream_generation: st.stream_generation,
+            scene_generation: st.scene_generation,
             frames_processed: unique_frames.len(),
             frames_deduplicated,
             cuts_detected,
             camera_shifts_px,
             tracks: tracks_out,
-            events,
+            events: final_events,
             pattern: pattern_out,
+            consolidated_existing_concept: consolidated,
             cancelled: false,
         })
     }
 }
 
-/// Erase all raw frame digests and derived motion track/interval/event/pattern nodes
-/// for `stream_id` (`MT14–15`, retention/erasure compliance across restart).
+/// Complete stream erasure with shared-concept survival & recomputation (`Phase 2 #6`, `V10`, `V11`).
+/// Scrubs raw refs, digests, tracks, intervals, events, patterns, edges, stream checkpoint,
+/// and transitively suspends dependent skills while keeping surviving shared concepts ACTIVE!
 pub fn erase_stream_evidence(
     runtime: &mut WorkspaceRuntime,
     stream_id: &str,
@@ -1651,48 +1965,50 @@ pub fn erase_stream_evidence(
 ) -> Result<usize, VideoError> {
     let sid = stream_id.to_string();
     runtime
-        .transact_graph_and_extension_with_rev(VIDEO_DEDUP_EXT_KEY, |rev, graph, prev_ext| {
+        .transact_graph_and_extension_with_rev(VIDEO_STATE_EXT_KEY, |rev, graph, prev_ext| {
             if let Some(guard) = pre_commit_guard {
                 guard()?;
             }
-            let mut ledger: VideoDedupLedger = match prev_ext {
+            let mut store: VideoStateStore = match prev_ext {
                 Some(raw) => {
                     serde_json::from_str(raw).map_err(|e| KernelError::Codec(e.to_string()))?
                 }
-                None => VideoDedupLedger::default(),
+                None => VideoStateStore::default(),
             };
-            ledger.seen_frames.remove(&sid);
-            ledger.last_seq.remove(&sid);
-            ledger.erased_streams.insert(sid.clone());
+            // Replace rich stream checkpoint with minimal tombstone record ONLY!
+            store.erased_streams.insert(sid.clone());
+            store.streams.insert(
+                sid.clone(),
+                VideoStreamState {
+                    stream_id: sid.clone(),
+                    job_state: VideoJobState::Erased,
+                    retention_policy: "erased_tombstone_only".to_string(),
+                    ..Default::default()
+                },
+            );
 
             let mut next = graph.clone();
-            let mut erased_count = 0usize;
-            let matching_ids: Vec<String> = graph
-                .nodes
-                .values()
-                .filter(|n| {
-                    matches!(
-                        n.node_type.as_str(),
-                        NODE_TYPE_MOTION_TRACK
-                            | NODE_TYPE_MOTION_INTERVAL
-                            | NODE_TYPE_MOTION_EVENT
-                            | NODE_TYPE_MOTION_PATTERN
-                    ) && n.properties.get("stream_id").map(String::as_str) == Some(sid.as_str())
-                })
-                .map(|n| n.id.clone())
-                .collect();
-            let mut erased_concepts = BTreeSet::new();
-            for nid in matching_ids {
-                if let Some(node) = graph.get_node(&nid) {
-                    if node.node_type == NODE_TYPE_MOTION_PATTERN {
-                        if let Some(cid) = node.properties.get("concept_id") {
-                            erased_concepts.insert(cid.clone());
+            let mut erased_nodes = BTreeSet::new();
+            let mut touched_concepts = BTreeSet::new();
+
+            for n in graph.nodes.values() {
+                if matches!(
+                    n.node_type.as_str(),
+                    NODE_TYPE_MOTION_TRACK
+                        | NODE_TYPE_MOTION_INTERVAL
+                        | NODE_TYPE_MOTION_EVENT
+                        | NODE_TYPE_MOTION_PATTERN
+                ) && n.properties.get("stream_id").map(String::as_str) == Some(sid.as_str())
+                {
+                    if n.node_type == NODE_TYPE_MOTION_PATTERN {
+                        if let Some(cid) = n.properties.get("concept_id") {
+                            touched_concepts.insert(cid.clone());
                         }
                     }
-                    // Scrub all sensitive derived payloads and raw frame digests!
-                    let scrubbed = FastNode {
-                        id: node.id.clone(),
-                        node_type: node.node_type.clone(),
+                    erased_nodes.insert(n.id.clone());
+                    next = next.with_node_added(FastNode {
+                        id: n.id.clone(),
+                        node_type: n.node_type.clone(),
                         lifecycle: VALIDITY_ERASED.to_string(),
                         properties: HashMap::from([
                             ("schema_version".into(), VIDEO_SCHEMA_VERSION.into()),
@@ -1700,30 +2016,102 @@ pub fn erase_stream_evidence(
                             ("erased_at_rev".into(), rev.to_string()),
                             ("validity_state".into(), VALIDITY_ERASED.into()),
                         ]),
-                        created_at: node.created_at,
-                    };
-                    next = next.with_node_added(scrubbed);
-                    erased_count += 1;
+                        created_at: n.created_at,
+                    });
                 }
             }
-            for cid in erased_concepts {
-                if let Some(cnode) = graph.get_node(&cid) {
-                    let scrubbed = FastNode {
-                        id: cnode.id.clone(),
-                        node_type: cnode.node_type.clone(),
-                        lifecycle: VALIDITY_ERASED.to_string(),
-                        properties: HashMap::from([
-                            ("schema_version".into(), MIND_SCHEMA_VERSION.into()),
-                            ("erased_at_rev".into(), rev.to_string()),
-                            ("validity_state".into(), VALIDITY_ERASED.into()),
-                        ]),
-                        created_at: cnode.created_at,
-                    };
-                    next = next.with_node_added(scrubbed);
+
+            // Mark every edge owned by or referencing an erased node as ERASED.
+            let edges_to_erase: Vec<FastEdge> = next
+                .edges
+                .values()
+                .filter(|e| {
+                    e.properties.get("stream_id").map(String::as_str) == Some(sid.as_str())
+                        || e.sources.iter().any(|s| erased_nodes.contains(s))
+                        || e.targets.iter().any(|t| erased_nodes.contains(t))
+                })
+                .cloned()
+                .collect();
+            for mut e in edges_to_erase {
+                e.properties
+                    .insert("validity_state".to_string(), VALIDITY_ERASED.to_string());
+                e.properties
+                    .insert("erased_at_rev".to_string(), rev.to_string());
+                next = next.with_edge_added(e);
+            }
+
+            // Shared-concept preservation (`V11`): recompute concepts retaining surviving evidence;
+            // erase ONLY concepts with zero remaining active OBSERVED_AS evidence!
+            let mut erased_concepts = BTreeSet::new();
+            for cid in touched_concepts {
+                let surviving_obs: usize = next
+                    .edges
+                    .values()
+                    .filter(|e| {
+                        e.edge_type == EDGE_TYPE_OBSERVED_AS
+                            && e.properties.get("validity_state").map(String::as_str)
+                                == Some(VALIDITY_ACTIVE)
+                            && e.targets.first().map(String::as_str) == Some(cid.as_str())
+                            && e.sources.first().is_some_and(|src| {
+                                next.get_node(src)
+                                    .is_some_and(|sn| sn.lifecycle == VALIDITY_ACTIVE)
+                            })
+                    })
+                    .count();
+                if surviving_obs > 0 {
+                    if let Some(cnode) = next.get_node(&cid).cloned() {
+                        if cnode.node_type == NODE_TYPE_CONCEPT
+                            && cnode.lifecycle == VALIDITY_ACTIVE
+                        {
+                            if let Ok(mut rec) = node_to_concept(&cnode) {
+                                rec.member_count = surviving_obs as u64;
+                                rec.confidence = compute_calibrated_confidence(&rec);
+                                if let Ok(mut upd) = concept_to_node(&rec) {
+                                    upd.properties.insert(
+                                        "recomputed_after_stream_erasure".to_string(),
+                                        sid.clone(),
+                                    );
+                                    next = next.with_node_added(upd);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    erased_concepts.insert(cid.clone());
+                    if let Some(cnode) = next.get_node(&cid) {
+                        next = next.with_node_added(FastNode {
+                            id: cnode.id.clone(),
+                            node_type: cnode.node_type.clone(),
+                            lifecycle: VALIDITY_ERASED.to_string(),
+                            properties: HashMap::from([
+                                ("schema_version".into(), MIND_SCHEMA_VERSION.into()),
+                                ("erased_at_rev".into(), rev.to_string()),
+                                ("validity_state".into(), VALIDITY_ERASED.into()),
+                            ]),
+                            created_at: cnode.created_at,
+                        });
+                    }
                 }
             }
+
+            // Transitively suspend skills depending on exclusively-erased concepts/nodes!
+            let mut dep_roots = erased_nodes.clone();
+            dep_roots.extend(erased_concepts);
+            let affected_skills = traverse_dependent_skills(&next, &dep_roots);
+            for snid in affected_skills {
+                if let Some(mut snode) = next.get_node(&snid).cloned() {
+                    snode.lifecycle = "SUSPENDED".to_string();
+                    snode.properties.insert("active".into(), "false".into());
+                    snode
+                        .properties
+                        .insert("suspended_reason".into(), format!("stream_erased:{sid}"));
+                    next = next.with_node_added(snode);
+                }
+            }
+
+            let erased_count = erased_nodes.len();
             let encoded =
-                serde_json::to_string(&ledger).map_err(|e| KernelError::Codec(e.to_string()))?;
+                serde_json::to_string(&store).map_err(|e| KernelError::Codec(e.to_string()))?;
             *graph = next;
             Ok((Some(encoded), erased_count))
         })
@@ -1769,5 +2157,40 @@ pub fn list_active_motion_events(
             .cmp(&b["pts_ms"].as_i64())
             .then_with(|| a["node_id"].as_str().cmp(&b["node_id"].as_str()))
     });
+    out
+}
+
+/// Query active motion patterns (excludes `ERASED` streams and inactive concepts!).
+pub fn list_active_motion_patterns(
+    graph: &GraphState,
+    stream_filter: Option<&str>,
+) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    for n in graph.nodes_of_type(NODE_TYPE_MOTION_PATTERN) {
+        if n.lifecycle != VALIDITY_ACTIVE {
+            continue;
+        }
+        if let Some(sf) = stream_filter {
+            if n.properties.get("stream_id").map(String::as_str) != Some(sf) {
+                continue;
+            }
+        }
+        let cid = n.properties.get("concept_id").cloned().unwrap_or_default();
+        if graph
+            .get_node(&cid)
+            .is_none_or(|cn| cn.lifecycle != VALIDITY_ACTIVE)
+        {
+            continue;
+        }
+        out.push(serde_json::json!({
+            "node_id": n.id,
+            "stream_id": n.properties.get("stream_id"),
+            "pattern_id": n.properties.get("pattern_id"),
+            "concept_id": cid,
+            "repetition_count": n.properties.get("repetition_count").and_then(|s| s.parse::<u32>().ok()),
+            "coordinate_frame": n.properties.get("coordinate_frame"),
+        }));
+    }
+    out.sort_by(|a, b| a["node_id"].as_str().cmp(&b["node_id"].as_str()));
     out
 }

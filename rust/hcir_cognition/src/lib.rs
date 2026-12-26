@@ -18,6 +18,7 @@ pub mod modalities;
 pub mod multimodal_cycle;
 pub mod planning;
 pub mod video_motion;
+pub mod video_pattern;
 pub mod world;
 
 pub use cortical::{
@@ -93,13 +94,26 @@ pub use planning::{
     SubgoalSpec,
 };
 pub use video_motion::{
-    demux_video_with_ffmpeg, erase_stream_evidence, extract_motion_pattern_signature,
-    list_active_motion_events, plan_simulated_from_pattern, predict_track_suffix,
-    query_motion_pattern, reconstruct_track_with_evidence, validate_clip_packet, MotionEventRecord,
-    MotionIntervalRecord, MotionPatternSignature, MotionTrackRecord, TrackSample2D,
-    VideoClipPacket, VideoError, VideoFramePixel, VideoIngestReport, VideoStreamConfig,
-    VideoStreamSession, NODE_TYPE_MOTION_EVENT, NODE_TYPE_MOTION_INTERVAL,
+    cancel_stream_job, decode_video_streaming, demux_video_with_ffmpeg, erase_stream_evidence,
+    get_stream_state, list_active_motion_events, list_active_motion_patterns,
+    plan_simulated_from_pattern, predict_track_suffix, query_motion_pattern,
+    reconstruct_track_with_evidence, validate_clip_packet, MotionEventRecord, MotionIntervalRecord,
+    MotionTrackRecord, ReconstructedTrack, ResourceUsage, StreamingDecodeOptions, TrackSample2D,
+    VideoClipPacket, VideoError, VideoFramePixel, VideoIngestReport, VideoJobState,
+    VideoStreamConfig, VideoStreamSession, VideoStreamState, MAX_DEFAULT_DECODED_BYTES,
+    MAX_DEFAULT_DIM, MAX_DEFAULT_FRAMES, NODE_TYPE_MOTION_EVENT, NODE_TYPE_MOTION_INTERVAL,
     NODE_TYPE_MOTION_PATTERN, NODE_TYPE_MOTION_TRACK, VIDEO_DEDUP_EXT_KEY, VIDEO_SCHEMA_VERSION,
+    VIDEO_STATE_EXT_KEY,
+};
+pub use video_pattern::{
+    build_ordered_motion_pattern, consolidate_motion_pattern_into_graph, detect_repetition_count,
+    evaluate_prefix_prediction, extract_temporal_spatial_relations, match_ordered_pattern,
+    promote_causal_hypothesis, score_ordered_patterns, MotionConsolidationContext,
+    MotionMatchConfig, OrderedMotionPattern, OrderedSegmentFeature, PatternCandidate,
+    PatternMatchResult, PredictionEvaluation, TemporalSpatialRelation, MAX_MOTION_PROTOTYPES,
+    REL_AFTER, REL_APPROACHES, REL_BEFORE, REL_CAUSES_HYPOTHESIS, REL_CONTACT_CANDIDATE,
+    REL_CORRELATES_WITH, REL_DURING, REL_MOVES_RELATIVE_TO, REL_OVERLAPS, REL_PREDICTS,
+    REL_SEPARATES,
 };
 pub use world::{
     AbductiveHypothesis, AutonomyCalibrationHistory, CalibrationRecord, CausalLaw, ClaimEntry,

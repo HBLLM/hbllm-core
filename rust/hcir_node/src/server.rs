@@ -354,6 +354,14 @@ pub fn route_catalog() -> Vec<RouteDescriptor> {
             description: "Query active motion events (excludes erased streams)",
         },
         RouteDescriptor {
+            method: "GET",
+            path: "/v1/video/patterns",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Query active ordered motion patterns (excludes erased streams)",
+        },
+        RouteDescriptor {
             method: "POST",
             path: "/v1/video/erase",
             auth_required: true,
@@ -3043,6 +3051,16 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     rgba,
                 });
             }
+            let parse_str_list = |key: &str| -> Vec<String> {
+                v.get(key)
+                    .and_then(|x| x.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
             let packet = hbllm_hcir_cognition::VideoClipPacket {
                 stream_id: stream_id.clone(),
                 source_clock: v
@@ -3065,6 +3083,12 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     .and_then(|x| x.as_str())
                     .unwrap_or("http_video")
                     .to_string(),
+                audio_obs_refs: parse_str_list("audio_obs_refs"),
+                sensor_obs_refs: parse_str_list("sensor_obs_refs"),
+                finalize_stream: v
+                    .get("finalize_stream")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(true),
                 frames,
                 ..Default::default()
             };
@@ -3108,9 +3132,22 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
             let _ = state.sync_auth_and_host();
             match res {
                 Ok(rep) => {
+                    let status_str = match rep.job_state {
+                        hbllm_hcir_cognition::VideoJobState::Running => "running",
+                        hbllm_hcir_cognition::VideoJobState::Completed => "completed",
+                        hbllm_hcir_cognition::VideoJobState::Cancelled => "cancelled",
+                        hbllm_hcir_cognition::VideoJobState::CancellationRequested => {
+                            "cancellation_requested"
+                        }
+                        hbllm_hcir_cognition::VideoJobState::Erased => "erased",
+                        hbllm_hcir_cognition::VideoJobState::Failed => "failed",
+                        hbllm_hcir_cognition::VideoJobState::Pending => "pending",
+                    };
                     let summary = serde_json::json!({
                         "stream_id": rep.stream_id,
-                        "status": "completed",
+                        "status": status_str,
+                        "stream_generation": rep.stream_generation,
+                        "scene_generation": rep.scene_generation,
                         "frames_processed": rep.frames_processed,
                         "frames_deduplicated": rep.frames_deduplicated,
                         "cuts_detected": rep.cuts_detected,
@@ -3135,6 +3172,24 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                         .insert(job_key, summary.clone());
                     write_json(&mut stream, 409, "Conflict", &summary)
                 }
+                Err(hbllm_hcir_cognition::VideoError::Conflict(e)) => write_json(
+                    &mut stream,
+                    409,
+                    "Conflict",
+                    &serde_json::json!({"error": e}),
+                ),
+                Err(hbllm_hcir_cognition::VideoError::InvalidState(e)) => write_json(
+                    &mut stream,
+                    409,
+                    "Conflict",
+                    &serde_json::json!({"error": e}),
+                ),
+                Err(hbllm_hcir_cognition::VideoError::UnknownJob(e)) => write_json(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    &serde_json::json!({"error": e}),
+                ),
                 Err(hbllm_hcir_cognition::VideoError::PolicyDenied(e)) => write_json(
                     &mut stream,
                     403,
@@ -3192,7 +3247,20 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&job_key)
-                .cloned();
+                .cloned()
+                .or_else(|| {
+                    hbllm_hcir_cognition::get_stream_state(port.runtime(), stream_id)
+                        .ok()
+                        .flatten()
+                        .map(|st| {
+                            serde_json::json!({
+                                "stream_id": st.stream_id,
+                                "status": st.job_state,
+                                "stream_generation": st.stream_generation,
+                                "scene_generation": st.scene_generation,
+                            })
+                        })
+                });
             match job {
                 Some(j) => write_json(&mut stream, 200, "OK", &j),
                 None => write_json(
@@ -3243,7 +3311,7 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     &serde_json::json!({"error": "stream_id required"}),
                 );
             }
-            let port = match state.open_workspace_for_grant(&claims) {
+            let mut port = match state.open_workspace_for_grant(&claims) {
                 Ok(p) => p,
                 Err(e) => {
                     return write_json(
@@ -3259,20 +3327,133 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 port.workspace().partition().canonical_id(),
                 stream_id
             );
-            state
+            let guard =
+                || state.check_in_tx_learning_guard(&claims, OperationPermission::LearningWrite);
+            let active_handle = state
                 .video_cancel_flags
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .entry(job_key.clone())
-                .or_insert_with(|| Arc::new(std::sync::atomic::AtomicBool::new(false)))
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            let out = serde_json::json!({"stream_id": stream_id, "status": "cancelled"});
-            state
+                .get(&job_key)
+                .cloned();
+            let cached_status = state
                 .video_jobs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(job_key, out.clone());
-            write_json(&mut stream, 200, "OK", &out)
+                .get(&job_key)
+                .and_then(|j| j.get("status").and_then(|s| s.as_str()).map(String::from));
+            if matches!(cached_status.as_deref(), Some("completed" | "erased")) {
+                return write_json(
+                    &mut stream,
+                    409,
+                    "Conflict",
+                    &serde_json::json!({"error": "cannot cancel completed or erased stream"}),
+                );
+            }
+            if let Some(h) = &active_handle {
+                h.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let res = hbllm_hcir_cognition::cancel_stream_job(
+                port.runtime_mut(),
+                stream_id,
+                Some(&guard),
+            );
+            let _ = state.sync_auth_and_host();
+            match res {
+                Ok(_) => {
+                    let out = serde_json::json!({"stream_id": stream_id, "status": "cancelled"});
+                    state
+                        .video_jobs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(job_key, out.clone());
+                    write_json(&mut stream, 200, "OK", &out)
+                }
+                Err(hbllm_hcir_cognition::VideoError::UnknownJob(_)) if active_handle.is_some() => {
+                    let out = serde_json::json!({"stream_id": stream_id, "status": "cancellation_requested"});
+                    state
+                        .video_jobs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(job_key, out.clone());
+                    write_json(&mut stream, 200, "OK", &out)
+                }
+                Err(hbllm_hcir_cognition::VideoError::UnknownJob(e)) => write_json(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    &serde_json::json!({"error": e}),
+                ),
+                Err(hbllm_hcir_cognition::VideoError::InvalidState(e)) => write_json(
+                    &mut stream,
+                    409,
+                    "Conflict",
+                    &serde_json::json!({"error": e}),
+                ),
+                Err(hbllm_hcir_cognition::VideoError::PolicyDenied(e)) => write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                ),
+                Err(e) => write_json(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    &serde_json::json!({"error": e.to_string()}),
+                ),
+            }
+        }
+        ("GET", "/v1/video/patterns") => {
+            let claims = match verify_auth(false) {
+                Ok(c) => c,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
+            if let Err(e) = require_permission(&claims, OperationPermission::StateRead) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                );
+            }
+            let qp = parse_query_map(query);
+            let filter_sid = qp.get("stream_id").map(String::as_str);
+            let port = match state.open_workspace_for_grant(&claims) {
+                Ok(p) => p,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let snap = match port.read_view().snapshot() {
+                Ok(s) => s,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": format!("{e:?}")}),
+                    )
+                }
+            };
+            let patterns = hbllm_hcir_cognition::list_active_motion_patterns(&snap, filter_sid);
+            write_json(
+                &mut stream,
+                200,
+                "OK",
+                &serde_json::json!({"patterns": patterns, "count": patterns.len()}),
+            )
         }
         ("GET", "/v1/video/events") => {
             let claims = match verify_auth(false) {
@@ -3386,12 +3567,32 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
             );
             let _ = state.sync_auth_and_host();
             match res {
-                Ok(erased_nodes) => write_json(
-                    &mut stream,
-                    200,
-                    "OK",
-                    &serde_json::json!({"stream_id": stream_id, "erased_nodes": erased_nodes}),
-                ),
+                Ok(erased_nodes) => {
+                    let job_key = format!(
+                        "{}:{}",
+                        port.workspace().partition().canonical_id(),
+                        stream_id
+                    );
+                    state
+                        .video_cancel_flags
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&job_key);
+                    state
+                        .video_jobs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(
+                            job_key,
+                            serde_json::json!({"stream_id": stream_id, "status": "erased"}),
+                        );
+                    write_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        &serde_json::json!({"stream_id": stream_id, "erased_nodes": erased_nodes}),
+                    )
+                }
                 Err(hbllm_hcir_cognition::VideoError::PolicyDenied(e)) => write_json(
                     &mut stream,
                     403,

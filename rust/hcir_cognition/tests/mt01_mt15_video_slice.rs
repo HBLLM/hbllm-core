@@ -316,16 +316,24 @@ fn mt01_mt15_full_video_vertical_slice_and_negative_controls() {
     let hits = query_motion_pattern(
         &rt2.workspace().read_view(),
         vs_rep.pattern.as_ref().unwrap(),
+        &cfg.match_cfg,
     )
     .unwrap();
     assert!(
-        hits.iter().any(|(_, cid, _)| cid == &pat.concept_id),
-        "viewpoint-shifted clip must retrieve previously named pattern across restart"
+        hits.candidates
+            .iter()
+            .any(|c| c.concept_id == pat.concept_id),
+        "viewpoint-shifted clip must retrieve previously named pattern across restart: {:?}",
+        hits
     );
 
     // 8. Simulated constrained plan via A4 DeviceDispatchOwner (MT12–13; zero live sends!).
     let owner = DeviceDispatchOwner::open(dir.join("eff.json")).unwrap();
-    let caps: BTreeSet<String> = pat.segment_kinds.iter().cloned().collect();
+    let caps: BTreeSet<String> = pat
+        .ordered_segments
+        .iter()
+        .map(|s| s.kind.clone())
+        .collect();
     let sim_rec = plan_simulated_from_pattern(
         &owner,
         pat,

@@ -1,7 +1,7 @@
 {
   "schema_version": "hbllm.native_routes_current.v1",
   "immutable_baseline_note": "Additive current route inventory alongside the frozen 211-entry HBLLM_Rust_Migration/audit/entrypoint_matrix.tsv baseline.",
-  "total_routes": 34,
+  "total_routes": 35,
   "routes": [
     {"method": "GET", "path": "/health", "auth_required": false},
     {"method": "GET", "path": "/ready", "auth_required": false},
@@ -36,6 +36,7 @@
     {"method": "GET", "path": "/v1/video/status", "auth_required": true, "added_in": "mt01_mt15"},
     {"method": "POST", "path": "/v1/video/cancel", "auth_required": true, "added_in": "mt01_mt15"},
     {"method": "GET", "path": "/v1/video/events", "auth_required": true, "added_in": "mt01_mt15"},
+    {"method": "GET", "path": "/v1/video/patterns", "auth_required": true, "added_in": "hardening_pass"},
     {"method": "POST", "path": "/v1/video/erase", "auth_required": true, "added_in": "mt01_mt15"}
   ]
 }
