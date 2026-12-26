@@ -1,0 +1,12 @@
+gate	wave	requirement	exercise	expected	native_owner	proof
+G20	M1	Generation-safe publication	Pause r2 after reading bytes, publish r3, resume r2 and reopen twice	Only r3 visible. Superseded worker cannot clear r3 work	OPEN	OPEN
+G21	M1	Identity and epistemic types	Split then merge a concept. Round-trip prediction, instruction and observation	Stable references, reversible redirects, zero implicit fact promotion	OPEN	OPEN
+G22	M1	Truth maintenance	Withdraw one of two independent sources then both. Add unsupported cycle	Surviving proof retained, unsupported conclusions suspended	OPEN	OPEN
+G23	M1	Schema evolution	Load old, future optional and incompatible required fields, then interrupt conversion	Preserve original signatures, reject unsupported changes without partial import	OPEN	OPEN
+G24	M1	Replay	Shuffle concurrent arrivals with a fixed recorded commit order and virtual clock	Identical canonical state and receipts, zero repeated live actions	OPEN	OPEN
+G25	M2	Retention and forgetting	Forget evidence then replay old backup, queue and cache	No reinstatement or stale derived visibility	OPEN	OPEN
+G26	M2	Bootstrap profiles	Start minimal, package-seeded and restored instances on the same corpus	Origins attributable, no hidden target mappings in developmental mode	OPEN	OPEN
+G27	M3	Provider compatibility	Run a CPU reference and injected alternate provider under equal inputs	Exact structural results, declared numerical tolerance, explicit unsupported operation	OPEN	OPEN
+G28	M3	Resource ceilings	Exhaust memory, deadline and work budget during cyclic traversal	Bounded termination, typed status, no partial promotion	OPEN	OPEN
+G29	M4	Learning isolation	Train in a branch, reject candidate and try stale promotion after correction	No live changes on rejection, promotion once after revalidation	OPEN	OPEN
+G30	M4	Uncertainty and self-assessment	Withhold sensors, contradict sources, disable a capability and restore it	Distinct unknown, conflict and unavailable states, no fabricated observations	OPEN	OPEN

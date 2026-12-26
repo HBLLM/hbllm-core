@@ -1,0 +1,106 @@
+group	files	baseline_bytes	waves	status
+adapter/__init__.py	1	34	R4 host and ecosystem	OPEN
+adapter/ai2thor_adapter	8	53580	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/alfworld_adapter	8	58956	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/arc_agi_adapter	28	287074	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/babyai_adapter	19	227854	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/chess_adapter	8	63642	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/compiler-verification	3	23768	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/crafter_adapter	11	90524	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/developmental_adapter	92	809502	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/digital_agent_adapter	9	45278	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/flight_3d_adapter	7	17727	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/git-workflow	3	10413	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/hbllm_doc_ingestor	7	29382	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/hbllm_emotion	2	9007	R4 host and ecosystem	OPEN
+adapter/hbllm_evidence_aec	4	12828	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/hbllm_evidence_sw	4	10708	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/hbllm_governance_packs	3	19170	R4 host and ecosystem	OPEN
+adapter/hbllm_hf_trainer	11	118557	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/hbllm_home_assistant	5	77150	R4 host and ecosystem	OPEN
+adapter/hbllm_local_audio	1	7039	R4 host and ecosystem	OPEN
+adapter/hbllm_role_trainer	3	15535	R4 host and ecosystem	OPEN
+adapter/hbllm_swarm	2	4294	R4 host and ecosystem	OPEN
+adapter/hbllm_telegram	3	16497	R4 host and ecosystem	OPEN
+adapter/hbllm_temporal	2	3789	R4 host and ecosystem	OPEN
+adapter/hbllm_terminal	2	11529	R4 host and ecosystem	OPEN
+adapter/highway_env_adapter	6	27502	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/llm_scaffold	7	47465	R4 host and ecosystem	OPEN
+adapter/lsp-bridge	3	19508	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/metadrive_adapter	6	26117	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/minedojo_adapter	8	42009	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/mujoco_adapter	6	13799	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/multiagent_pomdp_adapter	6	17795	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/nethack_adapter	9	58687	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/overcooked_adapter	9	70478	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/resource_scheduler_adapter	7	22799	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/safety_gym_adapter	8	43707	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/semantic_adapter	9	30879	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/sokoban_adapter	12	61923	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/stochastic_adapter	9	33422	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/tamp_robotics_adapter	7	19176	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+adapter/weather-plugin	6	10505	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+hcir/adapters	11	91721	R3 cognition	OPEN
+hcir/algorithms	10	79312	R3 cognition	OPEN
+hcir/capabilities	20	315732	R2 native execution	OPEN
+hcir/governance	3	54497	R2 native execution	OPEN
+hcir/graph	8	298067	R0 schema and persistence	OPEN
+hcir/grounding	97	1541224	R3 cognition	OPEN
+hcir/identity	2	45272	R0 schema and persistence	OPEN
+hcir/kernel	40	636500	R2 native execution	OPEN
+hcir/language	63	1546781	R0 classify asset / preserve or update | R1 parse / R3 generate	OPEN
+hcir/learning	2	58321	R3 cognition	OPEN
+hcir/memory	2	75178	R0 schema and persistence	OPEN
+hcir/planning	31	1100769	R3 cognition	OPEN
+hcir/reasoning	31	766671	R3 cognition	OPEN
+hcir/schema-review	16	379995	R0 schema and persistence	OPEN
+hcir/seed	11	152777	R0 classify asset / preserve or update | R1 parse / R3 generate	OPEN
+hcir/skills	8	194294	R3 cognition	OPEN
+hcir/snn	17	167255	R3 cognition	OPEN
+hcir/storage	4	47700	R0 schema and persistence	OPEN
+hcir/stores	14	442456	R0 schema and persistence	OPEN
+hcir/vm	9	222569	R2 native execution	OPEN
+hcir/world	42	641769	R3 cognition	OPEN
+host/actions	12	115745	R3 cognition	OPEN
+host/benchmarks	20	295664	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+host/bootstrap	3	181	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+host/cli	7	70867	R4 host and ecosystem	OPEN
+host/config	3	21350	R4 host and ecosystem	OPEN
+host/drivers	15	398160	R4 host and ecosystem	OPEN
+host/hbpkg	5	65727	R0 schema and persistence	OPEN
+host/native	2	8519	R0 schema and persistence	OPEN
+host/network	47	450320	R4 host and ecosystem	OPEN
+host/observability	3	11187	R4 host and ecosystem	OPEN
+host/perception	34	401968	R3 cognition	OPEN
+host/persistence	6	91018	R0 schema and persistence	OPEN
+host/plugin	4	53951	R4 host and ecosystem	OPEN
+host/runtime	22	271656	R4 host and ecosystem	OPEN
+host/security	16	153184	R2 native execution	OPEN
+host/serving	70	1202829	R4 host and ecosystem	OPEN
+host/training	3	30904	R3 cognition	OPEN
+host/utils	5	6606	R4 host and ecosystem	OPEN
+platform/.agents	11	32773	R0 classify asset / preserve or update	OPEN
+platform/.cargo	1	211	R0 classify asset / preserve or update	OPEN
+platform/.githooks	1	5002	R0 classify asset / preserve or update	OPEN
+platform/.github	3	20484	R0 classify asset / preserve or update	OPEN
+platform/config	1	1792	R0 classify asset / preserve or update	OPEN
+platform/deploy	1	3047	R0 classify asset / preserve or update	OPEN
+platform/docs	91	1273068	R0 classify asset / preserve or update	OPEN
+platform/grafana	2	7525	R0 classify asset / preserve or update	OPEN
+platform/helm	10	10886	R0 classify asset / preserve or update	OPEN
+platform/reports	204	4434955	R0 classify asset / preserve or update	OPEN
+platform/root	20	205312	R0 classify asset / preserve or update	OPEN
+qualification/benchmarks	92	3121964	R0 classify asset / preserve or update | R4 host and ecosystem	OPEN
+qualification/examples	1	2315	R4 host and ecosystem	OPEN
+qualification/scripts	11	194561	R4 host and ecosystem	OPEN
+qualification/tests	443	4844112	R0 capture / port with owner	OPEN
+retain/compute_kernel	2	71578	R0 retain and isolate bindings	OPEN
+retain/concept_extract	4	75518	R0 retain and isolate bindings	OPEN
+retain/data_tools	5	24103	R0 retain and isolate bindings	OPEN
+retain/hcir_graph	6	62617	R0 retain and isolate bindings	OPEN
+retain/knowledge_graph	3	46516	R0 retain and isolate bindings	OPEN
+retain/perception	13	307669	R0 retain and isolate bindings	OPEN
+retain/semantic_search	5	78655	R0 retain and isolate bindings	OPEN
+retain/simulation_engine	8	172683	R0 retain and isolate bindings	OPEN
+retain/structure_matcher	3	21183	R0 retain and isolate bindings	OPEN
+retain/tokenizer	5	25989	R0 retain and isolate bindings	OPEN

@@ -13,18 +13,52 @@ path,blob_sha,kind,owner,in_scope,scope_rationale,review_method,review_status,li
 .cargo/config.toml,c025ff7f2f36172546402c8d9ed1eb5b545b4e02,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,
 .dockerignore,590aa0a6c27dfb2d6cc6f30745177f7277fccd96,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,
 .env.example,e3b3c4ca379117ec40b1e50be1e21159d8116689,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,
+.gitattributes,54bfb30f084e5aba3f5d1454460ce1f5629085df,config,platform,false,git attributes line-ending preservation,git_ls_files_inventory,INVENTORIED,,,B0 byte-exact LF/CRLF preservation for SHA256SUMS
 .githooks/pre-commit,7cd729f05e9575f07c5b9fbd5d919ce8c96c0b6d,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,
-.github/workflows/ci.yml,56c19aa23f3f391e0698dba7a412ba9873595874,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,
+.github/workflows/ci.yml,c5170ee26acc4b6d24d81511bd9cfd62a33753cf,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,
 .github/workflows/deploy.yml,0de4445c3f8b79bcd513a9fa0774ae6617adc13b,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,
 .github/workflows/iiec.yml,ac5cc73a31cf07a60d22052fb596c9b877d1cd80,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,
-.gitignore,f31113a881e3d8b64b780c41f6784d0d49020247,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,
+.gitignore,ad942b17c96a85ca871cbb324bbf8970b01f736a,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,
 .graphifyignore,a5f8527c19331c47a295c3c7c66f6e5c028dd200,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,
 .pre-commit-config.yaml,cdbb2a52c8497be1420340818830288be1f23a46,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,
 AGENTS.md,6dc52bb10b97ac6d4b4bac6ebee27f076c9ca7f6,docs,docs,false,documentation,git_ls_files_inventory,INVENTORIED,,,
 CHANGELOG.md,41f989f166d62ba68a6eec59c71e3ea587d0091e,docs,docs,false,documentation,git_ls_files_inventory,INVENTORIED,,,
-Cargo.lock,c78e4bed025e75a405768da15ccffb9773cc0756,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,
+Cargo.lock,42760cc1debc4ae3738d7cfb78233a78e200fa39,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,
 Cargo.toml,9840a10a6e900a38df828d9532366460307055a5,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,
 Dockerfile,d3b1885edc890fc35272ef2cc081f94a0d4c65bf,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,
+HBLLM_Rust_Migration/HBLLM_Local_Agent_M1_Completion_7a615212.md,c5e7e9010de3523e26530baf9f62bf09db6f1c9b,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/HBLLM_Rust_Architecture_and_Migration_v4.md,1113f3e2cb3c52b0605b1be73e8dd22b977982cc,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/SHA256SUMS,3a7a2ae2da4552427847de0cfa24d97bc17ddeaf,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/audit/acceptance_cases.tsv,0bfd1333cf63be9a0223106ae325314a9b98c10e,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/audit/architecture.tsv,ed92549b0300037f87168c7d78711272c1fe8606,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/audit/branch_delta.tsv,cf8fb0598d549ea790fb0c162ffe95607814fd26,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/audit/capability_contract_matrix.tsv,7acfae3b4ad1e94356a76d3ff6ab09f44d7aa379,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/audit/dependencies.tsv,6cdab524e849db7373b03c9cb283eae3475f470b,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/audit/discovery.tsv,c9f5c2507662783fbda16cc89b743ff288f7a167,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/audit/entrypoint_matrix.tsv,a738c88e41cf3a8c5da64bac6c37e27f66215a1a,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/audit/enum-values.tsv,846d2c7850801e99ed545f75418ce0d034100e3f,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/audit/finding_register.tsv,5823afc7886d63858554f2e9ecb1277e9dcdf8de,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/audit/groups.tsv,4efdb3c19cc5f760ec8052fd50becbea28b35660,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/audit/inventory.tsv,2b7c161e641f34ffd25e3c4fa1da7cc53f438bb1,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/audit/literal-candidates.tsv,04be21bac31b0c549a768bcbaf57e9a659d0dd23,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/audit/new_tests.tsv,03e63f14cc5d39b21803afa0af71036593758674,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/audit/review-signals.tsv,eb23aa8655012b4387a5da5cac767831a08bd007,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/audit/route-decorators.tsv,5a66710c9b04a76e7bf3523efb88265ac3b11bd8,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/audit/sql-candidates.tsv,cf24109a8ab07f95ff8a505c9cdc15934ef28c00,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/audit/state_authority_matrix.tsv,d6faa8019ea6880ab1364ed78ca6471a5559d076,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/audit/symbols.tsv,e11a2bbec7cde59be2e06f54ff14166fab25b260,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/audit/test-port.tsv,b4092f3c98141a459144398532c3f026a1d00818,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/audit/v3_delta.tsv,578600ff30e78cf7e461ee30467120119cdca314,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/audit/v4_delta.tsv,7fe19eefa48ab99b92ac1545853f016c6eacf95c,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/audit/workspace_ports.tsv,a918fbccbfd737be909e7140eb0e8785e9710b02,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/check.sh,00072a923bd991cf785ffc22779505b5b271d04b,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/migration-check.sh,a1e29d1d1c4e59eec2f20e7321db3fef597d4626,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/milestone.tsv,11122aa04fb34e499b873ff90d1e3658fc7092c4,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/reference/Cargo.toml,5efd8db59569f83c8291fe45ef1736c6084ac6f7,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/reference/src/lib.rs,37533ee80412c00a72a30a2b69815b2fbfe50bc1,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/reference/tests/contracts.rs,0f1bc1d9eb5d0b0046166b9f5d57373832d3c11d,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/reference/tests/publication.rs,e7ca3d0a780763d3673b64f9bbcad89595872549,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
+HBLLM_Rust_Migration/verify-files.sh,c17d74bf6f37044436e45773498c750f3bf8f864,audit,migration_ref,false,checksum-verified immutable migration baseline,git_ls_files_inventory,INVENTORIED,,,B0 immutable baseline from HBLLM_Local_Agent_Completion_Package_7a615212.zip
 LICENSE.md,781131bf2ab83dfb82afb13b72c4f27ad6741796,docs,docs,false,documentation,git_ls_files_inventory,INVENTORIED,,,
 Makefile,1f105f127b63de6d0423ce0655711ff686e2c52e,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,
 README.md,cd36217db117d0d7f184bd1dd7fe0a243f332e7f,docs,docs,false,documentation,git_ls_files_inventory,INVENTORIED,,,
@@ -425,11 +459,11 @@ hbllm/hcir/grounding/relations/relation_learner.py,073bb08a51dc6895bbcae688b3bb9
 hbllm/hcir/grounding/relations/topology.py,33aab56c406cd5f72e2392480f9234e2ec9af2ce,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/hcir/grounding/scene/__init__.py,7714421e85d6b35dc8a84a858fe4e0b2093346e6,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/hcir/grounding/scene/committer.py,afced2b280c406a3bc23379ce040dacf1ab2e823,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
-hbllm/hcir/grounding/scene/de_renderer.py,aa6306f2b7c57f3d342ada365b31a7f0078c86f2,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
+hbllm/hcir/grounding/scene/de_renderer.py,cfa5c937f7485a2edf0cdd15254c842f17846755,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/hcir/grounding/scene/evidence_store.py,421aa5d80e7de7fe76ec48db0a1aa7d257182993,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/hcir/grounding/scene/metrics.py,6d010e060e7413d799818000845272b36e26e0ff,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
-hbllm/hcir/grounding/scene/ocr.py,eab00c55a0fbfedbfe56d2a6070217bcf03a4ee5,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
-hbllm/hcir/grounding/scene/projector.py,15ecfdaffdc57a315ee33e940316a6d8fe8da29d,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
+hbllm/hcir/grounding/scene/ocr.py,20da83521f56c7407596d44468b358358ec61fe3,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
+hbllm/hcir/grounding/scene/projector.py,aa8d3e1e9613dd72e425e104fe9e4744784fd76a,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/hcir/grounding/scene/visual_concepts.py,7586ce81302bc5a8a2446a40f110a8d04d338cea,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/hcir/grounding/sensory/__init__.py,62d4ca215d4d9e8cfd15f5744b9ccb1837243da3,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/hcir/grounding/sensory/committer.py,dac31160ebd9c8d935a8d3795c01be6b985bb02c,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
@@ -808,7 +842,7 @@ hbllm/perception/providers/siglip_provider.py,a1f302bf0fefe468b87357a56ea76f3479
 hbllm/perception/providers/types.py,e23373553fd9f14850cb784a30927289ce913796,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/perception/reality_bus.py,7b82dac35f8126fec7c73fbd3fc295f707c255ca,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/perception/saccadic_attention.py,672aefdee7ed1d879d94c564fc3885789c67d3cc,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
-hbllm/perception/safe_image.py,e37add02a9b36725f612372ee20281cb1f567899,code,perception,true,safe_image_ingress,delta_review_ce710782,REVIEWED,MM-026;MM-028,tests/unit/architecture/test_cu_integrated_runtime_acceptance.py,Added in dc1f77d4/ce710782 re-audit closure
+hbllm/perception/safe_image.py,e5e0bd2f948e700deb07bf4a1db11e1e1751dd44,code,perception,true,safe_image_ingress,delta_review_ce710782,REVIEWED,MM-026;MM-028,tests/unit/architecture/test_cu_integrated_runtime_acceptance.py,Added in dc1f77d4/ce710782 re-audit closure
 hbllm/perception/spatial_grid.py,e051fd3b9ea561607154edae7a2ad6d364d4d2db,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/perception/speaker_id_node.py,0543a6a50ca0bd07dac3e5bb97c80513b6107b6c,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
 hbllm/perception/vector_projector.py,0f0d55e80bc1db42eca763d776aed80622b029a2,prod_core,core,true,core cognitive module,git_ls_files_inventory,INVENTORIED,,,
@@ -1320,7 +1354,7 @@ plugins/weather-plugin/plugin.json,0538a292b0e20d6df2eb29ab39ccb72007102a9d,plug
 plugins/weather-plugin/policies/policies.yaml,697155c4bd19f488e6f81fd3dd45755ff46da3c4,plugin,plugins,true,plugin/adapter,git_ls_files_inventory,INVENTORIED,,,
 plugins/weather-plugin/prompts/templates.yaml,5ed49595e85649767133fbf4aed4de1d00e99a75,plugin,plugins,true,plugin/adapter,git_ls_files_inventory,INVENTORIED,,,
 plugins/weather-plugin/skills/skills.yaml,baacbd67dd54a22041591ab12e2aa708c9894014,plugin,plugins,true,plugin/adapter,git_ls_files_inventory,INVENTORIED,,,
-pyproject.toml,d619cb95d2f1debe32a7fd44c493cb54edbf3efe,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,
+pyproject.toml,3aeb45b00f1f26c56a4caa6b416dda91c4f0fd5d,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,
 reports/ablation/2026-11-26_adr006_fuzzy_2x2_ablation.md,c28d1f6806d4315e4f652d3ac2f4fde7bde4a0cd,docs,docs,false,documentation,git_ls_files_inventory,INVENTORIED,,,
 reports/ablation/20261031_212936.json,386e6e1c800f3512ef3c6cf676d66f5fbe9d6a7d,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,
 reports/ablation/20261101_211519.json,3f53a5a4b860b2756021b0378daa63cc107bde07,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,

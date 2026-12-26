@@ -19,7 +19,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageFilter
 
 from hbllm.hcir.graph import HCIREdge
 from hbllm.hcir.grounding.contracts.scene import (
@@ -767,6 +766,8 @@ def _drop_antialias_border_shells(prims: list[RawPrimitive]) -> list[RawPrimitiv
 
 def _normalize_illumination_rgba(image_bytes: bytes) -> bytes:
     """Remove slow 2D lighting gradients/vignettes via border quadratic surface fit + 3x3 median."""
+    from PIL import Image, ImageFilter
+
     img = safe_open_image_bytes(image_bytes, convert_mode="RGBA")
     filtered = img.filter(ImageFilter.MedianFilter(size=3))
     arr = np.asarray(filtered, dtype=np.float32)

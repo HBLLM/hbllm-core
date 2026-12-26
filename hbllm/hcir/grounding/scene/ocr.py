@@ -7,8 +7,6 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from PIL import Image
-
 from hbllm.hcir.grounding.contracts.scene import OcrTextRegion
 from hbllm.perception.safe_image import safe_open_image_bytes
 
@@ -31,6 +29,8 @@ def extract_ocr_regions_tesseract(
     w, h = img.size
     scale = 2.0 if min(w, h) < 400 else 1.0
     if scale > 1.0:
+        from PIL import Image
+
         img = img.resize(
             (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
             Image.Resampling.BICUBIC,

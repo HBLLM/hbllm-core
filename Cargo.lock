@@ -365,6 +365,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "hbllm_hcir_codec"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "hbllm_hcir_cognition"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hbllm_compute",
+ "hbllm_concept_extract",
+ "hbllm_hcir_codec",
+ "hbllm_hcir_graph",
+ "hbllm_hcir_kernel",
+ "hbllm_hcir_vm",
+ "hbllm_knowledge_graph",
+ "hbllm_perception_rs",
+ "hbllm_semantic_search",
+ "hbllm_simulation_engine",
+ "hbllm_structure_matcher",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hbllm_hcir_graph"
 version = "0.1.0"
 dependencies = [
@@ -376,11 +405,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "hbllm_hcir_kernel"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hbllm_hcir_graph",
+ "hbllm_semantic_search",
+ "parking_lot",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "hbllm_hcir_vm"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hbllm_hcir_codec",
+ "hbllm_hcir_graph",
+ "hbllm_hcir_kernel",
+ "parking_lot",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hbllm_knowledge_graph"
 version = "0.1.0"
 dependencies = [
  "pyo3",
  "rayon",
+]
+
+[[package]]
+name = "hbllm_node"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hbllm_hcir_codec",
+ "hbllm_hcir_cognition",
+ "hbllm_hcir_kernel",
+ "hbllm_hcir_vm",
+ "hbllm_semantic_search",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

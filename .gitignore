@@ -118,3 +118,5 @@ kaggle_submission/environment_files/
 !/reports/*.md
 !/reports/*.json
 /bench_runs
+/HBLLM_Rust_Migration/reference/target/
+/HBLLM_Rust_Migration/reference/Cargo.lock

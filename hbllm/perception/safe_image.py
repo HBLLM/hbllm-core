@@ -7,8 +7,10 @@ import os
 import stat
 import threading
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from PIL import Image
+if TYPE_CHECKING:
+    from PIL import Image
 
 DEFAULT_MAX_IMAGE_BYTES: int = 20 * 1024 * 1024
 DEFAULT_MAX_IMAGE_PIXELS: int = 16_777_216
@@ -62,6 +64,12 @@ def safe_open_image_bytes(
     allow_tiff: bool = False,
 ) -> Image.Image:
     """Decode image bytes with serialized global pixel limits, decoder format allowlist & frame cap."""
+    try:
+        from PIL import Image
+    except ImportError as exc:
+        raise ImportError(
+            "Pillow is required for image decoding; install optional extra 'hbllm[vision]'."
+        ) from exc
     if not data:
         raise ValueError("Image payload is empty")
     if len(data) > max_bytes:

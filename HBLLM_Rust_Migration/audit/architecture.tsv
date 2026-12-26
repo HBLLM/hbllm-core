@@ -1,0 +1,31 @@
+id	requirement	native_owner	proof
+G01	Independent HCIR interchange and semantic equivalence	OPEN	OPEN
+G02	Stand-alone native execution and no fallback	OPEN	OPEN
+G03	Atomic document publish and erasure	OPEN	OPEN
+G04	All device paths and restart ownership	OPEN	OPEN
+G05	Verified evidence before learning	OPEN	OPEN
+G06	Consolidation and unknown outcomes	OPEN	OPEN
+G07	Sensory deltas and output round trip	OPEN	OPEN
+G08	Prelinguistic transfer and learned composition	OPEN	OPEN
+G09	Legacy data migration and recovery	OPEN	OPEN
+G10	Complete behavior and deployment coverage	OPEN	OPEN
+G11	No Python in final build, tests or operation	OPEN	OPEN
+G12	Native ledger checker replaces temporary tools	OPEN	OPEN
+G13	Identity selection and local bootstrap	OPEN	OPEN
+G14	Narrow ports and API dependency rules	OPEN	OPEN
+G15	Isolation including shared infrastructure	OPEN	OPEN
+G16	Revocation, queued jobs and streaming	OPEN	OPEN
+G17	Portable identity and controlled exchange	OPEN	OPEN
+G18	Legacy import and wrapper compatibility	OPEN	OPEN
+G19	Concurrency and distributed execution	OPEN	OPEN
+G20	Generation-safe publication	OPEN	OPEN
+G21	Identity and epistemic types	OPEN	OPEN
+G22	Truth maintenance	OPEN	OPEN
+G23	Schema evolution	OPEN	OPEN
+G24	Replay	OPEN	OPEN
+G25	Retention and forgetting	OPEN	OPEN
+G26	Bootstrap profiles	OPEN	OPEN
+G27	Provider compatibility	OPEN	OPEN
+G28	Resource ceilings	OPEN	OPEN
+G29	Learning isolation	OPEN	OPEN
+G30	Uncertainty and self-assessment	OPEN	OPEN

@@ -1,0 +1,11 @@
+id	requirement	native_owner	proof
+M01	Scope and baseline reconciliation	OPEN	OPEN
+M02	Authorized save restore and snapshot integrity	OPEN	OPEN
+M03	Scoped projection visibility and multiple projections	OPEN	OPEN
+M04	Evidence monotonicity and truth maintenance	OPEN	OPEN
+M05	Crash recovery and concurrent writers	OPEN	OPEN
+M06	Independent compatibility checks and migration	OPEN	OPEN
+M07	Real search barrier and derived adapters	OPEN	OPEN
+M08	Portable knowledge and deterministic replay	OPEN	OPEN
+M09	Native completeness and wrapper equivalence	OPEN	OPEN
+M10	Proof packet and remaining waves	OPEN	OPEN

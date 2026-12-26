@@ -13,10 +13,12 @@ import math
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+
+if TYPE_CHECKING:
+    from PIL import ImageDraw
 
 from hbllm.hcir.graph import CognitiveGraph
 from hbllm.hcir.grounding.contracts.scene import (
@@ -185,6 +187,8 @@ def _compute_residual_python(image_a_bytes: bytes, image_b_bytes: bytes) -> floa
     img_a = safe_open_image_bytes(image_a_bytes, convert_mode="RGBA")
     img_b = safe_open_image_bytes(image_b_bytes, convert_mode="RGBA")
     if img_a.size != img_b.size:
+        from PIL import Image
+
         img_b = img_b.resize(img_a.size, Image.Resampling.BILINEAR)
     arr_a = np.asarray(img_a, dtype=np.int16)[:, :, :3]
     arr_b = np.asarray(img_b, dtype=np.int16)[:, :, :3]
@@ -514,6 +518,8 @@ class SymbolicSceneProjector:
             return
 
         if node.op == ShapeOp.TEXT and node.content:
+            from PIL import ImageFont
+
             wc = _apply_pose_pt((float(node.x or 0.0), float(node.y or 0.0)), pose)
             fsize = max(8, int(round(float(node.font_size or 14.0) * abs(pose[4]))))
             font = ImageFont.load_default(size=fsize)
@@ -523,6 +529,8 @@ class SymbolicSceneProjector:
 
     def rasterize_patch(self, patch: ScenePatch) -> bytes:
         """Render a ``ScenePatch`` into PNG bytes for offscreen synthesis verification."""
+        from PIL import Image, ImageDraw
+
         w = max(1, int(round(patch.viewport.w)))
         h = max(1, int(round(patch.viewport.h)))
         bg = _parse_color(patch.viewport.bg, None, (15, 23, 42, 255))

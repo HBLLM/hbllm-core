@@ -120,7 +120,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install -e ".[dev,vision]"
 
       - name: Set up Rust (for native extensions)
         uses: dtolnay/rust-toolchain@stable
@@ -228,7 +228,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install -e ".[dev,vision]"
 
       - name: Download & install Rust wheels
         uses: actions/download-artifact@v4
@@ -268,6 +268,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Verify immutable migration baseline checksums
+        run: (cd HBLLM_Rust_Migration && sh verify-files.sh)
+
       - name: Clippy
         run: cargo clippy --workspace -- -D warnings
 
@@ -290,6 +293,11 @@ jobs:
         run: |
           cargo build --workspace --no-default-features
           cargo build -p hbllm_hcir_kernel -p hbllm_hcir_codec -p hbllm_node --no-default-features
+
+      - name: Verify G12 acceptance_cases & report full-mode open counts
+        run: |
+          cargo run --locked -p hbllm_hcir_kernel --no-default-features --bin hbllm-migration-check -- HBLLM_Rust_Migration/audit reports/migration-progress --table acceptance_cases
+          cargo run --locked -p hbllm_hcir_kernel --no-default-features --bin hbllm-migration-check -- HBLLM_Rust_Migration/audit reports/migration-progress --json || true
 
   # ── Documentation Build ──────────────────────────────────────────────
   docs-build:
