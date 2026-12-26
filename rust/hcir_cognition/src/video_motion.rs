@@ -38,14 +38,15 @@ use hbllm_perception_rs::motion_primitives::{
 use serde::{Deserialize, Serialize};
 
 use crate::mind_graph::{
-    compute_calibrated_confidence, concept_to_node, node_to_concept, node_to_observation,
-    traverse_dependent_skills, EDGE_TYPE_CO_OCCURS_WITH, EDGE_TYPE_DERIVED_FROM,
-    EDGE_TYPE_OBSERVED_AS, MIND_SCHEMA_VERSION, NODE_TYPE_CONCEPT, VALIDITY_ACTIVE,
-    VALIDITY_ERASED,
+    node_to_observation, observation_node_id, observation_to_node, traverse_dependent_skills,
+    MultimodalObservationRecord, EDGE_TYPE_CO_OCCURS_WITH, EDGE_TYPE_DERIVED_FROM,
+    MIND_SCHEMA_VERSION, NODE_TYPE_CONCEPT, VALIDITY_ACTIVE, VALIDITY_ERASED,
 };
 use crate::multimodal_cycle::{is_permitted_for_learning, RawAudioStimulus, RawSensorStimulus};
 use crate::video_pattern::{
     build_ordered_motion_pattern, consolidate_motion_pattern_into_graph, match_ordered_pattern,
+    motion_event_node_id, motion_interval_node_id, motion_track_node_id,
+    recompute_motion_concept_from_graph, verify_motion_graph_invariants,
     MotionConsolidationContext, MotionMatchConfig, OrderedMotionPattern, PatternMatchResult,
 };
 
@@ -339,12 +340,98 @@ pub struct VideoStreamState {
     pub retention_policy: String,
     pub last_error: Option<String>,
     pub last_resource_usage: Option<ResourceUsage>,
+    /// True when migrated from legacy `hcir.video_dedup.v1` (cannot recover tracks/bg;
+    /// sealed against unseen frames while preserving dedup digests and erasures; `P0.1`).
+    #[serde(default)]
+    pub legacy_sealed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_source_key: Option<String>,
+}
+
+/// Exact legacy `5cf87ca2` `hcir.video_dedup.v1` extension schema (`P0.1`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct LegacyVideoDedupLedger {
+    #[serde(default)]
+    seen_frames: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    last_seq: BTreeMap<String, u64>,
+    #[serde(default)]
+    erased_streams: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct VideoStateStore {
     streams: BTreeMap<String, VideoStreamState>,
     erased_streams: BTreeSet<String>,
+}
+
+/// Explicit version-aware loader unifying `hcir.video_state.v1` and legacy `hcir.video_dedup.v1` (`P0.1`).
+/// - Rejects malformed JSON with a typed `corrupt_video_state:` / `corrupt_legacy_video_dedup:` error.
+/// - Erasures always win across conflicting stores.
+/// - Legacy non-erased streams are sealed (`legacy_sealed = true`) without fabricating missing tracks/bg.
+fn load_video_state_store_from_exts(
+    exts: &BTreeMap<String, String>,
+) -> Result<(VideoStateStore, bool), KernelError> {
+    let mut store: VideoStateStore = match exts.get(VIDEO_STATE_EXT_KEY) {
+        Some(raw) => serde_json::from_str(raw)
+            .map_err(|e| KernelError::Codec(format!("corrupt_video_state: {e}")))?,
+        None => VideoStateStore::default(),
+    };
+    let Some(legacy_raw) = exts.get(VIDEO_DEDUP_EXT_KEY) else {
+        return Ok((store, false));
+    };
+    let legacy: LegacyVideoDedupLedger = serde_json::from_str(legacy_raw)
+        .map_err(|e| KernelError::Codec(format!("corrupt_legacy_video_dedup: {e}")))?;
+
+    for sid in legacy.erased_streams {
+        store.erased_streams.insert(sid.clone());
+        store.streams.insert(
+            sid.clone(),
+            VideoStreamState {
+                stream_id: sid,
+                job_state: VideoJobState::Erased,
+                retention_policy: "erased_tombstone_only".to_string(),
+                legacy_source_key: Some(VIDEO_DEDUP_EXT_KEY.to_string()),
+                ..Default::default()
+            },
+        );
+    }
+
+    let mut legacy_sids: BTreeSet<String> = legacy.seen_frames.keys().cloned().collect();
+    legacy_sids.extend(legacy.last_seq.keys().cloned());
+    for sid in legacy_sids {
+        if store.erased_streams.contains(&sid) {
+            continue;
+        }
+        let legacy_digs = legacy.seen_frames.get(&sid).cloned().unwrap_or_default();
+        let legacy_last = legacy.last_seq.get(&sid).copied();
+        if let Some(cur) = store.streams.get_mut(&sid) {
+            cur.seen_frame_digests.extend(legacy_digs);
+            if let Some(ls) = legacy_last {
+                cur.last_seq = Some(cur.last_seq.map_or(ls, |c| c.max(ls)));
+            }
+            if cur.legacy_source_key.is_none() {
+                cur.legacy_source_key = Some(VIDEO_DEDUP_EXT_KEY.to_string());
+            }
+        } else {
+            store.streams.insert(
+                sid.clone(),
+                VideoStreamState {
+                    stream_id: sid,
+                    stream_generation: 1,
+                    seen_frame_digests: legacy_digs,
+                    last_seq: legacy_last,
+                    checkpoint_seq: legacy_last.unwrap_or(0),
+                    job_state: VideoJobState::Completed,
+                    retention_policy: "legacy_migrated_sealed".to_string(),
+                    legacy_sealed: true,
+                    legacy_source_key: Some(VIDEO_DEDUP_EXT_KEY.to_string()),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    Ok((store, true))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -973,7 +1060,8 @@ pub fn query_motion_pattern(
     Ok(match_ordered_pattern(&graph, signature, cfg))
 }
 
-/// Read persisted [`VideoStreamState`] for `stream_id` (excludes scrubbed payloads on `Erased`).
+/// Read persisted [`VideoStreamState`] for `stream_id`, applying legacy `hcir.video_dedup.v1`
+/// detection cleanly (`P0.1`; excludes scrubbed payloads on `Erased`).
 pub fn get_stream_state(
     runtime: &WorkspaceRuntime,
     stream_id: &str,
@@ -981,15 +1069,12 @@ pub fn get_stream_state(
     let exts = runtime
         .optional_extensions()
         .map_err(|e| VideoError::Storage(format!("{e:?}")))?;
-    let Some(raw) = exts.get(VIDEO_STATE_EXT_KEY) else {
-        return Ok(None);
-    };
-    let store: VideoStateStore =
-        serde_json::from_str(raw).map_err(|e| VideoError::Storage(e.to_string()))?;
+    let (store, _) = load_video_state_store_from_exts(&exts)
+        .map_err(|e| VideoError::InvalidState(format!("{e:?}")))?;
     Ok(store.streams.get(stream_id).cloned())
 }
 
-/// Cancel a video job respecting lifecycle rules (`Phase 2 #7`, `V09`):
+/// Cancel a video job respecting lifecycle rules (`Phase 2 #7`, `P0.1`, `V09`):
 /// - Unknown job -> `Err(VideoError::UnknownJob)`
 /// - Completed or Erased job -> `Err(VideoError::InvalidState)` (never relabeled `Cancelled`!)
 pub fn cancel_stream_job(
@@ -999,18 +1084,14 @@ pub fn cancel_stream_job(
 ) -> Result<VideoJobState, VideoError> {
     let sid = stream_id.to_string();
     runtime
-        .transact_graph_and_extension_with_rev(VIDEO_STATE_EXT_KEY, |_rev, _g, prev_ext| {
+        .transact_graph_and_extensions_with_rev(|_rev, _g, exts| {
             if let Some(guard) = pre_commit_guard {
                 guard()?;
             }
-            let mut store: VideoStateStore = match prev_ext {
-                Some(raw) => {
-                    serde_json::from_str(raw).map_err(|e| KernelError::Codec(e.to_string()))?
-                }
-                None => {
-                    return Err(KernelError::Codec(format!("unknown_job: {sid}")));
-                }
-            };
+            let (mut store, migrated) = load_video_state_store_from_exts(exts)?;
+            if store.streams.is_empty() && store.erased_streams.is_empty() {
+                return Err(KernelError::Codec(format!("unknown_job: {sid}")));
+            }
             let Some(st) = store.streams.get_mut(&sid) else {
                 return Err(KernelError::Codec(format!("unknown_job: {sid}")));
             };
@@ -1027,13 +1108,17 @@ pub fn cancel_stream_job(
             let new_state = st.job_state;
             let encoded =
                 serde_json::to_string(&store).map_err(|e| KernelError::Codec(e.to_string()))?;
-            Ok((Some(encoded), new_state))
+            exts.insert(VIDEO_STATE_EXT_KEY.to_string(), encoded);
+            if migrated {
+                exts.remove(VIDEO_DEDUP_EXT_KEY);
+            }
+            Ok(new_state)
         })
         .map_err(|e| {
             let s = format!("{e:?}");
             if s.contains("unknown_job:") {
                 VideoError::UnknownJob(s)
-            } else if s.contains("invalid_state:") {
+            } else if s.contains("invalid_state:") || s.contains("corrupt_") {
                 VideoError::InvalidState(s)
             } else if s.contains("Denied") {
                 VideoError::PolicyDenied(s)
@@ -1234,13 +1319,12 @@ impl VideoStreamSession {
             return Err(VideoError::Cancelled);
         }
 
-        // Load persistent state snapshot for processing; re-verified inside commit lock (`V05`)!
-        let prior_store: VideoStateStore = runtime
+        // Explicit versioned state load (rejects corrupt state; migrates legacy `hcir.video_dedup.v1`!; `P0.1`).
+        let pre_exts = runtime
             .optional_extensions()
-            .ok()
-            .and_then(|exts| exts.get(VIDEO_STATE_EXT_KEY).cloned())
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+            .map_err(|e| VideoError::Storage(format!("{e:?}")))?;
+        let (prior_store, _had_legacy) = load_video_state_store_from_exts(&pre_exts)
+            .map_err(|e| VideoError::InvalidState(format!("{e:?}")))?;
         if prior_store.erased_streams.contains(&packet.stream_id) {
             return Err(VideoError::PolicyDenied(format!(
                 "stream {:?} was erased; ingestion rejected",
@@ -1260,6 +1344,10 @@ impl VideoStreamSession {
             job_state: VideoJobState::Pending,
             ..Default::default()
         });
+        if st.width == 0 && st.height == 0 && st.legacy_sealed {
+            st.width = packet.frames[0].width;
+            st.height = packet.frames[0].height;
+        }
         if matches!(st.job_state, VideoJobState::Erased) {
             return Err(VideoError::PolicyDenied(format!(
                 "stream {:?} was erased",
@@ -1333,6 +1421,12 @@ impl VideoStreamSession {
                 consolidated_existing_concept: false,
                 cancelled: false,
             });
+        }
+        if st.legacy_sealed {
+            return Err(VideoError::InvalidState(format!(
+                "legacy_sealed: stream {:?} migrated from {VIDEO_DEDUP_EXT_KEY}; open a new generation/stream_id for unseen frames",
+                packet.stream_id
+            )));
         }
 
         // Order frames deterministically by `(frame_seq, pts_ms)` if packet arrived out of order.
@@ -1689,27 +1783,128 @@ impl VideoStreamSession {
             }
         }
 
-        // Inline stimulus clock-mapped correlation (kept distinct from causal claims!).
-        for ev in &mut events {
-            for a in &packet.audio {
-                if a.clock_domain == packet.source_clock
-                    && (a.acquisition_ms - ev.pts_ms).abs() <= self.cfg.av_sync_window_ms
-                {
-                    ev.correlated_audio_obs_ids.push(a.obs_id.clone());
+        let allowed_use = packet.allowed_use.clone();
+        // Validate inline audio/sensor payloads through unified admission checks (`P0.2 #3`).
+        let mut inline_obs_nodes: Vec<FastNode> = Vec::new();
+        let mut inline_audio_seen = BTreeSet::new();
+        for a in &packet.audio {
+            if a.obs_id.trim().is_empty() || a.source_id.trim().is_empty() {
+                return Err(VideoError::InvalidFrame(
+                    "inline audio observation requires non-empty obs_id and source_id".into(),
+                ));
+            }
+            if !is_permitted_for_learning(&allowed_use, &a.source_id) {
+                return Err(VideoError::PolicyDenied(format!(
+                    "inline audio source {:?} not permitted for {allowed_use:?}",
+                    a.source_id
+                )));
+            }
+            let norm_id = observation_node_id(&a.obs_id);
+            if !inline_audio_seen.insert(norm_id) {
+                return Err(VideoError::InvalidFrame(format!(
+                    "duplicate inline audio obs_id {:?}",
+                    a.obs_id
+                )));
+            }
+            let digest = blake3::hash(&a.wav_bytes).to_hex().to_string();
+            let orec = MultimodalObservationRecord {
+                obs_id: a.obs_id.clone(),
+                source_id: a.source_id.clone(),
+                modality: "audio".to_string(),
+                acquisition_ms: a.acquisition_ms,
+                clock_domain: a.clock_domain.clone(),
+                unit: None,
+                uncertainty: None,
+                sensor_value: None,
+                payload_digest: digest,
+                allowed_use: allowed_use.clone(),
+                vector: Vec::new(),
+                reference_frame: None,
+                calibration_rev: None,
+                audio_frames: Vec::new(),
+            };
+            let onode = observation_to_node(&orec).map_err(VideoError::InvalidFrame)?;
+            inline_obs_nodes.push(onode);
+            if a.clock_domain == packet.source_clock {
+                for ev in &mut events {
+                    if (a.acquisition_ms - ev.pts_ms).abs() <= self.cfg.av_sync_window_ms
+                        && !ev.correlated_audio_obs_ids.contains(&a.obs_id)
+                    {
+                        ev.correlated_audio_obs_ids.push(a.obs_id.clone());
+                    }
                 }
             }
-            for s in &packet.sensors {
-                if s.clock_domain == packet.source_clock
-                    && (s.sample.timestamp_ms - ev.pts_ms).abs() <= self.cfg.av_sync_window_ms
-                {
-                    ev.correlated_sensor_obs_ids
-                        .push(s.sample.sample_id.clone());
+        }
+        let mut inline_sensor_seen = BTreeSet::new();
+        for s in &packet.sensors {
+            if s.sample.sample_id.trim().is_empty() || s.sample.sensor_id.trim().is_empty() {
+                return Err(VideoError::InvalidFrame(
+                    "inline sensor observation requires non-empty sample_id and sensor_id".into(),
+                ));
+            }
+            if !is_permitted_for_learning(&allowed_use, &s.sample.sensor_id) {
+                return Err(VideoError::PolicyDenied(format!(
+                    "inline sensor source {:?} not permitted for {allowed_use:?}",
+                    s.sample.sensor_id
+                )));
+            }
+            if s.sample.uncertainty < 0.0 || !s.sample.uncertainty.is_finite() {
+                return Err(VideoError::InvalidFrame(
+                    "inline sensor uncertainty must be finite and non-negative".into(),
+                ));
+            }
+            if let Some(val) = s.sample.value {
+                if !val.is_finite() {
+                    return Err(VideoError::InvalidFrame(
+                        "inline sensor value must be finite".into(),
+                    ));
+                }
+            }
+            let norm_id = observation_node_id(&s.sample.sample_id);
+            if !inline_sensor_seen.insert(norm_id) {
+                return Err(VideoError::InvalidFrame(format!(
+                    "duplicate inline sensor sample_id {:?}",
+                    s.sample.sample_id
+                )));
+            }
+            let digest = blake3::hash(
+                serde_json::to_string(&s.sample)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            )
+            .to_hex()
+            .to_string();
+            let orec = MultimodalObservationRecord {
+                obs_id: s.sample.sample_id.clone(),
+                source_id: s.sample.sensor_id.clone(),
+                modality: "sensor".to_string(),
+                acquisition_ms: s.sample.timestamp_ms,
+                clock_domain: s.clock_domain.clone(),
+                unit: Some(s.sample.unit.clone()),
+                uncertainty: Some(s.sample.uncertainty),
+                sensor_value: s.sample.value,
+                payload_digest: digest,
+                allowed_use: allowed_use.clone(),
+                vector: Vec::new(),
+                reference_frame: Some(s.sample.reference_frame.clone()),
+                calibration_rev: Some(s.sample.calibration_rev),
+                audio_frames: Vec::new(),
+            };
+            let onode = observation_to_node(&orec).map_err(VideoError::InvalidFrame)?;
+            inline_obs_nodes.push(onode);
+            if s.clock_domain == packet.source_clock {
+                for ev in &mut events {
+                    if (s.sample.timestamp_ms - ev.pts_ms).abs() <= self.cfg.av_sync_window_ms
+                        && !ev.correlated_sensor_obs_ids.contains(&s.sample.sample_id)
+                    {
+                        ev.correlated_sensor_obs_ids
+                            .push(s.sample.sample_id.clone());
+                    }
                 }
             }
         }
 
         let sid = packet.stream_id.clone();
-        let allowed_use = packet.allowed_use.clone();
         let prov = packet.provenance.clone();
         let src_id = packet.source_id.clone();
         let src_clock = packet.source_clock.clone();
@@ -1727,7 +1922,7 @@ impl VideoStreamSession {
         // Atomic commit with optimistic stream-generation check, pre-commit cancellation (`V08`),
         // workspace observation ref validation (`V20`), and motion concept consolidation (`V18`)!
         let (pattern_out, consolidated, final_events) = runtime
-            .transact_graph_and_extension_with_rev(VIDEO_STATE_EXT_KEY, |rev, graph, prev_ext| {
+            .transact_graph_and_extensions_with_rev(|rev, graph, exts| {
                 // V08: Check cancellation immediately before commit!
                 if cancel_ref.load(Ordering::SeqCst) {
                     return Err(KernelError::Codec("video_cancelled".to_string()));
@@ -1735,12 +1930,7 @@ impl VideoStreamSession {
                 if let Some(guard) = pre_commit_guard {
                     guard()?;
                 }
-                let mut store: VideoStateStore = match prev_ext {
-                    Some(raw) => {
-                        serde_json::from_str(raw).map_err(|e| KernelError::Codec(e.to_string()))?
-                    }
-                    None => VideoStateStore::default(),
-                };
+                let (mut store, migrated_legacy) = load_video_state_store_from_exts(exts)?;
                 if store.erased_streams.contains(&sid) {
                     return Err(KernelError::Denied);
                 }
@@ -1748,6 +1938,9 @@ impl VideoStreamSession {
                 if let Some(cur) = store.streams.get(&sid) {
                     if cur.job_state == VideoJobState::Cancelled {
                         return Err(KernelError::Codec("video_cancelled".to_string()));
+                    }
+                    if cur.legacy_sealed {
+                        return Err(KernelError::Codec("legacy_sealed".to_string()));
                     }
                     if cur.stream_generation != initial_gen {
                         return Err(KernelError::Conflict);
@@ -1775,8 +1968,14 @@ impl VideoStreamSession {
                 }
 
                 let mut next = graph.clone();
+                // P0.2 #3: Persist admitted inline observations atomically so every edge resolves!
+                for onode in &inline_obs_nodes {
+                    if !next.nodes.contains_key(&onode.id) {
+                        next = next.with_node_added(onode.clone());
+                    }
+                }
                 for tr in &tracks_tx {
-                    let tnid = format!("mtrack:{}", tr.track_id);
+                    let tnid = motion_track_node_id(&tr.track_id);
                     let props = HashMap::from([
                         ("schema_version".into(), VIDEO_SCHEMA_VERSION.into()),
                         ("stream_id".into(), sid.clone()),
@@ -1808,7 +2007,7 @@ impl VideoStreamSession {
                         created_at: rev as f64,
                     });
                     for iv in &tr.intervals {
-                        let ivnid = format!("minterval:{}", iv.interval_id);
+                        let ivnid = motion_interval_node_id(&iv.interval_id);
                         let iprops = HashMap::from([
                             ("schema_version".into(), VIDEO_SCHEMA_VERSION.into()),
                             ("stream_id".into(), sid.clone()),
@@ -1830,7 +2029,7 @@ impl VideoStreamSession {
                             created_at: rev as f64,
                         });
                         next = next.with_edge_added(FastEdge {
-                            id: format!("edge:miv:{ivnid}:{tnid}:{rev}"),
+                            id: format!("edge:miv:{ivnid}:{tnid}"),
                             edge_type: EDGE_TYPE_DERIVED_FROM.into(),
                             sources: vec![ivnid],
                             targets: vec![tnid.clone()],
@@ -1845,7 +2044,7 @@ impl VideoStreamSession {
                 }
 
                 for ev in &events_tx {
-                    let enid = format!("mevent:{}", ev.event_id);
+                    let enid = motion_event_node_id(&ev.event_id);
                     let eprops = HashMap::from([
                         ("schema_version".into(), VIDEO_SCHEMA_VERSION.into()),
                         ("stream_id".into(), sid.clone()),
@@ -1875,34 +2074,46 @@ impl VideoStreamSession {
                         created_at: rev as f64,
                     });
                     for aoid in &ev.correlated_audio_obs_ids {
-                        next = next.with_edge_added(FastEdge {
-                            id: format!("edge:avcorr:{enid}:{aoid}:{rev}"),
-                            edge_type: EDGE_TYPE_CO_OCCURS_WITH.into(),
-                            sources: vec![enid.clone()],
-                            targets: vec![format!("obs:{aoid}")],
-                            weight: 1.0,
-                            properties: HashMap::from([
-                                ("stream_id".into(), sid.clone()),
-                                ("relation".into(), "temporal_correlation_only".into()),
-                                ("validity_state".into(), VALIDITY_ACTIVE.into()),
-                            ]),
-                            created_at: rev as f64,
-                        });
+                        let tgt = observation_node_id(aoid);
+                        if next
+                            .get_node(&tgt)
+                            .is_some_and(|n| n.lifecycle == VALIDITY_ACTIVE)
+                        {
+                            next = next.with_edge_added(FastEdge {
+                                id: format!("edge:avcorr:{enid}:{tgt}"),
+                                edge_type: EDGE_TYPE_CO_OCCURS_WITH.into(),
+                                sources: vec![enid.clone()],
+                                targets: vec![tgt],
+                                weight: 1.0,
+                                properties: HashMap::from([
+                                    ("stream_id".into(), sid.clone()),
+                                    ("relation".into(), "temporal_correlation_only".into()),
+                                    ("validity_state".into(), VALIDITY_ACTIVE.into()),
+                                ]),
+                                created_at: rev as f64,
+                            });
+                        }
                     }
                     for soid in &ev.correlated_sensor_obs_ids {
-                        next = next.with_edge_added(FastEdge {
-                            id: format!("edge:scorr:{enid}:{soid}:{rev}"),
-                            edge_type: EDGE_TYPE_CO_OCCURS_WITH.into(),
-                            sources: vec![enid.clone()],
-                            targets: vec![format!("obs:{soid}")],
-                            weight: 1.0,
-                            properties: HashMap::from([
-                                ("stream_id".into(), sid.clone()),
-                                ("relation".into(), "temporal_correlation_only".into()),
-                                ("validity_state".into(), VALIDITY_ACTIVE.into()),
-                            ]),
-                            created_at: rev as f64,
-                        });
+                        let tgt = observation_node_id(soid);
+                        if next
+                            .get_node(&tgt)
+                            .is_some_and(|n| n.lifecycle == VALIDITY_ACTIVE)
+                        {
+                            next = next.with_edge_added(FastEdge {
+                                id: format!("edge:scorr:{enid}:{tgt}"),
+                                edge_type: EDGE_TYPE_CO_OCCURS_WITH.into(),
+                                sources: vec![enid.clone()],
+                                targets: vec![tgt],
+                                weight: 1.0,
+                                properties: HashMap::from([
+                                    ("stream_id".into(), sid.clone()),
+                                    ("relation".into(), "temporal_correlation_only".into()),
+                                    ("validity_state".into(), VALIDITY_ACTIVE.into()),
+                                ]),
+                                created_at: rev as f64,
+                            });
+                        }
                     }
                 }
 
@@ -1981,11 +2192,23 @@ impl VideoStreamSession {
                     (None, false)
                 };
 
+                // P0.2 #4: Guarantee zero dangling active motion edges ever commit!
+                if let Err(violations) = verify_motion_graph_invariants(&next) {
+                    return Err(KernelError::Codec(format!(
+                        "motion_graph_invariant_violation: {}",
+                        violations.join("; ")
+                    )));
+                }
+
                 store.streams.insert(sid.clone(), st_final);
                 let encoded =
                     serde_json::to_string(&store).map_err(|e| KernelError::Codec(e.to_string()))?;
+                exts.insert(VIDEO_STATE_EXT_KEY.to_string(), encoded);
+                if migrated_legacy {
+                    exts.remove(VIDEO_DEDUP_EXT_KEY);
+                }
                 *graph = next;
-                Ok((Some(encoded), (pat_opt, consol, events_tx)))
+                Ok((pat_opt, consol, events_tx))
             })
             .map_err(|e| {
                 let s = format!("{e:?}");
@@ -1995,6 +2218,8 @@ impl VideoStreamSession {
                     VideoError::Conflict(s)
                 } else if s.contains("Denied") {
                     VideoError::PolicyDenied(s)
+                } else if s.contains("corrupt_") || s.contains("legacy_sealed") {
+                    VideoError::InvalidState(s)
                 } else if s.contains("invalid_obs_ref:") {
                     VideoError::InvalidFrame(s)
                 } else {
@@ -2030,16 +2255,11 @@ pub fn erase_stream_evidence(
 ) -> Result<usize, VideoError> {
     let sid = stream_id.to_string();
     runtime
-        .transact_graph_and_extension_with_rev(VIDEO_STATE_EXT_KEY, |rev, graph, prev_ext| {
+        .transact_graph_and_extensions_with_rev(|rev, graph, exts| {
             if let Some(guard) = pre_commit_guard {
                 guard()?;
             }
-            let mut store: VideoStateStore = match prev_ext {
-                Some(raw) => {
-                    serde_json::from_str(raw).map_err(|e| KernelError::Codec(e.to_string()))?
-                }
-                None => VideoStateStore::default(),
-            };
+            let (mut store, migrated_legacy) = load_video_state_store_from_exts(exts)?;
             // Replace rich stream checkpoint with minimal tombstone record ONLY!
             store.erased_streams.insert(sid.clone());
             store.streams.insert(
@@ -2056,6 +2276,7 @@ pub fn erase_stream_evidence(
             let mut erased_nodes = BTreeSet::new();
             let mut touched_concepts = BTreeSet::new();
 
+            // Pass 1: discover & erase all motion nodes belonging to `stream_id`.
             for n in graph.nodes.values() {
                 if matches!(
                     n.node_type.as_str(),
@@ -2086,8 +2307,8 @@ pub fn erase_stream_evidence(
                 }
             }
 
-            // Mark every edge owned by or referencing an erased node as ERASED.
-            let edges_to_erase: Vec<FastEdge> = next
+            // Pass 2: erase edges owned by `sid` or referencing any erased motion node BEFORE concept reduction.
+            let initial_edges: Vec<FastEdge> = next
                 .edges
                 .values()
                 .filter(|e| {
@@ -2097,7 +2318,7 @@ pub fn erase_stream_evidence(
                 })
                 .cloned()
                 .collect();
-            for mut e in edges_to_erase {
+            for mut e in initial_edges {
                 e.properties
                     .insert("validity_state".to_string(), VALIDITY_ERASED.to_string());
                 e.properties
@@ -2105,45 +2326,25 @@ pub fn erase_stream_evidence(
                 next = next.with_edge_added(e);
             }
 
-            // Shared-concept preservation (`V11`): recompute concepts retaining surviving evidence;
-            // erase ONLY concepts with zero remaining active OBSERVED_AS evidence!
+            // Pass 3 (`P0.3`): Recompute EVERY touched concept through the single evidence-driven reducer!
+            // Zero deleted `stream_id` written onto surviving concept nodes!
             let mut erased_concepts = BTreeSet::new();
             for cid in touched_concepts {
-                let surviving_obs: usize = next
-                    .edges
-                    .values()
-                    .filter(|e| {
-                        e.edge_type == EDGE_TYPE_OBSERVED_AS
-                            && e.properties.get("validity_state").map(String::as_str)
-                                != Some(VALIDITY_ERASED)
-                            && e.targets.first().map(String::as_str) == Some(cid.as_str())
-                            && e.sources.first().is_some_and(|src| {
-                                next.get_node(src)
-                                    .is_some_and(|sn| sn.lifecycle == VALIDITY_ACTIVE)
-                            })
-                    })
-                    .count();
-                if surviving_obs > 0 {
-                    if let Some(cnode) = next.get_node(&cid).cloned() {
-                        if cnode.node_type == NODE_TYPE_CONCEPT
-                            && cnode.lifecycle == VALIDITY_ACTIVE
-                        {
-                            if let Ok(mut rec) = node_to_concept(&cnode) {
-                                rec.member_count = surviving_obs as u64;
-                                rec.confidence = compute_calibrated_confidence(&rec);
-                                if let Ok(mut upd) = concept_to_node(&rec) {
-                                    upd.properties.insert(
-                                        "recomputed_after_stream_erasure".to_string(),
-                                        sid.clone(),
-                                    );
-                                    next = next.with_node_added(upd);
-                                }
-                            }
-                        }
+                let cnode_opt = next.get_node(&cid).cloned();
+                let Some(cnode) = cnode_opt else {
+                    continue;
+                };
+                if cnode.node_type != NODE_TYPE_CONCEPT || cnode.lifecycle != VALIDITY_ACTIVE {
+                    continue;
+                }
+                match recompute_motion_concept_from_graph(&next, &cid)
+                    .map_err(KernelError::Codec)?
+                {
+                    Some((rebuilt, _mc)) => {
+                        next = next.with_node_added(rebuilt);
                     }
-                } else {
-                    erased_concepts.insert(cid.clone());
-                    if let Some(cnode) = next.get_node(&cid) {
+                    None => {
+                        erased_concepts.insert(cid.clone());
                         next = next.with_node_added(FastNode {
                             id: cnode.id.clone(),
                             node_type: cnode.node_type.clone(),
@@ -2159,7 +2360,30 @@ pub fn erase_stream_evidence(
                 }
             }
 
-            // Transitively suspend skills depending on exclusively-erased concepts/nodes!
+            // Pass 4: erase EVERY edge incident on newly-erased concepts too (zero dangling edges!).
+            if !erased_concepts.is_empty() {
+                let concept_edges: Vec<FastEdge> = next
+                    .edges
+                    .values()
+                    .filter(|e| {
+                        e.properties.get("validity_state").map(String::as_str)
+                            != Some(VALIDITY_ERASED)
+                            && (e.sources.iter().any(|s| erased_concepts.contains(s))
+                                || e.targets.iter().any(|t| erased_concepts.contains(t)))
+                    })
+                    .cloned()
+                    .collect();
+                for mut e in concept_edges {
+                    e.properties
+                        .insert("validity_state".to_string(), VALIDITY_ERASED.to_string());
+                    e.properties
+                        .insert("erased_at_rev".to_string(), rev.to_string());
+                    next = next.with_edge_added(e);
+                }
+            }
+
+            // Pass 5: transitively suspend skills depending on erased nodes or newly-erased concepts
+            // without embedding the deleted `stream_id` in surviving metadata!
             let mut dep_roots = erased_nodes.clone();
             dep_roots.extend(erased_concepts);
             let affected_skills = traverse_dependent_skills(&next, &dep_roots);
@@ -2167,23 +2391,38 @@ pub fn erase_stream_evidence(
                 if let Some(mut snode) = next.get_node(&snid).cloned() {
                     snode.lifecycle = "SUSPENDED".to_string();
                     snode.properties.insert("active".into(), "false".into());
-                    snode
-                        .properties
-                        .insert("suspended_reason".into(), format!("stream_erased:{sid}"));
+                    snode.properties.insert(
+                        "suspended_reason".into(),
+                        "dependent_evidence_erased".into(),
+                    );
                     next = next.with_node_added(snode);
                 }
+            }
+
+            // Verify zero dangling active motion edges remain after erasure!
+            if let Err(violations) = verify_motion_graph_invariants(&next) {
+                return Err(KernelError::Codec(format!(
+                    "motion_graph_invariant_violation_after_erasure: {}",
+                    violations.join("; ")
+                )));
             }
 
             let erased_count = erased_nodes.len();
             let encoded =
                 serde_json::to_string(&store).map_err(|e| KernelError::Codec(e.to_string()))?;
+            exts.insert(VIDEO_STATE_EXT_KEY.to_string(), encoded);
+            if migrated_legacy {
+                exts.remove(VIDEO_DEDUP_EXT_KEY);
+            }
             *graph = next;
-            Ok((Some(encoded), erased_count))
+            Ok(erased_count)
         })
         .map_err(|e| {
             let s = format!("{e:?}");
             if s.contains("Denied") {
                 VideoError::PolicyDenied(s)
+            } else if s.contains("corrupt_") {
+                VideoError::InvalidState(s)
             } else {
                 VideoError::Storage(s)
             }

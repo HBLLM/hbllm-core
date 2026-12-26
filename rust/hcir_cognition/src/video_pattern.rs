@@ -17,12 +17,42 @@ use serde::{Deserialize, Serialize};
 
 use crate::mind_graph::{
     compute_calibrated_confidence, concept_node_id, concept_to_node, node_to_concept,
-    ConceptRecord, EDGE_TYPE_OBSERVED_AS, MIND_SCHEMA_VERSION, NODE_TYPE_CONCEPT, VALIDITY_ACTIVE,
+    observation_node_id, ConceptRecord, EDGE_TYPE_CO_OCCURS_WITH, EDGE_TYPE_DERIVED_FROM,
+    EDGE_TYPE_OBSERVED_AS, MIND_SCHEMA_VERSION, NODE_TYPE_CONCEPT, NODE_TYPE_OBSERVATION,
+    VALIDITY_ACTIVE, VALIDITY_ERASED,
 };
 use crate::video_motion::{
     MotionEventRecord, MotionIntervalRecord, MotionTrackRecord, TrackSample2D,
-    NODE_TYPE_MOTION_PATTERN, VIDEO_SCHEMA_VERSION,
+    NODE_TYPE_MOTION_EVENT, NODE_TYPE_MOTION_INTERVAL, NODE_TYPE_MOTION_PATTERN,
+    NODE_TYPE_MOTION_TRACK, VIDEO_SCHEMA_VERSION,
 };
+
+/// Canonical idempotent node ID for a motion track (`P0.2`).
+pub fn motion_track_node_id(track_id: &str) -> String {
+    if track_id.starts_with("mtrack:") {
+        track_id.to_string()
+    } else {
+        format!("mtrack:{track_id}")
+    }
+}
+
+/// Canonical idempotent node ID for a motion interval (`P0.2`).
+pub fn motion_interval_node_id(interval_id: &str) -> String {
+    if interval_id.starts_with("minterval:") {
+        interval_id.to_string()
+    } else {
+        format!("minterval:{interval_id}")
+    }
+}
+
+/// Canonical idempotent node ID for a motion event occurrence (`P0.2`).
+pub fn motion_event_node_id(event_id: &str) -> String {
+    if event_id.starts_with("mevent:") {
+        event_id.to_string()
+    } else {
+        format!("mevent:{event_id}")
+    }
+}
 
 pub const MAX_MOTION_PROTOTYPES: usize = 6;
 
@@ -56,6 +86,10 @@ pub struct TemporalSpatialRelation {
     pub relation: String,
     pub source_id: String,
     pub target_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_kind: Option<String>,
     pub start_ms: i64,
     pub end_ms: i64,
     pub confidence: f64,
@@ -205,7 +239,7 @@ pub fn extract_temporal_spatial_relations(
     let mut sorted_evs: Vec<&MotionEventRecord> = events.iter().collect();
     sorted_evs.sort_by_key(|e| e.pts_ms);
 
-    // Pairwise temporal event ordering (`BEFORE` / `AFTER` / `DURING` / `OVERLAPS`).
+    // Pairwise temporal event ordering (`BEFORE` / `AFTER` / `OVERLAPS`) using REAL occurrence IDs!
     for win in sorted_evs.windows(2) {
         let (a, b) = (win[0], win[1]);
         let (rel_ab, rel_ba) = if a.pts_ms < b.pts_ms {
@@ -213,10 +247,14 @@ pub fn extract_temporal_spatial_relations(
         } else {
             (REL_OVERLAPS, REL_OVERLAPS)
         };
+        let aid = motion_event_node_id(&a.event_id);
+        let bid = motion_event_node_id(&b.event_id);
         rels.push(TemporalSpatialRelation {
             relation: rel_ab.to_string(),
-            source_id: a.kind.clone(),
-            target_id: b.kind.clone(),
+            source_id: aid.clone(),
+            target_id: bid.clone(),
+            source_kind: Some(a.kind.clone()),
+            target_kind: Some(b.kind.clone()),
             start_ms: a.pts_ms,
             end_ms: b.pts_ms,
             confidence: 0.9,
@@ -225,8 +263,10 @@ pub fn extract_temporal_spatial_relations(
         });
         rels.push(TemporalSpatialRelation {
             relation: rel_ba.to_string(),
-            source_id: b.kind.clone(),
-            target_id: a.kind.clone(),
+            source_id: bid,
+            target_id: aid,
+            source_kind: Some(b.kind.clone()),
+            target_kind: Some(a.kind.clone()),
             start_ms: a.pts_ms,
             end_ms: b.pts_ms,
             confidence: 0.9,
@@ -235,13 +275,16 @@ pub fn extract_temporal_spatial_relations(
         });
     }
 
-    // Contact candidates & pairwise relative approach/separation trajectories.
+    // Contact candidates & pairwise relative approach/separation trajectories using REAL node IDs!
     for ev in &sorted_evs {
+        let eid = motion_event_node_id(&ev.event_id);
         if ev.kind == "contact_candidate" && ev.participants.len() >= 2 {
             rels.push(TemporalSpatialRelation {
                 relation: REL_CONTACT_CANDIDATE.to_string(),
-                source_id: ev.participants[0].clone(),
-                target_id: ev.participants[1].clone(),
+                source_id: motion_track_node_id(&ev.participants[0]),
+                target_id: motion_track_node_id(&ev.participants[1]),
+                source_kind: Some("track".to_string()),
+                target_kind: Some("track".to_string()),
                 start_ms: ev.pts_ms,
                 end_ms: ev.pts_ms,
                 confidence: 0.85,
@@ -252,8 +295,24 @@ pub fn extract_temporal_spatial_relations(
         for aid in &ev.correlated_audio_obs_ids {
             rels.push(TemporalSpatialRelation {
                 relation: REL_CORRELATES_WITH.to_string(),
-                source_id: ev.kind.clone(),
-                target_id: format!("obs:{aid}"),
+                source_id: eid.clone(),
+                target_id: observation_node_id(aid),
+                source_kind: Some(ev.kind.clone()),
+                target_kind: Some("audio_obs".to_string()),
+                start_ms: ev.pts_ms,
+                end_ms: ev.pts_ms,
+                confidence: 0.75,
+                independent_support: 1,
+                causal_promoted: false,
+            });
+        }
+        for sid in &ev.correlated_sensor_obs_ids {
+            rels.push(TemporalSpatialRelation {
+                relation: REL_CORRELATES_WITH.to_string(),
+                source_id: eid.clone(),
+                target_id: observation_node_id(sid),
+                source_kind: Some(ev.kind.clone()),
+                target_kind: Some("sensor_obs".to_string()),
                 start_ms: ev.pts_ms,
                 end_ms: ev.pts_ms,
                 confidence: 0.75,
@@ -296,8 +355,10 @@ pub fn extract_temporal_spatial_relations(
                 };
                 rels.push(TemporalSpatialRelation {
                     relation: rel_kind.to_string(),
-                    source_id: ta.track_id.clone(),
-                    target_id: tb.track_id.clone(),
+                    source_id: motion_track_node_id(&ta.track_id),
+                    target_id: motion_track_node_id(&tb.track_id),
+                    source_kind: Some("track".to_string()),
+                    target_kind: Some("track".to_string()),
                     start_ms: first.0,
                     end_ms: last.0,
                     confidence: 0.85,
@@ -326,8 +387,10 @@ pub fn extract_temporal_spatial_relations(
                 };
                 rels.push(TemporalSpatialRelation {
                     relation: kind.to_string(),
-                    source_id: b.interval_id.clone(),
-                    target_id: a.interval_id.clone(),
+                    source_id: motion_interval_node_id(&b.interval_id),
+                    target_id: motion_interval_node_id(&a.interval_id),
+                    source_kind: Some(b.kind.clone()),
+                    target_kind: Some(a.kind.clone()),
                     start_ms: b.start_ms,
                     end_ms: a.end_ms.min(b.end_ms),
                     confidence: 0.85,
@@ -770,11 +833,102 @@ pub struct MotionConsolidationContext<'a> {
     pub rev: u64,
 }
 
-/// Consolidate an incoming [`OrderedMotionPattern`] into `graph` (`Phase 3 #11`, `V18`):
+/// Single evidence-driven reducer recomputing a motion concept's counts, independent sources,
+/// time bounds, and calibrated confidence from surviving `ACTIVE` `OBSERVED_AS` memberships (`P0.3`).
+/// Returns `Ok(None)` when zero active motion or non-motion evidence remains.
+pub fn recompute_motion_concept_from_graph(
+    graph: &GraphState,
+    concept_id: &str,
+) -> Result<Option<(FastNode, usize)>, String> {
+    let cid = concept_node_id(concept_id);
+    let Some(cnode) = graph.get_node(&cid) else {
+        return Ok(None);
+    };
+    let mut rec = node_to_concept(cnode)?;
+    let mut active_members: BTreeSet<String> = BTreeSet::new();
+    let mut motion_count = 0usize;
+    let mut sources: BTreeSet<String> = BTreeSet::new();
+    let mut min_created: Option<i64> = None;
+    let mut max_obs: Option<i64> = None;
+
+    for e in graph.edges.values() {
+        if e.edge_type != EDGE_TYPE_OBSERVED_AS {
+            continue;
+        }
+        if e.properties.get("validity_state").map(String::as_str) == Some(VALIDITY_ERASED) {
+            continue;
+        }
+        if e.targets.first().map(String::as_str) != Some(cid.as_str()) {
+            continue;
+        }
+        let Some(src_id) = e.sources.first() else {
+            continue;
+        };
+        let Some(sn) = graph.get_node(src_id) else {
+            continue;
+        };
+        if sn.lifecycle != VALIDITY_ACTIVE {
+            continue;
+        }
+        if !active_members.insert(src_id.clone()) {
+            continue;
+        }
+        if sn.node_type == NODE_TYPE_MOTION_PATTERN {
+            motion_count += 1;
+        }
+        if let Some(sid) = sn.properties.get("source_id") {
+            if !sid.trim().is_empty() {
+                sources.insert(sid.clone());
+            }
+        } else if sn.node_type == NODE_TYPE_OBSERVATION {
+            if let Ok(orec) = crate::mind_graph::node_to_observation(sn) {
+                sources.insert(orec.source_id);
+                min_created =
+                    Some(min_created.map_or(orec.acquisition_ms, |m| m.min(orec.acquisition_ms)));
+                max_obs = Some(max_obs.map_or(orec.acquisition_ms, |m| m.max(orec.acquisition_ms)));
+            }
+        }
+        if let Some(cm) = sn
+            .properties
+            .get("created_ms")
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            min_created = Some(min_created.map_or(cm, |m| m.min(cm)));
+        }
+        if let Some(lm) = sn
+            .properties
+            .get("last_observed_ms")
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            max_obs = Some(max_obs.map_or(lm, |m| m.max(lm)));
+        }
+    }
+
+    if active_members.is_empty() {
+        return Ok(None);
+    }
+    rec.member_count = active_members.len() as u64;
+    rec.independent_sources = sources;
+    if let Some(cm) = min_created {
+        rec.created_ms = cm;
+    }
+    if let Some(lm) = max_obs {
+        rec.last_observed_ms = lm;
+    }
+    rec.provisional = false;
+    rec.confidence = compute_calibrated_confidence(&rec);
+    let mut updated = concept_to_node(&rec)?;
+    updated
+        .properties
+        .insert("motion_count".to_string(), motion_count.to_string());
+    Ok(Some((updated, motion_count)))
+}
+
+/// Consolidate an incoming [`OrderedMotionPattern`] into `graph` (`Phase 3 #11`, `P0.2`, `P0.3`, `V18`):
 /// - Repeated compatible movement experiences **strengthen** the matched existing `concept_node`
-///   (bounded `MAX_MOTION_PROTOTYPES = 6`) instead of spawning a new concept per clip!
-/// - Unmatched or ambiguous observations form a new anonymous concept (provisional if ambiguous).
-/// - Always stores the `motion_pattern_node` tied to the specific `experience_id` & `stream_id`.
+///   via the single [`recompute_motion_concept_from_graph`] reducer (bounded `MAX_MOTION_PROTOTYPES = 6`)!
+/// - Resolves every temporal/spatial relation endpoint strictly against real `ACTIVE` nodes in `graph`
+///   before emitting any edge (zero active dangling edges!).
 pub fn consolidate_motion_pattern_into_graph(
     graph: &GraphState,
     ctx: &MotionConsolidationContext<'_>,
@@ -789,25 +943,9 @@ pub fn consolidate_motion_pattern_into_graph(
     let matched = match_ordered_pattern(graph, pattern, cfg);
     let mut next = graph.clone();
     let (concept_id, consolidated) = if let Some(ref existing_cid) = matched.accepted_concept_id {
-        let cnode = next
-            .get_node(existing_cid)
-            .ok_or_else(|| format!("matched concept {existing_cid} missing"))?;
-        let mut rec = node_to_concept(cnode)?;
-        rec.member_count = rec.member_count.saturating_add(1);
-        rec.independent_sources.insert(source_id.to_string());
-        rec.last_observed_ms = rec.last_observed_ms.max(last_observed_ms);
-        rec.provisional = false;
-        rec.confidence = compute_calibrated_confidence(&rec);
-        let mut updated_cnode = concept_to_node(&rec)?;
-        let prev_mc = updated_cnode
-            .properties
-            .get("motion_count")
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        updated_cnode
-            .properties
-            .insert("motion_count".to_string(), (prev_mc + 1).to_string());
-        next = next.with_node_added(updated_cnode);
+        if next.get_node(existing_cid).is_none() {
+            return Err(format!("matched concept {existing_cid} missing"));
+        }
         (existing_cid.clone(), true)
     } else {
         let new_cid = format!(
@@ -843,7 +981,7 @@ pub fn consolidate_motion_pattern_into_graph(
         let mut cnode = concept_to_node(&concept)?;
         cnode
             .properties
-            .insert("motion_count".to_string(), "1".to_string());
+            .insert("motion_count".to_string(), "0".to_string());
         next = next.with_node_added(cnode);
         (full_cid, false)
     };
@@ -867,6 +1005,9 @@ pub fn consolidate_motion_pattern_into_graph(
             properties: HashMap::from([
                 ("schema_version".into(), VIDEO_SCHEMA_VERSION.into()),
                 ("stream_id".into(), stream_id.to_string()),
+                ("source_id".into(), source_id.to_string()),
+                ("created_ms".into(), created_ms.to_string()),
+                ("last_observed_ms".into(), last_observed_ms.to_string()),
                 ("experience_id".into(), pattern.experience_id.clone()),
                 ("pattern_id".into(), pattern.pattern_id.clone()),
                 ("concept_id".into(), concept_id.clone()),
@@ -918,31 +1059,142 @@ pub fn consolidate_motion_pattern_into_graph(
         });
     }
 
-    // Persist learned typed temporal/spatial relation edges without overwriting history.
+    // Recompute the concept through the single evidence-driven reducer (fixes motion_count & sources!).
+    if let Some((reduced_node, _mc)) = recompute_motion_concept_from_graph(&next, &concept_id)? {
+        next = next.with_node_added(reduced_node);
+    }
+
+    // Persist learned typed temporal/spatial relation edges ONLY when BOTH endpoints exist & are ACTIVE (`P0.2`)!
+    let mut deferred_relations = 0usize;
     for (ri, rel) in pattern.relative_relations.iter().enumerate() {
+        let src_ok = next
+            .get_node(&rel.source_id)
+            .is_some_and(|n| n.lifecycle == VALIDITY_ACTIVE);
+        let tgt_ok = next
+            .get_node(&rel.target_id)
+            .is_some_and(|n| n.lifecycle == VALIDITY_ACTIVE);
+        if !src_ok || !tgt_ok {
+            deferred_relations += 1;
+            continue;
+        }
         let edge_id = format!("edge:trel:{}:{ri}:{rev}", pattern.experience_id);
+        let mut props = HashMap::from([
+            ("schema_version".into(), MIND_SCHEMA_VERSION.into()),
+            ("stream_id".into(), stream_id.to_string()),
+            ("concept_id".into(), concept_id.clone()),
+            ("start_ms".into(), rel.start_ms.to_string()),
+            ("end_ms".into(), rel.end_ms.to_string()),
+            ("causal_promoted".into(), rel.causal_promoted.to_string()),
+            ("validity_state".into(), VALIDITY_ACTIVE.into()),
+        ]);
+        if let Some(ref sk) = rel.source_kind {
+            props.insert("source_kind".into(), sk.clone());
+        }
+        if let Some(ref tk) = rel.target_kind {
+            props.insert("target_kind".into(), tk.clone());
+        }
         next = next.with_edge_added(FastEdge {
             id: edge_id,
             edge_type: rel.relation.clone(),
             sources: vec![rel.source_id.clone()],
             targets: vec![rel.target_id.clone()],
             weight: rel.confidence,
-            properties: HashMap::from([
-                ("schema_version".into(), MIND_SCHEMA_VERSION.into()),
-                ("stream_id".into(), stream_id.to_string()),
-                ("concept_id".into(), concept_id.clone()),
-                ("start_ms".into(), rel.start_ms.to_string()),
-                ("end_ms".into(), rel.end_ms.to_string()),
-                ("causal_promoted".into(), rel.causal_promoted.to_string()),
-                ("validity_state".into(), VALIDITY_ACTIVE.into()),
-            ]),
+            properties: props,
             created_at: rev as f64,
         });
     }
+    if deferred_relations > 0 {
+        if let Some(mut pnode) = next.get_node(&pnid).cloned() {
+            pnode.properties.insert(
+                "deferred_relation_count".into(),
+                deferred_relations.to_string(),
+            );
+            next = next.with_node_added(pnode);
+        }
+    }
 
-    // Sanity check unused import silence on NODE_TYPE_CONCEPT
     let _ = NODE_TYPE_CONCEPT;
     Ok((next, concept_id, consolidated))
+}
+
+/// Graph invariant checker (`P0.2 #4`): verifies every `ACTIVE` motion-related edge
+/// resolves to existing `ACTIVE` source and target nodes (zero dangling active edges!).
+pub fn verify_motion_graph_invariants(graph: &GraphState) -> Result<(), Vec<String>> {
+    let motion_edge_types: &[&str] = &[
+        REL_BEFORE,
+        REL_AFTER,
+        REL_DURING,
+        REL_OVERLAPS,
+        REL_MOVES_RELATIVE_TO,
+        REL_APPROACHES,
+        REL_SEPARATES,
+        REL_CONTACT_CANDIDATE,
+        REL_CORRELATES_WITH,
+        REL_PREDICTS,
+        REL_CAUSES_HYPOTHESIS,
+        EDGE_TYPE_CO_OCCURS_WITH,
+        EDGE_TYPE_DERIVED_FROM,
+        EDGE_TYPE_OBSERVED_AS,
+    ];
+    let is_motion_node = |n: &FastNode| {
+        matches!(
+            n.node_type.as_str(),
+            NODE_TYPE_MOTION_TRACK
+                | NODE_TYPE_MOTION_INTERVAL
+                | NODE_TYPE_MOTION_EVENT
+                | NODE_TYPE_MOTION_PATTERN
+        )
+    };
+    let mut violations = Vec::new();
+    for e in graph.edges.values() {
+        if !motion_edge_types.contains(&e.edge_type.as_str()) {
+            continue;
+        }
+        if e.properties.get("validity_state").map(String::as_str) == Some(VALIDITY_ERASED) {
+            continue;
+        }
+        let touches_motion_prefix = e.sources.iter().chain(e.targets.iter()).any(|id| {
+            id.starts_with("mtrack:")
+                || id.starts_with("minterval:")
+                || id.starts_with("mevent:")
+                || id.starts_with("mpattern:")
+                || graph.get_node(id).is_some_and(is_motion_node)
+        });
+        if !touches_motion_prefix {
+            continue;
+        }
+        for s in &e.sources {
+            match graph.get_node(s) {
+                None => violations.push(format!(
+                    "dangling active edge {} ({}): missing source {s}",
+                    e.id, e.edge_type
+                )),
+                Some(n) if n.lifecycle != VALIDITY_ACTIVE => violations.push(format!(
+                    "inactive source on active edge {} ({}): {s} lifecycle={}",
+                    e.id, e.edge_type, n.lifecycle
+                )),
+                Some(_) => {}
+            }
+        }
+        for t in &e.targets {
+            match graph.get_node(t) {
+                None => violations.push(format!(
+                    "dangling active edge {} ({}): missing target {t}",
+                    e.id, e.edge_type
+                )),
+                Some(n) if n.lifecycle != VALIDITY_ACTIVE => violations.push(format!(
+                    "inactive target on active edge {} ({}): {t} lifecycle={}",
+                    e.id, e.edge_type, n.lifecycle
+                )),
+                Some(_) => {}
+            }
+        }
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
 }
 
 /// Evaluate prefix-only predictions strictly against withheld ground-truth suffix samples (`Phase 3 #13`).

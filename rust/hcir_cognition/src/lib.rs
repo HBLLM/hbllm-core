@@ -108,12 +108,13 @@ pub use video_motion::{
 pub use video_pattern::{
     build_ordered_motion_pattern, consolidate_motion_pattern_into_graph, detect_repetition_count,
     evaluate_prefix_prediction, extract_temporal_spatial_relations, match_ordered_pattern,
-    promote_causal_hypothesis, score_ordered_patterns, MotionConsolidationContext,
-    MotionMatchConfig, OrderedMotionPattern, OrderedSegmentFeature, PatternCandidate,
-    PatternMatchResult, PredictionEvaluation, TemporalSpatialRelation, MAX_MOTION_PROTOTYPES,
-    REL_AFTER, REL_APPROACHES, REL_BEFORE, REL_CAUSES_HYPOTHESIS, REL_CONTACT_CANDIDATE,
-    REL_CORRELATES_WITH, REL_DURING, REL_MOVES_RELATIVE_TO, REL_OVERLAPS, REL_PREDICTS,
-    REL_SEPARATES,
+    motion_event_node_id, motion_interval_node_id, motion_track_node_id, promote_causal_hypothesis,
+    recompute_motion_concept_from_graph, score_ordered_patterns, verify_motion_graph_invariants,
+    MotionConsolidationContext, MotionMatchConfig, OrderedMotionPattern, OrderedSegmentFeature,
+    PatternCandidate, PatternMatchResult, PredictionEvaluation, TemporalSpatialRelation,
+    MAX_MOTION_PROTOTYPES, REL_AFTER, REL_APPROACHES, REL_BEFORE, REL_CAUSES_HYPOTHESIS,
+    REL_CONTACT_CANDIDATE, REL_CORRELATES_WITH, REL_DURING, REL_MOVES_RELATIVE_TO, REL_OVERLAPS,
+    REL_PREDICTS, REL_SEPARATES,
 };
 pub use world::{
     AbductiveHypothesis, AutonomyCalibrationHistory, CalibrationRecord, CausalLaw, ClaimEntry,

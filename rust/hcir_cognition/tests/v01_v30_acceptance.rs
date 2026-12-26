@@ -567,16 +567,21 @@ fn v11_shared_concept_survives_and_recomputes_on_partial_erasure() {
     drop(rt);
     let rt2 = open_rt(&dir);
     let snap = rt2.workspace().read_view().snapshot().unwrap();
+    let cnode_surv = snap.get_node(&cid).unwrap();
     assert_eq!(
-        snap.get_node(&cid).unwrap().lifecycle,
-        VALIDITY_ACTIVE,
+        cnode_surv.lifecycle, VALIDITY_ACTIVE,
         "shared concept MUST survive partial erasure"
     );
-    assert!(snap
-        .get_node(&cid)
-        .unwrap()
+    assert!(!cnode_surv
         .properties
         .contains_key("recomputed_after_stream_erasure"));
+    assert_eq!(
+        cnode_surv
+            .properties
+            .get("motion_count")
+            .map(String::as_str),
+        Some("1")
+    );
     assert!(list_active_motion_events(&snap, Some("s-shared-a")).is_empty());
     assert!(!list_active_motion_events(&snap, Some("s-shared-b")).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
@@ -762,6 +767,8 @@ fn v18_repeated_experiences_consolidate_single_concept() {
         relation: REL_CORRELATES_WITH.into(),
         source_id: "e1".into(),
         target_id: "e2".into(),
+        source_kind: None,
+        target_kind: None,
         start_ms: 0,
         end_ms: 100,
         confidence: 0.8,

@@ -658,9 +658,52 @@ impl WorkspaceRuntime {
         self.host.durable_replay_count(&self.ws)
     }
 
-    /// Atomically mutate graph state and a validated optional extension inside one
-    /// write-ahead durable transaction, preserving document-owned node invariants.
-    /// Atomically mutate graph state and an optional extension inside one M1 transaction,
+    /// Atomically mutate graph state and multiple validated optional extensions inside one
+    /// write-ahead durable M1 transaction, passing the authoritative `base_rev` resolved
+    /// under the snapshot + partition locks (enables atomic legacy-key migration).
+    pub fn transact_graph_and_extensions_with_rev<F, R>(
+        &mut self,
+        mutate: F,
+    ) -> Result<R, KernelError>
+    where
+        F: FnOnce(
+            u64,
+            &mut hbllm_hcir_graph::GraphState,
+            &mut BTreeMap<String, String>,
+        ) -> Result<R, KernelError>,
+    {
+        self.ensure_not_fenced()?;
+        let _lock = crate::store::acquire_snapshot_os_lock(&self.snapshot_path)?;
+        let tx_lock = self.host.partition_tx_lock(&self.ws)?;
+        let _tx_guard = tx_lock.lock();
+        self.sync_disk_if_clean_locked()?;
+
+        let (base_rev, mut candidate) = self.host.capture_candidate(&self.ws)?;
+        let before_exts = candidate.optional_extensions.clone();
+        let mut next_graph = candidate.graph.snapshot();
+        let mut next_exts = before_exts.clone();
+        let out = mutate(base_rev, &mut next_graph, &mut next_exts)?;
+        for (k, v) in &next_exts {
+            if before_exts.get(k) != Some(v) {
+                validate_extension_key(k)?;
+            }
+        }
+        for k in before_exts.keys() {
+            if !next_exts.contains_key(k) {
+                validate_extension_key(k)?;
+            }
+        }
+        candidate.replace_graph_preserving_ownership(next_graph)?;
+        candidate.optional_extensions = next_exts;
+        candidate.tx_revision = candidate
+            .tx_revision
+            .checked_add(1)
+            .ok_or(KernelError::Exhausted)?;
+        self.save_and_install_candidate_locked(base_rev, candidate)?;
+        Ok(out)
+    }
+
+    /// Atomically mutate graph state and a single validated optional extension inside one M1 transaction,
     /// passing the authoritative `base_rev` resolved under the snapshot + partition locks (`B3`).
     pub fn transact_graph_and_extension_with_rev<F, R>(
         &mut self,
@@ -675,28 +718,14 @@ impl WorkspaceRuntime {
         ) -> Result<(Option<String>, R), KernelError>,
     {
         validate_extension_key(extension_key)?;
-        self.ensure_not_fenced()?;
-        let _lock = crate::store::acquire_snapshot_os_lock(&self.snapshot_path)?;
-        let tx_lock = self.host.partition_tx_lock(&self.ws)?;
-        let _tx_guard = tx_lock.lock();
-        self.sync_disk_if_clean_locked()?;
-
-        let (base_rev, mut candidate) = self.host.capture_candidate(&self.ws)?;
-        let mut next_graph = candidate.graph.snapshot();
-        let prev_ext = candidate.optional_extensions.get(extension_key).cloned();
-        let (next_ext, out) = mutate(base_rev, &mut next_graph, prev_ext.as_deref())?;
-        candidate.replace_graph_preserving_ownership(next_graph)?;
-        if let Some(val) = next_ext {
-            candidate
-                .optional_extensions
-                .insert(extension_key.to_string(), val);
-        }
-        candidate.tx_revision = candidate
-            .tx_revision
-            .checked_add(1)
-            .ok_or(KernelError::Exhausted)?;
-        self.save_and_install_candidate_locked(base_rev, candidate)?;
-        Ok(out)
+        self.transact_graph_and_extensions_with_rev(|base_rev, next_graph, exts| {
+            let prev_ext = exts.get(extension_key).cloned();
+            let (next_ext, out) = mutate(base_rev, next_graph, prev_ext.as_deref())?;
+            if let Some(val) = next_ext {
+                exts.insert(extension_key.to_string(), val);
+            }
+            Ok(out)
+        })
     }
 
     pub fn transact_graph_and_extension<F, R>(
