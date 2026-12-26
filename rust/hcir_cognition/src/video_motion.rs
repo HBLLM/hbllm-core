@@ -21,12 +21,8 @@
 //!   dependent skills while preserving & recomputing concepts shared with surviving streams.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::io::Read;
-use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use hbllm_hcir_graph::{FastEdge, FastNode, GraphState};
 use hbllm_hcir_kernel::{KernelError, ReadView, WorkspaceRuntime};
@@ -43,6 +39,7 @@ use crate::mind_graph::{
     MIND_SCHEMA_VERSION, NODE_TYPE_CONCEPT, VALIDITY_ACTIVE, VALIDITY_ERASED,
 };
 use crate::multimodal_cycle::{is_permitted_for_learning, RawAudioStimulus, RawSensorStimulus};
+pub use crate::video_decoder::{decode_video_streaming, demux_video_with_ffmpeg};
 use crate::video_pattern::{
     build_ordered_motion_pattern, consolidate_motion_pattern_into_graph, match_ordered_pattern,
     motion_event_node_id, motion_interval_node_id, motion_track_node_id,
@@ -99,13 +96,19 @@ pub enum VideoJobState {
     Erased,
 }
 
-/// Measured resource usage emitted by bounded streaming decoding (`Phase 1 #5`).
+/// Measured resource usage emitted by bounded streaming decoding (`Phase 1 #5`, `P0.6`).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ResourceUsage {
     pub peak_buffer_bytes: usize,
+    #[serde(default)]
+    pub scratch_buffer_bytes: usize,
+    #[serde(default)]
+    pub retained_frame_bytes: usize,
     pub total_bytes_read: usize,
     pub frames_decoded: usize,
     pub decode_ms: u64,
+    #[serde(default)]
+    pub stderr_bytes_captured: usize,
 }
 
 /// Options for bounded streaming `ffmpeg` decoding (`Phase 1 #5`, `V07`).
@@ -135,10 +138,12 @@ pub struct VideoFramePixel {
 }
 
 impl VideoFramePixel {
+    /// Content + interpretation digest including `keyframe` & `discontinuity` flags (`P0.4 #3`).
     pub fn digest(&self) -> String {
         let mut h = blake3::Hasher::new();
         h.update(&self.frame_seq.to_le_bytes());
         h.update(&self.pts_ms.to_le_bytes());
+        h.update(&[u8::from(self.keyframe), u8::from(self.discontinuity)]);
         h.update(&self.width.to_le_bytes());
         h.update(&self.height.to_le_bytes());
         h.update(&self.rgba);
@@ -346,6 +351,17 @@ pub struct VideoStreamState {
     pub legacy_sealed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_source_key: Option<String>,
+    /// Pinned timebase for stream generation (`P0.4 #3`).
+    #[serde(default)]
+    pub time_base_num: u32,
+    #[serde(default)]
+    pub time_base_den: u32,
+    /// Bounded early-closed tracks held until stream finalization (`P0.4 #1`, cleared on Complete).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    finished_tracks_buf: Vec<ActiveTrackState>,
+    /// Bounded recent contact window for cross-packet debouncing (`P0.4 #1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recent_contacts: Vec<MotionEventRecord>,
 }
 
 /// Exact legacy `5cf87ca2` `hcir.video_dedup.v1` extension schema (`P0.1`).
@@ -449,220 +465,6 @@ pub struct VideoIngestReport {
     pub pattern: Option<OrderedMotionPattern>,
     pub consolidated_existing_concept: bool,
     pub cancelled: bool,
-}
-
-/// Bounded streaming FFmpeg decoder reading one frame at a time (`Phase 1 #5`, `V07`, `V21`).
-/// Never collects whole decoded stdout in memory; enforces `max_decoded_bytes`, `timeout_ms`,
-/// and live `cancelled`, reaping the child process cleanly on exit/abort.
-pub fn decode_video_streaming(
-    video_path: &Path,
-    ffmpeg_bin: Option<&str>,
-    opts: &StreamingDecodeOptions,
-    cancelled: &AtomicBool,
-) -> Result<(VideoClipPacket, ResourceUsage), VideoError> {
-    if !video_path.is_file() {
-        return Err(VideoError::InvalidFrame(format!(
-            "video file not found: {}",
-            video_path.display()
-        )));
-    }
-    if opts.max_frames == 0 || opts.max_frames > MAX_DEFAULT_FRAMES * 4 {
-        return Err(VideoError::LimitExceeded(format!(
-            "max_frames {} out of bounds",
-            opts.max_frames
-        )));
-    }
-    if opts.width == 0
-        || opts.height == 0
-        || opts.width > MAX_DEFAULT_DIM
-        || opts.height > MAX_DEFAULT_DIM
-    {
-        return Err(VideoError::LimitExceeded(format!(
-            "dimensions {}x{} out of bounds",
-            opts.width, opts.height
-        )));
-    }
-    let frame_bytes = (opts.width as usize)
-        .checked_mul(opts.height as usize)
-        .and_then(|p| p.checked_mul(4))
-        .ok_or_else(|| VideoError::InvalidFrame("frame byte size overflow".to_string()))?;
-    if opts.max_decoded_bytes < frame_bytes {
-        return Err(VideoError::LimitExceeded(format!(
-            "max_decoded_bytes {} smaller than one frame ({frame_bytes} bytes)",
-            opts.max_decoded_bytes
-        )));
-    }
-    let bin = ffmpeg_bin.unwrap_or("ffmpeg");
-    let probe = Command::new(bin).arg("-version").output();
-    if probe.is_err() || !probe.as_ref().is_ok_and(|o| o.status.success()) {
-        return Err(VideoError::ProviderUnavailable(format!(
-            "provider_unavailable: ffmpeg binary {bin:?} not found or not executable"
-        )));
-    }
-    let eff_fps = opts.fps.clamp(0.5, 60.0);
-    let t0 = Instant::now();
-    let deadline = t0 + Duration::from_millis(opts.timeout_ms.max(100));
-    let mut child = Command::new(bin)
-        .args([
-            "-v",
-            "error",
-            "-i",
-            &video_path.to_string_lossy(),
-            "-vf",
-            &format!("fps={eff_fps},scale={}:{}", opts.width, opts.height),
-            "-frames:v",
-            &opts.max_frames.to_string(),
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "-",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| VideoError::ProviderUnavailable(format!("ffmpeg spawn failed: {e}")))?;
-
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| VideoError::ProviderUnavailable("ffmpeg stdout unavailable".to_string()))?;
-    let mut frames = Vec::new();
-    let mut frame_buf = vec![0u8; frame_bytes];
-    let mut total_bytes = 0usize;
-    let peak_buf = frame_bytes;
-
-    let cleanup = |mut c: std::process::Child| {
-        let _ = c.kill();
-        let _ = c.wait();
-    };
-
-    for idx in 0..opts.max_frames {
-        if cancelled.load(Ordering::SeqCst) {
-            cleanup(child);
-            return Err(VideoError::Cancelled);
-        }
-        if Instant::now() > deadline {
-            cleanup(child);
-            return Err(VideoError::Timeout(format!(
-                "ffmpeg decode exceeded {} ms",
-                opts.timeout_ms
-            )));
-        }
-        let mut read_so_far = 0usize;
-        let mut eof = false;
-        while read_so_far < frame_bytes {
-            match stdout.read(&mut frame_buf[read_so_far..]) {
-                Ok(0) => {
-                    eof = true;
-                    break;
-                }
-                Ok(n) => read_so_far += n,
-                Err(e) => {
-                    cleanup(child);
-                    return Err(VideoError::InvalidFrame(format!("ffmpeg read failed: {e}")));
-                }
-            }
-        }
-        if eof && read_so_far == 0 {
-            break;
-        }
-        if read_so_far < frame_bytes {
-            cleanup(child);
-            return Err(VideoError::InvalidFrame(
-                "truncated video frame from decoder".to_string(),
-            ));
-        }
-        total_bytes = total_bytes.saturating_add(frame_bytes);
-        if total_bytes > opts.max_decoded_bytes {
-            cleanup(child);
-            return Err(VideoError::LimitExceeded(format!(
-                "decoded bytes {total_bytes} exceeded max_decoded_bytes {}",
-                opts.max_decoded_bytes
-            )));
-        }
-        let pts_ms = opts
-            .pts_offset_ms
-            .saturating_add(((idx as f64 / eff_fps) * 1000.0).round() as i64);
-        frames.push(VideoFramePixel {
-            pts_ms,
-            frame_seq: idx as u64,
-            keyframe: idx == 0,
-            discontinuity: false,
-            width: opts.width,
-            height: opts.height,
-            rgba: frame_buf.clone(),
-        });
-    }
-    let status = child
-        .wait()
-        .map_err(|e| VideoError::ProviderUnavailable(format!("ffmpeg wait failed: {e}")))?;
-    if !status.success() && frames.is_empty() {
-        return Err(VideoError::InvalidFrame(format!(
-            "ffmpeg exited non-zero: {status}"
-        )));
-    }
-    if frames.is_empty() {
-        return Err(VideoError::InvalidFrame(
-            "decoded video produced zero frames".to_string(),
-        ));
-    }
-    let usage = ResourceUsage {
-        peak_buffer_bytes: peak_buf,
-        total_bytes_read: total_bytes,
-        frames_decoded: frames.len(),
-        decode_ms: t0.elapsed().as_millis() as u64,
-    };
-    Ok((
-        VideoClipPacket {
-            stream_id: opts.stream_id.clone(),
-            time_base_num: 1,
-            time_base_den: 1000,
-            source_clock: opts.source_clock.clone(),
-            source_id: format!("ffmpeg:{bin}"),
-            media_format: "ffmpeg_raw_rgba".to_string(),
-            allowed_use: "learning".to_string(),
-            provenance: "ffmpeg_streaming_demux".to_string(),
-            max_frames: opts.max_frames,
-            max_width: opts.width,
-            max_height: opts.height,
-            frames,
-            ..Default::default()
-        },
-        usage,
-    ))
-}
-
-/// Convenience wrapper delegating strictly to [`decode_video_streaming`] (zero whole-output buffering).
-#[allow(clippy::too_many_arguments)]
-pub fn demux_video_with_ffmpeg(
-    video_path: &Path,
-    ffmpeg_bin: Option<&str>,
-    fps: f64,
-    max_frames: usize,
-    width: u32,
-    height: u32,
-    stream_id: &str,
-    source_clock: &str,
-) -> Result<VideoClipPacket, VideoError> {
-    let cancel = AtomicBool::new(false);
-    let (pkt, _) = decode_video_streaming(
-        video_path,
-        ffmpeg_bin,
-        &StreamingDecodeOptions {
-            fps,
-            max_frames,
-            width,
-            height,
-            max_decoded_bytes: MAX_DEFAULT_DECODED_BYTES,
-            timeout_ms: 15_000,
-            pts_offset_ms: 0,
-            stream_id: stream_id.to_string(),
-            source_clock: source_clock.to_string(),
-        },
-        &cancel,
-    )?;
-    Ok(pkt)
 }
 
 /// Validate packet bounds, policy eligibility, and frame dimensions (`MT01`).
@@ -1338,12 +1140,34 @@ impl VideoStreamSession {
             scene_generation: 0,
             source_id: packet.source_id.clone(),
             clock_domain: packet.source_clock.clone(),
+            time_base_num: packet.time_base_num,
+            time_base_den: packet.time_base_den,
             width: packet.frames[0].width,
             height: packet.frames[0].height,
             retention_policy: packet.retention_policy.clone(),
             job_state: VideoJobState::Pending,
             ..Default::default()
         });
+        if prior_opt.is_some()
+            && !st.legacy_sealed
+            && (st.source_id != packet.source_id
+                || st.clock_domain != packet.source_clock
+                || (st.time_base_num != 0 && st.time_base_num != packet.time_base_num)
+                || (st.time_base_den != 0 && st.time_base_den != packet.time_base_den))
+        {
+            return Err(VideoError::Conflict(format!(
+                "stream_metadata_conflict: stream {:?} pinned to source={:?}/clock={:?}/tb={}/{}, got source={:?}/clock={:?}/tb={}/{}",
+                packet.stream_id,
+                st.source_id,
+                st.clock_domain,
+                st.time_base_num,
+                st.time_base_den,
+                packet.source_id,
+                packet.source_clock,
+                packet.time_base_num,
+                packet.time_base_den
+            )));
+        }
         if st.width == 0 && st.height == 0 && st.legacy_sealed {
             st.width = packet.frames[0].width;
             st.height = packet.frames[0].height;
@@ -1405,7 +1229,11 @@ impl VideoStreamSession {
             unique_frames.push((f, dig));
         }
 
-        if unique_frames.is_empty() {
+        // P0.4 #2: Finalize an open Running stream even when replayed tail has 0 unique frames!
+        let finalize_only = unique_frames.is_empty()
+            && packet.finalize_stream
+            && st.job_state == VideoJobState::Running;
+        if unique_frames.is_empty() && !finalize_only {
             return Ok(VideoIngestReport {
                 stream_id: packet.stream_id.clone(),
                 job_state: st.job_state,
@@ -1422,6 +1250,12 @@ impl VideoStreamSession {
                 cancelled: false,
             });
         }
+        if !unique_frames.is_empty() && st.job_state == VideoJobState::Completed {
+            return Err(VideoError::InvalidState(format!(
+                "completed_stream_sealed: stream {:?} is Completed; open a new stream_id for unseen frames",
+                packet.stream_id
+            )));
+        }
         if st.legacy_sealed {
             return Err(VideoError::InvalidState(format!(
                 "legacy_sealed: stream {:?} migrated from {VIDEO_DEDUP_EXT_KEY}; open a new generation/stream_id for unseen frames",
@@ -1437,7 +1271,9 @@ impl VideoStreamSession {
         let mut finished_tracks: Vec<ActiveTrackState> = Vec::new();
         let mut events: Vec<MotionEventRecord> = Vec::new();
         let mut is_bg_init = !had_bg;
-        let mut prev_pts = st.last_pts_ms.unwrap_or(unique_frames[0].0.pts_ms);
+        let mut prev_pts = st
+            .last_pts_ms
+            .unwrap_or_else(|| unique_frames.first().map(|(f, _)| f.pts_ms).unwrap_or(0));
 
         st.job_state = VideoJobState::Running;
         for chunk in unique_frames.chunks(self.cfg.chunk_size.max(1)) {
@@ -1732,16 +1568,16 @@ impl VideoStreamSession {
                         let dist = (a.cx - b.cx).hypot(a.cy - b.cy);
                         let touch = (a.radius_px + b.radius_px) + self.cfg.contact_dist_px as f64;
                         if dist <= touch {
-                            let recent = events.iter().any(|e| {
+                            let recent = st.recent_contacts.iter().chain(events.iter()).any(|e| {
                                 e.kind == "contact_candidate"
                                     && e.participants.contains(&st.active_tracks[i].track_id)
                                     && e.participants.contains(&st.active_tracks[j].track_id)
-                                    && (frame.pts_ms - e.pts_ms).abs() < 250
+                                    && frame.pts_ms.saturating_sub(e.pts_ms).abs() < 250
                             });
                             if !recent {
                                 let eno = st.next_event_num;
                                 st.next_event_num += 1;
-                                events.push(MotionEventRecord {
+                                let ev_rec = MotionEventRecord {
                                     event_id: format!(
                                         "ev_{}_s{}_{eno}",
                                         packet.stream_id, st.scene_generation
@@ -1756,7 +1592,12 @@ impl VideoStreamSession {
                                     uncertainty_ms: 50,
                                     correlated_audio_obs_ids: Vec::new(),
                                     correlated_sensor_obs_ids: Vec::new(),
-                                });
+                                };
+                                st.recent_contacts.push(ev_rec.clone());
+                                if st.recent_contacts.len() > 64 {
+                                    st.recent_contacts.remove(0);
+                                }
+                                events.push(ev_rec);
                             }
                         }
                     }
@@ -1764,12 +1605,22 @@ impl VideoStreamSession {
             }
         }
 
-        // Snapshot tracks to emit/fit: all finished tracks + current active tracks (finalized if requested).
-        let mut tracks_to_fit = finished_tracks;
+        // P0.4 #1: Retain early-closed tracks across packets until finalization;
+        // P0.6 #4: Expire heavy pixels/buffers on `Completed` so resident state stays bounded!
+        let mut tracks_to_fit = std::mem::take(&mut st.finished_tracks_buf);
+        tracks_to_fit.extend(finished_tracks);
         if packet.finalize_stream {
             tracks_to_fit.append(&mut st.active_tracks);
             st.job_state = VideoJobState::Completed;
+            st.bg_rgba.clear();
+            st.prev_gray.clear();
+            st.recent_contacts.clear();
         } else {
+            st.finished_tracks_buf = tracks_to_fit.clone();
+            if st.finished_tracks_buf.len() > 64 {
+                let drop_n = st.finished_tracks_buf.len() - 64;
+                st.finished_tracks_buf.drain(..drop_n);
+            }
             tracks_to_fit.extend(st.active_tracks.iter().cloned());
             st.job_state = VideoJobState::Running;
         }
@@ -1912,8 +1763,16 @@ impl VideoStreamSession {
         let s_refs = packet.sensor_obs_refs.clone();
         let av_win = self.cfg.av_sync_window_ms;
         let match_cfg = self.cfg.match_cfg.clone();
-        let created_ms = unique_frames[0].0.pts_ms;
-        let last_obs_ms = unique_frames.last().map(|(f, _)| f.pts_ms).unwrap_or(0);
+        let created_ms = unique_frames
+            .first()
+            .map(|(f, _)| f.pts_ms)
+            .or(st.last_pts_ms)
+            .unwrap_or(0);
+        let last_obs_ms = unique_frames
+            .last()
+            .map(|(f, _)| f.pts_ms)
+            .or(st.last_pts_ms)
+            .unwrap_or(0);
         let cancel_ref = self.cancelled.clone();
         let st_final = st.clone();
         let tracks_tx = tracks_out.clone();
@@ -1923,12 +1782,13 @@ impl VideoStreamSession {
         // workspace observation ref validation (`V20`), and motion concept consolidation (`V18`)!
         let (pattern_out, consolidated, final_events) = runtime
             .transact_graph_and_extensions_with_rev(|rev, graph, exts| {
-                // V08: Check cancellation immediately before commit!
-                if cancel_ref.load(Ordering::SeqCst) {
-                    return Err(KernelError::Codec("video_cancelled".to_string()));
-                }
+                // P0.5: Authorization guard runs FIRST (denial never masked by cancellation!);
+                // then cancellation is checked right inside the lock before mutation (`V08`)!
                 if let Some(guard) = pre_commit_guard {
                     guard()?;
+                }
+                if cancel_ref.load(Ordering::SeqCst) {
+                    return Err(KernelError::Codec("video_cancelled".to_string()));
                 }
                 let (mut store, migrated_legacy) = load_video_state_store_from_exts(exts)?;
                 if store.erased_streams.contains(&sid) {

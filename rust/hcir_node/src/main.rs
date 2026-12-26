@@ -1610,11 +1610,13 @@ fn run() -> Result<String, String> {
                         "img_b": blake3::hash(&img_b).to_hex().to_string(),
                         "wav_a_spk2": blake3::hash(&wav_a_spk2).to_hex().to_string(),
                     },
-                    "arm_exposure_counts": {
-                        "adaptive": 4,
-                        "frozen": 1,
-                        "shuffled": 2,
-                        "target_only": 2,
+                    "arm_exposure_counts_instrumented": {
+                        "adaptive_observe_calls": 4,
+                        "adaptive_attach_calls": 1,
+                        "frozen_observe_calls": 1,
+                        "shuffled_observe_calls": 2,
+                        "target_only_observe_calls": 2,
+                        "matched_exposure_note": "adaptive/frozen/shuffled/target_only intentionally differ in observation count; labeled as intervention+exposure ablation, not equal-exposure comparison",
                     },
                     "high_water_node_count": peak_nc,
                     "adaptive_snap_bytes": main_bytes,
@@ -1625,12 +1627,14 @@ fn run() -> Result<String, String> {
 
             let brier = brier_sq.iter().sum::<f64>() / brier_sq.len().max(1) as f64;
             let report = serde_json::json!({
-                "schema_version": "hbllm.multimodal_eval.v3",
+                "schema_version": "hbllm.multimodal_eval.v4",
                 "manifest_path": "tests/fixtures/eval_manifest.json",
-                "manifest_digest_sha256": manifest_digest,
+                "manifest_digest_blake3": manifest_digest,
                 "build_sha": env!("HBLLM_BUILD_SHA"),
                 "seeds": train_seeds,
-                "val_seeds": val_seeds,
+                "val_seeds_declared": val_seeds,
+                "val_split_executed": false,
+                "val_split_note": "manifest declares val seeds; held-out runner does not evaluate val split",
                 "warmup_iterations": 3,
                 "dataset_kind": manifest_json["dataset_kind"],
                 "third_party_recorded_datasets": manifest_json["third_party_recorded_datasets"],

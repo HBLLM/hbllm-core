@@ -419,7 +419,11 @@ fn v07_streaming_decoder_bounds_timeout_cancel_and_missing_bin() {
         assert!(!pkt.frames.is_empty());
         assert_eq!(pkt.frames[0].pts_ms, 250);
         assert!(usage.total_bytes_read <= base_opts.max_decoded_bytes);
-        assert!(usage.peak_buffer_bytes <= 64 * 48 * 4 + 4096);
+        assert_eq!(usage.scratch_buffer_bytes, 64 * 48 * 4);
+        assert_eq!(
+            usage.peak_buffer_bytes,
+            usage.scratch_buffer_bytes + usage.retained_frame_bytes
+        );
 
         // Pre-set cancellation aborts cleanly.
         let cancelled = AtomicBool::new(true);

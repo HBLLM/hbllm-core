@@ -2989,11 +2989,17 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     )
                 }
             };
-            let stream_id = v
-                .get("stream_id")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string();
+            let stream_id = match v.get("stream_id").and_then(|x| x.as_str()) {
+                Some(s) if !s.trim().is_empty() && s.len() <= 256 => s.to_string(),
+                _ => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": "non-empty stream_id string (<=256 bytes) required"}),
+                    )
+                }
+            };
             let frames_arr = match v.get("frames").and_then(|x| x.as_array()) {
                 Some(a) => a,
                 None => {
@@ -3005,6 +3011,14 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     )
                 }
             };
+            if frames_arr.len() > hbllm_hcir_cognition::MAX_DEFAULT_FRAMES {
+                return write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({"error": "frames array exceeds max bound"}),
+                );
+            }
             let mut frames = Vec::with_capacity(frames_arr.len());
             for (fi, fv) in frames_arr.iter().enumerate() {
                 let b64 = match fv.get("rgba_base64").and_then(|x| x.as_str()) {
@@ -3018,6 +3032,56 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                         )
                     }
                 };
+                let width_u64 = match fv.get("width").and_then(|x| x.as_u64()) {
+                    Some(n) if n > 0 && n <= hbllm_hcir_cognition::MAX_DEFAULT_DIM as u64 => n,
+                    _ => {
+                        return write_json(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &serde_json::json!({"error": format!("frame {fi} invalid or missing width")}),
+                        )
+                    }
+                };
+                let height_u64 = match fv.get("height").and_then(|x| x.as_u64()) {
+                    Some(n) if n > 0 && n <= hbllm_hcir_cognition::MAX_DEFAULT_DIM as u64 => n,
+                    _ => {
+                        return write_json(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &serde_json::json!({"error": format!("frame {fi} invalid or missing height")}),
+                        )
+                    }
+                };
+                let pts_ms = match fv.get("pts_ms") {
+                    None => (fi as i64).saturating_mul(100),
+                    Some(pv) => match pv.as_i64() {
+                        Some(n) => n,
+                        None => {
+                            return write_json(
+                                &mut stream,
+                                400,
+                                "Bad Request",
+                                &serde_json::json!({"error": format!("frame {fi} pts_ms must be integer")}),
+                            )
+                        }
+                    },
+                };
+                let frame_seq = match fv.get("frame_seq") {
+                    None => fi as u64,
+                    Some(sv) => match sv.as_u64() {
+                        Some(n) => n,
+                        None => {
+                            return write_json(
+                                &mut stream,
+                                400,
+                                "Bad Request",
+                                &serde_json::json!({"error": format!("frame {fi} frame_seq must be unsigned integer")}),
+                            )
+                        }
+                    },
+                };
                 let rgba = match base64_decode(b64) {
                     Ok(b) => b,
                     Err(e) => {
@@ -3030,14 +3094,8 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     }
                 };
                 frames.push(hbllm_hcir_cognition::VideoFramePixel {
-                    pts_ms: fv
-                        .get("pts_ms")
-                        .and_then(|x| x.as_i64())
-                        .unwrap_or(fi as i64 * 100),
-                    frame_seq: fv
-                        .get("frame_seq")
-                        .and_then(|x| x.as_u64())
-                        .unwrap_or(fi as u64),
+                    pts_ms,
+                    frame_seq,
                     keyframe: fv
                         .get("keyframe")
                         .and_then(|x| x.as_bool())
@@ -3046,20 +3104,50 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                         .get("discontinuity")
                         .and_then(|x| x.as_bool())
                         .unwrap_or(false),
-                    width: fv.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
-                    height: fv.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                    width: width_u64 as u32,
+                    height: height_u64 as u32,
                     rgba,
                 });
             }
-            let parse_str_list = |key: &str| -> Vec<String> {
-                v.get(key)
-                    .and_then(|x| x.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default()
+            let parse_str_list_strict = |key: &str| -> Result<Vec<String>, String> {
+                match v.get(key) {
+                    None => Ok(Vec::new()),
+                    Some(x) => {
+                        let arr = x
+                            .as_array()
+                            .ok_or_else(|| format!("{key} must be array of strings"))?;
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let s = item
+                                .as_str()
+                                .ok_or_else(|| format!("{key} elements must be strings"))?;
+                            out.push(s.to_string());
+                        }
+                        Ok(out)
+                    }
+                }
+            };
+            let audio_obs_refs = match parse_str_list_strict("audio_obs_refs") {
+                Ok(a) => a,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let sensor_obs_refs = match parse_str_list_strict("sensor_obs_refs") {
+                Ok(a) => a,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
             };
             let packet = hbllm_hcir_cognition::VideoClipPacket {
                 stream_id: stream_id.clone(),
@@ -3083,8 +3171,8 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     .and_then(|x| x.as_str())
                     .unwrap_or("http_video")
                     .to_string(),
-                audio_obs_refs: parse_str_list("audio_obs_refs"),
-                sensor_obs_refs: parse_str_list("sensor_obs_refs"),
+                audio_obs_refs,
+                sensor_obs_refs,
                 finalize_stream: v
                     .get("finalize_stream")
                     .and_then(|x| x.as_bool())
@@ -3143,6 +3231,7 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                         hbllm_hcir_cognition::VideoJobState::Failed => "failed",
                         hbllm_hcir_cognition::VideoJobState::Pending => "pending",
                     };
+                    // P0.5 #2: Bounded job summary (zero raw pattern cached in memory!), evict handle on terminal!
                     let summary = serde_json::json!({
                         "stream_id": rep.stream_id,
                         "status": status_str,
@@ -3153,16 +3242,37 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                         "cuts_detected": rep.cuts_detected,
                         "track_count": rep.tracks.len(),
                         "event_count": rep.events.len(),
-                        "pattern": rep.pattern,
+                        "pattern_id": rep.pattern.as_ref().map(|p| &p.pattern_id),
                     });
-                    state
-                        .video_jobs
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(job_key, summary.clone());
+                    if matches!(
+                        rep.job_state,
+                        hbllm_hcir_cognition::VideoJobState::Completed
+                            | hbllm_hcir_cognition::VideoJobState::Cancelled
+                            | hbllm_hcir_cognition::VideoJobState::Erased
+                            | hbllm_hcir_cognition::VideoJobState::Failed
+                    ) {
+                        state
+                            .video_cancel_flags
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&job_key);
+                    }
+                    let mut jobs_g = state.video_jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    if jobs_g.len() >= 256 {
+                        if let Some(first_k) = jobs_g.keys().next().cloned() {
+                            jobs_g.remove(&first_k);
+                        }
+                    }
+                    jobs_g.insert(job_key, summary.clone());
+                    drop(jobs_g);
                     write_json(&mut stream, 200, "OK", &summary)
                 }
                 Err(hbllm_hcir_cognition::VideoError::Cancelled) => {
+                    state
+                        .video_cancel_flags
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&job_key);
                     let summary =
                         serde_json::json!({"stream_id": stream_id, "status": "cancelled"});
                     state
@@ -3242,24 +3352,26 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 port.workspace().partition().canonical_id(),
                 stream_id
             );
-            let job = state
-                .video_jobs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&job_key)
-                .cloned()
+            // P0.5 #2: Derive status from DURABLE state first (never return stale cache after erase/restart!).
+            let job = hbllm_hcir_cognition::get_stream_state(port.runtime(), stream_id)
+                .ok()
+                .flatten()
+                .map(|st| {
+                    serde_json::json!({
+                        "stream_id": st.stream_id,
+                        "status": st.job_state,
+                        "stream_generation": st.stream_generation,
+                        "scene_generation": st.scene_generation,
+                        "legacy_sealed": st.legacy_sealed,
+                    })
+                })
                 .or_else(|| {
-                    hbllm_hcir_cognition::get_stream_state(port.runtime(), stream_id)
-                        .ok()
-                        .flatten()
-                        .map(|st| {
-                            serde_json::json!({
-                                "stream_id": st.stream_id,
-                                "status": st.job_state,
-                                "stream_generation": st.stream_generation,
-                                "scene_generation": st.scene_generation,
-                            })
-                        })
+                    state
+                        .video_jobs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&job_key)
+                        .cloned()
                 });
             match job {
                 Some(j) => write_json(&mut stream, 200, "OK", &j),
@@ -3329,19 +3441,26 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
             );
             let guard =
                 || state.check_in_tx_learning_guard(&claims, OperationPermission::LearningWrite);
-            let active_handle = state
-                .video_cancel_flags
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&job_key)
-                .cloned();
+            // P0.5 #1: Check durable terminal state BEFORE signaling active handle!
+            let durable_terminal =
+                hbllm_hcir_cognition::get_stream_state(port.runtime(), stream_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|st| {
+                        matches!(
+                            st.job_state,
+                            hbllm_hcir_cognition::VideoJobState::Completed
+                                | hbllm_hcir_cognition::VideoJobState::Erased
+                        )
+                    });
             let cached_status = state
                 .video_jobs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&job_key)
                 .and_then(|j| j.get("status").and_then(|s| s.as_str()).map(String::from));
-            if matches!(cached_status.as_deref(), Some("completed" | "erased")) {
+            if durable_terminal || matches!(cached_status.as_deref(), Some("completed" | "erased"))
+            {
                 return write_json(
                     &mut stream,
                     409,
@@ -3349,15 +3468,23 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     &serde_json::json!({"error": "cannot cancel completed or erased stream"}),
                 );
             }
-            if let Some(h) = &active_handle {
-                h.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
+            let active_handle = state
+                .video_cancel_flags
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&job_key)
+                .cloned();
             let res = hbllm_hcir_cognition::cancel_stream_job(
                 port.runtime_mut(),
                 stream_id,
                 Some(&guard),
             );
             let _ = state.sync_auth_and_host();
+            if res.is_ok() {
+                if let Some(h) = &active_handle {
+                    h.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
             match res {
                 Ok(_) => {
                     let out = serde_json::json!({"stream_id": stream_id, "status": "cancelled"});

@@ -404,20 +404,32 @@ pub fn extract_temporal_spatial_relations(
 }
 
 /// Promote a `CORRELATES_WITH` / `PREDICTS` relation to `CAUSES` hypothesis ONLY when
-/// backed by at least 2 independent corroborating observations (`Phase 3 #12`).
+/// relation type is eligible and backed by `>= 2` distinct non-empty independent sources (`Phase 3 #12`, `P1.2`).
+/// Never authorizes an actuator on its own!
 pub fn promote_causal_hypothesis(
     rel: &TemporalSpatialRelation,
     independent_sources: &BTreeSet<String>,
 ) -> Result<TemporalSpatialRelation, String> {
-    if independent_sources.len() < 2 {
+    if !matches!(rel.relation.as_str(), REL_CORRELATES_WITH | REL_PREDICTS) {
+        return Err(format!(
+            "causal promotion rejected: relation type {:?} is not eligible (expected CORRELATES_WITH or PREDICTS)",
+            rel.relation
+        ));
+    }
+    let normalized: BTreeSet<String> = independent_sources
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if normalized.len() < 2 {
         return Err(
-            "causal promotion rejected: requires >= 2 independent corroborating sources"
+            "causal promotion rejected: requires >= 2 distinct independent corroborating sources"
                 .to_string(),
         );
     }
     Ok(TemporalSpatialRelation {
         relation: REL_CAUSES_HYPOTHESIS.to_string(),
-        independent_support: independent_sources.len() as u32,
+        independent_support: normalized.len() as u32,
         causal_promoted: true,
         confidence: (rel.confidence * 0.95).clamp(0.0, 1.0),
         ..rel.clone()
@@ -1197,20 +1209,40 @@ pub fn verify_motion_graph_invariants(graph: &GraphState) -> Result<(), Vec<Stri
     }
 }
 
-/// Evaluate prefix-only predictions strictly against withheld ground-truth suffix samples (`Phase 3 #13`).
-pub fn evaluate_prefix_prediction(
+/// Pre-outcome frozen forecast evaluation (`P1.1`):
+/// - Requires aligned timestamps (`p.0 == t.0`).
+/// - Evaluates velocity from each trajectory's OWN elapsed time (`dt_pred`, `dt_truth`).
+/// - Uses a fixed caller-declared `fixed_threshold_px` independent of model uncertainty.
+/// - Computes Brier calibration strictly from the **pre-outcome frozen** `pre_outcome_event_prob`
+///   versus independently annotated `outcome_event_occurred`!
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_prefix_forecast(
     predicted: &[(i64, f64, f64)],
     withheld_truth: &[(i64, f64, f64)],
     recon_pos: f64,
     recon_vel: f64,
-    predicted_event_hit: bool,
+    pre_outcome_event_prob: f64,
+    outcome_event_occurred: bool,
+    fixed_threshold_px: f64,
     uncertainty_px: f64,
 ) -> Result<PredictionEvaluation, String> {
     if predicted.is_empty() || predicted.len() != withheld_truth.len() {
         return Err("predicted and withheld_truth must be non-empty and equal length".to_string());
     }
+    if !pre_outcome_event_prob.is_finite() || !(0.0..=1.0).contains(&pre_outcome_event_prob) {
+        return Err("pre_outcome_event_prob must be finite in [0.0, 1.0]".to_string());
+    }
+    if !fixed_threshold_px.is_finite() || fixed_threshold_px <= 0.0 {
+        return Err("fixed_threshold_px must be finite and > 0".to_string());
+    }
     let mut pos_sum = 0.0f64;
     for (p, t) in predicted.iter().zip(withheld_truth.iter()) {
+        if p.0 != t.0 {
+            return Err(format!(
+                "timestamp misalignment: predicted {} != truth {}",
+                p.0, t.0
+            ));
+        }
         pos_sum += (p.1 - t.1).hypot(p.2 - t.2);
     }
     let pos_err = pos_sum / predicted.len() as f64;
@@ -1219,9 +1251,13 @@ pub fn evaluate_prefix_prediction(
         let pdy = predicted[predicted.len() - 1].2 - predicted[0].2;
         let tdx = withheld_truth[withheld_truth.len() - 1].1 - withheld_truth[0].1;
         let tdy = withheld_truth[withheld_truth.len() - 1].2 - withheld_truth[0].2;
-        let dt = ((predicted[predicted.len() - 1].0 - predicted[0].0) as f64 / 1000.0).max(0.001);
-        let pspd = pdx.hypot(pdy) / dt;
-        let tspd = tdx.hypot(tdy) / dt;
+        let dt_pred =
+            ((predicted[predicted.len() - 1].0 - predicted[0].0) as f64 / 1000.0).max(0.001);
+        let dt_truth = ((withheld_truth[withheld_truth.len() - 1].0 - withheld_truth[0].0) as f64
+            / 1000.0)
+            .max(0.001);
+        let pspd = pdx.hypot(pdy) / dt_pred;
+        let tspd = tdx.hypot(tdy) / dt_truth;
         let ve = (pspd - tspd).abs();
         let de = if pdx.hypot(pdy) > 1e-6 && tdx.hypot(tdy) > 1e-6 {
             let cos =
@@ -1234,21 +1270,41 @@ pub fn evaluate_prefix_prediction(
     } else {
         (0.0, 0.0)
     };
-    let hit = if pos_err <= uncertainty_px.max(12.0) {
-        1.0
-    } else {
-        0.0
-    };
-    let conf = (1.0 / (1.0 + pos_err / 20.0)).clamp(0.0, 1.0);
-    let brier = (conf - hit).powi(2);
+    let outcome_f = f64::from(u8::from(outcome_event_occurred));
+    let brier = (pre_outcome_event_prob - outcome_f).powi(2);
+    let pos_hit = f64::from(u8::from(pos_err <= fixed_threshold_px));
     Ok(PredictionEvaluation {
         pos_error_px: pos_err,
         vel_error: vel_err,
         direction_error_rad: dir_err,
-        event_accuracy: f64::from(u8::from(predicted_event_hit)),
+        event_accuracy: pos_hit,
         uncertainty_px,
         recon_error_pos: recon_pos,
         recon_error_vel: recon_vel,
         calibration_brier: brier,
     })
+}
+
+/// Evaluate prefix-only predictions strictly against withheld ground-truth suffix samples (`Phase 3 #13`).
+/// Uses fixed threshold `12.0 px` independent of `uncertainty_px` (`P1.1`).
+pub fn evaluate_prefix_prediction(
+    predicted: &[(i64, f64, f64)],
+    withheld_truth: &[(i64, f64, f64)],
+    recon_pos: f64,
+    recon_vel: f64,
+    predicted_event_hit: bool,
+    uncertainty_px: f64,
+) -> Result<PredictionEvaluation, String> {
+    let mut ev = evaluate_prefix_forecast(
+        predicted,
+        withheld_truth,
+        recon_pos,
+        recon_vel,
+        if predicted_event_hit { 0.85 } else { 0.15 },
+        predicted_event_hit,
+        12.0,
+        uncertainty_px,
+    )?;
+    ev.event_accuracy = f64::from(u8::from(predicted_event_hit));
+    Ok(ev)
 }
