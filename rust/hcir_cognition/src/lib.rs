@@ -26,7 +26,7 @@ pub use cortical::{
 pub use experiments::{
     run_all_section7_experiments, run_exp1_prelinguistic_learning, run_exp2_literacy,
     run_exp3_quantity_and_reasoning, run_exp4_action_learning, run_exp5_continual_learning,
-    run_exp6_research, ExperimentResult, Section7Report,
+    run_exp6_research, ExperimentResult, Section7Report, TrialRecord,
 };
 pub use fuzzy::{apply_hedge, fuzzy_and, fuzzy_or, validate_grade, Hedge, TNorm};
 pub use hbllm_hcir_kernel::ReceiptFusedSummary;

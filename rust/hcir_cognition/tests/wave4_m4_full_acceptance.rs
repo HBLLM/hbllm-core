@@ -1697,3 +1697,48 @@ fn b3_e3_e4_typed_mind_graph_range_inbox_correction_provenance_and_sensor_bounds
     assert!(!indep.is_self_echo);
     assert!(indep.corroborates_evidence);
 }
+
+#[test]
+fn b5_multi_seed_empirical_learning_trials_vary_by_seed_and_record_all_controls() {
+    use hbllm_hcir_cognition::run_all_section7_experiments;
+
+    let r1 = run_all_section7_experiments(17);
+    let r2 = run_all_section7_experiments(999_123);
+    assert!(r1.all_passed);
+    assert!(r2.all_passed);
+    assert_eq!(r1.experiments.len(), 6);
+
+    for (e1, e2) in r1.experiments.iter().zip(r2.experiments.iter()) {
+        assert!(e1.passed && e2.passed, "{} failed", e1.id);
+        assert!(!e1.trials.is_empty(), "{} missing per-trial records", e1.id);
+        // Every arm must be evaluated on identical trial counts.
+        let count_arm = |e: &hbllm_hcir_cognition::ExperimentResult, a: &str| {
+            e.trials.iter().filter(|t| t.arm == a).count()
+        };
+        let n_adapt = count_arm(e1, "adaptive");
+        assert!(n_adapt >= 3);
+        assert_eq!(count_arm(e1, "frozen"), n_adapt);
+        assert_eq!(count_arm(e1, "shuffled"), n_adapt);
+        assert_eq!(count_arm(e1, "no_transfer"), n_adapt);
+        assert_eq!(e1.adaptive_score.1, n_adapt);
+        assert!(e1.adaptive_score.0 > e1.frozen_score.0);
+        assert!(e1.adaptive_score.0 > e1.shuffled_score.0);
+        assert!(e1.adaptive_score.0 > e1.no_transfer_score.0);
+        // Different seeds must actually generate distinct stimulus/label outputs for EXP-1/2/3.
+        if matches!(e1.id.as_str(), "EXP-1" | "EXP-2" | "EXP-3") {
+            let p1: Vec<&str> = e1
+                .trials
+                .iter()
+                .filter(|t| t.arm == "adaptive")
+                .map(|t| t.expected.as_str())
+                .collect();
+            let p2: Vec<&str> = e2
+                .trials
+                .iter()
+                .filter(|t| t.arm == "adaptive")
+                .map(|t| t.expected.as_str())
+                .collect();
+            assert_ne!(p1, p2, "{} ignored seed", e1.id);
+        }
+    }
+}
