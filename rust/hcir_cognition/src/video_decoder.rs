@@ -281,8 +281,10 @@ pub fn decode_video_streaming(
         stop_reader.store(true, Ordering::SeqCst);
         drop(rx);
         kill_and_reap(&mut child);
-        let _ = reader_handle.join();
-        let _ = stderr_handle.join();
+        // Detach pipe reader threads on error/timeout/cancel so orphaned grandchild processes
+        // holding inherited stdout/stderr write-ends cannot block past the deadline (zero `unsafe`).
+        drop(reader_handle);
+        drop(stderr_handle);
         return Err(e);
     }
 
@@ -291,8 +293,8 @@ pub fn decode_video_streaming(
     let status = match wait_with_deadline(&mut child, deadline, cancelled) {
         Ok(st) => st,
         Err(e) => {
-            let _ = reader_handle.join();
-            let _ = stderr_handle.join();
+            drop(reader_handle);
+            drop(stderr_handle);
             return Err(e);
         }
     };

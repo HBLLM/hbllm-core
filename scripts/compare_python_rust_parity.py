@@ -267,7 +267,6 @@ if seen_node is not None:
         "concept_alias": seen_node.properties.get("concept_alias"),
         "abstained": bool(seen_node.properties.get("abstained", False)),
         "candidate_count": int(seen_node.properties.get("candidate_count", 0)),
-        "uncertainty": float(seen_node.properties.get("uncertainty", 0.0)),
         "learning_count": int(seen_node.properties.get("learning_count", 0)),
     }
 replayed = seen_node is not None

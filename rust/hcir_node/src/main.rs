@@ -700,7 +700,11 @@ fn run() -> Result<String, String> {
                 },
                 &mm_cfg,
             )?;
-            let (replayed_cid, replayed) = (replay_out.concept_id, replay_out.replayed);
+            let (replayed_cid, replayed, replay_cand_count) = (
+                replay_out.concept_id,
+                replay_out.replayed,
+                replay_out.competing_hypotheses.len().max(1),
+            );
             let nodes_after_replay = port2
                 .read_view()
                 .node_count()
@@ -877,6 +881,12 @@ fn run() -> Result<String, String> {
                 "replay_idempotent": replayed,
                 "replay_node_delta": nodes_after_replay.saturating_sub(nodes_before_replay),
                 "replay_graph_digest_unchanged": digest_after_replay == digest_before_replay,
+                "replay_decision": {
+                    "concept_alias": cid_to_alias.get(&replayed_cid).cloned(),
+                    "abstained": false,
+                    "candidate_count": replay_cand_count,
+                    "learning_count": 1,
+                },
             }))
             .map_err(|e| e.to_string())
         }
