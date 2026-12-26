@@ -1,5 +1,12 @@
 # V4 M0/M1 Rust Migration Proof Packet
 
+> **Latest Audit Remediation Pass (`80076271` → `28cc0fc0`, Dec 2026 — HOLD Merge / M6 / Python Removal / Live Hardware):**
+> - Commits: `d3546e93` (`effects.rs` append-based sibling paths), `66fd5ac8` (`P0.1` `hcir.video_dedup.v1` migration + `P0.2` canonical node edges & `verify_motion_graph_invariants` + `P0.3` single `recompute_motion_concept_from_graph` reducer), `f16cfffb` (`P0.8` parity contract/`replay_decision`/null-missing schema checks `28/28` + `P0.9` target-qualified test-outcome collision parsing), `77cd22dc` (`P0.7` atomic `RewardOutboxState` inside `EffectOperationLedger`), `acd68949` (`P0.4` packet boundaries + `P0.5` strict HTTP/cancel + `P0.6` `video_decoder.rs` adapter + `P1.1–P1.3`), `28cc0fc0` (detach pipe readers on decoder timeout/cancel + live `replay_decision` alignment).
+> - Verified at `28cc0fc0725fa38523486d57e2fc71fb5f00e987`: `cargo fmt --all -- --check` **PASS**, `cargo clippy --locked --workspace --no-default-features --all-targets -- -D warnings` **PASS** (at `acd68949`) + `hbllm_hcir_cognition`/`hbllm_node` **PASS** (at `28cc0fc0`), `hbllm_hcir_cognition` **66/66** (incl. `p0_1_to_3` **3/3**, `p0_4_to_7_and_p1` **4/4** in `0.85s`, `v01_v30_acceptance` **28/28**, `mt01_mt15_video_slice` **1/1**), `hbllm_node` **68/68** + **1** doctest, `eval-multimodal` v4 (`manifest_digest_blake3`, `val_split_executed: false`) **PASS**, `compare_python_rust_parity.py --self-test` **28/28**, live `--require-oracle --expected-sha 28cc0fc0725fa38523486d57e2fc71fb5f00e987` **`PASS`** (`diffs: []`, exact `replay_decision` & BLAKE3 `e9981d4c...` match), `validate_migration_current.py` default **0 errors**.
+> - Remaining holds: historical `af965003` oracle checkout comparison, full `P0.9` release-gate artifact wiring, kernel failpoint re-run on `28cc0fc0` (hosted CI will re-execute after push), local `mypy 2.4.1` hang on full-repo `mypy .`, Pillow CVE-2026-137940, licensed recorded datasets (`BLOCKED`), physical actuator hardware (`BLOCKED`), Python-free container (`PENDING_EXTERNAL_IMAGE`), and 103 unsigned retirements.
+>
+> ---
+>
 > **Current Summary (Full Handoff Batches B0–B5, Appendix Hardening & Additive B6/B7 Accounting at `a8bc2696`; Hold Merge / M6 / Python Deletion):**
 > - **Branch:** `feat/rust-hcir-migration` · **Reviewed Anchor:** `ca4dd83f` · **Current Verified Head:** `a8bc2696efd722cf6cbf0a7f67c03d00b5bd5ce9`
 > - **Toolchain:** `rustc 1.98.1`, `cargo 1.98.1`, `Python 3.12.16`, `Darwin 24.6.0 x86_64` (macOS APFS)
