@@ -295,6 +295,15 @@ fn r05_r06_r07_replay_conflict_admission_per_modality_counts_and_sound_first() {
                 height: 48,
                 rgba: img_0.clone(),
             }),
+            text: Some(RawTextStimulus {
+                obs_id: "t0".into(),
+                source_id: "kbd".into(),
+                acquisition_ms: 1_010,
+                clock_domain: "mono".into(),
+                text: "sync_label".into(),
+                language_tag: "art".into(),
+                context_key: None,
+            }),
             ..MultimodalBatch::default()
         },
         &cfg,
@@ -312,6 +321,15 @@ fn r05_r06_r07_replay_conflict_admission_per_modality_counts_and_sound_first() {
                 width: 48,
                 height: 48,
                 rgba: img_0.clone(),
+            }),
+            text: Some(RawTextStimulus {
+                obs_id: "t0".into(),
+                source_id: "kbd".into(),
+                acquisition_ms: 1_010,
+                clock_domain: "mono".into(),
+                text: "sync_label".into(),
+                language_tag: "art".into(),
+                context_key: None,
             }),
             audio: Some(RawAudioStimulus {
                 obs_id: "a-late".into(),

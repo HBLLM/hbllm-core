@@ -34,10 +34,11 @@ use crate::mind_graph::{
     lookup_concepts_for_form, lookup_concepts_for_sensor, lookup_concepts_for_unnamed_audio,
     lookup_concepts_for_visual, lookup_forms_for_concept, merge_concepts_in_graph, named_by_edge,
     node_to_concept, node_to_form, normalize_sensor_unit_value, observation_to_node,
-    observed_as_edge, split_concept_in_graph, supersede_named_by_edge, traverse_dependent_skills,
-    unmerge_concept_in_graph, ConceptRecord, FormRecord, MultimodalObservationRecord,
-    EDGE_TYPE_HAS_PRONUNCIATION, EDGE_TYPE_NAMED_BY, MAX_AUDIO_PROTOTYPES, MAX_VISUAL_PROTOTYPES,
-    MIND_SCHEMA_VERSION, NODE_TYPE_CONCEPT, NODE_TYPE_FORM, VALIDITY_ACTIVE,
+    observed_as_edge, resolve_active_concept_id, split_concept_in_graph, supersede_named_by_edge,
+    traverse_dependent_skills, unmerge_concept_in_graph, ConceptRecord, FormRecord,
+    MultimodalObservationRecord, EDGE_TYPE_HAS_PRONUNCIATION, EDGE_TYPE_NAMED_BY,
+    MAX_AUDIO_PROTOTYPES, MAX_VISUAL_PROTOTYPES, MIND_SCHEMA_VERSION, NODE_TYPE_CONCEPT,
+    NODE_TYPE_FORM, VALIDITY_ACTIVE,
 };
 use crate::modalities::SensorSample;
 
@@ -75,6 +76,10 @@ pub struct MultimodalLearnerConfig {
     pub weights: ModalityWeights,
     pub fusion_admit_threshold: f64,
     pub ambiguity_margin: f64,
+    /// Optional registered alias -> physical source identity map (`A4 #5`).
+    pub source_aliases: BTreeMap<String, String>,
+    /// Policy version stamped onto immutable `SeenEventV3` decision receipts (`A3`).
+    pub policy_version: String,
 }
 
 impl Default for MultimodalLearnerConfig {
@@ -88,8 +93,14 @@ impl Default for MultimodalLearnerConfig {
             weights: ModalityWeights::default(),
             fusion_admit_threshold: 0.55,
             ambiguity_margin: 0.08,
+            source_aliases: BTreeMap::new(),
+            policy_version: "mm-v1".to_string(),
         }
     }
+}
+
+fn canonical_source<'a>(aliases: &'a BTreeMap<String, String>, raw: &'a str) -> &'a str {
+    aliases.get(raw).map(String::as_str).unwrap_or(raw)
 }
 
 /// Authoritative permitted-use check (`Phase 3 #26`, `Phase 4 #30`).
@@ -244,6 +255,20 @@ pub struct GroundedPrediction {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct SeenEventV3 {
+    op_kind: String,
+    schema_version: String,
+    policy_version: String,
+    decision_rev: u64,
+    payload_digest: String,
+    result_concept_id: String,
+    provisional: bool,
+    ambiguous: bool,
+    competing_hypotheses: Vec<ConceptHypothesis>,
+    explanation: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct SeenEventV2 {
     op_kind: String,
     schema_version: String,
@@ -254,6 +279,7 @@ struct SeenEventV2 {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 enum SeenEntry {
+    V3(SeenEventV3),
     V2(SeenEventV2),
     Legacy(String),
 }
@@ -263,29 +289,133 @@ struct SeenEventsLedger {
     events: BTreeMap<String, SeenEntry>,
 }
 
-fn check_replay_entry(
+fn check_replay_entry_outcome(
     ledger: &SeenEventsLedger,
+    graph: &GraphState,
     event_id: &str,
     op_kind: &str,
     payload_digest: &str,
-) -> Result<Option<String>, KernelError> {
+) -> Result<Option<FusionOutcome>, KernelError> {
     let Some(entry) = ledger.events.get(event_id) else {
         return Ok(None);
     };
     match entry {
-        SeenEntry::V2(rec) => {
-            if rec.op_kind == op_kind && rec.payload_digest == payload_digest {
-                Ok(Some(rec.result_concept_id.clone()))
-            } else {
-                Err(KernelError::Codec(format!(
+        SeenEntry::V3(rec) => {
+            if rec.op_kind != op_kind || rec.payload_digest != payload_digest {
+                return Err(KernelError::Codec(format!(
                     "idempotency_conflict: event_id {event_id:?} reused with different op_kind or payload_digest"
-                )))
+                )));
             }
+            // A1/A3: never leak forgotten/erased concept details through exact replay.
+            let Some(canon_cid) = resolve_active_concept_id(graph, &rec.result_concept_id) else {
+                return Err(KernelError::Codec(format!(
+                    "replay_target_inactive: concept {} for event_id {event_id:?} is inactive or forgotten",
+                    rec.result_concept_id
+                )));
+            };
+            Ok(Some(FusionOutcome {
+                concept_id: canon_cid,
+                replayed: true,
+                provisional: rec.provisional,
+                ambiguous: rec.ambiguous,
+                competing_hypotheses: rec.competing_hypotheses.clone(),
+                explanation: rec.explanation.clone(),
+            }))
+        }
+        SeenEntry::V2(rec) => {
+            if rec.op_kind != op_kind || rec.payload_digest != payload_digest {
+                return Err(KernelError::Codec(format!(
+                    "idempotency_conflict: event_id {event_id:?} reused with different op_kind or payload_digest"
+                )));
+            }
+            let Some(canon_cid) = resolve_active_concept_id(graph, &rec.result_concept_id) else {
+                return Err(KernelError::Codec(format!(
+                    "replay_target_inactive: concept {} for event_id {event_id:?} is inactive or forgotten",
+                    rec.result_concept_id
+                )));
+            };
+            // Honestly disclose missing historical fields rather than fabricating confident false/false.
+            Ok(Some(FusionOutcome {
+                concept_id: canon_cid,
+                replayed: true,
+                provisional: false,
+                ambiguous: false,
+                competing_hypotheses: Vec::new(),
+                explanation: "legacy_v2_replay_unknown_decision_fields".to_string(),
+            }))
         }
         SeenEntry::Legacy(_) => Err(KernelError::Codec(format!(
             "legacy_event_migration_conflict: event_id {event_id:?} predates payload_digest tracking"
         ))),
     }
+}
+
+fn check_replay_entry(
+    ledger: &SeenEventsLedger,
+    graph: &GraphState,
+    event_id: &str,
+    op_kind: &str,
+    payload_digest: &str,
+) -> Result<Option<String>, KernelError> {
+    Ok(
+        check_replay_entry_outcome(ledger, graph, event_id, op_kind, payload_digest)?
+            .map(|o| o.concept_id),
+    )
+}
+
+fn check_unique_obs_id(
+    graph: &GraphState,
+    obs_id: &str,
+    modality: &str,
+    source_id: &str,
+    payload_digest: &str,
+) -> Result<(), KernelError> {
+    let nid = crate::mind_graph::observation_node_id(obs_id);
+    if let Some(existing) = graph.get_node(&nid) {
+        let same_digest = existing
+            .properties
+            .get("payload_digest")
+            .map(String::as_str)
+            == Some(payload_digest);
+        let same_mod = existing.properties.get("modality").map(String::as_str) == Some(modality);
+        let same_src = existing.properties.get("source_id").map(String::as_str) == Some(source_id);
+        if !(same_digest && same_mod && same_src) {
+            return Err(KernelError::Codec(format!(
+                "obs_id_conflict: observation {obs_id:?} already exists with different content/modality/source"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Deterministic, order-invariant largest synchronized cluster selector (`A3`).
+/// Never lets a stale first camera frame or invalid sensor exclude a valid synchronized cluster.
+fn select_largest_sync_cluster<'a>(
+    candidates: &[(&'a str, i64, &'a str)],
+    sync_window_ms: i64,
+) -> Option<(i64, &'a str, &'a str)> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, i64, &'a str, &'a str)> = None;
+    for &(aid, at, aclk) in candidates {
+        let count = candidates
+            .iter()
+            .filter(|&&(_, bt, bclk)| {
+                within_sync_window(at, aclk, bt, bclk, sync_window_ms).is_some()
+            })
+            .count();
+        let better = match best {
+            None => true,
+            Some((bc, bt, bclk, bid)) => {
+                (count > bc) || (count == bc && (at, aclk, aid) < (bt, bclk, bid))
+            }
+        };
+        if better {
+            best = Some((count, at, aclk, aid));
+        }
+    }
+    best.map(|(_, t, clk, id)| (t, clk, id))
 }
 
 fn parse_seen_ledger(prev: Option<&str>) -> Result<SeenEventsLedger, KernelError> {
@@ -357,6 +487,13 @@ fn evidence_for_concept(graph: &GraphState, concept_id: &str) -> Vec<String> {
         .edges
         .values()
         .filter(|e| e.edge_type == "OBSERVED_AS")
+        .filter(|e| {
+            e.properties
+                .get("validity_state")
+                .map(String::as_str)
+                .unwrap_or(VALIDITY_ACTIVE)
+                == VALIDITY_ACTIVE
+        })
         .filter(|e| e.targets.first().map(String::as_str) == Some(cid.as_str()))
         .filter_map(|e| e.sources.first().cloned())
         .collect();
@@ -737,7 +874,8 @@ fn update_concept_with_admitted(
                         "kPa" => next_si * 0.001,
                         _ => next_si,
                     };
-                    let next_unc_si = c_si_u.hypot(s_si_u);
+                    // Standard error of the mean for independent samples (decreases as 1/sqrt(N); B2 #5).
+                    let next_unc_si = (c_si_u * n).hypot(s_si_u) / (n + 1.0);
                     let next_unc = match cu.as_str() {
                         "F" => next_unc_si * (9.0 / 5.0),
                         "cm" => next_unc_si * 100.0,
@@ -841,15 +979,34 @@ impl MultimodalCycleLearner {
         {
             return Err("empty query batch".to_string());
         }
-        let (anchor_ms, anchor_clk) = if let Some((v, _)) = &vis_extracted {
-            (v.acquisition_ms, v.clock_domain.as_str())
-        } else if let Some((a, _)) = &aud_extracted {
-            (a.acquisition_ms, a.clock_domain.as_str())
-        } else if let Some(s) = all_sensors.first() {
-            (s.sample.timestamp_ms, s.clock_domain.as_str())
-        } else {
-            let t = batch.text.as_ref().expect("nonempty checked");
-            (t.acquisition_ms, t.clock_domain.as_str())
+        let mut valid_cands: Vec<(&str, i64, &str)> = Vec::new();
+        if let Some((v, _)) = &vis_extracted {
+            valid_cands.push((v.obs_id.as_str(), v.acquisition_ms, v.clock_domain.as_str()));
+        }
+        if let Some((a, _)) = &aud_extracted {
+            valid_cands.push((a.obs_id.as_str(), a.acquisition_ms, a.clock_domain.as_str()));
+        }
+        for s in &all_sensors {
+            if let Some(val) = s.sample.value {
+                if val.is_finite()
+                    && s.sample.uncertainty.is_finite()
+                    && s.sample.uncertainty >= 0.0
+                {
+                    valid_cands.push((
+                        s.sample.sample_id.as_str(),
+                        s.sample.timestamp_ms,
+                        s.clock_domain.as_str(),
+                    ));
+                }
+            }
+        }
+        if let Some(ref t) = batch.text {
+            valid_cands.push((t.obs_id.as_str(), t.acquisition_ms, t.clock_domain.as_str()));
+        }
+        let Some((anchor_ms, anchor_clk, _)) =
+            select_largest_sync_cluster(&valid_cands, cfg.sync_window_ms)
+        else {
+            return Err("no admitted query observations".to_string());
         };
         let vis_admitted = vis_extracted.as_ref().and_then(|(v, desc)| {
             within_sync_window(
@@ -859,7 +1016,13 @@ impl MultimodalCycleLearner {
                 &v.clock_domain,
                 cfg.sync_window_ms,
             )
-            .map(|dt| (desc.as_slice(), dt, v.source_id.as_str()))
+            .map(|dt| {
+                (
+                    desc.as_slice(),
+                    dt,
+                    canonical_source(&cfg.source_aliases, &v.source_id),
+                )
+            })
         });
         let aud_admitted = aud_extracted.as_ref().and_then(|(a, mfccs)| {
             within_sync_window(
@@ -869,7 +1032,13 @@ impl MultimodalCycleLearner {
                 &a.clock_domain,
                 cfg.sync_window_ms,
             )
-            .map(|dt| (mfccs.as_slice(), dt, a.source_id.as_str()))
+            .map(|dt| {
+                (
+                    mfccs.as_slice(),
+                    dt,
+                    canonical_source(&cfg.source_aliases, &a.source_id),
+                )
+            })
         });
         let mut sensors_admitted: Vec<(&SensorSample, i64)> = Vec::new();
         for s in &all_sensors {
@@ -982,19 +1151,34 @@ impl MultimodalCycleLearner {
             aud_extracted.as_ref().map(|(a, _, d)| (*a, d.as_str())),
         );
 
-        let (anchor_ms, anchor_clk, anchor_obs_id) = if let Some((v, _, _)) = &vis_extracted {
-            (v.acquisition_ms, v.clock_domain.as_str(), v.obs_id.as_str())
-        } else if let Some((a, _, _)) = &aud_extracted {
-            (a.acquisition_ms, a.clock_domain.as_str(), a.obs_id.as_str())
-        } else if let Some(s) = all_sensors.first() {
-            (
-                s.sample.timestamp_ms,
-                s.clock_domain.as_str(),
-                s.sample.sample_id.as_str(),
-            )
-        } else {
-            let t = batch.text.as_ref().expect("nonempty checked");
-            (t.acquisition_ms, t.clock_domain.as_str(), t.obs_id.as_str())
+        let mut valid_cands: Vec<(&str, i64, &str)> = Vec::new();
+        if let Some((v, _, _)) = &vis_extracted {
+            valid_cands.push((v.obs_id.as_str(), v.acquisition_ms, v.clock_domain.as_str()));
+        }
+        if let Some((a, _, _)) = &aud_extracted {
+            valid_cands.push((a.obs_id.as_str(), a.acquisition_ms, a.clock_domain.as_str()));
+        }
+        for s in &all_sensors {
+            if let Some(val) = s.sample.value {
+                if val.is_finite()
+                    && s.sample.uncertainty.is_finite()
+                    && s.sample.uncertainty >= 0.0
+                {
+                    valid_cands.push((
+                        s.sample.sample_id.as_str(),
+                        s.sample.timestamp_ms,
+                        s.clock_domain.as_str(),
+                    ));
+                }
+            }
+        }
+        if let Some(ref t) = batch.text {
+            valid_cands.push((t.obs_id.as_str(), t.acquisition_ms, t.clock_domain.as_str()));
+        }
+        let Some((anchor_ms, anchor_clk, anchor_obs_id)) =
+            select_largest_sync_cluster(&valid_cands, cfg.sync_window_ms)
+        else {
+            return Err("no_admitted_observations: all observations missing, invalid, or outside sync window".to_string());
         };
 
         let vis_admitted = vis_extracted.as_ref().and_then(|(v, desc, _)| {
@@ -1005,7 +1189,13 @@ impl MultimodalCycleLearner {
                 &v.clock_domain,
                 cfg.sync_window_ms,
             )
-            .map(|dt| (desc.as_slice(), dt, v.source_id.as_str()))
+            .map(|dt| {
+                (
+                    desc.as_slice(),
+                    dt,
+                    canonical_source(&cfg.source_aliases, &v.source_id),
+                )
+            })
         });
         let aud_admitted = aud_extracted.as_ref().and_then(|(a, mfccs, _)| {
             within_sync_window(
@@ -1015,7 +1205,13 @@ impl MultimodalCycleLearner {
                 &a.clock_domain,
                 cfg.sync_window_ms,
             )
-            .map(|dt| (mfccs.as_slice(), dt, a.source_id.as_str()))
+            .map(|dt| {
+                (
+                    mfccs.as_slice(),
+                    dt,
+                    canonical_source(&cfg.source_aliases, &a.source_id),
+                )
+            })
         });
         let mut sensors_admitted: Vec<(&SensorSample, i64)> = Vec::new();
         for s in &all_sensors {
@@ -1071,23 +1267,14 @@ impl MultimodalCycleLearner {
                         guard()?;
                     }
                     let mut ledger = parse_seen_ledger(prev_ext)?;
-                    if let Some(existing_cid) = check_replay_entry(
+                    if let Some(replayed_outcome) = check_replay_entry_outcome(
                         &ledger,
+                        graph,
                         &batch.event_id,
                         "observe_batch",
                         &batch_digest,
                     )? {
-                        return Ok((
-                            None,
-                            FusionOutcome {
-                                concept_id: existing_cid,
-                                replayed: true,
-                                provisional: false,
-                                ambiguous: false,
-                                competing_hypotheses: Vec::new(),
-                                explanation: "replayed_exact_event".to_string(),
-                            },
-                        ));
+                        return Ok((None, replayed_outcome));
                     }
 
                     let hyps =
@@ -1164,9 +1351,11 @@ impl MultimodalCycleLearner {
                         .with_node_added(concept_to_node(&concept).map_err(KernelError::Codec)?);
 
                     if let Some((v, ref desc, ref dig)) = vis_extracted {
+                        let csrc = canonical_source(&cfg.source_aliases, &v.source_id);
+                        check_unique_obs_id(&next, &v.obs_id, "visual", csrc, dig)?;
                         let node = observation_to_node(&MultimodalObservationRecord {
                             obs_id: v.obs_id.clone(),
-                            source_id: v.source_id.clone(),
+                            source_id: csrc.to_string(),
                             modality: "visual".to_string(),
                             acquisition_ms: v.acquisition_ms,
                             clock_domain: v.clock_domain.clone(),
@@ -1176,6 +1365,9 @@ impl MultimodalCycleLearner {
                             payload_digest: dig.clone(),
                             allowed_use: batch.allowed_use.clone(),
                             vector: desc.clone(),
+                            reference_frame: None,
+                            calibration_rev: None,
+                            audio_frames: Vec::new(),
                         })
                         .map_err(KernelError::Codec)?;
                         next = next.with_node_added(node);
@@ -1198,9 +1390,11 @@ impl MultimodalCycleLearner {
                     }
 
                     if let Some((a, ref mfccs, ref dig)) = aud_extracted {
+                        let csrc = canonical_source(&cfg.source_aliases, &a.source_id);
+                        check_unique_obs_id(&next, &a.obs_id, "audio", csrc, dig)?;
                         let node = observation_to_node(&MultimodalObservationRecord {
                             obs_id: a.obs_id.clone(),
-                            source_id: a.source_id.clone(),
+                            source_id: csrc.to_string(),
                             modality: "audio".to_string(),
                             acquisition_ms: a.acquisition_ms,
                             clock_domain: a.clock_domain.clone(),
@@ -1210,6 +1404,9 @@ impl MultimodalCycleLearner {
                             payload_digest: dig.clone(),
                             allowed_use: batch.allowed_use.clone(),
                             vector: mean_mfcc(mfccs),
+                            reference_frame: None,
+                            calibration_rev: None,
+                            audio_frames: mfccs.clone(),
                         })
                         .map_err(KernelError::Codec)?;
                         next = next.with_node_added(node);
@@ -1232,14 +1429,16 @@ impl MultimodalCycleLearner {
                     }
 
                     for s in &all_sensors {
+                        let csrc = canonical_source(&cfg.source_aliases, &s.sample.sensor_id);
                         let s_digest = blake3::hash(
                             serde_json::to_vec(&s.sample).unwrap_or_default().as_slice(),
                         )
                         .to_hex()
                         .to_string();
+                        check_unique_obs_id(&next, &s.sample.sample_id, "sensor", csrc, &s_digest)?;
                         let node = observation_to_node(&MultimodalObservationRecord {
                             obs_id: s.sample.sample_id.clone(),
-                            source_id: s.sample.sensor_id.clone(),
+                            source_id: csrc.to_string(),
                             modality: "sensor".to_string(),
                             acquisition_ms: s.sample.timestamp_ms,
                             clock_domain: s.clock_domain.clone(),
@@ -1249,6 +1448,9 @@ impl MultimodalCycleLearner {
                             payload_digest: s_digest,
                             allowed_use: batch.allowed_use.clone(),
                             vector: Vec::new(),
+                            reference_frame: Some(s.sample.reference_frame.clone()),
+                            calibration_rev: Some(s.sample.calibration_rev),
+                            audio_frames: Vec::new(),
                         })
                         .map_err(KernelError::Codec)?;
                         next = next.with_node_added(node);
@@ -1274,10 +1476,12 @@ impl MultimodalCycleLearner {
                     }
 
                     if let Some(ref t) = batch.text {
+                        let csrc = canonical_source(&cfg.source_aliases, &t.source_id);
                         let t_digest = blake3::hash(t.text.as_bytes()).to_hex().to_string();
+                        check_unique_obs_id(&next, &t.obs_id, "text", csrc, &t_digest)?;
                         let obs_node = observation_to_node(&MultimodalObservationRecord {
                             obs_id: t.obs_id.clone(),
-                            source_id: t.source_id.clone(),
+                            source_id: csrc.to_string(),
                             modality: "text".to_string(),
                             acquisition_ms: t.acquisition_ms,
                             clock_domain: t.clock_domain.clone(),
@@ -1287,6 +1491,9 @@ impl MultimodalCycleLearner {
                             payload_digest: t_digest,
                             allowed_use: batch.allowed_use.clone(),
                             vector: Vec::new(),
+                            reference_frame: None,
+                            calibration_rev: None,
+                            audio_frames: Vec::new(),
                         })
                         .map_err(KernelError::Codec)?;
                         next = next.with_node_added(obs_node);
@@ -1335,13 +1542,20 @@ impl MultimodalCycleLearner {
                     }
 
                     let cid = concept_node_id(&concept.concept_id);
+                    let top_hyps: Vec<ConceptHypothesis> = hyps.into_iter().take(5).collect();
                     ledger.events.insert(
                         batch.event_id.clone(),
-                        SeenEntry::V2(SeenEventV2 {
+                        SeenEntry::V3(SeenEventV3 {
                             op_kind: "observe_batch".to_string(),
                             schema_version: batch.schema_version.clone(),
+                            policy_version: cfg.policy_version.clone(),
+                            decision_rev: rev,
                             payload_digest: batch_digest,
                             result_concept_id: cid.clone(),
+                            provisional,
+                            ambiguous,
+                            competing_hypotheses: top_hyps.clone(),
+                            explanation: explanation.clone(),
                         }),
                     );
                     let encoded = serde_json::to_string(&ledger)
@@ -1354,7 +1568,7 @@ impl MultimodalCycleLearner {
                             replayed: false,
                             provisional,
                             ambiguous,
-                            competing_hypotheses: hyps.into_iter().take(5).collect(),
+                            competing_hypotheses: top_hyps,
                             explanation,
                         },
                     ))
@@ -1463,18 +1677,29 @@ impl MultimodalCycleLearner {
                         guard()?;
                     }
                     let mut ledger = parse_seen_ledger(prev_ext)?;
-                    if let Some(prev) =
-                        check_replay_entry(&ledger, &eid_s, "attach_to_concept", &payload_digest)?
-                    {
+                    if let Some(prev) = check_replay_entry(
+                        &ledger,
+                        graph,
+                        &eid_s,
+                        "attach_to_concept",
+                        &payload_digest,
+                    )? {
                         return Ok((None, (prev, true)));
                     }
                     let cnode = graph.get_node(&cid_norm).ok_or_else(|| {
                         KernelError::Codec(format!("concept {cid_norm} not found"))
                     })?;
+                    if cnode.lifecycle != VALIDITY_ACTIVE {
+                        return Err(KernelError::Codec(format!(
+                            "concept_inactive: cannot attach to {cid_norm} with lifecycle={}",
+                            cnode.lifecycle
+                        )));
+                    }
                     let mut concept = node_to_concept(cnode).map_err(KernelError::Codec)?;
                     let mut next = graph.clone();
 
                     if let Some((v, ref desc, ref dig)) = vis_ex {
+                        check_unique_obs_id(&next, &v.obs_id, "visual", &v.source_id, dig)?;
                         concept.independent_sources.insert(v.source_id.clone());
                         if concept.visual_prototypes.len() < MAX_VISUAL_PROTOTYPES {
                             concept.visual_prototypes.push(desc.clone());
@@ -1493,8 +1718,11 @@ impl MultimodalCycleLearner {
                             uncertainty: None,
                             sensor_value: None,
                             payload_digest: dig.clone(),
-                            allowed_use: "naming".to_string(),
+                            allowed_use: meta.allowed_use.to_string(),
                             vector: desc.clone(),
+                            reference_frame: None,
+                            calibration_rev: None,
+                            audio_frames: Vec::new(),
                         })
                         .map_err(KernelError::Codec)?;
                         next = next
@@ -1531,6 +1759,7 @@ impl MultimodalCycleLearner {
                         }
                     }
                     if let Some((a, ref mfccs, ref dig)) = spk_ex {
+                        check_unique_obs_id(&next, &a.obs_id, "audio", &a.source_id, dig)?;
                         concept.independent_sources.insert(a.source_id.clone());
                         if concept.audio_prototypes.len() < MAX_AUDIO_PROTOTYPES {
                             concept.audio_prototypes.push(mfccs.clone());
@@ -1595,22 +1824,33 @@ impl MultimodalCycleLearner {
                             uncertainty: None,
                             sensor_value: None,
                             payload_digest: dig.clone(),
-                            allowed_use: "naming".to_string(),
+                            allowed_use: meta.allowed_use.to_string(),
                             vector: mean_mfcc(mfccs),
+                            reference_frame: None,
+                            calibration_rev: None,
+                            audio_frames: mfccs.clone(),
                         })
                         .map_err(KernelError::Codec)?;
-                        next = next.with_node_added(onode);
+                        next = next
+                            .with_node_added(onode)
+                            .with_edge_added(observed_as_edge(&a.obs_id, &cid_norm, 1.0, rev));
                     }
                     concept.confidence = compute_calibrated_confidence(&concept);
                     next = next
                         .with_node_added(concept_to_node(&concept).map_err(KernelError::Codec)?);
                     ledger.events.insert(
                         eid_s,
-                        SeenEntry::V2(SeenEventV2 {
+                        SeenEntry::V3(SeenEventV3 {
                             op_kind: "attach_to_concept".to_string(),
                             schema_version: MM_OBS_SCHEMA_VERSION.to_string(),
+                            policy_version: "v1".to_string(),
+                            decision_rev: rev,
                             payload_digest,
                             result_concept_id: cid_norm.clone(),
+                            provisional: concept.provisional,
+                            ambiguous: false,
+                            competing_hypotheses: Vec::new(),
+                            explanation: "attached_to_concept".to_string(),
                         }),
                     );
                     let encoded = serde_json::to_string(&ledger)
@@ -1745,6 +1985,12 @@ impl MultimodalCycleLearner {
                 let node = graph
                     .get_node(&cid)
                     .ok_or_else(|| KernelError::Codec(format!("concept {cid} not found")))?;
+                if node.lifecycle != VALIDITY_ACTIVE {
+                    return Err(KernelError::Codec(format!(
+                        "concept_inactive: cannot record prediction outcome on {cid} with lifecycle={}",
+                        node.lifecycle
+                    )));
+                }
                 let mut rec = node_to_concept(node).map_err(KernelError::Codec)?;
                 rec.prediction_total = rec.prediction_total.saturating_add(1);
                 if hit {
@@ -1909,6 +2155,7 @@ impl MultimodalCycleLearner {
                     let mut ledger = parse_seen_ledger(prev_ext)?;
                     if let Some(existing_cid) = check_replay_entry(
                         &ledger,
+                        graph,
                         &ev.event_id,
                         "bind_delayed_name",
                         &payload_digest,
@@ -1983,6 +2230,13 @@ impl MultimodalCycleLearner {
 
                     let mut next = graph
                         .with_node_added(concept_to_node(&concept).map_err(KernelError::Codec)?);
+                    check_unique_obs_id(
+                        &next,
+                        &ev.vision.obs_id,
+                        "visual",
+                        &ev.vision.source_id,
+                        &vis_digest,
+                    )?;
                     let obs_node = observation_to_node(&MultimodalObservationRecord {
                         obs_id: ev.vision.obs_id.clone(),
                         source_id: ev.vision.source_id.clone(),
@@ -1995,6 +2249,9 @@ impl MultimodalCycleLearner {
                         payload_digest: vis_digest.clone(),
                         allowed_use: "naming".to_string(),
                         vector: visual_desc.clone(),
+                        reference_frame: None,
+                        calibration_rev: None,
+                        audio_frames: Vec::new(),
                     })
                     .map_err(KernelError::Codec)?;
                     next = next
@@ -2061,11 +2318,17 @@ impl MultimodalCycleLearner {
                     let cid = concept_node_id(&concept.concept_id);
                     ledger.events.insert(
                         ev.event_id.clone(),
-                        SeenEntry::V2(SeenEventV2 {
+                        SeenEntry::V3(SeenEventV3 {
                             op_kind: "bind_delayed_name".to_string(),
                             schema_version: MM_OBS_SCHEMA_VERSION.to_string(),
+                            policy_version: cfg.policy_version.clone(),
+                            decision_rev: rev,
                             payload_digest,
                             result_concept_id: cid.clone(),
+                            provisional: concept.provisional,
+                            ambiguous: false,
+                            competing_hypotheses: Vec::new(),
+                            explanation: "delayed_name_bound".to_string(),
                         }),
                     );
                     let encoded = serde_json::to_string(&ledger)
@@ -2173,12 +2436,18 @@ impl MultimodalCycleLearner {
             if edge.properties.get("validity_state").map(String::as_str) != Some(VALIDITY_ACTIVE) {
                 continue;
             }
-            let (Some(cid), Some(fid)) = (edge.sources.first(), edge.targets.first()) else {
+            let (Some(raw_cid), Some(fid)) = (edge.sources.first(), edge.targets.first()) else {
+                continue;
+            };
+            let Some(cid) = resolve_active_concept_id(&graph, raw_cid) else {
                 continue;
             };
             let Some(fnode) = graph.get_node(fid) else {
                 continue;
             };
+            if fnode.lifecycle != VALIDITY_ACTIVE {
+                continue;
+            }
             let Ok(form) = node_to_form(fnode) else {
                 continue;
             };
@@ -2187,7 +2456,7 @@ impl MultimodalCycleLearner {
             }
             let dist = core.speech_dtw_distance(&mfccs, &form.mfcc_frames, 0.35)?;
             if dist <= cfg.audio_max_dtw && best_form.as_ref().is_none_or(|(_, _, d)| dist < *d) {
-                best_form = Some((cid.clone(), form.surface, dist));
+                best_form = Some((cid, form.surface, dist));
             }
         }
         if let Some((cid, matched_surface, dist)) = best_form {
@@ -2362,6 +2631,24 @@ impl MultimodalCycleLearner {
                 |rev, graph, _prev_ext| {
                     if let Some(guard) = pre_commit_guard {
                         guard()?;
+                    }
+                    let old_node = graph.get_node(&old_cid).ok_or_else(|| {
+                        KernelError::Codec(format!("concept {old_cid} not found"))
+                    })?;
+                    if old_node.lifecycle != VALIDITY_ACTIVE {
+                        return Err(KernelError::Codec(format!(
+                            "concept_inactive: cannot correct binding from {old_cid} with lifecycle={}",
+                            old_node.lifecycle
+                        )));
+                    }
+                    let new_node = graph.get_node(&new_cid).ok_or_else(|| {
+                        KernelError::Codec(format!("concept {new_cid} not found"))
+                    })?;
+                    if new_node.lifecycle != VALIDITY_ACTIVE {
+                        return Err(KernelError::Codec(format!(
+                            "concept_inactive: cannot correct binding to {new_cid} with lifecycle={}",
+                            new_node.lifecycle
+                        )));
                     }
                     let target_form_ids: BTreeSet<String> = graph
                         .nodes_of_type(NODE_TYPE_FORM)

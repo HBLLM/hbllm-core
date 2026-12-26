@@ -154,7 +154,7 @@ fn p4_universal_ingress_sensors_retry_and_all_endpoints() {
     );
     assert_eq!(c_pol, 403);
 
-    // 4. Universal observe with sensors sequence & NO explicit timestamp -> retry after sleep stays idempotent!
+    // 4a. Universal observe with sensors sequence & explicit clock -> retry stays idempotent!
     let img = render_synthetic_rgba(48, 48, [12, 18, 22], [220, 90, 40], 0, 0, 3);
     let wav = NativePerceptionCore
         .synthesize_text_wav("nema", 16_000, 130.0, 0.06)
@@ -162,6 +162,8 @@ fn p4_universal_ingress_sensors_retry_and_all_endpoints() {
     let observe_body = serde_json::json!({
         "event_id": "mm-seq-1",
         "source_id": "rig-1",
+        "clock_domain": "rig-sync",
+        "acquisition_ms": 1000,
         "vision_rgba_base64": base64_encode(&img),
         "vision_width": 48,
         "vision_height": 48,
@@ -171,6 +173,51 @@ fn p4_universal_ingress_sensors_retry_and_all_endpoints() {
             {"sample_id": "sq2", "sensor_id": "th-b", "value": 21.7, "unit": "C", "uncertainty": 0.2, "reference_frame": "room"}
         ],
     });
+    // 4b. Unrelated sources with NO timestamps must retry deterministically AND must NOT imply simultaneity.
+    let no_ts_body = serde_json::json!({
+        "event_id": "mm-no-ts-1",
+        "vision_source_id": "cam-unclocked",
+        "vision_rgba_base64": base64_encode(&render_synthetic_rgba(48, 48, [10, 10, 10], [30, 210, 60], 2, 0, 19)),
+        "vision_width": 48,
+        "vision_height": 48,
+        "audio_source_id": "mic-unclocked",
+        "audio_base64": base64_encode(&NativePerceptionCore.synthesize_text_wav("kelo", 16_000, 175.0, 0.06).unwrap()),
+    });
+    let (c_nt1, b_nt1) = http_req(
+        &addr,
+        "POST",
+        "/v1/multimodal/observe",
+        &tok_rw,
+        Some(&no_ts_body),
+    );
+    assert_eq!(c_nt1, 200, "b_nt1={b_nt1}");
+    let j_nt1: serde_json::Value = serde_json::from_str(&b_nt1).unwrap();
+    let cid_nt = j_nt1["concept_id"].as_str().unwrap().to_string();
+    std::thread::sleep(Duration::from_millis(15));
+    let (c_nt2, b_nt2) = http_req(
+        &addr,
+        "POST",
+        "/v1/multimodal/observe",
+        &tok_rw,
+        Some(&no_ts_body),
+    );
+    assert_eq!(c_nt2, 200, "b_nt2={b_nt2}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&b_nt2).unwrap()["replayed"],
+        true
+    );
+    let (_, b_co_nt) = http_req(&addr, "GET", "/v1/multimodal/concepts", &tok_ro, None);
+    let nt_entry = serde_json::from_str::<serde_json::Value>(&b_co_nt).unwrap()["concepts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["concept_id"] == cid_nt)
+        .cloned()
+        .unwrap();
+    assert!(
+        nt_entry["visual_count"].as_u64().unwrap() + nt_entry["audio_count"].as_u64().unwrap() == 1,
+        "omitted HTTP timestamps across unrelated sources must not imply simultaneity: {nt_entry}"
+    );
     let (c1, b1) = http_req(
         &addr,
         "POST",
@@ -268,8 +315,14 @@ fn p4_universal_ingress_sensors_retry_and_all_endpoints() {
     let (c_co, b_co) = http_req(&addr, "GET", "/v1/multimodal/concepts", &tok_ro, None);
     assert_eq!(c_co, 200, "b_co={b_co}");
     let j_co: serde_json::Value = serde_json::from_str(&b_co).unwrap();
-    assert_eq!(j_co["count"], 1);
-    assert_eq!(j_co["concepts"][0]["sensor_count"], 2);
+    assert_eq!(j_co["count"], 2);
+    let seq_entry = j_co["concepts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["concept_id"] == cid)
+        .unwrap();
+    assert_eq!(seq_entry["sensor_count"], 2);
 
     let (c_ev, b_ev) = http_req(
         &addr,

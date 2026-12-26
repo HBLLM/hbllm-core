@@ -436,15 +436,23 @@ fn parse_multimodal_batch_json(
         .get("source_id")
         .and_then(|x| x.as_str())
         .unwrap_or("http");
-    let clk = v
-        .get("clock_domain")
-        .and_then(|x| x.as_str())
-        .unwrap_or("mono");
-    // Phase 4 #32: deterministic default when omitted (NEVER inject server now_ms()!).
-    let acq_ms = v
-        .get("acquisition_ms")
-        .and_then(|x| x.as_i64())
-        .unwrap_or(0);
+    let explicit_top_clk = v.get("clock_domain").and_then(|x| x.as_str());
+    let explicit_top_ms = v.get("acquisition_ms").and_then(|x| x.as_i64());
+    // Phase 4 #32 + A3: deterministic defaults when omitted (NEVER inject server now_ms()!).
+    // When neither top-level clock_domain nor acquisition_ms is provided, assign distinct
+    // synthetic clock tags per modality+source so unrelated sources do not imply simultaneity.
+    let acq_ms = explicit_top_ms.unwrap_or(0);
+    let mod_clk = |kind: &str, item_clk: Option<&str>, item_ms: Option<i64>, item_src: &str| {
+        if let Some(c) = item_clk {
+            c.to_string()
+        } else if let Some(c) = explicit_top_clk {
+            c.to_string()
+        } else if explicit_top_ms.is_some() || item_ms.is_some() {
+            "mono".to_string()
+        } else {
+            format!("unspecified:{kind}:{item_src}")
+        }
+    };
     let mut batch = hbllm_hcir_cognition::MultimodalBatch {
         event_id: event_id.to_string(),
         schema_version: v
@@ -466,26 +474,26 @@ fn parse_multimodal_batch_json(
     };
     if let Some(ab64) = v.get("audio_base64").and_then(|x| x.as_str()) {
         let wav = base64_decode(ab64)?;
+        let a_src = v
+            .get("audio_source_id")
+            .and_then(|x| x.as_str())
+            .unwrap_or(source_id);
+        let a_ms = v.get("audio_acquisition_ms").and_then(|x| x.as_i64());
+        let a_clk = mod_clk(
+            "audio",
+            v.get("audio_clock_domain").and_then(|x| x.as_str()),
+            a_ms,
+            a_src,
+        );
         batch.audio = Some(hbllm_hcir_cognition::RawAudioStimulus {
             obs_id: v
                 .get("audio_obs_id")
                 .and_then(|x| x.as_str())
                 .unwrap_or(obs_id)
                 .to_string(),
-            source_id: v
-                .get("audio_source_id")
-                .and_then(|x| x.as_str())
-                .unwrap_or(source_id)
-                .to_string(),
-            acquisition_ms: v
-                .get("audio_acquisition_ms")
-                .and_then(|x| x.as_i64())
-                .unwrap_or(acq_ms),
-            clock_domain: v
-                .get("audio_clock_domain")
-                .and_then(|x| x.as_str())
-                .unwrap_or(clk)
-                .to_string(),
+            source_id: a_src.to_string(),
+            acquisition_ms: a_ms.unwrap_or(acq_ms),
+            clock_domain: a_clk,
             wav_bytes: wav,
         });
     }
@@ -493,26 +501,26 @@ fn parse_multimodal_batch_json(
         let rgba = base64_decode(vb64)?;
         let w = v.get("vision_width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
         let h = v.get("vision_height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        let v_src = v
+            .get("vision_source_id")
+            .and_then(|x| x.as_str())
+            .unwrap_or(source_id);
+        let v_ms = v.get("vision_acquisition_ms").and_then(|x| x.as_i64());
+        let v_clk = mod_clk(
+            "vision",
+            v.get("vision_clock_domain").and_then(|x| x.as_str()),
+            v_ms,
+            v_src,
+        );
         batch.vision = Some(hbllm_hcir_cognition::RawVisionStimulus {
             obs_id: v
                 .get("vision_obs_id")
                 .and_then(|x| x.as_str())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("{obs_id}:v")),
-            source_id: v
-                .get("vision_source_id")
-                .and_then(|x| x.as_str())
-                .unwrap_or(source_id)
-                .to_string(),
-            acquisition_ms: v
-                .get("vision_acquisition_ms")
-                .and_then(|x| x.as_i64())
-                .unwrap_or(acq_ms),
-            clock_domain: v
-                .get("vision_clock_domain")
-                .and_then(|x| x.as_str())
-                .unwrap_or(clk)
-                .to_string(),
+            source_id: v_src.to_string(),
+            acquisition_ms: v_ms.unwrap_or(acq_ms),
+            clock_domain: v_clk,
             width: w,
             height: h,
             rgba,
@@ -520,10 +528,25 @@ fn parse_multimodal_batch_json(
     }
     if let Some(s_val) = v.get("sensor") {
         if !s_val.is_null() {
+            let s_src = s_val
+                .get("sensor_id")
+                .or_else(|| s_val.get("source_id"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("sensor");
+            let s_ms = s_val
+                .get("timestamp_ms")
+                .or_else(|| s_val.get("acquisition_ms"))
+                .and_then(|x| x.as_i64());
+            let s_clk = mod_clk(
+                "sensor",
+                s_val.get("clock_domain").and_then(|x| x.as_str()),
+                s_ms,
+                s_src,
+            );
             batch.sensor = Some(parse_sensor_stimulus(
                 s_val,
                 &format!("{obs_id}:s"),
-                clk,
+                &s_clk,
                 acq_ms,
             )?);
         }
@@ -533,35 +556,50 @@ fn parse_multimodal_batch_json(
             .as_array()
             .ok_or("sensors field must be a JSON array")?;
         for (i, item) in arr.iter().enumerate() {
+            let s_src = item
+                .get("sensor_id")
+                .or_else(|| item.get("source_id"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("sensor");
+            let s_ms = item
+                .get("timestamp_ms")
+                .or_else(|| item.get("acquisition_ms"))
+                .and_then(|x| x.as_i64());
+            let s_clk = mod_clk(
+                "sensor",
+                item.get("clock_domain").and_then(|x| x.as_str()),
+                s_ms,
+                s_src,
+            );
             batch.sensors.push(parse_sensor_stimulus(
                 item,
                 &format!("{obs_id}:s{i}"),
-                clk,
+                &s_clk,
                 acq_ms,
             )?);
         }
     }
     if let Some(txt) = v.get("text").and_then(|x| x.as_str()) {
+        let t_src = v
+            .get("text_source_id")
+            .and_then(|x| x.as_str())
+            .unwrap_or(source_id);
+        let t_ms = v.get("text_acquisition_ms").and_then(|x| x.as_i64());
+        let t_clk = mod_clk(
+            "text",
+            v.get("text_clock_domain").and_then(|x| x.as_str()),
+            t_ms,
+            t_src,
+        );
         batch.text = Some(hbllm_hcir_cognition::RawTextStimulus {
             obs_id: v
                 .get("text_obs_id")
                 .and_then(|x| x.as_str())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("{obs_id}:t")),
-            source_id: v
-                .get("text_source_id")
-                .and_then(|x| x.as_str())
-                .unwrap_or(source_id)
-                .to_string(),
-            acquisition_ms: v
-                .get("text_acquisition_ms")
-                .and_then(|x| x.as_i64())
-                .unwrap_or(acq_ms),
-            clock_domain: v
-                .get("text_clock_domain")
-                .and_then(|x| x.as_str())
-                .unwrap_or(clk)
-                .to_string(),
+            source_id: t_src.to_string(),
+            acquisition_ms: t_ms.unwrap_or(acq_ms),
+            clock_domain: t_clk,
             text: txt.to_string(),
             language_tag: v
                 .get("language_tag")
@@ -2631,6 +2669,9 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 );
             }
             let qp = parse_query_map(query);
+            let include_inactive = qp
+                .get("include_inactive")
+                .is_some_and(|v| v == "true" || v == "1");
             let filter_cid = qp
                 .get("concept_id")
                 .map(|c| hbllm_hcir_cognition::concept_node_id(c));
@@ -2656,20 +2697,50 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     )
                 }
             };
-            let allowed_obs: Option<BTreeSet<String>> = filter_cid.as_ref().map(|cid| {
-                snap.edges
-                    .values()
-                    .filter(|e| e.edge_type == hbllm_hcir_cognition::EDGE_TYPE_OBSERVED_AS)
-                    .filter(|e| e.targets.first().map(String::as_str) == Some(cid.as_str()))
-                    .filter_map(|e| e.sources.first().cloned())
-                    .collect()
-            });
+            let is_active_concept = |cid: &str| {
+                snap.get_node(cid)
+                    .is_some_and(|n| n.lifecycle == hbllm_hcir_cognition::VALIDITY_ACTIVE)
+            };
+            if let Some(ref cid) = filter_cid {
+                if !include_inactive && !is_active_concept(cid) {
+                    return write_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        &serde_json::json!({"evidence": [], "count": 0}),
+                    );
+                }
+            }
+            let active_obs_set: BTreeSet<String> = snap
+                .edges
+                .values()
+                .filter(|e| e.edge_type == hbllm_hcir_cognition::EDGE_TYPE_OBSERVED_AS)
+                .filter(|e| {
+                    include_inactive
+                        || e.properties
+                            .get("validity_state")
+                            .map(String::as_str)
+                            .unwrap_or(hbllm_hcir_cognition::VALIDITY_ACTIVE)
+                            == hbllm_hcir_cognition::VALIDITY_ACTIVE
+                })
+                .filter(|e| {
+                    e.targets
+                        .first()
+                        .is_some_and(|t| include_inactive || is_active_concept(t))
+                })
+                .filter(|e| {
+                    filter_cid.as_ref().is_none_or(|cid| {
+                        e.targets.first().map(String::as_str) == Some(cid.as_str())
+                    })
+                })
+                .filter_map(|e| e.sources.first().cloned())
+                .collect();
             let mut records = Vec::new();
             for node in snap.nodes_of_type(hbllm_hcir_cognition::NODE_TYPE_OBSERVATION) {
-                if allowed_obs
-                    .as_ref()
-                    .is_some_and(|set| !set.contains(&node.id))
-                {
+                if !active_obs_set.contains(&node.id) {
+                    continue;
+                }
+                if !include_inactive && node.lifecycle != hbllm_hcir_cognition::VALIDITY_ACTIVE {
                     continue;
                 }
                 if let Ok(rec) = hbllm_hcir_cognition::node_to_observation(node) {
@@ -2715,6 +2786,9 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 );
             }
             let qp = parse_query_map(query);
+            let include_inactive = qp
+                .get("include_inactive")
+                .is_some_and(|v| v == "true" || v == "1");
             let filter_cid = qp
                 .get("concept_id")
                 .map(|c| hbllm_hcir_cognition::concept_node_id(c));
@@ -2754,6 +2828,26 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                         | hbllm_hcir_cognition::EDGE_TYPE_DEPENDS_ON
                 ) {
                     continue;
+                }
+                if !include_inactive {
+                    if e.properties
+                        .get("validity_state")
+                        .map(String::as_str)
+                        .unwrap_or(hbllm_hcir_cognition::VALIDITY_ACTIVE)
+                        != hbllm_hcir_cognition::VALIDITY_ACTIVE
+                    {
+                        continue;
+                    }
+                    let touches_inactive_concept =
+                        e.sources.iter().chain(e.targets.iter()).any(|id| {
+                            id.starts_with("concept:")
+                                && snap.get_node(id).is_some_and(|n| {
+                                    n.lifecycle != hbllm_hcir_cognition::VALIDITY_ACTIVE
+                                })
+                        });
+                    if touches_inactive_concept {
+                        continue;
+                    }
                 }
                 if let Some(ref cid) = filter_cid {
                     let touches =
