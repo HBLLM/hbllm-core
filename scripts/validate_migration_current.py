@@ -12,6 +12,7 @@ Checks:
 
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 import pathlib
@@ -36,9 +37,22 @@ def load_tsv(path: pathlib.Path) -> list[dict[str, str]]:
         return list(csv.DictReader(fh, delimiter="\t"))
 
 
-def validate_all() -> tuple[bool, dict]:
+def validate_all(
+    *,
+    discovered_tests: set[str] | None = None,
+    expected_sha: str | None = None,
+    strict_release: bool = False,
+) -> tuple[bool, dict]:
     errors: list[str] = []
-    report: dict = {"tables": {}, "discovery_records": 0, "errors": errors}
+    report: dict = {
+        "tables": {},
+        "discovery_records": 0,
+        "test_verification_mode": (
+            "discovered_test_list" if discovered_tests is not None else "source_symbol_fallback"
+        ),
+        "strict_release": strict_release,
+        "errors": errors,
+    }
 
     # Pre-index Rust test file names & test function names for real identifier checks.
     rust_files = {str(p.relative_to(ROOT)) for p in (ROOT / "rust").rglob("*.rs")}
@@ -74,6 +88,7 @@ def validate_all() -> tuple[bool, dict]:
         # Validate referenced owner files & evidence test identifiers.
         missing_owners = 0
         missing_tests = 0
+        unresolved_rows = 0
         for row in cur_rows:
             owner = row.get("current_rust_owner", "")
             if owner and "::" in owner:
@@ -84,8 +99,24 @@ def validate_all() -> tuple[bool, dict]:
             if ev:
                 for part in ev.split("+"):
                     ident = part.split("::")[-1].strip()
-                    if ident and ident not in rust_test_stems and ident not in rust_all_text:
+                    if not ident:
+                        continue
+                    if discovered_tests is not None:
+                        matched = any(
+                            dt == ident or dt.endswith(f"::{ident}") or ident in dt
+                            for dt in discovered_tests
+                        )
+                    else:
+                        matched = ident in rust_test_stems or ident in rust_all_text
+                    if not matched:
                         missing_tests += 1
+            disp_val = (
+                row.get("current_disposition")
+                or row.get("current_rust_disposition")
+                or "UNSPECIFIED"
+            )
+            if "OPEN" in disp_val or "BLOCKED" in disp_val or "OWNER_REVIEW" in disp_val:
+                unresolved_rows += 1
         if missing_owners:
             errors.append(
                 f"{cur_name}: {missing_owners} rows reference nonexistent Rust owner file"
@@ -93,6 +124,10 @@ def validate_all() -> tuple[bool, dict]:
         if missing_tests:
             errors.append(
                 f"{cur_name}: {missing_tests} rows reference nonexistent Rust test identifier"
+            )
+        if strict_release and unresolved_rows > 0:
+            errors.append(
+                f"{cur_name}: strict_release rejected {unresolved_rows} unresolved/open/blocked rows"
             )
 
         # Disposition breakdown
@@ -163,6 +198,10 @@ def validate_all() -> tuple[bool, dict]:
                 errors.append(
                     f"summary.json state_authority_16={summary['state_authority_16']} != {actual_sa}"
                 )
+        if expected_sha and summary.get("head_before_reports") != expected_sha:
+            errors.append(
+                f"summary.json stale head_before_reports={summary.get('head_before_reports')} != {expected_sha}"
+            )
         if summary.get("discovery_51680_total") != report["discovery_records"]:
             errors.append(
                 f"summary.json discovery_51680_total={summary.get('discovery_51680_total')} != {report['discovery_records']}"
@@ -174,13 +213,37 @@ def validate_all() -> tuple[bool, dict]:
 
 
 def main() -> int:
-    ok, report = validate_all()
-    if "--json" in sys.argv:
+    parser = argparse.ArgumentParser(
+        description="Strict validator for reports/migration-current/ closure tables"
+    )
+    parser.add_argument("--json", action="store_true", help="Emit JSON report")
+    parser.add_argument(
+        "--discovered-tests",
+        type=pathlib.Path,
+        help="File containing `cargo test -- --list` output for exact test verification",
+    )
+    parser.add_argument("--expected-sha", help="Reject stale summary.json SHA")
+    parser.add_argument(
+        "--strict-release",
+        action="store_true",
+        help="Fail on any open, blocked, or owner-review-required rows",
+    )
+    args = parser.parse_args()
+    discovered: set[str] | None = None
+    if args.discovered_tests:
+        raw_lines = args.discovered_tests.read_text(encoding="utf-8").splitlines()
+        discovered = {ln.split(": test", 1)[0].strip() for ln in raw_lines if ln.endswith(": test")}
+    ok, report = validate_all(
+        discovered_tests=discovered,
+        expected_sha=args.expected_sha,
+        strict_release=args.strict_release,
+    )
+    if args.json:
         print(json.dumps(report, indent=2))
     else:
         status = "OK" if ok else "FAIL"
         print(
-            f"migration-current validation: {status} (errors={len(report['errors'])}, discovery={report['discovery_records']})"
+            f"migration-current validation: {status} (errors={len(report['errors'])}, discovery={report['discovery_records']}, mode={report['test_verification_mode']})"
         )
         for name, info in report["tables"].items():
             print(
