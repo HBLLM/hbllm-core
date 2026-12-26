@@ -50,7 +50,10 @@ def run_node_json(binary: pathlib.Path, *args: str) -> tuple[dict, float]:
 def main() -> int:
     node = find_node_bin()
     if node is None:
-        print("hbllm-node binary not built yet; build with: cargo build -p hbllm_node --no-default-features", file=sys.stderr)
+        print(
+            "hbllm-node binary not built yet; build with: cargo build -p hbllm_node --no-default-features",
+            file=sys.stderr,
+        )
         return 2
 
     py_free_ok, ldd_out = check_no_libpython(node)
@@ -65,6 +68,7 @@ def main() -> int:
     try:
         sys.path.insert(0, str(ROOT))
         from hbllm.hcir import bytecode as _py_bc  # noqa: F401
+
         py_oracle["available"] = True
     except Exception as exc:
         py_oracle["reason"] = str(exc)
@@ -72,7 +76,8 @@ def main() -> int:
     report = {
         "binary": str(node),
         "python_free_dynamic_links": py_free_ok,
-        "status_ok": status_data.get("status") == "ok" and status_data.get("python_required") is False,
+        "status_ok": status_data.get("status") == "ok"
+        and status_data.get("python_required") is False,
         "status_ms": round(status_ms, 2),
         "diagnostics_crate_count": len(diag_data.get("crates", [])),
         "diagnostics_ms": round(diag_ms, 2),

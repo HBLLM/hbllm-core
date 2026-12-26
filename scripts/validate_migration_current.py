@@ -43,7 +43,9 @@ def validate_all() -> tuple[bool, dict]:
     # Pre-index Rust test file names & test function names for real identifier checks.
     rust_files = {str(p.relative_to(ROOT)) for p in (ROOT / "rust").rglob("*.rs")}
     rust_test_stems = {p.stem for p in (ROOT / "rust").rglob("tests/*.rs")}
-    rust_all_text = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in (ROOT / "rust").rglob("*.rs"))
+    rust_all_text = "\n".join(
+        p.read_text(encoding="utf-8", errors="ignore") for p in (ROOT / "rust").rglob("*.rs")
+    )
 
     for base_name, cur_name, key_cols in TABLE_SPECS:
         base_path = AUDIT / base_name
@@ -85,9 +87,13 @@ def validate_all() -> tuple[bool, dict]:
                     if ident and ident not in rust_test_stems and ident not in rust_all_text:
                         missing_tests += 1
         if missing_owners:
-            errors.append(f"{cur_name}: {missing_owners} rows reference nonexistent Rust owner file")
+            errors.append(
+                f"{cur_name}: {missing_owners} rows reference nonexistent Rust owner file"
+            )
         if missing_tests:
-            errors.append(f"{cur_name}: {missing_tests} rows reference nonexistent Rust test identifier")
+            errors.append(
+                f"{cur_name}: {missing_tests} rows reference nonexistent Rust test identifier"
+            )
 
         # Disposition breakdown
         disp_counts: dict[str, int] = {}
@@ -126,7 +132,9 @@ def validate_all() -> tuple[bool, dict]:
             else:
                 actual = max(0, len(load_tsv(src_p)))
                 if actual != cnt:
-                    errors.append(f"discovery count mismatch for {src_rel}: summary={cnt} actual={actual}")
+                    errors.append(
+                        f"discovery count mismatch for {src_rel}: summary={cnt} actual={actual}"
+                    )
         report["discovery_records"] = total
         if total != 51_680:
             errors.append(f"discovery total mismatch: expected 51680, got {total}")
@@ -152,7 +160,9 @@ def validate_all() -> tuple[bool, dict]:
         if "state_authority_16" in summary and "state_authority_current_16.tsv" in report["tables"]:
             actual_sa = report["tables"]["state_authority_current_16.tsv"]["current_rows"]
             if summary["state_authority_16"] != actual_sa:
-                errors.append(f"summary.json state_authority_16={summary['state_authority_16']} != {actual_sa}")
+                errors.append(
+                    f"summary.json state_authority_16={summary['state_authority_16']} != {actual_sa}"
+                )
         if summary.get("discovery_51680_total") != report["discovery_records"]:
             errors.append(
                 f"summary.json discovery_51680_total={summary.get('discovery_51680_total')} != {report['discovery_records']}"
@@ -169,9 +179,13 @@ def main() -> int:
         print(json.dumps(report, indent=2))
     else:
         status = "OK" if ok else "FAIL"
-        print(f"migration-current validation: {status} (errors={len(report['errors'])}, discovery={report['discovery_records']})")
+        print(
+            f"migration-current validation: {status} (errors={len(report['errors'])}, discovery={report['discovery_records']})"
+        )
         for name, info in report["tables"].items():
-            print(f"  {name}: {info['current_rows']}/{info['baseline_rows']} missing={info['missing_keys']} extra={info['extra_keys']} bad_owners={info['missing_owners']} bad_tests={info['missing_tests']}")
+            print(
+                f"  {name}: {info['current_rows']}/{info['baseline_rows']} missing={info['missing_keys']} extra={info['extra_keys']} bad_owners={info['missing_owners']} bad_tests={info['missing_tests']}"
+            )
         for err in report["errors"]:
             print(f"  ERROR: {err}", file=sys.stderr)
     return 0 if ok else 1
