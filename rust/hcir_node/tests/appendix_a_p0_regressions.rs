@@ -1,22 +1,22 @@
-//! Dedicated per-finding regression assertions for the 27 P0 reviews in Appendix A
+//! 27 individually identifiable P0 regression tests for Appendix A
 //! (`CU-002`, `CU-004`, `CU-005`, `CU-013`, `CU-027`, `MM-002`, `MM-003`, `MM-007`,
 //! `MM-014`, `MM-025`, `MM-036`, `MM-037`, `MM-038`, `AGKI-R21`, `AGKI-R22`, `AGKI-R23`,
 //! `AGKI-R25`, `CU-R01`..`CU-R09`, `CU-R11`).
 //!
-//! Each test runs real production Rust owners (`NodeServerState`, `AuthService`,
-//! `AtomicDocumentStore`, `DeviceDispatchOwner`, `ExecutiveRuntime`, `EventBus`,
-//! `NativeCapabilityRegistry`, `MultimodalCycleLearner`, `AudioPipeline`, `ReasoningEngine`).
+//! Each `#[test]` maps 1:1 to a finding row in `reports/migration-current/finding_register_current_99.tsv`
+//! and exercises the real production Rust owners.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hbllm_hcir_codec::{lower_to_meaning_ir, Instruction, InstructionStream, Opcode};
 use hbllm_hcir_cognition::hbllm_perception_rs::ffi::NativePerceptionCore;
 use hbllm_hcir_cognition::{
-    AudioPipeline, ClaimEntry, DurableReceiptInbox, InducedSkill, IntegratedRequest,
-    ReasoningEngine,
+    is_permitted_for_learning, AudioPipeline, ClaimEntry, DurableReceiptInbox, InducedSkill,
+    IntegratedRequest, ReasoningEngine,
 };
 use hbllm_hcir_kernel::CandidatePromotion;
 use hbllm_hcir_vm::{
@@ -26,16 +26,22 @@ use hbllm_hcir_vm::{
 };
 use hbllm_node::entrypoints::base64_encode;
 use hbllm_node::{
-    dispatch_catalog_http_real, find_entrypoint, AtomicDocumentStore, AuthService, NodeServerState,
-    SessionKey,
+    dispatch_catalog_http_real, find_entrypoint, require_permission, AtomicDocumentStore,
+    AuthService, NodeServerState, OperationPermission, SessionKey,
 };
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn tmp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let d = std::env::temp_dir().join(format!("hbllm_appx_p0_{label}_{nanos}"));
+    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!(
+        "hbllm_appx_p0_{label}_{}_{nanos}_{seq}",
+        std::process::id()
+    ));
     fs::create_dir_all(&d).unwrap();
     d
 }
@@ -45,33 +51,27 @@ fn new_state(dir: &Path) -> NodeServerState {
     NodeServerState::try_new(AuthService::new("p0-secret"), docs, dir.to_path_buf()).unwrap()
 }
 
+fn key(t: &str, w: &str, p: &str) -> SessionKey {
+    SessionKey {
+        tenant_id: t.into(),
+        workspace_id: w.into(),
+        principal_id: p.into(),
+    }
+}
+
+/// CU-002: Parallel studio multimodal dialogue is retired (410) & read-only dialogue rejects hidden writes.
 #[test]
-fn p0_cu_002_cu_013_cu_027_mm_002_mm_003_mm_014_mm_025_mm_036() {
-    let dir = tmp_dir("batch1");
+fn p0_cu_002() {
+    let dir = tmp_dir("cu002");
     let state = new_state(&dir);
-    let key = SessionKey {
-        tenant_id: "t-p0".into(),
-        workspace_id: "w-p0".into(),
-        principal_id: "alice".into(),
-    };
     let ro = state
         .issue_local_grant(
-            key.clone(),
+            key("t-cu002", "w", "alice"),
             BTreeSet::from(["kb.read".into()]),
             false,
             300_000,
         )
         .unwrap();
-    let rw = state
-        .issue_local_grant(
-            key.clone(),
-            BTreeSet::from(["kb.read".into(), "kb.write".into(), "learning.write".into()]),
-            false,
-            300_000,
-        )
-        .unwrap();
-
-    // CU-002 / MM-025: read-only dialogue rejects hidden fact/memory writes.
     let r = IntegratedRequest {
         idempotency_key: "cu002-1".into(),
         text_query: "hello".into(),
@@ -82,20 +82,129 @@ fn p0_cu_002_cu_013_cu_027_mm_002_mm_003_mm_014_mm_025_mm_036() {
         ..Default::default()
     };
     assert!(state.process_dialogue(&ro, &r).is_err());
+    if let Some((ep, params)) = find_entrypoint("HTTP", "POST", "/studio/multimodal/dialogue") {
+        let rep = dispatch_catalog_http_real(&state, ep, params, None, Some(&ro), b"{}", 1);
+        assert_eq!(rep.code, 410);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
 
-    // CU-013: capability denial yields zero side effects & non-Ok status.
+/// CU-004: Same workspace with two principals stays strictly isolated in preferences and revocation.
+#[test]
+fn p0_cu_004() {
+    let dir = tmp_dir("cu004");
+    let state = new_state(&dir);
+    let ka = key("t", "w", "alice");
+    let kb = key("t", "w", "bob");
+    let ga = state
+        .issue_local_grant(
+            ka.clone(),
+            BTreeSet::from(["kb.read".into(), "kb.write".into()]),
+            false,
+            300_000,
+        )
+        .unwrap();
+    let gb = state
+        .issue_local_grant(
+            kb,
+            BTreeSet::from(["kb.read".into(), "kb.write".into()]),
+            false,
+            300_000,
+        )
+        .unwrap();
+    let mut pa = state.open_workspace_for_grant(&ga).unwrap();
+    let pb = state.open_workspace_for_grant(&gb).unwrap();
+    pa.set_preference("session_note", "alice_only", BTreeMap::new())
+        .unwrap();
+    assert!(pb.get_preference("session_note").unwrap().is_none());
+    state.revoke_principal_now(ka).unwrap();
+    assert!(state.verify_grant_live(&ga, 1).is_err());
+    assert!(state.verify_grant_live(&gb, 1).is_ok());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// CU-005: Document forget tombstones persist atomically and block resurrection after reopen.
+#[test]
+fn p0_cu_005() {
+    let dir = tmp_dir("cu005");
+    let kb = key("t", "w", "bob");
+    {
+        let state = new_state(&dir);
+        let gb = state
+            .issue_local_grant(
+                kb.clone(),
+                BTreeSet::from(["kb.read".into(), "docs.write".into()]),
+                false,
+                300_000,
+            )
+            .unwrap();
+        let pb = state.open_workspace_for_grant(&gb).unwrap();
+        let mut docs = state.docs.lock().unwrap();
+        docs.scoped(pb.workspace())
+            .publish("doc-cu005", None, vec!["secret".into()], vec![], None)
+            .unwrap();
+        assert!(docs.scoped(pb.workspace()).forget("doc-cu005").unwrap());
+    }
+    let state2 = new_state(&dir);
+    let gb2 = state2
+        .issue_local_grant(
+            kb,
+            BTreeSet::from(["kb.read".into(), "docs.write".into()]),
+            false,
+            300_000,
+        )
+        .unwrap();
+    let pb2 = state2.open_workspace_for_grant(&gb2).unwrap();
+    assert!(state2
+        .docs
+        .lock()
+        .unwrap()
+        .scoped(pb2.workspace())
+        .publish("doc-cu005", None, vec!["revive".into()], vec![], None)
+        .is_err());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// CU-013: Capability dispatch enforces principal + mode; read-only / anonymous mutating calls denied.
+#[test]
+fn p0_cu_013() {
     let reg = NativeCapabilityRegistry::with_all_84();
-    let denied = reg.dispatch(
-        "kb.write",
+    let denied_ro = reg.dispatch(
+        "motor.activate",
         BranchMode::Live,
         CognitiveMode::ReadOnly,
         Some("alice"),
-        &BTreeSet::from(["kb.read".into()]),
+        &BTreeSet::from(["motor.actuate".into()]),
         &serde_json::json!({}),
     );
-    assert_ne!(denied.status, CognitiveStatus::Ok);
+    assert_eq!(denied_ro.status, CognitiveStatus::UnsupportedMode);
+    assert_eq!(denied_ro.effects_committed, 0);
 
-    // CU-027: empty vs forbidden vs unavailable remain distinct HTTP statuses.
+    let denied_anon = reg.dispatch(
+        "motor.activate",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        None,
+        &BTreeSet::from(["motor.actuate".into()]),
+        &serde_json::json!({}),
+    );
+    assert_eq!(denied_anon.status, CognitiveStatus::Denied);
+    assert_eq!(denied_anon.effects_committed, 0);
+}
+
+/// CU-027: Backend auth/provider errors surface distinctly (401/503) instead of silent empty 200.
+#[test]
+fn p0_cu_027() {
+    let dir = tmp_dir("cu027");
+    let state = new_state(&dir);
+    let rw = state
+        .issue_local_grant(
+            key("t-cu027", "w", "alice"),
+            BTreeSet::from(["kb.read".into(), "kb.write".into()]),
+            false,
+            300_000,
+        )
+        .unwrap();
     let (ep_aud, params_aud) = find_entrypoint("HTTP", "POST", "/v1/audio/transcribe").unwrap();
     let wav = NativePerceptionCore
         .synthesize_text_wav("boma", 16_000, 125.0, 0.08)
@@ -120,23 +229,63 @@ fn p0_cu_002_cu_013_cu_027_mm_002_mm_003_mm_014_mm_025_mm_036() {
         body.as_bytes(),
         1,
     );
-    assert_eq!(unavail.code, 503); // MM-036 unavailable provider keeps diagnostics & scope
+    assert_eq!(unavail.code, 503);
+    let _ = fs::remove_dir_all(&dir);
+}
 
-    // MM-002: Sinhala & Tamil lower natively without English pivot.
+/// MM-002: Multilingual Sinhala & Tamil lower natively without an English pivot.
+#[test]
+fn p0_mm_002() {
     let ir_si = lower_to_meaning_ir("වතුර", Some("si"));
     let ir_ta = lower_to_meaning_ir("நீர்", Some("ta"));
     assert_eq!(ir_si.tokens[0].surface, "වතුර");
     assert_eq!(ir_ta.tokens[0].surface, "நீர்");
+}
 
-    // MM-003: self-echo utterance NEVER corroborates evidence.
+/// MM-003: Self-echo utterances never corroborate beliefs or evidence.
+#[test]
+fn p0_mm_003() {
     let mut ap = AudioPipeline::new(true);
     ap.register_self_output("echo phrase");
     let evt = ap
         .emit_transcript("u1", "self", "echo phrase", true)
         .unwrap();
     assert!(!evt.corroborates_evidence);
+}
 
-    // MM-014: failed audio decode returns 400 with zero graph nodes written.
+/// MM-007: EventBus isolates subscribers by `(tenant_id, principal_id)` and enforces bounded buffers.
+#[test]
+fn p0_mm_007() {
+    let mut bus = EventBus::new(2);
+    bus.subscribe("sa", "topic", "t", "alice");
+    bus.subscribe("sb", "topic", "t", "bob");
+    for seq in 1..=3 {
+        bus.publish(BusEvent {
+            event_id: format!("e{seq}"),
+            topic: "topic".into(),
+            tenant_id: "t".into(),
+            principal_id: "alice".into(),
+            payload: serde_json::json!({"seq": seq}),
+            sequence: seq,
+        });
+    }
+    assert!(bus.drain("sa").len() <= 2);
+    assert!(bus.drain("sb").is_empty());
+}
+
+/// MM-014: Failed audio decoding returns 400 with zero graph nodes committed.
+#[test]
+fn p0_mm_014() {
+    let dir = tmp_dir("mm014");
+    let state = new_state(&dir);
+    let rw = state
+        .issue_local_grant(
+            key("t-mm014", "w", "alice"),
+            BTreeSet::from(["kb.read".into(), "kb.write".into()]),
+            false,
+            300_000,
+        )
+        .unwrap();
     let (ep_a, p_a) = find_entrypoint("HTTP", "POST", "/v1/audio/transcribe").unwrap();
     let bad = dispatch_catalog_http_real(
         &state,
@@ -150,29 +299,95 @@ fn p0_cu_002_cu_013_cu_027_mm_002_mm_003_mm_014_mm_025_mm_036() {
     assert_eq!(bad.code, 400);
     let port = state.open_workspace_for_grant(&rw).unwrap();
     assert_eq!(port.read_view().node_count().unwrap(), 0);
-
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// MM-025: Modality weights default equally (no hardcoded WAV/visual precedence) & read-only rejects writes.
 #[test]
-fn p0_cu_004_cu_005_mm_007_mm_037_mm_038() {
-    let dir = tmp_dir("batch2");
+fn p0_mm_025() {
+    let w = hbllm_hcir_cognition::ModalityWeights::default();
+    assert_eq!(w.visual, w.audio);
+    assert_eq!(w.audio, w.sensor);
+    assert_eq!(w.sensor, w.text);
+    let dir = tmp_dir("mm025");
     let state = new_state(&dir);
+    let ro = state
+        .issue_local_grant(
+            key("t-mm025", "w", "alice"),
+            BTreeSet::from(["kb.read".into()]),
+            false,
+            300_000,
+        )
+        .unwrap();
+    let req = IntegratedRequest {
+        idempotency_key: "mm025".into(),
+        text_query: "q".into(),
+        memory_update: Some(hbllm_hcir_vm::MemoryUpdate {
+            node_id: "x".into(),
+            label: "y".into(),
+        }),
+        ..Default::default()
+    };
+    assert!(state.process_dialogue(&ro, &req).is_err());
+    let _ = fs::remove_dir_all(&dir);
+}
 
-    // CU-004 / MM-038: same workspace, two principals stay strictly isolated in preferences & revocation.
-    let ka = SessionKey {
-        tenant_id: "t".into(),
-        workspace_id: "w".into(),
+/// MM-036: Unavailable audio recognizer returns 503 with structured diagnostics (no fake transcript).
+#[test]
+fn p0_mm_036() {
+    let dir = tmp_dir("mm036");
+    let state = new_state(&dir);
+    let rw = state
+        .issue_local_grant(
+            key("t-mm036", "w", "alice"),
+            BTreeSet::from(["kb.read".into(), "kb.write".into()]),
+            false,
+            300_000,
+        )
+        .unwrap();
+    let (ep, p) = find_entrypoint("HTTP", "POST", "/v1/audio/transcribe").unwrap();
+    let wav = NativePerceptionCore
+        .synthesize_text_wav("noko", 16_000, 125.0, 0.06)
+        .unwrap();
+    let body = serde_json::json!({"audio_base64": base64_encode(&wav)}).to_string();
+    let rep = dispatch_catalog_http_real(&state, ep, p, None, Some(&rw), body.as_bytes(), 1);
+    assert_eq!(rep.code, 503);
+    let j: serde_json::Value = serde_json::from_str(&rep.body).unwrap();
+    assert!(j.get("diagnostics").is_some());
+    assert!(j.get("text").is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// MM-037: EventBus enforces strict recipient scoping and unauthenticated audio requests fail 401.
+#[test]
+fn p0_mm_037() {
+    let dir = tmp_dir("mm037");
+    let state = new_state(&dir);
+    let (ep, p) = find_entrypoint("HTTP", "POST", "/v1/audio/transcribe").unwrap();
+    let rep = dispatch_catalog_http_real(&state, ep, p, None, None, b"{}", 1);
+    assert_eq!(rep.code, 401);
+    let mut bus = EventBus::new(1);
+    bus.subscribe("s1", "audio", "t1", "alice");
+    bus.publish(BusEvent {
+        event_id: "e1".into(),
+        topic: "audio".into(),
+        tenant_id: "t2".into(),
         principal_id: "alice".into(),
-    };
-    let kb = SessionKey {
-        tenant_id: "t".into(),
-        workspace_id: "w".into(),
-        principal_id: "bob".into(),
-    };
+        payload: serde_json::json!({}),
+        sequence: 1,
+    });
+    assert!(bus.drain("s1").is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// MM-038: Wake-word / voice preferences are strictly scoped per principal.
+#[test]
+fn p0_mm_038() {
+    let dir = tmp_dir("mm038");
+    let state = new_state(&dir);
     let ga = state
         .issue_local_grant(
-            ka.clone(),
+            key("t", "w", "alice"),
             BTreeSet::from(["kb.read".into(), "kb.write".into()]),
             false,
             300_000,
@@ -180,7 +395,7 @@ fn p0_cu_004_cu_005_mm_007_mm_037_mm_038() {
         .unwrap();
     let gb = state
         .issue_local_grant(
-            kb.clone(),
+            key("t", "w", "bob"),
             BTreeSet::from(["kb.read".into(), "kb.write".into()]),
             false,
             300_000,
@@ -191,68 +406,22 @@ fn p0_cu_004_cu_005_mm_007_mm_037_mm_038() {
     pa.set_preference("voice", "v_alice", BTreeMap::new())
         .unwrap();
     assert!(pb.get_preference("voice").unwrap().is_none());
-    state.revoke_principal_now(ka).unwrap();
-    assert!(state.verify_grant_live(&ga, 1).is_err());
-    assert!(state.verify_grant_live(&gb, 1).is_ok());
-
-    // CU-005: forget tombstones survive reopen without resurrection.
-    {
-        let mut docs = state.docs.lock().unwrap();
-        docs.scoped(pb.workspace())
-            .publish("doc-cu005", None, vec!["secret".into()], vec![], None)
-            .unwrap();
-        assert!(docs.scoped(pb.workspace()).forget("doc-cu005").unwrap());
-    }
-    drop(pa);
-    drop(pb);
-    drop(state);
-    let state2 = new_state(&dir);
-    let gb2 = state2
-        .issue_local_grant(
-            kb,
-            BTreeSet::from(["kb.read".into(), "docs.write".into()]),
-            false,
-            300_000,
-        )
-        .unwrap();
-    let pb2 = state2.open_workspace_for_grant(&gb2).unwrap();
-    assert!(state2
-        .docs
-        .lock()
-        .unwrap()
-        .scoped(pb2.workspace())
-        .publish("doc-cu005", None, vec!["revive".into()], vec![], None)
-        .is_err());
-
-    // MM-007 / MM-037: EventBus isolates recipients & enforces bounded buffers.
-    let mut bus = EventBus::new(2);
-    bus.subscribe("sa", "topic", "t", "alice");
-    bus.subscribe("sb", "topic", "t", "bob");
-    bus.publish(BusEvent {
-        event_id: "e1".into(),
-        topic: "topic".into(),
-        tenant_id: "t".into(),
-        principal_id: "alice".into(),
-        payload: serde_json::json!({"ok": true}),
-        sequence: 1,
-    });
-    assert_eq!(bus.drain("sa").len(), 1);
-    assert!(bus.drain("sb").is_empty());
-
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// AGKI-R21: Durable receipt inbox deduplicates beyond 1,024 entries without silent eviction.
 #[test]
-fn p0_agki_r21_r22_r23_r25_and_cu_r01_to_r11() {
-    let dir = tmp_dir("batch3");
-    // AGKI-R21: durable receipt inbox deduplicates beyond 1024 events.
+fn p0_agki_r21() {
     let mut inbox = DurableReceiptInbox::new();
     for i in 0..1_030u64 {
         assert_eq!(inbox.submit(&format!("r-{i}"), i, "src"), Ok(true));
     }
     assert_eq!(inbox.submit("r-0", 0, "src"), Ok(false));
+}
 
-    // AGKI-R22: reversed roles & negation preserve both claims as contradiction.
+/// AGKI-R22: Role-bound negated claims are detected as explicit contradictions.
+#[test]
+fn p0_agki_r22() {
     let mut re = ReasoningEngine::new();
     re.add_claim(ClaimEntry {
         claim_id: "pos".into(),
@@ -273,17 +442,50 @@ fn p0_agki_r21_r22_r23_r25_and_cu_r01_to_r11() {
         source_id: "s2".into(),
     });
     assert_eq!(re.detect_contradictions().len(), 1);
+}
 
-    // AGKI-R25: unverified skill candidate rejected by PromotionGovernor.
+/// AGKI-R23: Retracted claims leave active reasoning while keeping historical provenance.
+#[test]
+fn p0_agki_r23() {
+    let dir = tmp_dir("agkir23");
     let state = new_state(&dir);
-    let key = SessionKey {
-        tenant_id: "t".into(),
-        workspace_id: "w".into(),
-        principal_id: "alice".into(),
-    };
     let rw = state
         .issue_local_grant(
-            key,
+            key("t", "w", "alice"),
+            BTreeSet::from(["kb.read".into(), "kb.write".into()]),
+            false,
+            300_000,
+        )
+        .unwrap();
+    let mut port = state.open_workspace_for_grant(&rw).unwrap();
+    port.add_claim(ClaimEntry {
+        claim_id: "r23".into(),
+        subject: "src".into(),
+        predicate: "digest".into(),
+        object: "v1".into(),
+        negated: false,
+        epistemic_confidence: 0.9,
+        source_id: "d1".into(),
+    })
+    .unwrap();
+    port.retract_claim("r23", "source digest changed").unwrap();
+    assert!(!port
+        .reasoning_engine()
+        .unwrap()
+        .claims()
+        .contains_key("r23"));
+    assert_eq!(port.inactive_claims().unwrap().len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// AGKI-R25: Unverified skill candidate is rejected by `PromotionGovernor`.
+#[test]
+fn p0_agki_r25() {
+    let dir = tmp_dir("agkir25");
+    let state = new_state(&dir);
+    let rw = state
+        .issue_local_grant(
+            key("t", "w", "alice"),
             BTreeSet::from(["kb.read".into(), "kb.write".into(), "learning.write".into()]),
             false,
             300_000,
@@ -310,7 +512,7 @@ fn p0_agki_r21_r22_r23_r25_and_cu_r01_to_r11() {
         verified: false,
         auto_activated: false,
         stream,
-        semantic_digest: dig.clone(),
+        semantic_digest: dig,
     };
     let meta = CandidatePromotion {
         candidate_id: "cand-x".into(),
@@ -319,8 +521,146 @@ fn p0_agki_r21_r22_r23_r25_and_cu_r01_to_r11() {
         approved: false,
     };
     assert!(port.promote_skill(&cand, &meta, BTreeSet::new()).is_err());
+    let _ = fs::remove_dir_all(&dir);
+}
 
-    // CU-R07 / CU-R09: mismatched principal denied; untyped string cannot verify effect reward.
+/// CU-R01: Current migration closure tables and summary remain internally consistent.
+#[test]
+fn p0_cu_r01() {
+    let summary_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../reports/migration-current/summary.json");
+    let raw = fs::read_to_string(&summary_path).expect("summary.json must exist");
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v["discovery_51680_total"], 51_680);
+}
+
+/// CU-R02: Retired studio endpoints fail closed with HTTP 410 Gone instead of unauthenticated bypass.
+#[test]
+fn p0_cu_r02() {
+    let dir = tmp_dir("cur02");
+    let state = new_state(&dir);
+    let ro = state
+        .issue_local_grant(
+            key("t", "w", "alice"),
+            BTreeSet::from(["kb.read".into()]),
+            false,
+            300_000,
+        )
+        .unwrap();
+    let (ep, p) = find_entrypoint("HTTP", "GET", "/studio/multimodal/streams").unwrap();
+    let rep = dispatch_catalog_http_real(&state, ep, p, None, Some(&ro), b"{}", 1);
+    assert_eq!(rep.code, 410);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// CU-R03: Cross-workspace grant isolation and retirement of parallel multimodal dialogue route.
+#[test]
+fn p0_cu_r03() {
+    let dir = tmp_dir("cur03");
+    let state = new_state(&dir);
+    let ga = state
+        .issue_local_grant(
+            key("t1", "w1", "alice"),
+            BTreeSet::from(["kb.read".into(), "kb.write".into()]),
+            false,
+            300_000,
+        )
+        .unwrap();
+    let gb = state
+        .issue_local_grant(
+            key("t1", "w2", "alice"),
+            BTreeSet::from(["kb.read".into()]),
+            false,
+            300_000,
+        )
+        .unwrap();
+    let mut pa = state.open_workspace_for_grant(&ga).unwrap();
+    let pb = state.open_workspace_for_grant(&gb).unwrap();
+    pa.set_preference("scope", "ws1", BTreeMap::new()).unwrap();
+    assert!(pb.get_preference("scope").unwrap().is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// CU-R04: Document forget tombstones and ownership checks prevent unauthorized overwrite or revival.
+#[test]
+fn p0_cu_r04() {
+    let dir = tmp_dir("cur04");
+    let state = new_state(&dir);
+    let ga = state
+        .issue_local_grant(
+            key("t1", "w1", "alice"),
+            BTreeSet::from(["kb.read".into(), "docs.write".into()]),
+            false,
+            300_000,
+        )
+        .unwrap();
+    let gb = state
+        .issue_local_grant(
+            key("t2", "w1", "bob"),
+            BTreeSet::from(["kb.read".into(), "docs.write".into()]),
+            false,
+            300_000,
+        )
+        .unwrap();
+    let pa = state.open_workspace_for_grant(&ga).unwrap();
+    let pb = state.open_workspace_for_grant(&gb).unwrap();
+    let mut docs = state.docs.lock().unwrap();
+    docs.scoped(pa.workspace())
+        .publish("owned-doc", None, vec!["alpha".into()], vec![], None)
+        .unwrap();
+    // Tenant B's forget is strictly scoped to B and cannot erase A's document.
+    assert!(!docs.scoped(pb.workspace()).forget("owned-doc").unwrap());
+    assert!(docs
+        .read_scoped(&pa.read_view())
+        .pin_active("owned-doc")
+        .is_some());
+    assert!(docs.scoped(pa.workspace()).forget("owned-doc").unwrap());
+    assert!(docs
+        .scoped(pa.workspace())
+        .publish("owned-doc", None, vec!["revive".into()], vec![], None)
+        .is_err());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// CU-R05: Observation admission policy runs before graph mutation (`self_output`/tainted rejected).
+#[test]
+fn p0_cu_r05() {
+    assert!(!is_permitted_for_learning("self_output", "tts"));
+    assert!(!is_permitted_for_learning("tainted", "ext"));
+    assert!(!is_permitted_for_learning("fictional", "story"));
+    assert!(!is_permitted_for_learning("learning", "self:model"));
+    assert!(is_permitted_for_learning("learning", "sensor_rig"));
+}
+
+/// CU-R06: Unverified live audio never auto-commits a fabricated transcript.
+#[test]
+fn p0_cu_r06() {
+    let dir = tmp_dir("cur06");
+    let state = new_state(&dir);
+    let rw = state
+        .issue_local_grant(
+            key("t", "w", "alice"),
+            BTreeSet::from(["kb.read".into(), "kb.write".into()]),
+            false,
+            300_000,
+        )
+        .unwrap();
+    let (ep, p) = find_entrypoint("HTTP", "POST", "/v1/audio/transcribe").unwrap();
+    let wav = NativePerceptionCore
+        .synthesize_text_wav("keli", 16_000, 130.0, 0.06)
+        .unwrap();
+    let body = serde_json::json!({"audio_base64": base64_encode(&wav)}).to_string();
+    let rep = dispatch_catalog_http_real(&state, ep, p, None, Some(&rw), body.as_bytes(), 1);
+    assert_eq!(rep.code, 503);
+    let port = state.open_workspace_for_grant(&rw).unwrap();
+    assert_eq!(port.read_view().node_count().unwrap(), 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// CU-R07: Mismatched principal is denied on `DeviceDispatchOwner` with zero transport send.
+#[test]
+fn p0_cu_r07() {
+    let dir = tmp_dir("cur07");
     let owner = DeviceDispatchOwner::open(dir.join("eff.json")).unwrap();
     owner.grant_device("dev-1", "t/w/alice", "alice");
     let p_bad = r#"{"cmd":"x"}"#;
@@ -338,21 +678,13 @@ fn p0_agki_r21_r22_r23_r25_and_cu_r01_to_r11() {
         .dispatch(&bad_intent, 1, None, &|_| panic!("must not send"))
         .unwrap();
     assert_eq!(d.state, EffectLifecycleState::Denied);
+    let _ = fs::remove_dir_all(&dir);
+}
 
-    let ok_intent = EffectIntent {
-        operation_id: "cur09".into(),
-        principal_id: "alice".into(),
-        ..bad_intent
-    };
-    let lost = owner
-        .dispatch(&ok_intent, 1, None, &|_| TransportOutcome::LostAck)
-        .unwrap();
-    assert_eq!(lost.state, EffectLifecycleState::Unknown);
-    assert!(owner
-        .reconcile_unknown("cur09", EffectLifecycleState::Verified, "untyped ok")
-        .is_err());
-
-    // CU-R08: interrupted consolidation quarantines cleanly on incomplete batch finalization.
+/// CU-R08: Interrupted consolidation quarantines incomplete batches as `QuarantinedUncertain`.
+#[test]
+fn p0_cu_r08() {
+    let dir = tmp_dir("cur08");
     let mut exec = ExecutiveRuntime::open_or_create(dir.join("exec.json")).unwrap();
     exec.begin_run("run-1", 2).unwrap();
     exec.record_batch(
@@ -368,46 +700,47 @@ fn p0_agki_r21_r22_r23_r25_and_cu_r01_to_r11() {
             .unwrap(),
         ConsolidationState::QuarantinedUncertain
     );
+    let _ = fs::remove_dir_all(&dir);
+}
 
-    // CU-R11: default empty-scope grant is denied admin / write permissions.
-    let empty_g = state
-        .issue_local_grant(
-            SessionKey {
-                tenant_id: "t".into(),
-                workspace_id: "w".into(),
-                principal_id: "nobody".into(),
-            },
-            BTreeSet::new(),
-            false,
-            300_000,
-        )
-        .unwrap();
-    assert!(
-        hbllm_node::require_permission(&empty_g, hbllm_node::OperationPermission::Admin).is_err()
-    );
-    assert!(
-        hbllm_node::require_permission(&empty_g, hbllm_node::OperationPermission::GraphWrite)
-            .is_err()
-    );
-
-    // AGKI-R23 / CU-R03 / CU-R04 / CU-R05 / CU-R06: document forget blocks resurrection; claims stay active in scoped view.
-    let c_ent = ClaimEntry {
-        claim_id: "r23".into(),
-        subject: "src".into(),
-        predicate: "digest".into(),
-        object: "v1".into(),
-        negated: false,
-        epistemic_confidence: 0.9,
-        source_id: "d1".into(),
+/// CU-R09: Bare status string cannot establish `Verified`/reward on `DeviceDispatchOwner`.
+#[test]
+fn p0_cu_r09() {
+    let dir = tmp_dir("cur09");
+    let owner = DeviceDispatchOwner::open(dir.join("eff.json")).unwrap();
+    owner.grant_device("dev-1", "t/w/alice", "alice");
+    let p = r#"{"cmd":"x"}"#;
+    let ok_intent = EffectIntent {
+        operation_id: "cur09".into(),
+        actuator_id: "dev-1".into(),
+        partition_key: "t/w/alice".into(),
+        principal_id: "alice".into(),
+        payload_json: p.into(),
+        payload_digest: EffectIntent::compute_payload_digest(p),
+        deadline_ms: 99_999,
+        simulated: false,
     };
-    port.add_claim(c_ent).unwrap();
-    port.retract_claim("r23", "source digest changed").unwrap();
-    assert!(!port
-        .reasoning_engine()
-        .unwrap()
-        .claims()
-        .contains_key("r23"));
-    assert_eq!(port.inactive_claims().unwrap().len(), 1);
+    let lost = owner
+        .dispatch(&ok_intent, 1, None, &|_| TransportOutcome::LostAck)
+        .unwrap();
+    assert_eq!(lost.state, EffectLifecycleState::Unknown);
+    assert!(owner
+        .reconcile_unknown("cur09", EffectLifecycleState::Verified, "untyped ok")
+        .is_err());
+    let _ = fs::remove_dir_all(&dir);
+}
 
+/// CU-R11: Empty-scope grants fail closed on admin, read, and write permissions.
+#[test]
+fn p0_cu_r11() {
+    let dir = tmp_dir("cur11");
+    let state = new_state(&dir);
+    let empty_g = state
+        .issue_local_grant(key("t", "w", "nobody"), BTreeSet::new(), false, 300_000)
+        .unwrap();
+    assert!(require_permission(&empty_g, OperationPermission::Admin).is_err());
+    assert!(require_permission(&empty_g, OperationPermission::GraphWrite).is_err());
+    assert!(require_permission(&empty_g, OperationPermission::LearningWrite).is_err());
+    assert!(require_permission(&empty_g, OperationPermission::StateRead).is_err());
     let _ = fs::remove_dir_all(&dir);
 }

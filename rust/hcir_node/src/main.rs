@@ -8,7 +8,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,14 +16,25 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-use hbllm_hcir_codec::{validate_seed_bundle, HBPkgManifest, ParseLimits, SemVer};
-use hbllm_hcir_cognition::{run_all_section7_experiments, IntegratedRequest, IntegratedRuntime};
+use hbllm_hcir_codec::{
+    validate_seed_bundle, HBPkgManifest, Instruction, InstructionStream, Opcode, ParseLimits,
+    SemVer,
+};
+use hbllm_hcir_cognition::hbllm_perception_rs::ffi::NativePerceptionCore;
+use hbllm_hcir_cognition::{
+    render_synthetic_rgba, run_all_section7_experiments, AttachmentMeta, IntegratedRequest,
+    IntegratedRuntime, MultimodalBatch, MultimodalCycleLearner, MultimodalLearnerConfig,
+    RawAudioStimulus, RawSensorStimulus, RawTextStimulus, RawVisionStimulus, SensorSample,
+};
 use hbllm_hcir_kernel::{Host, LegacyAliasMap, WorkspaceRuntime};
-use hbllm_hcir_vm::MemoryUpdate;
+use hbllm_hcir_vm::{
+    DeviceDispatchOwner, EffectIntent, EffectLifecycleState, MemoryUpdate, TransportOutcome,
+    TrustedObservationRecord,
+};
 use hbllm_node::{
-    resolve_auth_secret, route_catalog, AtomicDocumentStore, AuthClaims, AuthService,
-    DataMigrationEngine, LegacySourceRecord, MigrationTargetState, NodeConfig, NodeServer,
-    NodeServerState, SessionKey,
+    require_permission, resolve_auth_secret, route_catalog, AtomicDocumentStore, AuthClaims,
+    AuthService, DataMigrationEngine, LegacySourceRecord, MigrationTargetState, NodeConfig,
+    NodeServer, NodeServerState, OperationPermission, SessionKey,
 };
 
 fn usage() -> &'static str {
@@ -37,6 +48,8 @@ fn usage() -> &'static str {
   hbllm-node serve <bind_addr> <data_dir>
   hbllm-node mint-token <data_dir> <tenant> <workspace> <principal> [admin] [ttl_secs] [comma_scopes]
   hbllm-node demo-delayed-naming <data_dir>
+  hbllm-node parity-eval <fixture_json> <data_dir>
+  hbllm-node eval-multimodal [out_json_path]
   hbllm-node migrate <source_json> <target_json>
   hbllm-node inspect-sqlite <sqlite_db_path>
   hbllm-node migrate-sqlite <sqlite_db_path> <target_json> [default_tenant] [default_workspace]
@@ -495,6 +508,723 @@ fn run() -> Result<String, String> {
                 },
             }))
             .map_err(|e| e.to_string())
+        }
+        "parity-eval" => {
+            let fix_path = PathBuf::from(args.get(2).ok_or_else(|| usage().to_string())?);
+            let data_dir = PathBuf::from(args.get(3).ok_or_else(|| usage().to_string())?);
+            fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+            let raw = fs::read_to_string(&fix_path).map_err(|e| e.to_string())?;
+            let fix: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|e| format!("invalid parity fixture: {e}"))?;
+            let parse_stream = |val: &serde_json::Value| -> Result<InstructionStream, String> {
+                let mut ins_list = Vec::new();
+                for item in val["instructions"]
+                    .as_array()
+                    .ok_or("instructions must be array")?
+                {
+                    let op_s = item["opcode"].as_str().ok_or("missing opcode")?;
+                    let op = Opcode::parse(op_s).ok_or_else(|| format!("unknown opcode {op_s}"))?;
+                    let params: BTreeMap<String, serde_json::Value> = item
+                        .get("params")
+                        .and_then(|p| serde_json::from_value(p.clone()).ok())
+                        .unwrap_or_default();
+                    ins_list.push(Instruction {
+                        id: item["id"].as_str().unwrap_or("i").to_string(),
+                        opcode: op,
+                        params,
+                        label: item
+                            .get("label")
+                            .and_then(|l| l.as_str())
+                            .map(str::to_string),
+                        cost_estimate: item
+                            .get("cost_estimate")
+                            .and_then(|c| c.as_u64())
+                            .unwrap_or(0),
+                    });
+                }
+                Ok(InstructionStream {
+                    id: val["id"].as_str().unwrap_or("s").to_string(),
+                    author: val["author"].as_str().unwrap_or("").to_string(),
+                    description: val["description"].as_str().unwrap_or("").to_string(),
+                    instructions: ins_list,
+                })
+            };
+            let stream_res = parse_stream(&fix["stream"]);
+            let valid_stream_accepted = stream_res.is_ok();
+            let semantic_digest = stream_res
+                .as_ref()
+                .ok()
+                .and_then(|s| s.semantic_digest().ok())
+                .unwrap_or_default();
+            let invalid_stream_rejected = parse_stream(&fix["invalid_stream"]).is_err();
+            let mut opcodes_sorted: Vec<&str> = Opcode::ALL.iter().map(|o| o.as_str()).collect();
+            opcodes_sorted.sort();
+
+            let secret = resolve_auth_secret(cfg.profile, None, &data_dir)?;
+            let docs = AtomicDocumentStore::open_or_create(data_dir.join("documents.json"))?;
+            let state =
+                NodeServerState::try_new(AuthService::new(&secret), docs, data_dir.clone())?;
+            let rw_key = SessionKey {
+                tenant_id: cfg.tenant_id.clone(),
+                workspace_id: cfg.workspace_id.clone(),
+                principal_id: cfg.principal_id.clone(),
+            };
+            let rw_grant = state.issue_local_grant(
+                rw_key.clone(),
+                BTreeSet::from([
+                    "kb.read".to_string(),
+                    "kb.write".to_string(),
+                    "learning.write".to_string(),
+                ]),
+                false,
+                300_000,
+            )?;
+
+            // Seed shared fixture concepts dynamically (zero hardcoded query answers!).
+            let mm_cfg = MultimodalLearnerConfig::default();
+            let mut cid_to_alias: BTreeMap<String, String> = BTreeMap::new();
+            let mut replay_event_cid = String::new();
+            {
+                let mut port = state.open_workspace_for_grant(&rw_grant)?;
+                for (ci, cval) in fix["concepts"]
+                    .as_array()
+                    .ok_or("concepts must be array")?
+                    .iter()
+                    .enumerate()
+                {
+                    let alias = cval["alias"].as_str().ok_or("missing alias")?.to_string();
+                    let forms = cval["forms"].as_array().ok_or("forms must be array")?;
+                    let f0 = &forms[0];
+                    let ev_id = if ci == 0 {
+                        fix["replay_event"]["event_id"]
+                            .as_str()
+                            .unwrap_or("seed-0")
+                            .to_string()
+                    } else {
+                        format!("seed-{ci}")
+                    };
+                    let out = port.observe_multimodal_batch(
+                        &MultimodalBatch {
+                            event_id: ev_id,
+                            text: Some(RawTextStimulus {
+                                obs_id: format!("po-{ci}-0"),
+                                source_id: "parity-fixture".into(),
+                                acquisition_ms: (ci as i64 + 1) * 1000,
+                                clock_domain: "mono".into(),
+                                text: f0["surface"].as_str().unwrap_or("").to_string(),
+                                language_tag: f0["language_tag"]
+                                    .as_str()
+                                    .unwrap_or("und")
+                                    .to_string(),
+                                context_key: f0
+                                    .get("context_key")
+                                    .and_then(|x| x.as_str())
+                                    .map(str::to_string),
+                            }),
+                            ..Default::default()
+                        },
+                        &mm_cfg,
+                    )?;
+                    let cid = out.concept_id;
+                    if ci == 0 {
+                        replay_event_cid = cid.clone();
+                    }
+                    cid_to_alias.insert(cid.clone(), alias);
+                    for (fi, fval) in forms.iter().enumerate().skip(1) {
+                        port.attach_multimodal_to_concept(
+                            &format!("att-{ci}-{fi}"),
+                            &cid,
+                            None,
+                            fval["surface"].as_str(),
+                            None,
+                            fval["language_tag"].as_str().unwrap_or("und"),
+                            fval.get("context_key").and_then(|x| x.as_str()),
+                            "parity-fixture",
+                            &AttachmentMeta {
+                                source_id: "parity-fixture",
+                                clock_domain: "mono",
+                                acquisition_ms: (ci as i64 + 1) * 1000 + fi as i64,
+                                allowed_use: "naming",
+                            },
+                        )?;
+                    }
+                }
+            }
+
+            // Reopen a completely fresh NodeServerState over the persisted data_dir!
+            drop(state);
+            let docs2 = AtomicDocumentStore::open_or_create(data_dir.join("documents.json"))?;
+            let state2 = NodeServerState::try_new(AuthService::new(&secret), docs2, data_dir)?;
+            let rw_grant2 = state2.issue_local_grant(
+                rw_key.clone(),
+                BTreeSet::from([
+                    "kb.read".to_string(),
+                    "kb.write".to_string(),
+                    "learning.write".to_string(),
+                ]),
+                false,
+                300_000,
+            )?;
+            let mut port2 = state2.open_workspace_for_grant(&rw_grant2)?;
+            let nodes_before_replay = port2
+                .read_view()
+                .node_count()
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Replay identical first event -> must return replayed=true & zero extra nodes!
+            let f00 = &fix["concepts"][0]["forms"][0];
+            let replay_out = port2.observe_multimodal_batch(
+                &MultimodalBatch {
+                    event_id: fix["replay_event"]["event_id"]
+                        .as_str()
+                        .unwrap_or("seed-0")
+                        .to_string(),
+                    text: Some(RawTextStimulus {
+                        obs_id: "po-0-0".into(),
+                        source_id: "parity-fixture".into(),
+                        acquisition_ms: 1000,
+                        clock_domain: "mono".into(),
+                        text: f00["surface"].as_str().unwrap_or("").to_string(),
+                        language_tag: f00["language_tag"].as_str().unwrap_or("und").to_string(),
+                        context_key: f00
+                            .get("context_key")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string),
+                    }),
+                    ..Default::default()
+                },
+                &mm_cfg,
+            )?;
+            let (replayed_cid, replayed) = (replay_out.concept_id, replay_out.replayed);
+            let nodes_after_replay = port2
+                .read_view()
+                .node_count()
+                .map_err(|e| format!("{e:?}"))?;
+
+            // Evaluate permission cases dynamically.
+            let mut permission_outcomes: BTreeMap<String, String> = BTreeMap::new();
+            let mut denied_extra_writes = 0usize;
+            for pcase in fix["permission_cases"]
+                .as_array()
+                .ok_or("permission_cases must be array")?
+            {
+                let pid = pcase["id"].as_str().unwrap_or("p").to_string();
+                let scopes: BTreeSet<String> = pcase["scopes"]
+                    .as_array()
+                    .unwrap_or(&vec![])
+                    .iter()
+                    .filter_map(|s| s.as_str().map(str::to_string))
+                    .collect();
+                let req_perm = match pcase["required"].as_str().unwrap_or("") {
+                    "learning.write" => OperationPermission::LearningWrite,
+                    "state.read" => OperationPermission::StateRead,
+                    "kb.write" => OperationPermission::GraphWrite,
+                    _ => OperationPermission::Admin,
+                };
+                let g = state2.issue_local_grant(
+                    SessionKey {
+                        tenant_id: cfg.tenant_id.clone(),
+                        workspace_id: cfg.workspace_id.clone(),
+                        principal_id: format!("perm-{pid}"),
+                    },
+                    scopes,
+                    false,
+                    60_000,
+                )?;
+                let ok = require_permission(&g, req_perm).is_ok();
+                if !ok && req_perm == OperationPermission::LearningWrite {
+                    let mut p_denied = state2.open_workspace_for_grant(&g)?;
+                    let before = p_denied
+                        .read_view()
+                        .node_count()
+                        .map_err(|e| format!("{e:?}"))?;
+                    let denied_res = p_denied.observe_multimodal_batch(
+                        &MultimodalBatch {
+                            event_id: format!("denied-{pid}"),
+                            text: Some(RawTextStimulus {
+                                obs_id: format!("denied-obs-{pid}"),
+                                source_id: "parity-fixture".into(),
+                                acquisition_ms: 9999,
+                                clock_domain: "mono".into(),
+                                text: "unauthorized_write".into(),
+                                language_tag: "en".into(),
+                                context_key: None,
+                            }),
+                            ..Default::default()
+                        },
+                        &mm_cfg,
+                    );
+                    if denied_res.is_ok() {
+                        return Err("unauthorized learning write unexpectedly succeeded".into());
+                    }
+                    let after = p_denied
+                        .read_view()
+                        .node_count()
+                        .map_err(|e| format!("{e:?}"))?;
+                    denied_extra_writes += after.saturating_sub(before);
+                }
+                permission_outcomes.insert(
+                    pid,
+                    if ok {
+                        "ok".to_string()
+                    } else {
+                        "forbidden".to_string()
+                    },
+                );
+            }
+
+            // Evaluate queries on the restarted workspace using alias normalization (not opaque IDs!).
+            let rv = port2.read_view();
+            let mut queries_out: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+            for q in fix["queries"].as_array().ok_or("queries must be array")? {
+                let qid = q["id"].as_str().unwrap_or("q").to_string();
+                let surface = q["surface"].as_str().unwrap_or("");
+                let ctx = q.get("context_key").and_then(|x| x.as_str());
+                let pred = MultimodalCycleLearner::query_text_only(&rv, &qid, surface, ctx)?;
+                let alias = pred
+                    .concept_id
+                    .as_ref()
+                    .and_then(|c| cid_to_alias.get(c).cloned());
+                let cand_count = if pred.concept_id.is_some() {
+                    1 + pred.ambiguous_candidates.len()
+                } else {
+                    pred.ambiguous_candidates.len()
+                };
+                queries_out.insert(
+                    qid,
+                    serde_json::json!({
+                        "concept_alias": alias,
+                        "matched_form": pred.matched_form,
+                        "abstained": pred.abstained,
+                        "candidate_count": cand_count,
+                    }),
+                );
+            }
+
+            serde_json::to_string_pretty(&serde_json::json!({
+                "build_sha": env!("HBLLM_BUILD_SHA"),
+                "opcodes_sorted": opcodes_sorted,
+                "valid_stream_accepted": valid_stream_accepted,
+                "semantic_digest": semantic_digest,
+                "invalid_stream_rejected": invalid_stream_rejected,
+                "queries": queries_out,
+                "permission_outcomes": permission_outcomes,
+                "denied_extra_writes": denied_extra_writes,
+                "restart_persisted": replayed_cid == replay_event_cid && !replay_event_cid.is_empty(),
+                "replay_idempotent": replayed,
+                "replay_node_delta": nodes_after_replay.saturating_sub(nodes_before_replay),
+            }))
+            .map_err(|e| e.to_string())
+        }
+        "eval-multimodal" => {
+            let out_path = args.get(2).map(PathBuf::from);
+            let mm_cfg = MultimodalLearnerConfig::default();
+            let core = NativePerceptionCore;
+            let mut latencies_ms: Vec<f64> = Vec::new();
+            let mut brier_sq: Vec<f64> = Vec::new();
+            let mut cls_ok = 0usize;
+            let mut cls_tot = 0usize;
+            let mut xfer_ok = 0usize;
+            let mut xfer_tot = 0usize;
+            let mut retain_ok = 0usize;
+            let mut retain_tot = 0usize;
+            let mut corr_ok = 0usize;
+            let mut corr_tot = 0usize;
+            let mut abst_ok = 0usize;
+            let mut abst_tot = 0usize;
+            let mut false_merges = 0usize;
+            let mut merge_trials = 0usize;
+            let mut false_splits = 0usize;
+            let mut split_trials = 0usize;
+            let mut disk_bytes_list: Vec<u64> = Vec::new();
+            let mut node_counts: Vec<usize> = Vec::new();
+            let mut modes_report: Vec<serde_json::Value> = Vec::new();
+
+            for seed in 1..=5u64 {
+                let d =
+                    env::temp_dir().join(format!("hbllm_p9_eval_s{seed}_{}", std::process::id()));
+                let _ = fs::remove_dir_all(&d);
+                fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+                let host = Host::new();
+                host.set_access("eval-t", "eval-w", "eval-p", true)
+                    .map_err(|e| format!("{e:?}"))?;
+                let snap = d.join("ws.snap");
+                let (mut rt, _) = WorkspaceRuntime::open_or_init(
+                    host,
+                    "eval-t",
+                    "eval-w",
+                    "eval-p",
+                    &snap,
+                    vec![],
+                    &BTreeSet::new(),
+                )
+                .map_err(|e| format!("{e:?}"))?;
+
+                let img_a =
+                    render_synthetic_rgba(48, 48, [16, 20, 24], [220, 60, 50], 0, 0, seed * 10 + 1);
+                let img_a_shift =
+                    render_synthetic_rgba(48, 48, [16, 20, 24], [220, 60, 50], 0, 4, seed * 10 + 2);
+                let img_b =
+                    render_synthetic_rgba(48, 48, [16, 20, 24], [30, 200, 90], 1, 0, seed * 10 + 3);
+                let img_unseen =
+                    render_synthetic_rgba(48, 48, [16, 20, 24], [40, 80, 230], 2, 0, seed * 10 + 9);
+                let wav_a =
+                    core.synthesize_text_wav("kalo", 16_000, 125.0 + seed as f32 * 2.0, 0.06)?;
+                let wav_a_spk2 =
+                    core.synthesize_text_wav("kalo", 16_000, 178.0 + seed as f32 * 2.0, 0.06)?;
+                let wav_b =
+                    core.synthesize_text_wav("vire", 16_000, 140.0 + seed as f32 * 2.0, 0.06)?;
+
+                // 1. Sound-first lifecycle
+                let t0 = Instant::now();
+                let o_snd = MultimodalCycleLearner::observe_batch_fused(
+                    &mut rt,
+                    &MultimodalBatch {
+                        event_id: format!("s{seed}-snd"),
+                        audio: Some(RawAudioStimulus {
+                            obs_id: format!("a{seed}-1"),
+                            source_id: "mic1".into(),
+                            acquisition_ms: 1000,
+                            clock_domain: "mono".into(),
+                            wav_bytes: wav_a.clone(),
+                        }),
+                        ..Default::default()
+                    },
+                    &mm_cfg,
+                    None,
+                )
+                .map_err(|e| format!("s{seed}:o_snd: {e}"))?;
+                latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                // Bind delayed view + written name
+                MultimodalCycleLearner::attach_to_concept_guarded(
+                    &mut rt,
+                    &format!("s{seed}-att"),
+                    &o_snd.concept_id,
+                    Some(&RawVisionStimulus {
+                        obs_id: format!("v{seed}-1"),
+                        source_id: "cam1".into(),
+                        acquisition_ms: 1100,
+                        clock_domain: "mono".into(),
+                        width: 48,
+                        height: 48,
+                        rgba: img_a.clone(),
+                    }),
+                    Some("kalo"),
+                    Some(&RawAudioStimulus {
+                        obs_id: format!("a{seed}-sp"),
+                        source_id: "mic1".into(),
+                        acquisition_ms: 1100,
+                        clock_domain: "mono".into(),
+                        wav_bytes: wav_a,
+                    }),
+                    "art",
+                    None,
+                    "eval-tutor",
+                    &AttachmentMeta {
+                        source_id: "eval-tutor",
+                        clock_domain: "mono",
+                        acquisition_ms: 1100,
+                        allowed_use: "naming",
+                    },
+                    None,
+                )?;
+                // 2. Vision-first distinct concept
+                let t1 = Instant::now();
+                let o_vis = MultimodalCycleLearner::observe_batch_fused(
+                    &mut rt,
+                    &MultimodalBatch {
+                        event_id: format!("s{seed}-vis"),
+                        vision: Some(RawVisionStimulus {
+                            obs_id: format!("v{seed}-b"),
+                            source_id: "cam1".into(),
+                            acquisition_ms: 4000,
+                            clock_domain: "mono".into(),
+                            width: 48,
+                            height: 48,
+                            rgba: img_b,
+                        }),
+                        audio: Some(RawAudioStimulus {
+                            obs_id: format!("a{seed}-b"),
+                            source_id: "mic1".into(),
+                            acquisition_ms: 4000,
+                            clock_domain: "mono".into(),
+                            wav_bytes: wav_b,
+                        }),
+                        ..Default::default()
+                    },
+                    &mm_cfg,
+                    None,
+                )
+                .map_err(|e| format!("s{seed}:o_vis: {e}"))?;
+                latencies_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+                merge_trials += 1;
+                if o_vis.concept_id == o_snd.concept_id {
+                    false_merges += 1;
+                }
+                // Lighting shift of concept A should attach to o_snd (not split!).
+                let o_shift = MultimodalCycleLearner::observe_batch_fused(
+                    &mut rt,
+                    &MultimodalBatch {
+                        event_id: format!("s{seed}-shift"),
+                        vision: Some(RawVisionStimulus {
+                            obs_id: format!("v{seed}-sh"),
+                            source_id: "cam2".into(),
+                            acquisition_ms: 7000,
+                            clock_domain: "mono".into(),
+                            width: 48,
+                            height: 48,
+                            rgba: img_a_shift.clone(),
+                        }),
+                        ..Default::default()
+                    },
+                    &mm_cfg,
+                    None,
+                )
+                .map_err(|e| format!("s{seed}:o_shift: {e}"))?;
+                split_trials += 1;
+                if o_shift.concept_id != o_snd.concept_id {
+                    false_splits += 1;
+                }
+                // 3. Sensor-first concept
+                let o_sen = MultimodalCycleLearner::observe_batch_fused(
+                    &mut rt,
+                    &MultimodalBatch {
+                        event_id: format!("s{seed}-sen"),
+                        sensor: Some(RawSensorStimulus {
+                            sample: SensorSample {
+                                sample_id: format!("sn{seed}"),
+                                sensor_id: "th1".into(),
+                                value: Some(25.0),
+                                timestamp_ms: 10_000,
+                                unit: "C".into(),
+                                reference_frame: "lab".into(),
+                                calibration_rev: 1,
+                                uncertainty: 0.3,
+                            },
+                            clock_domain: "mono".into(),
+                        }),
+                        ..Default::default()
+                    },
+                    &mm_cfg,
+                    None,
+                )
+                .map_err(|e| format!("s{seed}:o_sen: {e}"))?;
+                // 4. Text-first unseen Unicode symbol
+                let o_txt = MultimodalCycleLearner::observe_batch_fused(
+                    &mut rt,
+                    &MultimodalBatch {
+                        event_id: format!("s{seed}-txt"),
+                        text: Some(RawTextStimulus {
+                            obs_id: format!("tx{seed}"),
+                            source_id: "kbd".into(),
+                            acquisition_ms: 13_000,
+                            clock_domain: "mono".into(),
+                            text: "◈⟡".into(),
+                            language_tag: "art".into(),
+                            context_key: Some("glyph".into()),
+                        }),
+                        ..Default::default()
+                    },
+                    &mm_cfg,
+                    None,
+                )
+                .map_err(|e| format!("s{seed}:o_txt: {e}"))?;
+
+                // Simulated effect + independent trusted observation verification
+                let eff_owner = DeviceDispatchOwner::open(d.join("effects.json"))?;
+                let dgen = eff_owner.grant_device("sim-dev", "eval-t/eval-w", "eval-p");
+                let pjson = r#"{"cmd":"ping"}"#.to_string();
+                let intent = EffectIntent {
+                    operation_id: format!("ev-op-{seed}"),
+                    actuator_id: "sim-dev".into(),
+                    partition_key: "eval-t/eval-w".into(),
+                    principal_id: "eval-p".into(),
+                    payload_digest: EffectIntent::compute_payload_digest(&pjson),
+                    payload_json: pjson,
+                    deadline_ms: 20_000,
+                    simulated: false,
+                };
+                eff_owner.dispatch_with_postcondition(
+                    &intent,
+                    Some("post-ok"),
+                    15_000,
+                    None,
+                    &|_| TransportOutcome::AckReported("ack".into()),
+                )?;
+                let verified = eff_owner.reconcile_from_trusted_observation(
+                    &intent.operation_id,
+                    &TrustedObservationRecord {
+                        observation_id: format!("ev-obs-{seed}"),
+                        partition_key: "eval-t/eval-w".into(),
+                        actuator_id: "sim-dev".into(),
+                        device_generation: dgen,
+                        source_id: "sim-sensor".into(),
+                        observed_at_ms: 15_050,
+                        allowed_use: "live_verification".into(),
+                        observed_postcondition_digest: "post-ok".into(),
+                        simulated: false,
+                    },
+                    "post-ok",
+                )?;
+                assert_eq!(verified.state, EffectLifecycleState::Verified);
+
+                // Full workspace restart!
+                drop(rt);
+                let host2 = Host::new();
+                host2
+                    .set_access("eval-t", "eval-w", "eval-p", true)
+                    .map_err(|e| format!("{e:?}"))?;
+                let (mut rt2, _) = WorkspaceRuntime::open_or_init(
+                    host2,
+                    "eval-t",
+                    "eval-w",
+                    "eval-p",
+                    &snap,
+                    vec![],
+                    &BTreeSet::new(),
+                )
+                .map_err(|e| format!("s{seed}:restart_open: {e:?}"))?;
+                let rv = rt2.workspace().read_view();
+
+                // Held-out cross-modal queries (speaker 2 audio + lighting shift visual + Kelvin + unseen abstention)
+                let qa = MultimodalCycleLearner::query_audio_only(&rv, "qa", &wav_a_spk2, &mm_cfg)?;
+                let a_hit = qa.concept_id.as_deref() == Some(o_snd.concept_id.as_str());
+                cls_tot += 1;
+                xfer_tot += 1;
+                if a_hit {
+                    cls_ok += 1;
+                    xfer_ok += 1;
+                }
+                brier_sq.push((qa.confidence - f64::from(u8::from(a_hit))).powi(2));
+
+                let qv =
+                    MultimodalCycleLearner::query_visual(&rv, "qv", &img_a_shift, 48, 48, &mm_cfg)?;
+                let v_hit = qv.concept_id.as_deref() == Some(o_snd.concept_id.as_str());
+                cls_tot += 1;
+                xfer_tot += 1;
+                if v_hit {
+                    cls_ok += 1;
+                    xfer_ok += 1;
+                }
+                brier_sq.push((qv.confidence - f64::from(u8::from(v_hit))).powi(2));
+
+                let qs = MultimodalCycleLearner::query_sensor_only(
+                    &rv,
+                    "qs",
+                    &SensorSample {
+                        sample_id: "qk".into(),
+                        sensor_id: "th2".into(),
+                        value: Some(298.15),
+                        timestamp_ms: 16_000,
+                        unit: "K".into(),
+                        reference_frame: "lab".into(),
+                        calibration_rev: 1,
+                        uncertainty: 0.2,
+                    },
+                )?;
+                let s_hit = qs.concept_id.as_deref() == Some(o_sen.concept_id.as_str());
+                cls_tot += 1;
+                retain_tot += 1;
+                if s_hit {
+                    cls_ok += 1;
+                    retain_ok += 1;
+                }
+
+                let qt = MultimodalCycleLearner::query_text_only(&rv, "qt", "◈⟡", Some("glyph"))?;
+                retain_tot += 1;
+                if qt.concept_id.as_deref() == Some(o_txt.concept_id.as_str()) {
+                    retain_ok += 1;
+                }
+
+                let qu =
+                    MultimodalCycleLearner::query_visual(&rv, "qu", &img_unseen, 48, 48, &mm_cfg)?;
+                abst_tot += 1;
+                if qu.abstained {
+                    abst_ok += 1;
+                }
+
+                // Correction effectiveness after restart
+                MultimodalCycleLearner::correct_name_binding(
+                    &mut rt2,
+                    "kalo",
+                    &o_snd.concept_id,
+                    &o_vis.concept_id,
+                    None,
+                    "rebind",
+                    "eval",
+                    None,
+                )?;
+                let q_cor = MultimodalCycleLearner::query_text_only(
+                    &rt2.workspace().read_view(),
+                    "qc",
+                    "kalo",
+                    None,
+                )?;
+                corr_tot += 1;
+                if q_cor.concept_id.as_deref() == Some(o_vis.concept_id.as_str()) {
+                    corr_ok += 1;
+                }
+
+                let nc = rt2
+                    .workspace()
+                    .read_view()
+                    .node_count()
+                    .map_err(|e| format!("{e:?}"))?;
+                node_counts.push(nc);
+                let bytes = fs::read_dir(&d)
+                    .map_err(|e| e.to_string())?
+                    .filter_map(|e| e.ok().and_then(|x| x.metadata().ok()).map(|m| m.len()))
+                    .sum::<u64>();
+                disk_bytes_list.push(bytes);
+                modes_report.push(serde_json::json!({
+                    "seed": seed,
+                    "sound_first_id": o_snd.concept_id,
+                    "vision_first_id": o_vis.concept_id,
+                    "sensor_first_id": o_sen.concept_id,
+                    "text_first_id": o_txt.concept_id,
+                    "node_count": nc,
+                    "disk_bytes": bytes,
+                }));
+                let _ = fs::remove_dir_all(&d);
+            }
+
+            latencies_ms.sort_by(|a, b| a.total_cmp(b));
+            let p50 = latencies_ms[latencies_ms.len() / 2];
+            let p95 = latencies_ms[((latencies_ms.len() * 95) / 100).min(latencies_ms.len() - 1)];
+            let brier = brier_sq.iter().sum::<f64>() / brier_sq.len().max(1) as f64;
+            let report = serde_json::json!({
+                "schema_version": "hbllm.multimodal_eval.v1",
+                "build_sha": env!("HBLLM_BUILD_SHA"),
+                "seeds": 5,
+                "dataset_kind": "deterministic_synthetic_only",
+                "third_party_recorded_datasets": "BLOCKED",
+                "physical_actuator_hardware": "BLOCKED",
+                "metrics": {
+                    "classification_accuracy": cls_ok as f64 / cls_tot.max(1) as f64,
+                    "brier_calibration_error": (brier * 10_000.0).round() / 10_000.0,
+                    "false_merge_rate": false_merges as f64 / merge_trials.max(1) as f64,
+                    "false_split_rate": false_splits as f64 / split_trials.max(1) as f64,
+                    "cross_modal_transfer_accuracy": xfer_ok as f64 / xfer_tot.max(1) as f64,
+                    "retention_after_restart_rate": retain_ok as f64 / retain_tot.max(1) as f64,
+                    "correction_effectiveness_rate": corr_ok as f64 / corr_tot.max(1) as f64,
+                    "abstention_accuracy": abst_ok as f64 / abst_tot.max(1) as f64,
+                    "latency_ms_p50": (p50 * 100.0).round() / 100.0,
+                    "latency_ms_p95": (p95 * 100.0).round() / 100.0,
+                    "disk_bytes_mean": disk_bytes_list.iter().sum::<u64>() / disk_bytes_list.len().max(1) as u64,
+                    "peak_node_count_mean": node_counts.iter().sum::<usize>() / node_counts.len().max(1),
+                },
+                "runs": modes_report,
+            });
+            let pretty = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+            if let Some(p) = out_path {
+                if let Some(parent) = p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                }
+                fs::write(&p, &pretty).map_err(|e| e.to_string())?;
+            }
+            Ok(pretty)
         }
         "import-sqlite" => {
             let db_path = args.get(2).ok_or_else(|| usage().to_string())?;

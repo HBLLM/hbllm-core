@@ -408,6 +408,57 @@ impl ScopedWorkspacePort {
             Ok((disp, ops.feedback_gate.total_reward))
         })
     }
+
+    /// Permission-checked multimodal observation bound to this port's sealed grant.
+    pub fn observe_multimodal_batch(
+        &mut self,
+        batch: &hbllm_hcir_cognition::MultimodalBatch,
+        cfg: &hbllm_hcir_cognition::MultimodalLearnerConfig,
+    ) -> Result<hbllm_hcir_cognition::FusionOutcome, String> {
+        crate::auth::require_permission(
+            &self.grant,
+            crate::auth::OperationPermission::LearningWrite,
+        )?;
+        hbllm_hcir_cognition::MultimodalCycleLearner::observe_batch_fused(
+            &mut self.rt,
+            batch,
+            cfg,
+            None,
+        )
+    }
+
+    /// Permission-checked delayed concept attachment bound to this port's sealed grant.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_multimodal_to_concept(
+        &mut self,
+        event_id: &str,
+        concept_id: &str,
+        vision: Option<&hbllm_hcir_cognition::RawVisionStimulus>,
+        written_form: Option<&str>,
+        spoken_wav: Option<&hbllm_hcir_cognition::RawAudioStimulus>,
+        language_tag: &str,
+        context_key: Option<&str>,
+        provenance: &str,
+        meta: &hbllm_hcir_cognition::AttachmentMeta<'_>,
+    ) -> Result<(String, bool), String> {
+        crate::auth::require_permission(
+            &self.grant,
+            crate::auth::OperationPermission::LearningWrite,
+        )?;
+        hbllm_hcir_cognition::MultimodalCycleLearner::attach_to_concept_guarded(
+            &mut self.rt,
+            event_id,
+            concept_id,
+            vision,
+            written_form,
+            spoken_wav,
+            language_tag,
+            context_key,
+            provenance,
+            meta,
+            None,
+        )
+    }
 }
 
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {

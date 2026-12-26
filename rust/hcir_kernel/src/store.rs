@@ -3046,3 +3046,73 @@ impl DurablePublicationStore {
         Ok(outcome)
     }
 }
+
+#[cfg(test)]
+mod float_roundtrip_tests {
+    use super::*;
+    use crate::authority::Host;
+    use crate::runtime::WorkspaceRuntime;
+    use std::collections::HashMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn f64_edge_weight_roundtrip_preserves_snapshot_digest() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hbllm_f64_rt_{}_{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let snap = dir.join("ws.snap");
+
+        let host = Host::new();
+        host.set_access("t", "w", "p", true).unwrap();
+        let (mut rt, _) =
+            WorkspaceRuntime::open_or_init(host, "t", "w", "p", &snap, vec![], &BTreeSet::new())
+                .unwrap();
+
+        for (i, w) in [0.9551727390289307_f64, 0.1_f64 + 0.2_f64]
+            .into_iter()
+            .enumerate()
+        {
+            rt.transact_graph_and_extension("ext.f64", |g, _| {
+                *g = g.with_edge_added(FastEdge {
+                    id: format!("e-{i}"),
+                    edge_type: "SIM".to_string(),
+                    sources: vec!["a".to_string()],
+                    targets: vec!["b".to_string()],
+                    weight: w,
+                    properties: HashMap::new(),
+                    created_at: 1.0,
+                });
+                Ok((None, ()))
+            })
+            .unwrap();
+        }
+        drop(rt);
+
+        let host2 = Host::new();
+        host2.set_access("t", "w", "p", true).unwrap();
+        let (mut rt2, _) =
+            WorkspaceRuntime::open_or_init(host2, "t", "w", "p", &snap, vec![], &BTreeSet::new())
+                .unwrap();
+        let g = rt2.workspace().read_view().snapshot().unwrap();
+        assert_eq!(
+            g.edges.get("e-0").unwrap().weight.to_bits(),
+            0.9551727390289307_f64.to_bits()
+        );
+        rt2.transact_graph_and_extension("ext.f64", |g, _| {
+            *g = g.with_node_added(FastNode {
+                id: "after".to_string(),
+                node_type: "n".to_string(),
+                lifecycle: "ACTIVE".to_string(),
+                properties: HashMap::new(),
+                created_at: 2.0,
+            });
+            Ok((None, ()))
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

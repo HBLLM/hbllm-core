@@ -1,0 +1,80 @@
+{
+  "schema_version": "hbllm.parity.v1",
+  "stream": {
+    "id": "parity-s1",
+    "author": "parity-fixture",
+    "description": "shared ISA v2 parity stream",
+    "instructions": [
+      {
+        "id": "i1",
+        "opcode": "QUERY",
+        "params": {
+          "pattern": {
+            "label": "alpha"
+          }
+        },
+        "cost_estimate": 1
+      },
+      {
+        "id": "i2",
+        "opcode": "RETURN",
+        "params": {
+          "value": "$r0"
+        },
+        "cost_estimate": 0
+      }
+    ]
+  },
+  "invalid_stream": {
+    "id": "parity-bad",
+    "author": "parity-fixture",
+    "description": "invalid opcode rejection",
+    "instructions": [
+      {
+        "id": "bad1",
+        "opcode": "NON_EXISTENT_OP",
+        "params": {},
+        "cost_estimate": 0
+      }
+    ]
+  },
+  "concepts": [
+    {
+      "alias": "concept_alpha",
+      "forms": [
+        { "surface": "zorp", "language_tag": "art", "context_key": null },
+        { "surface": "කලු", "language_tag": "si", "context_key": null }
+      ]
+    },
+    {
+      "alias": "concept_bank_fin",
+      "forms": [
+        { "surface": "bank", "language_tag": "en", "context_key": "finance" }
+      ]
+    },
+    {
+      "alias": "concept_bank_riv",
+      "forms": [
+        { "surface": "bank", "language_tag": "en", "context_key": "river" }
+      ]
+    }
+  ],
+  "queries": [
+    { "id": "q_syn_art", "surface": "zorp", "context_key": null },
+    { "id": "q_syn_si", "surface": "කලු", "context_key": null },
+    { "id": "q_hom_amb", "surface": "bank", "context_key": null },
+    { "id": "q_hom_fin", "surface": "bank", "context_key": "finance" },
+    { "id": "q_hom_riv", "surface": "bank", "context_key": "river" },
+    { "id": "q_unknown", "surface": "unseen_xyz_99", "context_key": null }
+  ],
+  "permission_cases": [
+    { "id": "ro_learning_write", "scopes": ["kb.read"], "required": "learning.write", "expect_allow": false },
+    { "id": "empty_state_read", "scopes": [], "required": "state.read", "expect_allow": false },
+    { "id": "rw_learning_write", "scopes": ["kb.read", "kb.write", "learning.write"], "required": "learning.write", "expect_allow": true }
+  ],
+  "replay_event": {
+    "event_id": "parity-replay-1",
+    "surface": "zorp",
+    "language_tag": "art"
+  }
+}

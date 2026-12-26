@@ -42,6 +42,7 @@ def validate_all(
     discovered_tests: set[str] | None = None,
     expected_sha: str | None = None,
     strict_release: bool = False,
+    parity_report: pathlib.Path | None = None,
 ) -> tuple[bool, dict]:
     errors: list[str] = []
     report: dict = {
@@ -103,8 +104,7 @@ def validate_all(
                         continue
                     if discovered_tests is not None:
                         matched = any(
-                            dt == ident or dt.endswith(f"::{ident}") or ident in dt
-                            for dt in discovered_tests
+                            dt == ident or dt.endswith(f"::{ident}") for dt in discovered_tests
                         )
                     else:
                         matched = ident in rust_test_stems or ident in rust_all_text
@@ -209,6 +209,30 @@ def validate_all(
     else:
         errors.append("missing summary.json")
 
+    if strict_release:
+        if parity_report is None or not parity_report.exists():
+            errors.append(
+                "strict_release requires --parity-report pointing to a PASS parity JSON artifact"
+            )
+        else:
+            par = json.loads(parity_report.read_text(encoding="utf-8"))
+            bp = par.get("behavioral_parity", {})
+            if bp.get("status") != "PASS" or not bp.get("oracle_available"):
+                errors.append(
+                    f"strict_release rejected behavioral_parity status={bp.get('status')!r}"
+                )
+            if expected_sha and par.get("binary_build_sha") != expected_sha:
+                errors.append(
+                    f"strict_release rejected stale parity binary_build_sha={par.get('binary_build_sha')!r}"
+                )
+        summary_p = CURRENT / "summary.json"
+        if summary_p.exists():
+            sdata = json.loads(summary_p.read_text(encoding="utf-8"))
+            if not sdata.get("retirement_approvals_signed", False):
+                errors.append(
+                    "strict_release rejected unsigned retirement_approvals_signed in summary.json"
+                )
+
     return len(errors) == 0, report
 
 
@@ -228,6 +252,11 @@ def main() -> int:
         action="store_true",
         help="Fail on any open, blocked, or owner-review-required rows",
     )
+    parser.add_argument(
+        "--parity-report",
+        type=pathlib.Path,
+        help="Parity JSON artifact checked under --strict-release",
+    )
     args = parser.parse_args()
     discovered: set[str] | None = None
     if args.discovered_tests:
@@ -237,6 +266,7 @@ def main() -> int:
         discovered_tests=discovered,
         expected_sha=args.expected_sha,
         strict_release=args.strict_release,
+        parity_report=args.parity_report,
     )
     if args.json:
         print(json.dumps(report, indent=2))

@@ -178,6 +178,12 @@ jobs:
       - name: Run hermetic Pure-HCIR graduation gate
         run: python -m pytest tests/unit/hcir/test_pure_hcir_graduation_gate.py -q
 
+      - name: Run mandatory Python-vs-Rust shared-fixture parity gate
+        run: |
+          cargo build --locked -p hbllm_node --no-default-features
+          python scripts/compare_python_rust_parity.py --self-test
+          python scripts/compare_python_rust_parity.py --binary target/debug/hbllm-node --expected-sha "$(git rev-parse HEAD)" --require-oracle --out /tmp/parity_report.json
+
       - name: Profile 32x32 cognitive cycle latency
         run: python -m hbllm bench profile --steps 20 --warmup 5 --strict
 
