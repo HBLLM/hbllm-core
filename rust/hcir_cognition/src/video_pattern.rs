@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::mind_graph::{
     compute_calibrated_confidence, concept_node_id, concept_to_node, node_to_concept,
-    observed_as_edge, ConceptRecord, MIND_SCHEMA_VERSION, NODE_TYPE_CONCEPT, VALIDITY_ACTIVE,
+    ConceptRecord, EDGE_TYPE_OBSERVED_AS, MIND_SCHEMA_VERSION, NODE_TYPE_CONCEPT, VALIDITY_ACTIVE,
 };
 use crate::video_motion::{
     MotionEventRecord, MotionIntervalRecord, MotionTrackRecord, TrackSample2D,
@@ -902,9 +902,20 @@ pub fn consolidate_motion_pattern_into_graph(
             ]),
             created_at: rev as f64,
         };
-        next = next
-            .with_node_added(pnode)
-            .with_edge_added(observed_as_edge(&pnid, &concept_id, 1.0, rev));
+        next = next.with_node_added(pnode).with_edge_added(FastEdge {
+            id: format!("edge:obs_as:{pnid}:{concept_id}"),
+            edge_type: EDGE_TYPE_OBSERVED_AS.to_string(),
+            sources: vec![pnid.clone()],
+            targets: vec![concept_id.clone()],
+            weight: 1.0,
+            properties: HashMap::from([
+                ("schema_version".into(), MIND_SCHEMA_VERSION.into()),
+                ("stream_id".into(), stream_id.to_string()),
+                ("rev".into(), rev.to_string()),
+                ("validity_state".into(), VALIDITY_ACTIVE.into()),
+            ]),
+            created_at: rev as f64,
+        });
     }
 
     // Persist learned typed temporal/spatial relation edges without overwriting history.

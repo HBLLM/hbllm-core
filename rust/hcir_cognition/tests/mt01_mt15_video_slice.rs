@@ -391,8 +391,20 @@ fn mt01_mt15_full_video_vertical_slice_and_negative_controls() {
     let mut rt3 = open_rt(&dir);
     let snap3 = rt3.workspace().read_view().snapshot().unwrap();
     assert!(list_active_motion_events(&snap3, Some("clip_main")).is_empty());
+    // Shared concept survives partial erasure because clip_shifted/clip_silent/clip_viewshift remain active!
+    assert_eq!(snap3.get_node(&pat.concept_id).unwrap().lifecycle, "ACTIVE");
+    assert!(snap3
+        .get_node(&pat.concept_id)
+        .unwrap()
+        .properties
+        .contains_key("recomputed_after_stream_erasure"));
+    // Once all remaining sharing streams are erased, the concept transitions to ERASED!
+    for other_sid in ["clip_shifted", "clip_silent", "clip_viewshift"] {
+        erase_stream_evidence(&mut rt3, other_sid, None).unwrap();
+    }
+    let snap3_all = rt3.workspace().read_view().snapshot().unwrap();
     assert_eq!(
-        snap3.get_node(&pat.concept_id).unwrap().lifecycle,
+        snap3_all.get_node(&pat.concept_id).unwrap().lifecycle,
         VALIDITY_ERASED
     );
     assert!(matches!(

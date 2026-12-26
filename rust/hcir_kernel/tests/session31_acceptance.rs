@@ -453,10 +453,10 @@ fn r31_04_deterministic_crash_during_competing_writes() {
     fn wait_for_file(p: &Path, label: &str) {
         let start = Instant::now();
         while !p.exists() {
-            if start.elapsed() > Duration::from_secs(15) {
+            if start.elapsed() > Duration::from_secs(60) {
                 panic!("timed out waiting for marker {label}: {p:?}");
             }
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 

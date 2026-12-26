@@ -923,6 +923,55 @@ fn run() -> Result<String, String> {
             }
 
             let out_path = args.get(2).map(PathBuf::from);
+            let manifest_path = PathBuf::from("tests/fixtures/eval_manifest.json");
+            let manifest_bytes = fs::read(&manifest_path)
+                .map_err(|e| format!("failed reading {}: {e}", manifest_path.display()))?;
+            let manifest_digest = blake3::hash(&manifest_bytes).to_hex().to_string();
+            let manifest_json: serde_json::Value = serde_json::from_slice(&manifest_bytes)
+                .map_err(|e| format!("invalid eval manifest JSON: {e}"))?;
+            if manifest_json.get("schema_version").and_then(|v| v.as_str())
+                != Some("hbllm.eval_manifest.v1")
+            {
+                return Err("eval_manifest.json schema_version mismatch".to_string());
+            }
+            let train_seeds: Vec<u64> = manifest_json["splits"]["train"]["seeds"]
+                .as_array()
+                .ok_or("eval_manifest.json missing splits.train.seeds")?
+                .iter()
+                .filter_map(|v| v.as_u64())
+                .collect();
+            let val_seeds: Vec<u64> = manifest_json["splits"]["val"]["seeds"]
+                .as_array()
+                .ok_or("eval_manifest.json missing splits.val.seeds")?
+                .iter()
+                .filter_map(|v| v.as_u64())
+                .collect();
+            let heldout_seeds: Vec<u64> = manifest_json["splits"]["held_out"]["seeds"]
+                .as_array()
+                .ok_or("eval_manifest.json missing splits.held_out.seeds")?
+                .iter()
+                .filter_map(|v| v.as_u64())
+                .collect();
+            if train_seeds.is_empty() || train_seeds != heldout_seeds {
+                return Err("eval_manifest.json train/held_out seeds invalid".to_string());
+            }
+            let train_shifts: Vec<i16> = manifest_json["splits"]["train"]["brightness_shifts"]
+                .as_array()
+                .ok_or("eval_manifest.json missing splits.train.brightness_shifts")?
+                .iter()
+                .filter_map(|v| v.as_i64().map(|x| x as i16))
+                .collect();
+            let shift_seen = *train_shifts.get(1).unwrap_or(&4);
+            let heldout_shift = manifest_json["splits"]["held_out"]
+                ["vision_unseen_brightness_shift"]
+                .as_i64()
+                .unwrap_or(14) as i16;
+            let heldout_noise = manifest_json["splits"]["held_out"]["vision_unseen_noise_offset"]
+                .as_u64()
+                .unwrap_or(700);
+            let spk2_f0 = manifest_json["splits"]["held_out"]["speaker_unseen_f0_hz"]
+                .as_f64()
+                .unwrap_or(178.0) as f32;
             let mm_cfg = MultimodalLearnerConfig::default();
             let core = NativePerceptionCore;
             let mut decode_ms: Vec<f64> = Vec::new();
@@ -963,7 +1012,7 @@ fn run() -> Result<String, String> {
                 let _ = core.speech_frames_from_wav_robust(&tmp_wav, true)?;
             }
 
-            for seed in 1..=5u64 {
+            for seed in train_seeds.iter().copied() {
                 let d =
                     env::temp_dir().join(format!("hbllm_p9_eval_s{seed}_{}", std::process::id()));
                 let _ = fs::remove_dir_all(&d);
@@ -985,8 +1034,15 @@ fn run() -> Result<String, String> {
 
                 let img_a =
                     render_synthetic_rgba(48, 48, [16, 20, 24], [220, 60, 50], 0, 0, seed * 10 + 1);
-                let img_a_shift =
-                    render_synthetic_rgba(48, 48, [16, 20, 24], [220, 60, 50], 0, 4, seed * 10 + 2);
+                let img_a_shift = render_synthetic_rgba(
+                    48,
+                    48,
+                    [16, 20, 24],
+                    [220, 60, 50],
+                    0,
+                    shift_seen,
+                    seed * 10 + 2,
+                );
                 // Strictly disjoint held-out view (never seen in training!).
                 let img_a_heldout = render_synthetic_rgba(
                     48,
@@ -994,8 +1050,8 @@ fn run() -> Result<String, String> {
                     [16, 20, 24],
                     [220, 60, 50],
                     0,
-                    14,
-                    seed * 10 + 700,
+                    heldout_shift,
+                    seed * 10 + heldout_noise,
                 );
                 let img_b =
                     render_synthetic_rgba(48, 48, [16, 20, 24], [30, 200, 90], 1, 0, seed * 10 + 3);
@@ -1004,7 +1060,7 @@ fn run() -> Result<String, String> {
                 let wav_a =
                     core.synthesize_text_wav("kalo", 16_000, 125.0 + seed as f32 * 2.0, 0.06)?;
                 let wav_a_spk2 =
-                    core.synthesize_text_wav("kalo", 16_000, 178.0 + seed as f32 * 2.0, 0.06)?;
+                    core.synthesize_text_wav("kalo", 16_000, spk2_f0 + seed as f32 * 2.0, 0.06)?;
                 let wav_b =
                     core.synthesize_text_wav("vire", 16_000, 140.0 + seed as f32 * 2.0, 0.06)?;
 
@@ -1238,7 +1294,7 @@ fn run() -> Result<String, String> {
                 if q_fr.concept_id.as_deref() == Some(fr_a.concept_id.as_str()) {
                     frozen_ok += 1;
                 }
-                // Shuffled arm: audio_a wrongly attached to vision_b
+                // Shuffled arm: audio_a wrongly attached to vision_b AND audio_b wrongly attached to vision_a (matched 2-pair exposure)
                 let (_d_sh, mut rt_sh) = mk_ctrl_rt("shuffled")?;
                 let sh_b = MultimodalCycleLearner::observe_batch_fused(
                     &mut rt_sh,
@@ -1251,14 +1307,39 @@ fn run() -> Result<String, String> {
                             clock_domain: "mono".into(),
                             width: 48,
                             height: 48,
-                            rgba: img_b,
+                            rgba: img_b.clone(),
                         }),
                         audio: Some(RawAudioStimulus {
                             obs_id: "sh-ab".into(),
                             source_id: "mic1".into(),
                             acquisition_ms: 1000,
                             clock_domain: "mono".into(),
-                            wav_bytes: wav_a,
+                            wav_bytes: wav_a.clone(),
+                        }),
+                        ..Default::default()
+                    },
+                    &mm_cfg,
+                    None,
+                )?;
+                let _sh_a = MultimodalCycleLearner::observe_batch_fused(
+                    &mut rt_sh,
+                    &MultimodalBatch {
+                        event_id: "sh-a".into(),
+                        vision: Some(RawVisionStimulus {
+                            obs_id: "sh-va".into(),
+                            source_id: "cam1".into(),
+                            acquisition_ms: 4000,
+                            clock_domain: "mono".into(),
+                            width: 48,
+                            height: 48,
+                            rgba: img_a.clone(),
+                        }),
+                        audio: Some(RawAudioStimulus {
+                            obs_id: "sh-aa".into(),
+                            source_id: "mic1".into(),
+                            acquisition_ms: 4000,
+                            clock_domain: "mono".into(),
+                            wav_bytes: wav_b.clone(),
                         }),
                         ..Default::default()
                     },
@@ -1276,7 +1357,7 @@ fn run() -> Result<String, String> {
                 if q_sh.concept_id.as_deref() == Some(sh_b.concept_id.as_str()) {
                     shuffled_ok += 1;
                 }
-                // Target-only arm: no visual training for sound concept -> cross-modal vision query must abstain!
+                // Target-only arm: matched 2-concept audio-only exposure (zero vision -> vision query must abstain!)
                 let (_d_to, mut rt_to) = mk_ctrl_rt("target_only")?;
                 let _to_a = MultimodalCycleLearner::observe_batch_fused(
                     &mut rt_to,
@@ -1286,6 +1367,22 @@ fn run() -> Result<String, String> {
                             obs_id: "to-aa".into(),
                             source_id: "mic1".into(),
                             acquisition_ms: 1000,
+                            clock_domain: "mono".into(),
+                            wav_bytes: wav_a,
+                        }),
+                        ..Default::default()
+                    },
+                    &mm_cfg,
+                    None,
+                )?;
+                let _to_b = MultimodalCycleLearner::observe_batch_fused(
+                    &mut rt_to,
+                    &MultimodalBatch {
+                        event_id: "to-b".into(),
+                        audio: Some(RawAudioStimulus {
+                            obs_id: "to-ab".into(),
+                            source_id: "mic1".into(),
+                            acquisition_ms: 4000,
                             clock_domain: "mono".into(),
                             wav_bytes: wav_b,
                         }),
@@ -1506,6 +1603,19 @@ fn run() -> Result<String, String> {
                     "vision_first_id": o_vis.concept_id,
                     "sensor_first_id": o_sen.concept_id,
                     "text_first_id": o_txt.concept_id,
+                    "sample_digests_blake3": {
+                        "img_a": blake3::hash(&img_a).to_hex().to_string(),
+                        "img_a_shift": blake3::hash(&img_a_shift).to_hex().to_string(),
+                        "img_a_heldout": blake3::hash(&img_a_heldout).to_hex().to_string(),
+                        "img_b": blake3::hash(&img_b).to_hex().to_string(),
+                        "wav_a_spk2": blake3::hash(&wav_a_spk2).to_hex().to_string(),
+                    },
+                    "arm_exposure_counts": {
+                        "adaptive": 4,
+                        "frozen": 1,
+                        "shuffled": 2,
+                        "target_only": 2,
+                    },
                     "high_water_node_count": peak_nc,
                     "adaptive_snap_bytes": main_bytes,
                     "recursive_dir_bytes": total_bytes,
@@ -1515,14 +1625,16 @@ fn run() -> Result<String, String> {
 
             let brier = brier_sq.iter().sum::<f64>() / brier_sq.len().max(1) as f64;
             let report = serde_json::json!({
-                "schema_version": "hbllm.multimodal_eval.v2",
+                "schema_version": "hbllm.multimodal_eval.v3",
                 "manifest_path": "tests/fixtures/eval_manifest.json",
+                "manifest_digest_sha256": manifest_digest,
                 "build_sha": env!("HBLLM_BUILD_SHA"),
-                "seeds": 5,
+                "seeds": train_seeds,
+                "val_seeds": val_seeds,
                 "warmup_iterations": 3,
-                "dataset_kind": "deterministic_synthetic_only",
-                "third_party_recorded_datasets": "BLOCKED",
-                "physical_actuator_hardware": "BLOCKED",
+                "dataset_kind": manifest_json["dataset_kind"],
+                "third_party_recorded_datasets": manifest_json["third_party_recorded_datasets"],
+                "physical_actuator_hardware": manifest_json["physical_actuator_hardware"],
                 "split_leak_guard": "PASS",
                 "metrics": {
                     "unseen_generalization": {

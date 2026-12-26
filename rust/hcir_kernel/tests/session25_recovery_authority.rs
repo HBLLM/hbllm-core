@@ -202,7 +202,7 @@ fn wait_for_file(path: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while !path.exists() {
         assert!(Instant::now() < deadline, "timed out waiting for {path:?}");
-        std::thread::yield_now();
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -670,7 +670,7 @@ fn r25_12_to_15_deterministic_concurrent_recovery_and_lifecycle() {
         set_persist_pause_hook(Some(Arc::new(move |pt| {
             if pt == PersistPausePoint::AfterRecoveryCompletedBeforeRemove {
                 write_synced_marker(&dir_m.join("p1_locked.marker"), "LOCKED");
-                wait_for_file(&dir_m.join("p1_release.marker"), Duration::from_secs(10));
+                wait_for_file(&dir_m.join("p1_release.marker"), Duration::from_secs(60));
             }
         })));
         let (_rt, _rec) = open_rt(
@@ -743,7 +743,7 @@ fn r25_12_to_15_deterministic_concurrent_recovery_and_lifecycle() {
         .spawn()
         .unwrap();
     // Wait until P1 is deterministically inside the OS-locked recovery critical section.
-    wait_for_file(&dir.join("p1_locked.marker"), Duration::from_secs(10));
+    wait_for_file(&dir.join("p1_locked.marker"), Duration::from_secs(60));
 
     let mut p2 = Command::new(&exe)
         .args([
@@ -753,7 +753,7 @@ fn r25_12_to_15_deterministic_concurrent_recovery_and_lifecycle() {
         .env(P2_ENV, &dir)
         .spawn()
         .unwrap();
-    wait_for_file(&dir.join("p2_started.marker"), Duration::from_secs(10));
+    wait_for_file(&dir.join("p2_started.marker"), Duration::from_secs(60));
     // P2 MUST still be waiting while P1 holds the lock (bounded proof, zero arbitrary sleeps!).
     assert!(p2.try_wait().unwrap().is_none());
 

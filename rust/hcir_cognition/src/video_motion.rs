@@ -1406,6 +1406,18 @@ impl VideoStreamSession {
                     finished_tracks.append(&mut st.active_tracks);
                     st.scene_generation = st.scene_generation.saturating_add(1);
                     cuts_detected += 1;
+                    let eno = st.next_event_num;
+                    st.next_event_num += 1;
+                    events.push(MotionEventRecord {
+                        event_id: format!("ev_{}_s{}_{eno}", packet.stream_id, st.scene_generation),
+                        stream_id: packet.stream_id.clone(),
+                        kind: "scene_cut".to_string(),
+                        pts_ms: frame.pts_ms,
+                        participants: Vec::new(),
+                        uncertainty_ms: 0,
+                        correlated_audio_obs_ids: Vec::new(),
+                        correlated_sensor_obs_ids: Vec::new(),
+                    });
                     st.bg_rgba = frame.rgba.clone();
                     st.prev_gray = curr_gray;
                     st.cum_shift_from_bg = (0, 0);
@@ -1894,9 +1906,62 @@ impl VideoStreamSession {
                     }
                 }
 
-                // Phase 3 #9–11 (`V18`): Build ordered pattern & consolidate into concept graph!
+                // Phase 3 #9–11 (`V01`, `V18`): Build ordered pattern from ALL stream events
+                // (prior persisted chunks + current chunk) so split packets match single-packet!
                 let (pat_opt, consol) = if !tracks_tx.is_empty() && packet.finalize_stream {
-                    let mut pat = build_ordered_motion_pattern(&sid, &tracks_tx, &events_tx, "");
+                    let mut all_events_map: BTreeMap<String, MotionEventRecord> = BTreeMap::new();
+                    for en in next.nodes_of_type(NODE_TYPE_MOTION_EVENT) {
+                        if en.lifecycle == VALIDITY_ACTIVE
+                            && en.properties.get("stream_id").map(String::as_str)
+                                == Some(sid.as_str())
+                        {
+                            let ev_id = en.id.strip_prefix("mevent:").unwrap_or(&en.id).to_string();
+                            all_events_map.insert(
+                                ev_id.clone(),
+                                MotionEventRecord {
+                                    event_id: ev_id,
+                                    stream_id: sid.clone(),
+                                    kind: en.properties.get("kind").cloned().unwrap_or_default(),
+                                    pts_ms: en
+                                        .properties
+                                        .get("pts_ms")
+                                        .and_then(|s| s.parse().ok())
+                                        .unwrap_or(0),
+                                    participants: en
+                                        .properties
+                                        .get("participants_json")
+                                        .and_then(|s| serde_json::from_str(s).ok())
+                                        .unwrap_or_default(),
+                                    uncertainty_ms: en
+                                        .properties
+                                        .get("uncertainty_ms")
+                                        .and_then(|s| s.parse().ok())
+                                        .unwrap_or(0),
+                                    correlated_audio_obs_ids: en
+                                        .properties
+                                        .get("correlated_audio_json")
+                                        .and_then(|s| serde_json::from_str(s).ok())
+                                        .unwrap_or_default(),
+                                    correlated_sensor_obs_ids: en
+                                        .properties
+                                        .get("correlated_sensor_json")
+                                        .and_then(|s| serde_json::from_str(s).ok())
+                                        .unwrap_or_default(),
+                                },
+                            );
+                        }
+                    }
+                    for ev in &events_tx {
+                        all_events_map.insert(ev.event_id.clone(), ev.clone());
+                    }
+                    let mut all_events: Vec<MotionEventRecord> =
+                        all_events_map.into_values().collect();
+                    all_events.sort_by(|a, b| {
+                        a.pts_ms
+                            .cmp(&b.pts_ms)
+                            .then_with(|| a.event_id.cmp(&b.event_id))
+                    });
+                    let mut pat = build_ordered_motion_pattern(&sid, &tracks_tx, &all_events, "");
                     let (g2, _cid, did_consolidate) = consolidate_motion_pattern_into_graph(
                         &next,
                         &MotionConsolidationContext {
@@ -2050,7 +2115,7 @@ pub fn erase_stream_evidence(
                     .filter(|e| {
                         e.edge_type == EDGE_TYPE_OBSERVED_AS
                             && e.properties.get("validity_state").map(String::as_str)
-                                == Some(VALIDITY_ACTIVE)
+                                != Some(VALIDITY_ERASED)
                             && e.targets.first().map(String::as_str) == Some(cid.as_str())
                             && e.sources.first().is_some_and(|src| {
                                 next.get_node(src)

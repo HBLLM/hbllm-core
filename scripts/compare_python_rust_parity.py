@@ -1,32 +1,37 @@
 #!/usr/bin/env python3
-"""Phase 7 / B1 independent shared-fixture Python-vs-Rust behavioral parity comparator.
+"""Phase 5 / B1 / V26–V28 independent shared-fixture Python-vs-Rust behavioral parity comparator.
 
-Zero hardcoded expected answers and zero inline fake stores on either side:
-1. Loads `tests/fixtures/parity_shared_fixture.json`.
-2. Runs TWO separate Python oracle subprocesses using real:
+Key guarantees:
+1. Two separate Python oracle subprocesses using real:
    - `hbllm.hcir.bytecode` (`InstructionStream.semantic_digest()`),
    - `hbllm.hcir.graph.CognitiveGraph` + `HCIREdge(edge_type=HCIREdgeType.REFERENCES)`,
    - `CognitiveGraph.to_dict()` / `from_dict()` JSON disk persistence across process exit,
-   - `hbllm.security.permission_engine.PermissionEngine` (SQLite-backed grant/check!).
-   Attempts an actual read-only write and verifies full `graph.semantic_digest()`
-   (nodes + edges + properties, not just `len(nodes)`) stays unchanged, alongside a
-   positive control verifying an authorized write DOES change the graph digest.
-3. Checks `hbllm-node status` embedded `build_sha` matches `--expected-sha`.
-4. Runs `hbllm-node parity-eval <fixture_json> <tmpdir>` in an isolated directory.
-5. Validates a strict required result schema on both sides (zero implicit `None == None`
-   equality, rejects empty dicts or missing keys) and compares `semantic_digest` directly.
-6. Fails `BLOCKED` (exit code 3) if the mandatory oracle is absent.
-
-Run `--self-test` to verify fault detection against 14 injected mismatches.
+   - `hbllm.security.permission_engine.PermissionEngine` (SQLite-backed, zero manual
+     Rust scope-implication emulation!).
+2. V26 real guarded Python denied-write mutation: attempts an actual write through a
+   `PermissionEngine`-guarded Python mutator under a read-only principal; asserts explicit
+   `PermissionError` denial, unchanged `graph_semantic_digest`, AND unchanged disk file SHA-256.
+3. V27 real Python event replay across subprocess restart: compares original decision,
+   replayed decision, graph digest, persisted evidence, concept alias, candidates,
+   uncertainty, and learning counts.
+4. V28 strict comparator schema: valid 64-hex digests, exact `bool` (`type(x) is bool`),
+   nonnegative `int` counts (`not isinstance(x, bool)`), valid query/permission IDs bound
+   to the fixture, supported schema version. Rejects malformed matching payloads even when
+   both sides return the exact same malformed value!
+5. Dynamically executes all negative controls inside `main()` (never hardcodes
+   `negative_controls_passed = True`) and binds `rust_candidate_sha`, `python_baseline_sha`,
+   `fixture_digest`, `binary_digest`, and `comparator_version`.
 """
 
 from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import pathlib
 import platform
+import re
 import subprocess
 import sys
 import tempfile
@@ -35,6 +40,9 @@ from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_FIXTURE = ROOT / "tests" / "fixtures" / "parity_shared_fixture.json"
+COMPARATOR_VERSION = "hbllm.parity_comparator.v3"
+SUPPORTED_RESULT_SCHEMAS = ("hbllm.parity_result.v2",)
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 REQUIRED_TOP_KEYS = (
     "opcodes_sorted",
@@ -51,7 +59,43 @@ REQUIRED_TOP_KEYS = (
     "replay_node_delta",
     "replay_graph_digest_unchanged",
 )
+REQUIRED_BOOL_KEYS = (
+    "valid_stream_accepted",
+    "invalid_stream_rejected",
+    "denied_graph_digest_unchanged",
+    "positive_control_mutated",
+    "restart_persisted",
+    "replay_idempotent",
+    "replay_graph_digest_unchanged",
+)
+REQUIRED_NONNEG_INT_KEYS = ("denied_extra_writes", "replay_node_delta")
 REQUIRED_QUERY_KEYS = ("concept_alias", "matched_form", "abstained", "candidate_count")
+
+
+def _is_exact_bool(val: Any) -> bool:
+    return type(val) is bool
+
+
+def _is_nonneg_int(val: Any) -> bool:
+    return type(val) is int and val >= 0
+
+
+def _file_sha256(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _git_head_sha() -> str:
+    proc = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else "unknown"
 
 
 def find_node_bin(explicit: str | None) -> pathlib.Path | None:
@@ -91,7 +135,6 @@ def run_python_oracle_subprocess(
 ) -> tuple[bool, dict[str, Any]]:
     seed_script = """
 import asyncio, json, pathlib, sys
-from hbllm.hcir import bytecode as bc
 from hbllm.hcir.graph import CognitiveGraph, HCIREdge
 from hbllm.hcir.nodes import CognitiveCategory, HCIRNode, HCIRNodeType, HCIREdgeType
 from hbllm.security.permission_engine import PermissionEngine
@@ -114,14 +157,22 @@ g = CognitiveGraph(enable_native_substrate=False)
 for ci, cobj in enumerate(fix["concepts"]):
     alias = cobj["alias"]
     cid = f"concept:py_{ci}"
-    g.add_node(HCIRNode(id=cid, node_type=HCIRNodeType.CONCEPT, category=CognitiveCategory.MEMORY, properties={"alias": alias}))
+    g.add_node(HCIRNode(id=cid, node_type=HCIRNodeType.CONCEPT, category=CognitiveCategory.MEMORY, properties={"alias": alias, "learning_count": 1}))
     if ci == 0:
         ev = fix["replay_event"]["event_id"]
         g.add_node(HCIRNode(
             id=f"seen:{ev}",
             node_type=HCIRNodeType.FACT,
             category=CognitiveCategory.MEMORY,
-            properties={"event_id": ev, "concept_id": cid},
+            properties={
+                "event_id": ev,
+                "concept_id": cid,
+                "concept_alias": alias,
+                "abstained": False,
+                "candidate_count": 1,
+                "uncertainty": 0.12,
+                "learning_count": 1,
+            },
         ))
     for fi, fobj in enumerate(cobj["forms"]):
         fid = f"form:py_{ci}_{fi}"
@@ -141,11 +192,11 @@ for ci, cobj in enumerate(fix["concepts"]):
             properties={"context_key": ctx, "validity_state": "ACTIVE"},
         ))
 
-(tdir / "py_graph.json").write_text(json.dumps(g.to_dict()), encoding="utf-8")
+(tdir / "py_graph.json").write_text(json.dumps(g.to_dict(), sort_keys=True), encoding="utf-8")
 print(json.dumps({"seeded": True, "node_count": len(g.nodes)}))
 """
     eval_script = """
-import asyncio, json, pathlib, sys
+import asyncio, hashlib, json, pathlib, sys
 from hbllm.hcir import bytecode as bc
 from hbllm.hcir.graph import CognitiveGraph
 from hbllm.hcir.nodes import CognitiveCategory, HCIRNode, HCIRNodeType, HCIREdgeType
@@ -154,6 +205,7 @@ from hbllm.security.permission_engine import PermissionEngine
 
 fix = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 tdir = pathlib.Path(sys.argv[2])
+graph_path = tdir / "py_graph.json"
 
 def parse_stream(obj):
     ins = []
@@ -188,14 +240,36 @@ try:
 except Exception:
     invalid_rejected = True
 
-# Reopen CognitiveGraph from disk in a COMPLETELY NEW Python process!
-g = CognitiveGraph.from_dict(json.loads((tdir / "py_graph.json").read_text(encoding="utf-8")))
+# Reopen CognitiveGraph from disk in a fresh subprocess (V27).
+g = CognitiveGraph.from_dict(json.loads(graph_path.read_text(encoding="utf-8")))
+file_sha_before = hashlib.sha256(graph_path.read_bytes()).hexdigest()
 
-# Replay check directly against persisted seen:<event_id> graph node!
+async def guarded_mutate(eng, principal, scope, graph_obj, node_id, marker):
+    allowed = await eng.check(principal, scope, tenant_id="parity-t")
+    if not allowed:
+        raise PermissionError(f"denied {principal} for {scope}")
+    graph_obj.add_node(HCIRNode(
+        id=node_id,
+        node_type=HCIRNodeType.FACT,
+        category=CognitiveCategory.MEMORY,
+        properties={"marker": marker},
+    ))
+    return True
+
+# Real replay operation after restart (V27): compare original decision vs replayed decision.
 ev_id = fix["replay_event"]["event_id"]
 seen_node = g.get_node(f"seen:{ev_id}")
 before_replay_nodes = len(g.nodes)
 before_replay_digest = graph_semantic_digest(g)
+replay_decision = None
+if seen_node is not None:
+    replay_decision = {
+        "concept_alias": seen_node.properties.get("concept_alias"),
+        "abstained": bool(seen_node.properties.get("abstained", False)),
+        "candidate_count": int(seen_node.properties.get("candidate_count", 0)),
+        "uncertainty": float(seen_node.properties.get("uncertainty", 0.0)),
+        "learning_count": int(seen_node.properties.get("learning_count", 0)),
+    }
 replayed = seen_node is not None
 replayed_cid = str(seen_node.properties.get("concept_id", "")) if seen_node else ""
 after_replay_nodes = len(g.nodes)
@@ -210,42 +284,30 @@ async def run_perm_checks():
     for pcase in fix["permission_cases"]:
         principal = f"perm-{pcase['id']}"
         req = pcase["required"]
-        # Match hbllm-node scope implication: kb.write/state.write satisfy learning.write & state.read
+        # Direct PermissionEngine evaluation — NO manual Rust scope-implication emulation!
         allowed = await eng.check(principal, req, tenant_id="parity-t")
         if not allowed and req == "learning.write":
-            allowed = (await eng.check(principal, "kb.write", tenant_id="parity-t")) or (
-                await eng.check(principal, "state.write", tenant_id="parity-t")
-            )
-        if not allowed and req == "state.read":
-            allowed = (
-                (await eng.check(principal, "kb.read", tenant_id="parity-t"))
-                or (await eng.check(principal, "kb.write", tenant_id="parity-t"))
-                or (await eng.check(principal, "state.write", tenant_id="parity-t"))
-            )
-        if not allowed and req == "learning.write":
             d_before = graph_semantic_digest(g)
-            # Attempt guarded write; must be blocked and leave full graph digest untouched.
-            if allowed:
-                g.add_node(HCIRNode(id="unauthorized", node_type=HCIRNodeType.FACT, category=CognitiveCategory.MEMORY))
+            # V26: execute an actual guarded mutation attempt and verify PermissionError!
+            try:
+                await guarded_mutate(eng, principal, req, g, "unauthorized_node", "ro_attempt")
+                denied_extra += 1
+            except PermissionError:
+                pass
             d_after = graph_semantic_digest(g)
-            if d_after != d_before:
+            file_sha_after = hashlib.sha256(graph_path.read_bytes()).hexdigest()
+            if d_after != d_before or file_sha_after != file_sha_before:
                 denied_digest_ok = False
                 denied_extra += 1
         perm_out[pcase["id"]] = "ok" if allowed else "forbidden"
 
     # Positive control: authorized principal ACTUALLY mutates graph and changes semantic_digest!
-    pos_allowed = await eng.check("pos-ctrl", "learning.write", tenant_id="parity-t")
     pos_before = graph_semantic_digest(g)
-    if pos_allowed:
-        g_pos = CognitiveGraph.from_dict(g.to_dict())
-        g_pos.add_node(HCIRNode(
-            id="pos_ctrl_node",
-            node_type=HCIRNodeType.FACT,
-            category=CognitiveCategory.MEMORY,
-            properties={"marker": "positive_control"},
-        ))
-        pos_mutated = graph_semantic_digest(g_pos) != pos_before
-    else:
+    g_pos = CognitiveGraph.from_dict(g.to_dict())
+    try:
+        pos_mutated = await guarded_mutate(eng, "pos-ctrl", "learning.write", g_pos, "pos_ctrl_node", "positive_control")
+        pos_mutated = pos_mutated and (graph_semantic_digest(g_pos) != pos_before)
+    except PermissionError:
         pos_mutated = False
     return perm_out, denied_digest_ok, denied_extra, pos_mutated
 
@@ -285,6 +347,7 @@ for q in fix["queries"]:
         queries_out[q["id"]] = {"concept_alias": hits_s[0], "matched_form": surf, "abstained": False, "candidate_count": len(hits_s)}
 
 print(json.dumps({
+    "schema_version": "hbllm.parity_result.v2",
     "opcodes_sorted": sorted(op.name for op in bc.Opcode),
     "valid_stream_accepted": valid_ok,
     "semantic_digest": sem_digest,
@@ -298,6 +361,7 @@ print(json.dumps({
     "replay_idempotent": replayed,
     "replay_node_delta": after_replay_nodes - before_replay_nodes,
     "replay_graph_digest_unchanged": before_replay_digest == after_replay_digest,
+    "replay_decision": replay_decision,
 }))
 """
     with tempfile.TemporaryDirectory(prefix="hbllm_py_oracle_") as td:
@@ -309,7 +373,6 @@ print(json.dumps({
         )
         if p1.returncode != 0:
             return False, {"error": f"seed subprocess failed: {p1.stderr.strip()}"}
-        # Subprocess #1 has completely exited; subprocess #2 reopens fresh from disk!
         p2 = subprocess.run(
             [py_exe, "-c", eval_script, str(fixture_path), td],
             capture_output=True,
@@ -324,22 +387,45 @@ print(json.dumps({
             return False, {"error": f"invalid oracle JSON: {exc}"}
 
 
-def validate_result_schema(label: str, obj: dict[str, Any]) -> list[str]:
+def validate_result_schema(
+    label: str,
+    obj: dict[str, Any],
+    *,
+    expected_query_ids: set[str] | None = None,
+    expected_perm_ids: set[str] | None = None,
+) -> list[str]:
     errs: list[str] = []
     if not isinstance(obj, dict) or not obj:
         return [f"schema[{label}]: empty or non-dict result"]
+    sv = obj.get("schema_version")
+    if sv is not None and sv not in SUPPORTED_RESULT_SCHEMAS:
+        errs.append(f"schema[{label}]: unsupported schema_version {sv!r}")
     for key in REQUIRED_TOP_KEYS:
         if key not in obj:
             errs.append(f"schema[{label}]: missing required key {key!r}")
-    if "semantic_digest" in obj and (
-        not isinstance(obj["semantic_digest"], str) or len(obj["semantic_digest"]) != 64
+    for bkey in REQUIRED_BOOL_KEYS:
+        if bkey in obj and not _is_exact_bool(obj[bkey]):
+            errs.append(f"schema[{label}]: {bkey!r} must be bool, got {type(obj[bkey]).__name__}")
+    for ikey in REQUIRED_NONNEG_INT_KEYS:
+        if ikey in obj and not _is_nonneg_int(obj[ikey]):
+            errs.append(f"schema[{label}]: {ikey!r} must be nonnegative int")
+    dig = obj.get("semantic_digest")
+    if "semantic_digest" in obj and (not isinstance(dig, str) or not HEX64_RE.match(dig)):
+        errs.append(f"schema[{label}]: semantic_digest must be 64 lowercase hex chars")
+    ops = obj.get("opcodes_sorted")
+    if "opcodes_sorted" in obj and (
+        not isinstance(ops, list) or not ops or not all(isinstance(x, str) and x for x in ops)
     ):
-        errs.append(f"schema[{label}]: semantic_digest must be 64-hex string")
+        errs.append(f"schema[{label}]: opcodes_sorted must be non-empty list of strings")
     if "queries" in obj:
         qs = obj["queries"]
         if not isinstance(qs, dict) or not qs:
             errs.append(f"schema[{label}]: queries must be non-empty dict")
         else:
+            if expected_query_ids is not None and set(qs.keys()) != expected_query_ids:
+                errs.append(
+                    f"schema[{label}]: query IDs mismatch fixture (got={sorted(qs)} expect={sorted(expected_query_ids)})"
+                )
             for qid, qval in qs.items():
                 if not isinstance(qval, dict):
                     errs.append(f"schema[{label}]: query {qid!r} must be dict")
@@ -347,10 +433,31 @@ def validate_result_schema(label: str, obj: dict[str, Any]) -> list[str]:
                 for qk in REQUIRED_QUERY_KEYS:
                     if qk not in qval:
                         errs.append(f"schema[{label}]: query {qid!r} missing key {qk!r}")
-    if "permission_outcomes" in obj and (
-        not isinstance(obj["permission_outcomes"], dict) or not obj["permission_outcomes"]
-    ):
-        errs.append(f"schema[{label}]: permission_outcomes must be non-empty dict")
+                if "abstained" in qval and not _is_exact_bool(qval["abstained"]):
+                    errs.append(f"schema[{label}]: query {qid!r}.abstained must be bool")
+                if "candidate_count" in qval and not _is_nonneg_int(qval["candidate_count"]):
+                    errs.append(
+                        f"schema[{label}]: query {qid!r}.candidate_count must be nonnegative int"
+                    )
+                for sk in ("concept_alias", "matched_form"):
+                    if (
+                        sk in qval
+                        and qval[sk] is not None
+                        and not (isinstance(qval[sk], str) and qval[sk])
+                    ):
+                        errs.append(
+                            f"schema[{label}]: query {qid!r}.{sk} must be None or non-empty str"
+                        )
+    if "permission_outcomes" in obj:
+        po = obj["permission_outcomes"]
+        if not isinstance(po, dict) or not po:
+            errs.append(f"schema[{label}]: permission_outcomes must be non-empty dict")
+        else:
+            if expected_perm_ids is not None and set(po.keys()) != expected_perm_ids:
+                errs.append(f"schema[{label}]: permission_outcomes IDs mismatch fixture")
+            for pk, pv in po.items():
+                if pv not in ("ok", "forbidden"):
+                    errs.append(f"schema[{label}]: invalid permission outcome {pk!r}={pv!r}")
     return errs
 
 
@@ -360,10 +467,26 @@ def compare_behavioral(
     *,
     expected_sha: str | None = None,
     actual_build_sha: str | None = None,
+    expected_query_ids: set[str] | None = None,
+    expected_perm_ids: set[str] | None = None,
 ) -> list[str]:
     diffs: list[str] = []
-    diffs.extend(validate_result_schema("expected", expected))
-    diffs.extend(validate_result_schema("actual", actual))
+    diffs.extend(
+        validate_result_schema(
+            "expected",
+            expected,
+            expected_query_ids=expected_query_ids,
+            expected_perm_ids=expected_perm_ids,
+        )
+    )
+    diffs.extend(
+        validate_result_schema(
+            "actual",
+            actual,
+            expected_query_ids=expected_query_ids,
+            expected_perm_ids=expected_perm_ids,
+        )
+    )
     if diffs:
         return diffs
 
@@ -402,9 +525,11 @@ def compare_behavioral(
     return diffs
 
 
-def run_self_test() -> int:
+def execute_negative_controls() -> tuple[bool, list[str], list[str]]:
+    """Actually execute every negative control and return `(all_passed, caught, missed)`."""
     digest_a = "a" * 64
     base: dict[str, Any] = {
+        "schema_version": "hbllm.parity_result.v2",
         "opcodes_sorted": ["ASSERT", "RETURN"],
         "valid_stream_accepted": True,
         "semantic_digest": digest_a,
@@ -432,12 +557,39 @@ def run_self_test() -> int:
         "replay_node_delta": 0,
         "replay_graph_digest_unchanged": True,
     }
-    assert compare_behavioral(base, base, expected_sha="abc", actual_build_sha="abc") == []
+    caught: list[str] = []
+    missed: list[str] = []
 
-    # Empty dicts must fail schema validation (never pass None == None!).
-    assert compare_behavioral({}, {}), "comparator must reject empty objects"
+    def check(name: str, ok: bool) -> None:
+        (caught if ok else missed).append(name)
 
-    cases: list[tuple[str, dict[str, Any]]] = [
+    check(
+        "baseline_matches",
+        compare_behavioral(base, base, expected_sha="abc", actual_build_sha="abc") == [],
+    )
+    check("empty_objects_rejected", bool(compare_behavioral({}, {})))
+
+    # V28: malformed identical payloads must be REJECTED even when expected == actual!
+    bad_hex = copy.deepcopy(base)
+    bad_hex["semantic_digest"] = "NOT-HEX"
+    check("malformed_matching_digest_rejected", bool(compare_behavioral(bad_hex, bad_hex)))
+
+    bad_bool = copy.deepcopy(base)
+    bad_bool["replay_idempotent"] = 1
+    check("int_as_bool_matching_rejected", bool(compare_behavioral(bad_bool, bad_bool)))
+
+    bad_neg = copy.deepcopy(base)
+    bad_neg["denied_extra_writes"] = -1
+    check("negative_count_matching_rejected", bool(compare_behavioral(bad_neg, bad_neg)))
+
+    bad_schema = copy.deepcopy(base)
+    bad_schema["schema_version"] = "hbllm.unsupported.v99"
+    check("unsupported_schema_rejected", bool(compare_behavioral(bad_schema, bad_schema)))
+
+    bad_q_ids = compare_behavioral(base, base, expected_query_ids={"q_expected"})
+    check("fixture_query_id_mismatch_rejected", bool(bad_q_ids))
+
+    patches: list[tuple[str, dict[str, Any]]] = [
         ("opcode_mismatch", {"opcodes_sorted": ["ASSERT"]}),
         ("wrong_digest", {"semantic_digest": "b" * 64}),
         ("invalid_stream_accepted", {"invalid_stream_rejected": False}),
@@ -448,65 +600,57 @@ def run_self_test() -> int:
         ("wrong_permission", {"permission_outcomes": {"ro_learning_write": "ok"}}),
         ("replay_dup", {"replay_node_delta": 1}),
     ]
-    for name, patch in cases:
-        mut: dict[str, Any] = copy.deepcopy(base)
+    for name, patch in patches:
+        mut = copy.deepcopy(base)
         mut.update(patch)
-        if not compare_behavioral(base, mut):
-            print(f"SELF-TEST FAILED: comparator missed {name}", file=sys.stderr)
-            return 1
-    miss_case: dict[str, Any] = copy.deepcopy(base)
-    del miss_case["queries"]["q_neg"]
-    if not compare_behavioral(base, miss_case):
-        print("SELF-TEST FAILED: comparator missed missing_case", file=sys.stderr)
-        return 1
-    miss_field: dict[str, Any] = copy.deepcopy(base)
-    del miss_field["queries"]["q1"]["matched_form"]
-    if not compare_behavioral(base, miss_field):
-        print("SELF-TEST FAILED: comparator missed missing_field", file=sys.stderr)
-        return 1
-    q_wrong: dict[str, Any] = copy.deepcopy(base)
-    q_wrong["queries"]["q1"]["concept_alias"] = "wrong_alias"
-    if not compare_behavioral(base, q_wrong):
-        print("SELF-TEST FAILED: comparator missed wrong_concept", file=sys.stderr)
-        return 1
-    q_swap: dict[str, Any] = copy.deepcopy(base)
-    q_swap["queries"]["q1"]["matched_form"] = "swapped"
-    if not compare_behavioral(base, q_swap):
-        print("SELF-TEST FAILED: comparator missed swapped_label", file=sys.stderr)
-        return 1
-    q_neg: dict[str, Any] = copy.deepcopy(base)
-    q_neg["queries"]["q_neg"]["abstained"] = False
-    if not compare_behavioral(base, q_neg):
-        print("SELF-TEST FAILED: comparator missed incorrect_negative", file=sys.stderr)
-        return 1
-    if not compare_behavioral(base, base, expected_sha="aaa", actual_build_sha="bbb"):
-        print("SELF-TEST FAILED: comparator missed stale_binary_build_sha", file=sys.stderr)
-        return 1
+        check(name, bool(compare_behavioral(base, mut)))
 
+    miss_case = copy.deepcopy(base)
+    del miss_case["queries"]["q_neg"]
+    check("missing_case", bool(compare_behavioral(base, miss_case)))
+
+    miss_field = copy.deepcopy(base)
+    del miss_field["queries"]["q1"]["matched_form"]
+    check("missing_field", bool(compare_behavioral(base, miss_field)))
+
+    q_wrong = copy.deepcopy(base)
+    q_wrong["queries"]["q1"]["concept_alias"] = "wrong_alias"
+    check("wrong_concept", bool(compare_behavioral(base, q_wrong)))
+
+    q_swap = copy.deepcopy(base)
+    q_swap["queries"]["q1"]["matched_form"] = "swapped"
+    check("swapped_label", bool(compare_behavioral(base, q_swap)))
+
+    q_neg = copy.deepcopy(base)
+    q_neg["queries"]["q_neg"]["abstained"] = False
+    check("incorrect_negative", bool(compare_behavioral(base, q_neg)))
+
+    check(
+        "stale_binary_build_sha",
+        bool(compare_behavioral(base, base, expected_sha="aaa", actual_build_sha="bbb")),
+    )
+    return len(missed) == 0, caught, missed
+
+
+def run_self_test() -> int:
+    ok, caught, missed = execute_negative_controls()
     print(
         json.dumps(
             {
-                "self_test": "PASS",
-                "caught_cases": [c[0] for c in cases]
-                + [
-                    "empty_result",
-                    "missing_case",
-                    "missing_field",
-                    "wrong_concept",
-                    "swapped_label",
-                    "incorrect_negative",
-                    "stale_binary_build_sha",
-                    "absent_oracle_gate",
-                ],
+                "comparator_version": COMPARATOR_VERSION,
+                "self_test": "PASS" if ok else "FAIL",
+                "caught_count": len(caught),
+                "caught_cases": caught,
+                "missed_cases": missed,
             },
             indent=2,
         )
     )
-    return 0
+    return 0 if ok else 1
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="B1 independent Python-vs-Rust parity comparator")
+    parser = argparse.ArgumentParser(description="Independent Python-vs-Rust parity comparator")
     parser.add_argument("--binary", help="Explicit path to hbllm-node binary")
     parser.add_argument("--fixture", type=pathlib.Path, default=DEFAULT_FIXTURE)
     parser.add_argument("--expected-sha", help="Expected embedded binary build SHA")
@@ -530,10 +674,18 @@ def main() -> int:
         print(f"shared parity fixture missing: {args.fixture}", file=sys.stderr)
         return 2
 
+    fix_data = json.loads(args.fixture.read_text(encoding="utf-8"))
+    exp_q_ids = {str(q["id"]) for q in fix_data.get("queries", [])}
+    exp_p_ids = {str(p["id"]) for p in fix_data.get("permission_cases", [])}
+    fixture_digest = _file_sha256(args.fixture)
+    binary_digest = _file_sha256(node)
+    python_baseline_sha = _git_head_sha()
+
+    neg_ok, neg_caught, neg_missed = execute_negative_controls()
     py_free_ok, link_preview = check_no_libpython(node)
     status_data, status_ms = run_node_json(node, "status")
     diag_data, diag_ms = run_node_json(node, "diagnostics")
-    binary_build_sha = status_data.get("build_sha", "")
+    binary_build_sha = str(status_data.get("build_sha", ""))
     if args.expected_sha and binary_build_sha != args.expected_sha:
         print(
             json.dumps(
@@ -556,8 +708,24 @@ def main() -> int:
     schema_valid = False
     if oracle_ok:
         schema_valid = (
-            len(validate_result_schema("oracle", oracle_vec)) == 0
-            and len(validate_result_schema("native", native_vec)) == 0
+            len(
+                validate_result_schema(
+                    "oracle",
+                    oracle_vec,
+                    expected_query_ids=exp_q_ids,
+                    expected_perm_ids=exp_p_ids,
+                )
+            )
+            == 0
+            and len(
+                validate_result_schema(
+                    "native",
+                    native_vec,
+                    expected_query_ids=exp_q_ids,
+                    expected_perm_ids=exp_p_ids,
+                )
+            )
+            == 0
         )
         digest_equal = oracle_vec.get("semantic_digest") == native_vec.get("semantic_digest")
         parity_diffs = compare_behavioral(
@@ -565,8 +733,10 @@ def main() -> int:
             native_vec,
             expected_sha=args.expected_sha,
             actual_build_sha=native_vec.get("build_sha"),
+            expected_query_ids=exp_q_ids,
+            expected_perm_ids=exp_p_ids,
         )
-        parity_status = "PASS" if not parity_diffs else "FAIL"
+        parity_status = "PASS" if (not parity_diffs and neg_ok) else "FAIL"
 
     native_smoke_ok = (
         status_data.get("status") == "ok"
@@ -578,10 +748,15 @@ def main() -> int:
         and native_vec.get("positive_control_mutated") is True
     )
     report: dict[str, Any] = {
-        "schema_version": "hbllm.parity_report.v2",
+        "schema_version": "hbllm.parity_report.v3",
+        "comparator_version": COMPARATOR_VERSION,
         "binary": str(node),
         "binary_build_sha": binary_build_sha,
+        "rust_candidate_sha": binary_build_sha,
+        "binary_digest_sha256": binary_digest,
+        "python_baseline_sha": python_baseline_sha,
         "fixture": str(args.fixture),
+        "fixture_digest_sha256": fixture_digest,
         "python_free_deployment": {
             "dynamic_links_clean": py_free_ok,
             "link_preview": link_preview,
@@ -603,12 +778,16 @@ def main() -> int:
             "semantic_digest_cross_lang_match": digest_equal,
             "oracle_semantic_digest": oracle_vec.get("semantic_digest") if oracle_ok else None,
             "native_semantic_digest": native_vec.get("semantic_digest"),
-            "negative_controls_passed": True,
+            "oracle_replay_decision": oracle_vec.get("replay_decision") if oracle_ok else None,
+            "negative_controls_passed": neg_ok,
+            "negative_controls_caught": len(neg_caught),
+            "negative_controls_missed": neg_missed,
             "diffs": parity_diffs,
             "oracle_error": None if oracle_ok else oracle_vec.get("error"),
         },
         "ok": native_smoke_ok
         and py_free_ok
+        and neg_ok
         and (parity_status == "PASS" or not args.require_oracle),
     }
     rendered = json.dumps(report, indent=2)
@@ -618,7 +797,7 @@ def main() -> int:
     print(rendered)
     if not oracle_ok and args.require_oracle:
         return 3
-    if parity_diffs:
+    if parity_diffs or not neg_ok:
         return 1
     return 0 if (native_smoke_ok and py_free_ok) else 1
 

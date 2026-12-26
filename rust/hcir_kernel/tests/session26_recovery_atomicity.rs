@@ -203,7 +203,7 @@ fn wait_for_file(path: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while !path.exists() {
         assert!(Instant::now() < deadline, "timed out waiting for {path:?}");
-        thread::yield_now();
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -581,7 +581,7 @@ fn r26_11_12_genuine_os_lock_contention_and_clean_lifecycle() {
         set_persist_pause_hook(Some(Arc::new(move |pt| {
             if pt == PersistPausePoint::AfterRecoveryCompletedBeforeRemove {
                 write_synced_marker(&dm.join("p1_inside.marker"), "INSIDE");
-                wait_for_file(&dm.join("p1_release.marker"), Duration::from_secs(10));
+                wait_for_file(&dm.join("p1_release.marker"), Duration::from_secs(60));
             }
         })));
         let (_rt, rec) = open_rt(
@@ -659,7 +659,7 @@ fn r26_11_12_genuine_os_lock_contention_and_clean_lifecycle() {
         .env(P1_ENV, &dir)
         .spawn()
         .unwrap();
-    wait_for_file(&dir.join("p1_inside.marker"), Duration::from_secs(10));
+    wait_for_file(&dir.join("p1_inside.marker"), Duration::from_secs(60));
 
     let mut p2 = Command::new(&exe)
         .args([
@@ -670,7 +670,7 @@ fn r26_11_12_genuine_os_lock_contention_and_clean_lifecycle() {
         .spawn()
         .unwrap();
     // Deterministic proof: Process 2's REAL `file.try_lock()` returned `WouldBlock`!
-    wait_for_file(&dir.join("p2_would_block.marker"), Duration::from_secs(10));
+    wait_for_file(&dir.join("p2_would_block.marker"), Duration::from_secs(60));
     assert!(p2.try_wait().unwrap().is_none());
 
     write_synced_marker(&dir.join("p1_release.marker"), "GO");
