@@ -44,22 +44,54 @@ def load_tsv(path: pathlib.Path) -> list[dict[str, str]]:
 
 
 def parse_test_outcomes(path: pathlib.Path) -> dict[str, str]:
-    """Parse `cargo test` output lines (`test <name> ... ok|FAILED|ignored`) into status map."""
+    """Parse `cargo test` output lines preserving target/module qualifiers (`P0.9`).
+
+    Rejects colliding leaf names with conflicting outcomes (`FAILED` or `ignored` wins over `ok`)
+    and records qualified `<target>::<test_name>` keys so different modules sharing a leaf test
+    name never silently mask failures!
+    """
     outcomes: dict[str, str] = {}
+    current_target = ""
+    leaf_statuses: dict[str, set[str]] = {}
     for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
         s = line.strip()
+        if s.startswith("Running "):
+            # e.g. `Running tests/v01_v30_acceptance.rs (target/debug/deps/...)`
+            parts = s.split(" ", 2)
+            if len(parts) >= 2:
+                tok = parts[1].strip()
+                if tok == "unittests" and len(parts) >= 3:
+                    current_target = parts[2].split(" ", 1)[0].strip()
+                else:
+                    current_target = pathlib.Path(tok).stem
+            continue
         if not s.startswith("test ") or " ... " not in s:
             continue
         left, right = s[5:].split(" ... ", 1)
         name = left.strip()
         status = right.strip().split()[0]
-        prev = outcomes.get(name)
-        if prev == "FAILED" or status == "FAILED":
-            outcomes[name] = "FAILED"
-        elif status == "ok":
-            outcomes[name] = "ok"
-        elif prev is None:
-            outcomes[name] = status
+        qualified = f"{current_target}::{name}" if current_target else name
+        for key in (qualified, name):
+            if key == name:
+                leaf_statuses.setdefault(name, set()).add(status)
+                continue
+            prev = outcomes.get(key)
+            if prev == "FAILED" or status == "FAILED":
+                outcomes[key] = "FAILED"
+            elif status == "ok":
+                outcomes[key] = "ok"
+            elif prev is None:
+                outcomes[key] = status
+    # Record leaf keys ONLY when unambiguous or surface conflict conservatively!
+    for leaf, statuses in leaf_statuses.items():
+        if "FAILED" in statuses:
+            outcomes[leaf] = "FAILED"
+        elif statuses == {"ok"}:
+            outcomes[leaf] = "ok"
+        elif len(statuses) > 1:
+            outcomes[leaf] = "COLLISION_CONFLICT"
+        else:
+            outcomes[leaf] = next(iter(statuses))
     return outcomes
 
 
@@ -129,26 +161,33 @@ def validate_all(
             ev = row.get("evidence_test", "").strip()
             if ev:
                 for part in ev.split("+"):
-                    ident = part.split("::")[-1].strip()
-                    if not ident:
+                    ref = part.strip()
+                    if not ref:
                         continue
                     if test_outcomes is not None:
-                        hits = [
-                            st
-                            for tname, st in test_outcomes.items()
-                            if tname == ident or tname.endswith(f"::{ident}")
-                        ]
+                        if "::" in ref:
+                            # Preserve module/target qualifier — never strip prefixes (`P0.9`)!
+                            norm_ref = ref
+                            hits = [
+                                st
+                                for tname, st in test_outcomes.items()
+                                if tname == norm_ref or tname.endswith(f"::{norm_ref}")
+                            ]
+                        else:
+                            exact = test_outcomes.get(ref)
+                            hits = [exact] if exact is not None else []
                         if not hits:
                             missing_tests += 1
-                        elif not any(st == "ok" for st in hits):
+                        elif any(st != "ok" for st in hits):
                             unpassed_tests += 1
                     elif discovered_tests is not None:
                         matched = any(
-                            dt == ident or dt.endswith(f"::{ident}") for dt in discovered_tests
+                            dt == ref or dt.endswith(f"::{ref}") for dt in discovered_tests
                         )
                         if not matched:
                             missing_tests += 1
                     else:
+                        ident = ref.split("::")[-1].strip()
                         if ident not in rust_test_stems and ident not in rust_all_text:
                             missing_tests += 1
             disp_val = (
@@ -264,20 +303,24 @@ def validate_all(
         else:
             par = json.loads(parity_report.read_text(encoding="utf-8"))
             bp = par.get("behavioral_parity", {})
-            if bp.get("status") != "PASS" or not bp.get("oracle_available"):
+            if bp.get("status") != "PASS" or bp.get("oracle_available") is not True:
                 errors.append(
                     f"strict_release rejected behavioral_parity status={bp.get('status')!r}"
                 )
-            if not bp.get("schema_valid"):
+            if bp.get("schema_valid") is not True:
                 errors.append("strict_release rejected parity report with schema_valid != true")
-            if not bp.get("semantic_digest_cross_lang_match"):
+            if bp.get("semantic_digest_cross_lang_match") is not True:
                 errors.append(
                     "strict_release rejected parity report with semantic_digest_cross_lang_match != true"
                 )
-            if not bp.get("negative_controls_passed"):
+            if bp.get("negative_controls_passed") is not True:
                 errors.append(
                     "strict_release rejected parity report without negative_controls_passed == true"
                 )
+            if par.get("native_smoke", {}).get("ok") is not True:
+                errors.append("strict_release rejected parity report with native_smoke.ok != true")
+            if not isinstance(bp.get("diffs"), list) or bp.get("diffs"):
+                errors.append("strict_release rejected parity report with non-empty diffs")
             if expected_sha and par.get("binary_build_sha") != expected_sha:
                 errors.append(
                     f"strict_release rejected stale parity binary_build_sha={par.get('binary_build_sha')!r}"

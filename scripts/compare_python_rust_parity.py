@@ -398,8 +398,8 @@ def validate_result_schema(
     if not isinstance(obj, dict) or not obj:
         return [f"schema[{label}]: empty or non-dict result"]
     sv = obj.get("schema_version")
-    if sv is not None and sv not in SUPPORTED_RESULT_SCHEMAS:
-        errs.append(f"schema[{label}]: unsupported schema_version {sv!r}")
+    if "schema_version" not in obj or sv is None or sv not in SUPPORTED_RESULT_SCHEMAS:
+        errs.append(f"schema[{label}]: missing or unsupported schema_version {sv!r}")
     for key in REQUIRED_TOP_KEYS:
         if key not in obj:
             errs.append(f"schema[{label}]: missing required key {key!r}")
@@ -508,10 +508,32 @@ def compare_behavioral(
     ):
         if expected[key] != actual[key]:
             diffs.append(f"mismatch[{key}]: expected={expected[key]!r} actual={actual[key]!r}")
-    if actual.get("positive_control_mutated") is not True:
-        diffs.append("positive_control_failed: authorized write did not mutate graph digest")
-    if actual.get("denied_graph_digest_unchanged") is not True:
-        diffs.append("denied_write_mutated_graph_digest")
+    # P0.8: Independent contract invariants — matching-but-wrong results MUST be rejected!
+    for label, obj in (("expected", expected), ("actual", actual)):
+        for req_true in (
+            "valid_stream_accepted",
+            "invalid_stream_rejected",
+            "positive_control_mutated",
+            "denied_graph_digest_unchanged",
+            "restart_persisted",
+            "replay_idempotent",
+            "replay_graph_digest_unchanged",
+        ):
+            if obj.get(req_true) is not True:
+                diffs.append(
+                    f"contract_failed[{label}.{req_true}]: expected True, got {obj.get(req_true)!r}"
+                )
+        for req_zero in ("denied_extra_writes", "replay_node_delta"):
+            if obj.get(req_zero) != 0:
+                diffs.append(
+                    f"contract_failed[{label}.{req_zero}]: expected 0, got {obj.get(req_zero)!r}"
+                )
+    if "replay_decision" in expected or "replay_decision" in actual:
+        if expected.get("replay_decision") != actual.get("replay_decision"):
+            diffs.append(
+                f"mismatch[replay_decision]: expected={expected.get('replay_decision')!r} "
+                f"actual={actual.get('replay_decision')!r}"
+            )
     exp_q: dict[str, Any] = expected["queries"]
     act_q: dict[str, Any] = actual["queries"]
     if sorted(exp_q.keys()) != sorted(act_q.keys()):
@@ -585,6 +607,30 @@ def execute_negative_controls() -> tuple[bool, list[str], list[str]]:
     bad_schema = copy.deepcopy(base)
     bad_schema["schema_version"] = "hbllm.unsupported.v99"
     check("unsupported_schema_rejected", bool(compare_behavioral(bad_schema, bad_schema)))
+
+    null_schema = copy.deepcopy(base)
+    null_schema["schema_version"] = None
+    check("null_schema_version_rejected", bool(compare_behavioral(null_schema, null_schema)))
+
+    miss_schema = copy.deepcopy(base)
+    del miss_schema["schema_version"]
+    check("missing_schema_version_rejected", bool(compare_behavioral(miss_schema, miss_schema)))
+
+    # P0.8: replay_decision mismatch & matching-but-wrong contract failures!
+    rd_left = copy.deepcopy(base)
+    rd_right = copy.deepcopy(base)
+    rd_left["replay_decision"] = {"learning_count": 1}
+    rd_right["replay_decision"] = {"learning_count": 20}
+    check("replay_decision_mismatch_rejected", bool(compare_behavioral(rd_left, rd_right)))
+
+    for mkey, mval in (
+        ("replay_node_delta", 1),
+        ("invalid_stream_rejected", False),
+        ("replay_graph_digest_unchanged", False),
+    ):
+        mb = copy.deepcopy(base)
+        mb[mkey] = mval
+        check(f"matching_bad_{mkey}_rejected", bool(compare_behavioral(mb, mb)))
 
     bad_q_ids = compare_behavioral(base, base, expected_query_ids={"q_expected"})
     check("fixture_query_id_mismatch_rejected", bool(bad_q_ids))
