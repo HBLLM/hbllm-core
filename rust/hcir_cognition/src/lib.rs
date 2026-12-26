@@ -15,6 +15,7 @@ pub mod language;
 pub mod learning;
 pub mod mind_graph;
 pub mod modalities;
+pub mod multimodal_cycle;
 pub mod planning;
 pub mod world;
 
@@ -47,23 +48,34 @@ pub use learning::{
 };
 pub use mind_graph::{
     affordance_node_id, affordance_to_node, causal_law_node_id, causal_law_to_node, claim_node_id,
-    claim_to_graph_ops, claim_to_node, hydrate_promotion_governor,
-    hydrate_promotion_governor_from_graph, hydrate_reasoning_engine,
-    hydrate_reasoning_engine_from_graph, hydrate_vision_pipeline,
+    claim_to_graph_ops, claim_to_node, co_occurs_edge, concept_node_id, concept_to_node,
+    form_node_id, form_to_node, hydrate_promotion_governor, hydrate_promotion_governor_from_graph,
+    hydrate_reasoning_engine, hydrate_reasoning_engine_from_graph, hydrate_vision_pipeline,
     hydrate_vision_pipeline_from_graph, hydrate_world_model, hydrate_world_model_from_graph,
-    inactive_claims_from_graph, node_to_affordances, node_to_causal_law, node_to_claim,
-    node_to_preference, node_to_skill, node_to_tracked_object, preference_node_id,
+    inactive_claims_from_graph, lookup_concepts_for_audio, lookup_concepts_for_form,
+    lookup_concepts_for_sensor, lookup_concepts_for_visual, lookup_forms_for_concept,
+    named_by_edge, node_to_affordances, node_to_causal_law, node_to_claim, node_to_concept,
+    node_to_form, node_to_observation, node_to_preference, node_to_skill, node_to_tracked_object,
+    observation_node_id, observation_to_node, observed_as_edge, preference_node_id,
     preference_to_node, retract_claim_in_graph, skill_node_id, skill_to_graph_ops, skill_to_node,
-    supersede_claim_in_graph, tracked_object_node_id, tracked_object_to_node, EDGE_TYPE_AFFORDS,
-    EDGE_TYPE_CLAIM_RELATES, EDGE_TYPE_DEPENDS_ON, EDGE_TYPE_DERIVED_FROM, EDGE_TYPE_SUPERSEDES,
+    supersede_claim_in_graph, supersede_named_by_edge, tracked_object_node_id,
+    tracked_object_to_node, ConceptRecord, FormRecord, MultimodalObservationRecord,
+    EDGE_TYPE_AFFORDS, EDGE_TYPE_CLAIM_RELATES, EDGE_TYPE_CO_OCCURS_WITH, EDGE_TYPE_DEPENDS_ON,
+    EDGE_TYPE_DERIVED_FROM, EDGE_TYPE_NAMED_BY, EDGE_TYPE_OBSERVED_AS, EDGE_TYPE_SUPERSEDES,
     MIND_SCHEMA_VERSION, NODE_TYPE_AFFORDANCE, NODE_TYPE_CAUSAL_LAW, NODE_TYPE_CLAIM,
-    NODE_TYPE_PREFERENCE, NODE_TYPE_SKILL, NODE_TYPE_TRACKED_OBJECT, VALIDITY_ACTIVE,
-    VALIDITY_RETRACTED, VALIDITY_SUPERSEDED,
+    NODE_TYPE_CONCEPT, NODE_TYPE_FORM, NODE_TYPE_OBSERVATION, NODE_TYPE_PREFERENCE,
+    NODE_TYPE_SKILL, NODE_TYPE_TRACKED_OBJECT, VALIDITY_ACTIVE, VALIDITY_RETRACTED,
+    VALIDITY_SUPERSEDED,
 };
 pub use modalities::{
     AudioError, AudioPipeline, ObservationEnvelope, OcrSpan, OutputEventKind, OutputLifecycleEvent,
     SampleDelta, SelfOutputRecord, SensorFusionEngine, SensorSample, TrackedObject,
     TranscriptEvent, VisionPipeline,
+};
+pub use multimodal_cycle::{
+    render_synthetic_rgba, DelayedNamingEvent, GroundedPrediction, MultimodalCycleLearner,
+    MultimodalLearnerConfig, RawAudioStimulus, RawUnlabeledEpisode, RawVisionStimulus,
+    MULTIMODAL_DEDUP_EXT_KEY,
 };
 pub use planning::{
     validate_and_order_plan, AlternativePlan, CompiledPlan, CounterfactualPlanEvaluator,

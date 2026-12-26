@@ -35,7 +35,8 @@ fn usage() -> &'static str {
   hbllm-node experiments
   hbllm-node bench-native
   hbllm-node serve <bind_addr> <data_dir>
-  hbllm-node mint-token <data_dir> <tenant> <workspace> <principal> [admin] [ttl_secs]
+  hbllm-node mint-token <data_dir> <tenant> <workspace> <principal> [admin] [ttl_secs] [comma_scopes]
+  hbllm-node demo-delayed-naming <data_dir>
   hbllm-node migrate <source_json> <target_json>
   hbllm-node inspect-sqlite <sqlite_db_path>
   hbllm-node migrate-sqlite <sqlite_db_path> <target_json> [default_tenant] [default_workspace]
@@ -295,6 +296,16 @@ fn run() -> Result<String, String> {
                 })
                 .transpose()?
                 .unwrap_or(3_600);
+            let scopes: BTreeSet<String> = args
+                .get(8)
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
             let env_secret = env::var("HBLLM_AUTH_SECRET").ok();
             let secret = resolve_auth_secret(cfg.profile, env_secret.as_deref(), &data_dir)?;
             let mut auth = AuthService::new(&secret);
@@ -326,7 +337,7 @@ fn run() -> Result<String, String> {
                     token_id,
                     key,
                     is_admin,
-                    scopes: BTreeSet::new(),
+                    scopes,
                     expires_at_ms,
                     issued_epoch: 0,
                 })
@@ -337,6 +348,149 @@ fn run() -> Result<String, String> {
                 "expires_at_ms": expires_at_ms,
                 "is_admin": is_admin,
                 "profile": cfg.profile,
+            }))
+            .map_err(|e| e.to_string())
+        }
+        "demo-delayed-naming" => {
+            let data_dir = PathBuf::from(args.get(2).ok_or_else(|| usage().to_string())?);
+            fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+            let core = hbllm_hcir_cognition::hbllm_perception_rs::ffi::NativePerceptionCore;
+            let mm_cfg = hbllm_hcir_cognition::MultimodalLearnerConfig::default();
+            let img_a = hbllm_hcir_cognition::render_synthetic_rgba(
+                48,
+                48,
+                [18, 22, 30],
+                [235, 65, 55],
+                0,
+                0,
+                1,
+            );
+            let img_a_new = hbllm_hcir_cognition::render_synthetic_rgba(
+                48,
+                48,
+                [18, 22, 30],
+                [235, 65, 55],
+                0,
+                14,
+                99,
+            );
+            let wav_a = core
+                .synthesize_text_wav("boma", 16_000, 125.0, 0.08)
+                .map_err(|e| e.to_string())?;
+            let wav_a_new = core
+                .synthesize_text_wav("boma", 16_000, 185.0, 0.075)
+                .map_err(|e| e.to_string())?;
+            let snap = data_dir.join("delayed_naming.snap");
+            let cid = {
+                let host = Host::new();
+                host.set_access(&cfg.tenant_id, &cfg.workspace_id, &cfg.principal_id, true)
+                    .map_err(|e| format!("{e:?}"))?;
+                let (mut rt, _) = WorkspaceRuntime::open_or_init(
+                    host,
+                    &cfg.tenant_id,
+                    &cfg.workspace_id,
+                    &cfg.principal_id,
+                    &snap,
+                    vec![],
+                    &BTreeSet::new(),
+                )
+                .map_err(|e| format!("{e:?}"))?;
+                let (cid, _) = hbllm_hcir_cognition::MultimodalCycleLearner::observe_unlabeled(
+                    &mut rt,
+                    &hbllm_hcir_cognition::RawUnlabeledEpisode {
+                        event_id: "demo-ep-1".into(),
+                        vision: hbllm_hcir_cognition::RawVisionStimulus {
+                            obs_id: "demo-v1".into(),
+                            source_id: "cam-0".into(),
+                            acquisition_ms: 1_000,
+                            clock_domain: "mono".into(),
+                            width: 48,
+                            height: 48,
+                            rgba: img_a.clone(),
+                        },
+                        audio: Some(hbllm_hcir_cognition::RawAudioStimulus {
+                            obs_id: "demo-a1".into(),
+                            source_id: "mic-0".into(),
+                            acquisition_ms: 1_050,
+                            clock_domain: "mono".into(),
+                            wav_bytes: wav_a.clone(),
+                        }),
+                        sensor: Some(hbllm_hcir_cognition::SensorSample {
+                            sample_id: "demo-s1".into(),
+                            sensor_id: "therm-0".into(),
+                            value: Some(24.0),
+                            timestamp_ms: 1_020,
+                            unit: "C".into(),
+                            reference_frame: "lab".into(),
+                            calibration_rev: 1,
+                            uncertainty: 0.4,
+                        }),
+                    },
+                    &mm_cfg,
+                )?;
+                hbllm_hcir_cognition::MultimodalCycleLearner::bind_delayed_name(
+                    &mut rt,
+                    &hbllm_hcir_cognition::DelayedNamingEvent {
+                        event_id: "demo-name-1".into(),
+                        vision: hbllm_hcir_cognition::RawVisionStimulus {
+                            obs_id: "demo-nv1".into(),
+                            source_id: "cam-0".into(),
+                            acquisition_ms: 5_000,
+                            clock_domain: "mono".into(),
+                            width: 48,
+                            height: 48,
+                            rgba: img_a,
+                        },
+                        written_form: Some("zorp".into()),
+                        spoken_wav: Some(hbllm_hcir_cognition::RawAudioStimulus {
+                            obs_id: "demo-na1".into(),
+                            source_id: "mic-0".into(),
+                            acquisition_ms: 5_020,
+                            clock_domain: "mono".into(),
+                            wav_bytes: wav_a,
+                        }),
+                        language_tag: "art".into(),
+                        context_key: None,
+                        provenance: "demo-teacher".into(),
+                    },
+                    &mm_cfg,
+                )?;
+                cid
+            };
+            // Reopen fresh Host simulating full process restart before held-out queries.
+            let host2 = Host::new();
+            host2
+                .set_access(&cfg.tenant_id, &cfg.workspace_id, &cfg.principal_id, true)
+                .map_err(|e| format!("{e:?}"))?;
+            let (rt2, _) = WorkspaceRuntime::open_or_init(
+                host2,
+                &cfg.tenant_id,
+                &cfg.workspace_id,
+                &cfg.principal_id,
+                &snap,
+                vec![],
+                &BTreeSet::new(),
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let rv = rt2.workspace().read_view();
+            let qv = hbllm_hcir_cognition::MultimodalCycleLearner::query_visual(
+                &rv, "demo-qv", &img_a_new, 48, 48, &mm_cfg,
+            )?;
+            let qa = hbllm_hcir_cognition::MultimodalCycleLearner::query_audio_only(
+                &rv, "demo-qa", &wav_a_new, &mm_cfg,
+            )?;
+            let qt = hbllm_hcir_cognition::MultimodalCycleLearner::query_text_only(
+                &rv, "demo-qt", "zorp", None,
+            )?;
+            serde_json::to_string_pretty(&serde_json::json!({
+                "concept_id": cid,
+                "python_required": false,
+                "restarted": true,
+                "queries": {
+                    "visual_heldout": qv,
+                    "audio_heldout": qa,
+                    "text_only": qt,
+                },
             }))
             .map_err(|e| e.to_string())
         }

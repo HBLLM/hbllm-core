@@ -33,12 +33,18 @@ pub const NODE_TYPE_TRACKED_OBJECT: &str = "tracked_object";
 pub const NODE_TYPE_AFFORDANCE: &str = "affordance_node";
 pub const NODE_TYPE_CAUSAL_LAW: &str = "causal_law";
 pub const NODE_TYPE_PREFERENCE: &str = "value_node";
+pub const NODE_TYPE_OBSERVATION: &str = "observation_node";
+pub const NODE_TYPE_CONCEPT: &str = "concept_node";
+pub const NODE_TYPE_FORM: &str = "form_node";
 
 pub const EDGE_TYPE_DEPENDS_ON: &str = "DEPENDS_ON";
 pub const EDGE_TYPE_DERIVED_FROM: &str = "DERIVED_FROM";
 pub const EDGE_TYPE_SUPERSEDES: &str = "SUPERSEDES";
 pub const EDGE_TYPE_CLAIM_RELATES: &str = "CLAIM_RELATES";
 pub const EDGE_TYPE_AFFORDS: &str = "AFFORDS";
+pub const EDGE_TYPE_OBSERVED_AS: &str = "OBSERVED_AS";
+pub const EDGE_TYPE_CO_OCCURS_WITH: &str = "CO_OCCURS_WITH";
+pub const EDGE_TYPE_NAMED_BY: &str = "NAMED_BY";
 
 pub const VALIDITY_ACTIVE: &str = "ACTIVE";
 pub const VALIDITY_RETRACTED: &str = "RETRACTED";
@@ -791,4 +797,632 @@ pub fn hydrate_world_model_from_graph(graph: &GraphState) -> Result<WorldModel, 
 pub fn hydrate_world_model(view: &ReadView) -> Result<WorldModel, KernelError> {
     let snap = view.snapshot()?;
     hydrate_world_model_from_graph(&snap)
+}
+
+// ── MM7: Bidirectional Multimodal Bindings (`observation`, `concept`, `form`) ─
+
+pub fn observation_node_id(obs_id: &str) -> String {
+    format!("obs:{obs_id}")
+}
+
+pub fn concept_node_id(concept_id: &str) -> String {
+    if concept_id.starts_with("concept:") {
+        concept_id.to_string()
+    } else {
+        format!("concept:{concept_id}")
+    }
+}
+
+pub fn form_node_id(modality: &str, key: &str) -> String {
+    let digest = digest_hex(&[modality, key]);
+    format!("form:{modality}:{}", &digest[..16])
+}
+
+/// Typed `hcir.mind.v2` sensory observation record carrying zero labels or answer keys.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MultimodalObservationRecord {
+    pub obs_id: String,
+    pub source_id: String,
+    pub modality: String,
+    pub acquisition_ms: i64,
+    pub clock_domain: String,
+    pub unit: Option<String>,
+    pub uncertainty: Option<f64>,
+    pub sensor_value: Option<f64>,
+    pub payload_digest: String,
+    pub allowed_use: String,
+    pub vector: Vec<f32>,
+}
+
+/// Opaque auto-discovered concept cluster decoupled from surface forms & symbol sets.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ConceptRecord {
+    pub concept_id: String,
+    pub member_count: u64,
+    pub confidence: f64,
+    pub visual_prototype: Vec<f32>,
+    pub audio_prototype: Vec<Vec<f32>>,
+    pub sensor_unit: Option<String>,
+    pub sensor_mean: Option<f64>,
+    pub sensor_uncertainty: Option<f64>,
+    pub created_ms: i64,
+    pub last_observed_ms: i64,
+}
+
+/// Surface form (written text span or acoustic MFCC prototype) independent of concept ID.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FormRecord {
+    pub form_id: String,
+    pub modality: String,
+    pub surface: String,
+    pub language_tag: String,
+    pub script_tag: String,
+    pub mfcc_frames: Vec<Vec<f32>>,
+}
+
+fn encode_f32_vec(v: &[f32]) -> String {
+    v.iter()
+        .map(|x| format!("{x:.6}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn decode_f32_vec(s: &str) -> Result<Vec<f32>, String> {
+    if s.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let val: f32 = part
+            .parse()
+            .map_err(|e| format!("invalid f32 element {part:?}: {e}"))?;
+        if !val.is_finite() {
+            return Err("non-finite descriptor element".to_string());
+        }
+        out.push(val);
+    }
+    Ok(out)
+}
+
+fn cosine_sim_f32(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let mut dot = 0.0f32;
+    let mut na = 0.0f32;
+    let mut nb = 0.0f32;
+    for (x, y) in a.iter().zip(b.iter()) {
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom <= 1e-12 || !denom.is_finite() {
+        0.0
+    } else {
+        (dot / denom).clamp(-1.0, 1.0)
+    }
+}
+
+pub fn observation_to_node(rec: &MultimodalObservationRecord) -> Result<FastNode, String> {
+    if rec.obs_id.trim().is_empty() || rec.payload_digest.trim().is_empty() {
+        return Err("observation requires non-empty obs_id and payload_digest".to_string());
+    }
+    let mut properties = HashMap::new();
+    properties.insert(
+        "schema_version".to_string(),
+        MIND_SCHEMA_VERSION.to_string(),
+    );
+    properties.insert("obs_id".to_string(), rec.obs_id.clone());
+    properties.insert("source_id".to_string(), rec.source_id.clone());
+    properties.insert("modality".to_string(), rec.modality.clone());
+    properties.insert("acquisition_ms".to_string(), rec.acquisition_ms.to_string());
+    properties.insert("clock_domain".to_string(), rec.clock_domain.clone());
+    properties.insert("payload_digest".to_string(), rec.payload_digest.clone());
+    properties.insert("allowed_use".to_string(), rec.allowed_use.clone());
+    if let Some(ref u) = rec.unit {
+        properties.insert("unit".to_string(), u.clone());
+    }
+    if let Some(unc) = rec.uncertainty {
+        if !unc.is_finite() || unc < 0.0 {
+            return Err("observation uncertainty must be finite and non-negative".to_string());
+        }
+        properties.insert("uncertainty".to_string(), unc.to_string());
+    }
+    if let Some(val) = rec.sensor_value {
+        if !val.is_finite() {
+            return Err("observation sensor_value must be finite".to_string());
+        }
+        properties.insert("sensor_value".to_string(), val.to_string());
+    }
+    if !rec.vector.is_empty() {
+        properties.insert("descriptor_f32".to_string(), encode_f32_vec(&rec.vector));
+    }
+    Ok(FastNode {
+        id: observation_node_id(&rec.obs_id),
+        node_type: NODE_TYPE_OBSERVATION.to_string(),
+        lifecycle: VALIDITY_ACTIVE.to_string(),
+        properties,
+        created_at: rec.acquisition_ms as f64,
+    })
+}
+
+pub fn node_to_observation(node: &FastNode) -> Result<MultimodalObservationRecord, String> {
+    if node.properties.get("schema_version").map(String::as_str) != Some(MIND_SCHEMA_VERSION) {
+        return Err(format!("observation node {:?} unsupported schema", node.id));
+    }
+    let vector = match node.properties.get("descriptor_f32") {
+        Some(raw) => decode_f32_vec(raw)?,
+        None => Vec::new(),
+    };
+    let uncertainty = node
+        .properties
+        .get("uncertainty")
+        .map(|s| s.parse::<f64>().map_err(|e| e.to_string()))
+        .transpose()?;
+    let sensor_value = node
+        .properties
+        .get("sensor_value")
+        .map(|s| s.parse::<f64>().map_err(|e| e.to_string()))
+        .transpose()?;
+    Ok(MultimodalObservationRecord {
+        obs_id: req_prop(node, "obs_id")?.to_string(),
+        source_id: req_prop(node, "source_id")?.to_string(),
+        modality: req_prop(node, "modality")?.to_string(),
+        acquisition_ms: req_prop(node, "acquisition_ms")?
+            .parse::<i64>()
+            .map_err(|e| e.to_string())?,
+        clock_domain: req_prop(node, "clock_domain")?.to_string(),
+        unit: node.properties.get("unit").cloned(),
+        uncertainty,
+        sensor_value,
+        payload_digest: req_prop(node, "payload_digest")?.to_string(),
+        allowed_use: req_prop(node, "allowed_use")?.to_string(),
+        vector,
+    })
+}
+
+pub fn concept_to_node(rec: &ConceptRecord) -> Result<FastNode, String> {
+    if !rec.confidence.is_finite() || !(0.0..=1.0).contains(&rec.confidence) {
+        return Err("concept confidence must be finite in [0.0, 1.0]".to_string());
+    }
+    let mut properties = HashMap::new();
+    properties.insert(
+        "schema_version".to_string(),
+        MIND_SCHEMA_VERSION.to_string(),
+    );
+    properties.insert("concept_id".to_string(), rec.concept_id.clone());
+    properties.insert("member_count".to_string(), rec.member_count.to_string());
+    properties.insert("confidence".to_string(), rec.confidence.to_string());
+    properties.insert("created_ms".to_string(), rec.created_ms.to_string());
+    properties.insert(
+        "last_observed_ms".to_string(),
+        rec.last_observed_ms.to_string(),
+    );
+    if !rec.visual_prototype.is_empty() {
+        properties.insert(
+            "visual_prototype_f32".to_string(),
+            encode_f32_vec(&rec.visual_prototype),
+        );
+    }
+    if !rec.audio_prototype.is_empty() {
+        properties.insert(
+            "audio_prototype_json".to_string(),
+            serde_json::to_string(&rec.audio_prototype).map_err(|e| e.to_string())?,
+        );
+    }
+    if let Some(ref u) = rec.sensor_unit {
+        properties.insert("sensor_unit".to_string(), u.clone());
+    }
+    if let Some(m) = rec.sensor_mean {
+        if !m.is_finite() {
+            return Err("concept sensor_mean must be finite".to_string());
+        }
+        properties.insert("sensor_mean".to_string(), m.to_string());
+    }
+    if let Some(unc) = rec.sensor_uncertainty {
+        if !unc.is_finite() || unc < 0.0 {
+            return Err("concept sensor_uncertainty must be finite non-negative".to_string());
+        }
+        properties.insert("sensor_uncertainty".to_string(), unc.to_string());
+    }
+    Ok(FastNode {
+        id: concept_node_id(&rec.concept_id),
+        node_type: NODE_TYPE_CONCEPT.to_string(),
+        lifecycle: VALIDITY_ACTIVE.to_string(),
+        properties,
+        created_at: rec.created_ms as f64,
+    })
+}
+
+pub fn node_to_concept(node: &FastNode) -> Result<ConceptRecord, String> {
+    if node.properties.get("schema_version").map(String::as_str) != Some(MIND_SCHEMA_VERSION) {
+        return Err(format!("concept node {:?} unsupported schema", node.id));
+    }
+    let visual_prototype = match node.properties.get("visual_prototype_f32") {
+        Some(raw) => decode_f32_vec(raw)?,
+        None => Vec::new(),
+    };
+    let audio_prototype = match node.properties.get("audio_prototype_json") {
+        Some(raw) => serde_json::from_str::<Vec<Vec<f32>>>(raw).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    Ok(ConceptRecord {
+        concept_id: req_prop(node, "concept_id")?.to_string(),
+        member_count: req_u64(node, "member_count")?,
+        confidence: req_finite_f64(node, "confidence")?,
+        visual_prototype,
+        audio_prototype,
+        sensor_unit: node.properties.get("sensor_unit").cloned(),
+        sensor_mean: node
+            .properties
+            .get("sensor_mean")
+            .map(|s| s.parse::<f64>().map_err(|e| e.to_string()))
+            .transpose()?,
+        sensor_uncertainty: node
+            .properties
+            .get("sensor_uncertainty")
+            .map(|s| s.parse::<f64>().map_err(|e| e.to_string()))
+            .transpose()?,
+        created_ms: req_prop(node, "created_ms")?
+            .parse::<i64>()
+            .map_err(|e| e.to_string())?,
+        last_observed_ms: req_prop(node, "last_observed_ms")?
+            .parse::<i64>()
+            .map_err(|e| e.to_string())?,
+    })
+}
+
+pub fn form_to_node(rec: &FormRecord) -> Result<FastNode, String> {
+    if rec.form_id.trim().is_empty() || rec.modality.trim().is_empty() {
+        return Err("form requires non-empty form_id and modality".to_string());
+    }
+    let mut properties = HashMap::new();
+    properties.insert(
+        "schema_version".to_string(),
+        MIND_SCHEMA_VERSION.to_string(),
+    );
+    properties.insert("form_id".to_string(), rec.form_id.clone());
+    properties.insert("modality".to_string(), rec.modality.clone());
+    properties.insert("surface".to_string(), rec.surface.clone());
+    properties.insert("language_tag".to_string(), rec.language_tag.clone());
+    properties.insert("script_tag".to_string(), rec.script_tag.clone());
+    if !rec.mfcc_frames.is_empty() {
+        properties.insert(
+            "mfcc_frames_json".to_string(),
+            serde_json::to_string(&rec.mfcc_frames).map_err(|e| e.to_string())?,
+        );
+    }
+    Ok(FastNode {
+        id: rec.form_id.clone(),
+        node_type: NODE_TYPE_FORM.to_string(),
+        lifecycle: VALIDITY_ACTIVE.to_string(),
+        properties,
+        created_at: 0.0,
+    })
+}
+
+pub fn node_to_form(node: &FastNode) -> Result<FormRecord, String> {
+    if node.properties.get("schema_version").map(String::as_str) != Some(MIND_SCHEMA_VERSION) {
+        return Err(format!("form node {:?} unsupported schema", node.id));
+    }
+    let mfcc_frames = match node.properties.get("mfcc_frames_json") {
+        Some(raw) => serde_json::from_str::<Vec<Vec<f32>>>(raw).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    Ok(FormRecord {
+        form_id: req_prop(node, "form_id")?.to_string(),
+        modality: req_prop(node, "modality")?.to_string(),
+        surface: req_prop(node, "surface")?.to_string(),
+        language_tag: req_prop(node, "language_tag")?.to_string(),
+        script_tag: req_prop(node, "script_tag")?.to_string(),
+        mfcc_frames,
+    })
+}
+
+pub fn observed_as_edge(obs_id: &str, concept_id: &str, similarity: f64, rev: u64) -> FastEdge {
+    let oid = observation_node_id(obs_id);
+    let cid = concept_node_id(concept_id);
+    FastEdge {
+        id: format!("edge:obs_as:{obs_id}:{concept_id}"),
+        edge_type: EDGE_TYPE_OBSERVED_AS.to_string(),
+        sources: vec![oid],
+        targets: vec![cid],
+        weight: similarity,
+        properties: HashMap::from([
+            (
+                "schema_version".to_string(),
+                MIND_SCHEMA_VERSION.to_string(),
+            ),
+            ("rev".to_string(), rev.to_string()),
+        ]),
+        created_at: rev as f64,
+    }
+}
+
+pub fn co_occurs_edge(obs_a: &str, obs_b: &str, dt_ms: i64, rev: u64) -> FastEdge {
+    let (x, y) = if obs_a <= obs_b {
+        (obs_a, obs_b)
+    } else {
+        (obs_b, obs_a)
+    };
+    FastEdge {
+        id: format!("edge:co_occ:{x}:{y}"),
+        edge_type: EDGE_TYPE_CO_OCCURS_WITH.to_string(),
+        sources: vec![observation_node_id(x)],
+        targets: vec![observation_node_id(y)],
+        weight: 1.0,
+        properties: HashMap::from([
+            (
+                "schema_version".to_string(),
+                MIND_SCHEMA_VERSION.to_string(),
+            ),
+            ("dt_ms".to_string(), dt_ms.to_string()),
+            ("rev".to_string(), rev.to_string()),
+        ]),
+        created_at: rev as f64,
+    }
+}
+
+pub fn named_by_edge(
+    concept_id: &str,
+    form_id: &str,
+    context_key: Option<&str>,
+    confidence: f64,
+    provenance: &str,
+    rev: u64,
+) -> FastEdge {
+    let cid = concept_node_id(concept_id);
+    let ctx = context_key.unwrap_or("");
+    let eid = format!(
+        "edge:named:{}:{}",
+        &digest_hex(&[&cid, form_id, ctx])[..16],
+        rev
+    );
+    let mut properties = HashMap::from([
+        (
+            "schema_version".to_string(),
+            MIND_SCHEMA_VERSION.to_string(),
+        ),
+        ("validity_state".to_string(), VALIDITY_ACTIVE.to_string()),
+        ("provenance".to_string(), provenance.to_string()),
+        ("rev".to_string(), rev.to_string()),
+    ]);
+    if let Some(c) = context_key {
+        properties.insert("context_key".to_string(), c.to_string());
+    }
+    FastEdge {
+        id: eid,
+        edge_type: EDGE_TYPE_NAMED_BY.to_string(),
+        sources: vec![cid],
+        targets: vec![form_id.to_string()],
+        weight: confidence,
+        properties,
+        created_at: rev as f64,
+    }
+}
+
+/// Forward lookup: written surface form -> active `(concept_id, weight, context_key)` candidates.
+/// Resolves homonyms when `context_hint` matches; otherwise preserves ALL active candidates.
+pub fn lookup_concepts_for_form(
+    graph: &GraphState,
+    surface: &str,
+    context_hint: Option<&str>,
+) -> Vec<(String, f64, Option<String>)> {
+    let form_ids: BTreeSet<String> = graph
+        .nodes_of_type(NODE_TYPE_FORM)
+        .into_iter()
+        .filter(|n| n.properties.get("surface").map(String::as_str) == Some(surface))
+        .map(|n| n.id.clone())
+        .collect();
+    if form_ids.is_empty() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    for edge in graph.edges.values() {
+        if edge.edge_type != EDGE_TYPE_NAMED_BY {
+            continue;
+        }
+        if edge.properties.get("validity_state").map(String::as_str) != Some(VALIDITY_ACTIVE) {
+            continue;
+        }
+        let Some(fid) = edge.targets.first() else {
+            continue;
+        };
+        if !form_ids.contains(fid) {
+            continue;
+        }
+        let Some(cid) = edge.sources.first() else {
+            continue;
+        };
+        let edge_ctx = edge.properties.get("context_key").cloned();
+        if let Some(want_ctx) = context_hint {
+            if edge_ctx.as_deref() != Some(want_ctx) {
+                continue;
+            }
+        }
+        matches.push((cid.clone(), edge.weight, edge_ctx));
+    }
+    matches.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    matches
+}
+
+/// Reverse lookup: concept ID -> all active associated written/acoustic forms (synonyms!).
+pub fn lookup_forms_for_concept(graph: &GraphState, concept_id: &str) -> Vec<FormRecord> {
+    let cid = concept_node_id(concept_id);
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for edge in graph.edges.values() {
+        if edge.edge_type != EDGE_TYPE_NAMED_BY {
+            continue;
+        }
+        if edge.properties.get("validity_state").map(String::as_str) != Some(VALIDITY_ACTIVE) {
+            continue;
+        }
+        if edge.sources.first().map(String::as_str) != Some(cid.as_str()) {
+            continue;
+        }
+        if let Some(fid) = edge.targets.first() {
+            if seen.insert(fid.clone()) {
+                if let Some(node) = graph.get_node(fid) {
+                    if let Ok(rec) = node_to_form(node) {
+                        out.push(rec);
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.form_id.cmp(&b.form_id));
+    out
+}
+
+/// Visual query: cosine match against stored `concept_node` visual prototypes.
+pub fn lookup_concepts_for_visual(
+    graph: &GraphState,
+    desc: &[f32],
+    min_cosine: f32,
+) -> Vec<(String, f32)> {
+    let mut out = Vec::new();
+    for node in graph.nodes_of_type(NODE_TYPE_CONCEPT) {
+        if let Ok(concept) = node_to_concept(node) {
+            if !concept.visual_prototype.is_empty() {
+                let sim = cosine_sim_f32(desc, &concept.visual_prototype);
+                if sim >= min_cosine {
+                    out.push((concept_node_id(&concept.concept_id), sim));
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+/// Audio-only query: banded DTW match against active speech `form_node` prototypes.
+pub fn lookup_concepts_for_audio(
+    graph: &GraphState,
+    mfcc_frames: &[Vec<f32>],
+    max_dtw: f32,
+) -> Result<Vec<(String, f32)>, String> {
+    let core = hbllm_perception_rs::ffi::NativePerceptionCore;
+    let mut best_by_concept: BTreeMap<String, f32> = BTreeMap::new();
+    for edge in graph.edges.values() {
+        if edge.edge_type != EDGE_TYPE_NAMED_BY {
+            continue;
+        }
+        if edge.properties.get("validity_state").map(String::as_str) != Some(VALIDITY_ACTIVE) {
+            continue;
+        }
+        let (Some(cid), Some(fid)) = (edge.sources.first(), edge.targets.first()) else {
+            continue;
+        };
+        let Some(fnode) = graph.get_node(fid) else {
+            continue;
+        };
+        let Ok(form) = node_to_form(fnode) else {
+            continue;
+        };
+        if form.modality != "speech" || form.mfcc_frames.is_empty() {
+            continue;
+        }
+        let dist = core.speech_dtw_distance(mfcc_frames, &form.mfcc_frames, 0.35)?;
+        if dist <= max_dtw {
+            best_by_concept
+                .entry(cid.clone())
+                .and_modify(|cur| {
+                    if dist < *cur {
+                        *cur = dist;
+                    }
+                })
+                .or_insert(dist);
+        }
+    }
+    let mut out: Vec<(String, f32)> = best_by_concept.into_iter().collect();
+    out.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(out)
+}
+
+/// Sensor query: matches strictly within compatible units and combined uncertainty band.
+pub fn lookup_concepts_for_sensor(
+    graph: &GraphState,
+    unit: &str,
+    value: f64,
+    uncertainty: f64,
+) -> Vec<(String, f64)> {
+    if !value.is_finite() || !uncertainty.is_finite() || uncertainty < 0.0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for node in graph.nodes_of_type(NODE_TYPE_CONCEPT) {
+        let Ok(concept) = node_to_concept(node) else {
+            continue;
+        };
+        let (Some(cu), Some(cm)) = (concept.sensor_unit.as_deref(), concept.sensor_mean) else {
+            continue;
+        };
+        if cu != unit {
+            continue;
+        }
+        let c_unc = concept.sensor_uncertainty.unwrap_or(0.0);
+        let band = uncertainty.hypot(c_unc).max(1.0);
+        let z = (value - cm).abs() / band;
+        if z <= 2.5 {
+            out.push((concept_node_id(&concept.concept_id), z));
+        }
+    }
+    out.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+/// Supersede an existing `NAMED_BY` edge with a corrected binding, preserving full history
+/// via `validity_state = SUPERSEDED` and a typed `SUPERSEDES` edge.
+#[allow(clippy::too_many_arguments)]
+pub fn supersede_named_by_edge(
+    graph: &GraphState,
+    old_edge_id: &str,
+    new_concept_id: &str,
+    form_id: &str,
+    context_key: Option<&str>,
+    reason: &str,
+    provenance: &str,
+    rev: u64,
+) -> Result<GraphState, String> {
+    let old = graph
+        .edges
+        .get(old_edge_id)
+        .ok_or_else(|| format!("edge {old_edge_id:?} not found"))?;
+    let mut old_updated = old.clone();
+    old_updated.properties.insert(
+        "validity_state".to_string(),
+        VALIDITY_SUPERSEDED.to_string(),
+    );
+    old_updated
+        .properties
+        .insert("superseded_reason".to_string(), reason.to_string());
+    old_updated
+        .properties
+        .insert("valid_until_rev".to_string(), rev.to_string());
+    let replacement = named_by_edge(new_concept_id, form_id, context_key, 1.0, provenance, rev);
+    old_updated
+        .properties
+        .insert("superseded_by".to_string(), replacement.id.clone());
+    let sup_edge = FastEdge {
+        id: format!("edge:supersedes_bind:{}:{}", replacement.id, old_edge_id),
+        edge_type: EDGE_TYPE_SUPERSEDES.to_string(),
+        sources: vec![replacement.id.clone()],
+        targets: vec![old_edge_id.to_string()],
+        weight: 1.0,
+        properties: HashMap::from([
+            (
+                "schema_version".to_string(),
+                MIND_SCHEMA_VERSION.to_string(),
+            ),
+            ("reason".to_string(), reason.to_string()),
+            ("rev".to_string(), rev.to_string()),
+        ]),
+        created_at: rev as f64,
+    };
+    Ok(graph
+        .with_edge_added(old_updated)
+        .with_edge_added(replacement)
+        .with_edge_added(sup_edge))
 }

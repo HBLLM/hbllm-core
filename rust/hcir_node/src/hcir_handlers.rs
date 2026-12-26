@@ -14,8 +14,14 @@ use hbllm_hcir_codec::{
 };
 use hbllm_hcir_cognition::hbllm_hcir_graph::{FastEdge, FastNode};
 use hbllm_hcir_cognition::hbllm_perception_rs::ffi::NativePerceptionCore;
-use hbllm_hcir_cognition::{ClaimEntry, FeedbackOutcome, IntegratedRequest, PendingIntent};
-use hbllm_hcir_vm::{BranchMode, CognitiveMode, CognitiveStatus, EffectIntent, TransportOutcome};
+use hbllm_hcir_cognition::{
+    hydrate_reasoning_engine, AnswerPlanner, ClaimEntry, DialogueState, EvidenceRetriever,
+    FeedbackOutcome, IntegratedRequest, MultimodalCycleLearner, MultimodalLearnerConfig,
+    PendingIntent, RoleBoundClaim,
+};
+use hbllm_hcir_vm::{
+    BranchMode, CognitiveMode, CognitiveStatus, EffectIntent, EpistemicSupport, TransportOutcome,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{require_permission, route_permission, VerifiedGrant};
@@ -269,12 +275,137 @@ pub fn dispatch_catalog_http_real(
             match state.process_dialogue(grant, &req) {
                 Ok(receipt) => {
                     if ep.path_or_symbol == "/v1/chat/completions" {
-                        let summary = format!(
-                            "hcir:{} status={:?} rev={}",
-                            receipt.turn.receipt_digest,
-                            receipt.turn.action_status,
-                            receipt.turn.revision_after
-                        );
+                        // MM4: synthesize grounded answer text from ACTIVE workspace claims &
+                        // learned multimodal bindings via AnswerPlanner, keeping hcir_receipt
+                        // strictly separate from assistant message content.
+                        let mut answer_text =
+                            "I do not have sufficient grounded evidence to answer that."
+                                .to_string();
+                        let mut response_plan_json = serde_json::Value::Null;
+                        if let Ok(port) = open_port(state, grant) {
+                            let rv = port.read_view();
+                            let query_lower = req.text_query.to_ascii_lowercase();
+                            let query_tokens: Vec<&str> = req
+                                .text_query
+                                .split_whitespace()
+                                .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric()))
+                                .filter(|t| !t.is_empty())
+                                .collect();
+                            let mut retriever = EvidenceRetriever::new();
+                            let allowed =
+                                std::collections::BTreeSet::from(["workspace".to_string()]);
+                            let mut matched_count = 0usize;
+                            if let Ok(re) = hydrate_reasoning_engine(&rv) {
+                                for clm in re.claims().values() {
+                                    let subj_l = clm.subject.to_ascii_lowercase();
+                                    let obj_l = clm.object.to_ascii_lowercase();
+                                    let pred_l = clm.predicate.to_ascii_lowercase();
+                                    if query_tokens.is_empty()
+                                        || query_lower.contains(&subj_l)
+                                        || query_lower.contains(&obj_l)
+                                        || query_lower.contains(&pred_l)
+                                    {
+                                        retriever.index(RoleBoundClaim {
+                                            claim_id: clm.claim_id.clone(),
+                                            subject: clm.subject.clone(),
+                                            relation: if clm.negated {
+                                                format!("not {}", clm.predicate)
+                                            } else {
+                                                clm.predicate.clone()
+                                            },
+                                            object: clm.object.clone(),
+                                            polarity: if clm.negated {
+                                                "negative".into()
+                                            } else {
+                                                "positive".into()
+                                            },
+                                            timestamp_ms: None,
+                                            unit: None,
+                                            provenance: clm.source_id.clone(),
+                                            scope: "workspace".into(),
+                                            entailed: clm.epistemic_confidence >= 0.8,
+                                            uncertainty: Some(
+                                                (1.0 - clm.epistemic_confidence).clamp(0.0, 1.0),
+                                            ),
+                                        });
+                                        matched_count += 1;
+                                    }
+                                }
+                            }
+                            // Also ground any active multimodal concept names mentioned in the query.
+                            for tok in &query_tokens {
+                                if let Ok(pred) = MultimodalCycleLearner::query_text_only(
+                                    &rv, "chat-q", tok, None,
+                                ) {
+                                    if let Some(cid) = pred.concept_id {
+                                        let label_list = if pred.names.is_empty() {
+                                            tok.to_string()
+                                        } else {
+                                            pred.names.join(", ")
+                                        };
+                                        retriever.index(RoleBoundClaim {
+                                            claim_id: format!("mm:{tok}"),
+                                            subject: (*tok).to_string(),
+                                            relation: "denotes".into(),
+                                            object: format!("{cid} ({label_list})"),
+                                            polarity: "positive".into(),
+                                            timestamp_ms: None,
+                                            unit: None,
+                                            provenance: "hcir.mind.v2:NAMED_BY".into(),
+                                            scope: "workspace".into(),
+                                            entailed: false,
+                                            uncertainty: Some(
+                                                (1.0 - pred.confidence).clamp(0.0, 1.0),
+                                            ),
+                                        });
+                                        matched_count += 1;
+                                    } else if !pred.ambiguous_candidates.is_empty() {
+                                        retriever.index(RoleBoundClaim {
+                                            claim_id: format!("mm-amb:{tok}"),
+                                            subject: (*tok).to_string(),
+                                            relation: "is_ambiguous_among".into(),
+                                            object: pred.ambiguous_candidates.join(", "),
+                                            polarity: "uncertain".into(),
+                                            timestamp_ms: None,
+                                            unit: None,
+                                            provenance: "hcir.mind.v2:NAMED_BY".into(),
+                                            scope: "workspace".into(),
+                                            entailed: false,
+                                            uncertainty: Some(1.0),
+                                        });
+                                        matched_count += 1;
+                                    }
+                                }
+                            }
+                            let hits = if matched_count > 0 {
+                                retriever.retrieve(&allowed, None)
+                            } else {
+                                Vec::new()
+                            };
+                            let dialogue = DialogueState::new();
+                            if let Ok(plan) = AnswerPlanner::new().plan(
+                                &req.idempotency_key,
+                                &receipt.turn.receipt_digest,
+                                &hits,
+                                &dialogue,
+                                &format!("{:?}", receipt.turn.action_status),
+                            ) {
+                                let abstained = plan
+                                    .claims
+                                    .iter()
+                                    .all(|c| c.support == EpistemicSupport::Abstained);
+                                if !abstained {
+                                    answer_text = plan
+                                        .claims
+                                        .iter()
+                                        .map(|c| c.text.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("; ");
+                                }
+                                response_plan_json =
+                                    serde_json::to_value(&plan).unwrap_or(serde_json::Value::Null);
+                            }
+                        }
                         HttpReply::json(
                             200,
                             "OK",
@@ -284,9 +415,10 @@ pub fn dispatch_catalog_http_real(
                                 "model": "hbllm-hcir-pure-rust",
                                 "choices": [{
                                     "index": 0,
-                                    "message": {"role": "assistant", "content": summary},
+                                    "message": {"role": "assistant", "content": answer_text},
                                     "finish_reason": "stop"
                                 }],
+                                "response_plan": response_plan_json,
                                 "hcir_receipt": receipt,
                                 "durable": true,
                             }),
@@ -950,12 +1082,49 @@ pub fn dispatch_catalog_http_real(
                     return HttpReply::json(400, "Bad Request", &serde_json::json!({"error": e}))
                 }
             };
-            match NativePerceptionCore.speech_frames_from_wav(&wav) {
-                Ok(frames) => HttpReply::json(
-                    200,
-                    "OK",
-                    &serde_json::json!({"frame_count": frames.len(), "engine": "pure-rust-cochlear"}),
-                ),
+            match NativePerceptionCore.speech_frames_from_wav_robust(&wav, true) {
+                Ok(frames) => {
+                    let diag = serde_json::json!({
+                        "frame_count": frames.len(),
+                        "engine": "pure-rust-cochlear",
+                    });
+                    // MM3: NEVER return frame_count pretending to be a transcript!
+                    // Attempt DTW match against learned acoustic prototypes in the scoped workspace;
+                    // otherwise return explicit HTTP 503 provider_unavailable with diagnostics.
+                    if let Ok(port) = open_port(state, grant) {
+                        let rv = port.read_view();
+                        if let Ok(pred) = MultimodalCycleLearner::query_audio_only(
+                            &rv,
+                            "audio-transcribe",
+                            &wav,
+                            &MultimodalLearnerConfig::default(),
+                        ) {
+                            if !pred.abstained && !pred.names.is_empty() {
+                                return HttpReply::json(
+                                    200,
+                                    "OK",
+                                    &serde_json::json!({
+                                        "text": pred.names[0],
+                                        "matched_names": pred.names,
+                                        "concept_id": pred.concept_id,
+                                        "confidence": pred.confidence,
+                                        "source": "learned_acoustic_dtw",
+                                        "diagnostics": diag,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    HttpReply::json(
+                        503,
+                        "Service Unavailable",
+                        &serde_json::json!({
+                            "error": "provider_unavailable",
+                            "reason": "no external speech recognizer configured and no learned acoustic prototype matched",
+                            "diagnostics": diag,
+                        }),
+                    )
+                }
                 Err(e) => HttpReply::json(400, "Bad Request", &serde_json::json!({"error": e})),
             }
         }
