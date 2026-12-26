@@ -702,8 +702,11 @@ pub fn ws_decode_text_frame(buf: &[u8]) -> Result<String, &'static str> {
 /// Pluggable physical device transport callback registered by the host runtime.
 pub type DeviceTransportFn = Arc<dyn Fn(&EffectIntent) -> TransportOutcome + Send + Sync>;
 
+/// Optional deterministic test barrier hook invoked inside M1 commit locks.
+pub type PreCommitHookFn = Arc<dyn Fn() + Send + Sync>;
+
 pub struct NodeServerState {
-    pub auth: Mutex<AuthService>,
+    pub auth: Arc<Mutex<AuthService>>,
     pub docs: Mutex<AtomicDocumentStore>,
     pub host: Host,
     pub runtime: Mutex<Option<WorkspaceRuntime>>,
@@ -721,7 +724,7 @@ pub struct NodeServerState {
     pub active_policy_version: String,
     pub policy_allows_turns: bool,
     pub supported_schemas: BTreeSet<String>,
-    pub pre_commit_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pub pre_commit_hook: Arc<Mutex<Option<PreCommitHookFn>>>,
     seq_counter: AtomicU64,
 }
 
@@ -749,7 +752,7 @@ impl NodeServerState {
         let ledger_path = data_dir.join("effects.ledger.json");
         let device_owner = Arc::new(DeviceDispatchOwner::open(&ledger_path)?);
         Ok(Self {
-            auth: Mutex::new(auth),
+            auth: Arc::new(Mutex::new(auth)),
             docs: Mutex::new(docs),
             host,
             runtime: Mutex::new(None),
@@ -776,7 +779,7 @@ impl NodeServerState {
                 "node-v1".to_string(),
                 "k1".to_string(),
             ]),
-            pre_commit_hook: Mutex::new(None),
+            pre_commit_hook: Arc::new(Mutex::new(None)),
             seq_counter: AtomicU64::new(1),
         })
     }
@@ -933,7 +936,38 @@ impl NodeServerState {
         if let Some(dir_snap) = newly_registered {
             write_json_atomic(&self.data_dir.join("admin_directory.json"), &dir_snap)?;
         }
-        Ok(ScopedWorkspacePort::new(grant.clone(), rt))
+        Ok(ScopedWorkspacePort::new(
+            grant.clone(),
+            rt,
+            self.commit_auth_verifier(),
+        ))
+    }
+
+    /// Build a non-optional live-authority verifier closure capturing `auth`,
+    /// `auth_state.json`, `pre_commit_hook`, and `policy_allows_turns` without
+    /// re-entering `self.host.revoke(...)` under `partition_tx_lock` (`A4`).
+    pub(crate) fn commit_auth_verifier(&self) -> crate::state_persist::CommitAuthVerifier {
+        let auth = self.auth.clone();
+        let hook = self.pre_commit_hook.clone();
+        let auth_path = self.data_dir.join("auth_state.json");
+        let policy_allows = self.policy_allows_turns;
+        Arc::new(move |grant: &VerifiedGrant, perm: OperationPermission| {
+            let h = hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(f) = h {
+                f();
+            }
+            if !policy_allows {
+                return Err(hbllm_hcir_kernel::KernelError::Denied);
+            }
+            require_permission(grant, perm).map_err(|_| hbllm_hcir_kernel::KernelError::Denied)?;
+            let mut guard = auth.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.load_and_merge_state(&auth_path).is_err() {
+                return Err(hbllm_hcir_kernel::KernelError::Denied);
+            }
+            guard
+                .check_grant_live(grant, now_ms())
+                .map_err(|_| hbllm_hcir_kernel::KernelError::Denied)
+        })
     }
 
     /// Read-only admin audit helper inspecting a target partition's persisted operational

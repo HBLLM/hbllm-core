@@ -264,22 +264,25 @@ fn g04_a08_pause_after_reserve_revoke_lost_ack_and_restart_default_deny() {
 
     // 2. Re-grant, inject LostAck -> Unknown blocks blind retry until reconciled.
     owner.grant_device("valve-1", "t1/w1", "alice");
+    owner.register_trusted_source("flow-sensor-1").unwrap();
     let intent_lost = EffectIntent {
         operation_id: "op-lost-1".into(),
         ..intent_revoked.clone()
     };
-    let rec2 = gateway
-        .submit(&intent_lost, 1_000, None, &|_| TransportOutcome::LostAck)
+    let rec2 = owner
+        .dispatch_with_postcondition(&intent_lost, Some("post-open-ok"), 1_000, None, &|_| {
+            TransportOutcome::LostAck
+        })
         .expect("dispatch lost");
     assert_eq!(rec2.state, EffectLifecycleState::Unknown);
     assert!(!rec2.reward_emitted);
-    assert!(gateway
-        .submit(&intent_lost, 1_000, None, &|_| {
+    assert!(owner
+        .dispatch_with_postcondition(&intent_lost, Some("post-open-ok"), 1_000, None, &|_| {
             TransportOutcome::VerifiedEffect("dup".into())
-        })
+        },)
         .is_err());
 
-    // R04: bare detail string cannot authorize Verified/reward!
+    // R04 + A4: bare detail string AND deprecated caller-boolean API cannot authorize Verified/reward!
     assert!(owner
         .reconcile_unknown(
             "op-lost-1",
@@ -287,21 +290,40 @@ fn g04_a08_pause_after_reserve_revoke_lost_ack_and_restart_default_deny() {
             "sensor confirmed",
         )
         .is_err());
-    let reconciled = owner
-        .reconcile_with_evidence(&hbllm_hcir_vm::IndependentOutcomeEvidence {
-            operation_id: "op-lost-1".into(),
-            intent_digest: intent_lost.payload_digest.clone(),
+    #[allow(deprecated)]
+    let legacy_err = owner.reconcile_with_evidence(&hbllm_hcir_vm::IndependentOutcomeEvidence {
+        operation_id: "op-lost-1".into(),
+        intent_digest: intent_lost.payload_digest.clone(),
+        actuator_id: intent_lost.actuator_id.clone(),
+        device_generation: rec2.device_generation,
+        observation_id: "obs-valve-legacy".into(),
+        source_id: "flow-sensor-1".into(),
+        observed_at_ms: 1_500,
+        allowed_use: "live_verification".into(),
+        expected_postcondition_digest: "post-open-ok".into(),
+        postcondition_verified: true,
+        simulated: false,
+    });
+    assert!(
+        legacy_err.is_err(),
+        "caller-boolean reconcile_with_evidence must fail closed for live reward"
+    );
+    owner
+        .record_trusted_observation(hbllm_hcir_vm::TrustedObservationRecord {
+            observation_id: "obs-valve-1".into(),
+            partition_key: "t1/w1".into(),
             actuator_id: intent_lost.actuator_id.clone(),
             device_generation: rec2.device_generation,
-            observation_id: "obs-valve-1".into(),
             source_id: "flow-sensor-1".into(),
             observed_at_ms: 1_500,
             allowed_use: "live_verification".into(),
-            expected_postcondition_digest: "post-open-ok".into(),
-            postcondition_verified: true,
+            observed_postcondition_digest: "post-open-ok".into(),
             simulated: false,
         })
-        .expect("reconcile with typed evidence");
+        .expect("record trusted observation");
+    let reconciled = owner
+        .reconcile_from_trusted_observation_id("op-lost-1", "obs-valve-1")
+        .expect("reconcile by trusted observation id");
     assert_eq!(reconciled.state, EffectLifecycleState::Verified);
     assert!(reconciled.reward_emitted);
     assert_eq!(reconciled.evidence_id.as_deref(), Some("obs-valve-1"));
@@ -568,6 +590,7 @@ fn c2_effect_ledger_protects_unknown_and_rejects_mismatched_retries() {
     let ledger_path = tmp_path("c2_effects.json");
     let owner = Arc::new(DeviceDispatchOwner::open(&ledger_path).unwrap());
     owner.grant_device("valve-1", "t1/w1", "alice");
+    owner.register_trusted_source("flow-sensor-9").unwrap();
     let payload = r#"{"open":true}"#.to_string();
     let intent = EffectIntent {
         operation_id: "op-c2-1".into(),
@@ -582,14 +605,16 @@ fn c2_effect_ledger_protects_unknown_and_rejects_mismatched_retries() {
 
     // 1. Dispatch -> LostAck -> Unknown.
     let rec = owner
-        .dispatch(&intent, 1_000, None, &|_| TransportOutcome::LostAck)
+        .dispatch_with_postcondition(&intent, Some("post-99"), 1_000, None, &|_| {
+            TransportOutcome::LostAck
+        })
         .unwrap();
     assert_eq!(rec.state, EffectLifecycleState::Unknown);
     assert!(!rec.reward_emitted);
 
     // 2. Late/expired retry MUST NOT overwrite Unknown!
     assert!(owner
-        .dispatch(&intent, 9_999, None, &|_| {
+        .dispatch_with_postcondition(&intent, Some("post-99"), 9_999, None, &|_| {
             TransportOutcome::VerifiedEffect("late".into())
         })
         .is_err());
@@ -602,7 +627,9 @@ fn c2_effect_ledger_protects_unknown_and_rejects_mismatched_retries() {
     let mut sim_retry = intent.clone();
     sim_retry.simulated = true;
     assert!(owner
-        .dispatch(&sim_retry, 1_000, None, &|_| TransportOutcome::LostAck)
+        .dispatch_with_postcondition(&sim_retry, Some("post-99"), 1_000, None, &|_| {
+            TransportOutcome::LostAck
+        })
         .is_err());
     assert_eq!(
         owner.record("op-c2-1").unwrap().state,
@@ -614,49 +641,76 @@ fn c2_effect_ledger_protects_unknown_and_rejects_mismatched_retries() {
     diff_payload.payload_json = r#"{"open":false}"#.into();
     diff_payload.payload_digest = EffectIntent::compute_payload_digest(&diff_payload.payload_json);
     assert!(owner
-        .dispatch(&diff_payload, 1_000, None, &|_| TransportOutcome::LostAck)
+        .dispatch_with_postcondition(&diff_payload, Some("post-99"), 1_000, None, &|_| {
+            TransportOutcome::LostAck
+        })
         .is_err());
 
     let mut diff_tenant = intent.clone();
     diff_tenant.partition_key = "t2/w1".into();
     assert!(owner
-        .dispatch(&diff_tenant, 1_000, None, &|_| TransportOutcome::LostAck)
+        .dispatch_with_postcondition(&diff_tenant, Some("post-99"), 1_000, None, &|_| {
+            TransportOutcome::LostAck
+        })
         .is_err());
 
-    // 5. Bare string / simulated / wrong gen / late evidence rejected; valid independent evidence reconciles once.
+    // 5. Bare string / simulated / wrong gen / late / unknown allowed_use rejected;
+    // valid trusted observation recorded in owner reconciles once by ID.
     assert!(owner
         .reconcile_unknown("op-c2-1", EffectLifecycleState::Verified, "   ")
         .is_err());
     assert!(owner
         .reconcile_unknown("op-c2-1", EffectLifecycleState::Verified, "sensor-obs-99")
         .is_err());
-    let mut bad_sim = hbllm_hcir_vm::IndependentOutcomeEvidence {
-        operation_id: "op-c2-1".into(),
-        intent_digest: intent.payload_digest.clone(),
+    let mut bad_obs = hbllm_hcir_vm::TrustedObservationRecord {
+        observation_id: "sensor-obs-99".into(),
+        partition_key: "t1/w1".into(),
         actuator_id: intent.actuator_id.clone(),
         device_generation: rec.device_generation,
-        observation_id: "sensor-obs-99".into(),
         source_id: "flow-sensor-9".into(),
         observed_at_ms: 1_200,
         allowed_use: "live_verification".into(),
-        expected_postcondition_digest: "post-99".into(),
-        postcondition_verified: true,
+        observed_postcondition_digest: "post-99".into(),
         simulated: true,
     };
-    assert!(owner.reconcile_with_evidence(&bad_sim).is_err());
-    bad_sim.simulated = false;
-    bad_sim.device_generation = rec.device_generation + 99;
-    assert!(owner.reconcile_with_evidence(&bad_sim).is_err());
-    bad_sim.device_generation = rec.device_generation;
-    bad_sim.observed_at_ms = intent.deadline_ms + 1;
-    assert!(owner.reconcile_with_evidence(&bad_sim).is_err());
-    bad_sim.observed_at_ms = 1_200;
+    owner.record_trusted_observation(bad_obs.clone()).unwrap();
+    assert!(owner
+        .reconcile_from_trusted_observation_id("op-c2-1", "sensor-obs-99")
+        .is_err());
+    bad_obs.observation_id = "sensor-obs-99-gen".into();
+    bad_obs.simulated = false;
+    bad_obs.device_generation = rec.device_generation + 99;
+    owner.record_trusted_observation(bad_obs.clone()).unwrap();
+    assert!(owner
+        .reconcile_from_trusted_observation_id("op-c2-1", "sensor-obs-99-gen")
+        .is_err());
+    bad_obs.observation_id = "sensor-obs-99-late".into();
+    bad_obs.device_generation = rec.device_generation;
+    bad_obs.observed_at_ms = intent.deadline_ms + 1;
+    owner.record_trusted_observation(bad_obs.clone()).unwrap();
+    assert!(owner
+        .reconcile_from_trusted_observation_id("op-c2-1", "sensor-obs-99-late")
+        .is_err());
+    bad_obs.observation_id = "sensor-obs-99-use".into();
+    bad_obs.observed_at_ms = 1_200;
+    bad_obs.allowed_use = "mystery_unapproved_use".into();
+    owner.record_trusted_observation(bad_obs.clone()).unwrap();
+    assert!(owner
+        .reconcile_from_trusted_observation_id("op-c2-1", "sensor-obs-99-use")
+        .is_err());
+    bad_obs.observation_id = "sensor-obs-99-ok".into();
+    bad_obs.allowed_use = "live_verification".into();
+    owner.record_trusted_observation(bad_obs.clone()).unwrap();
 
-    let done = owner.reconcile_with_evidence(&bad_sim).unwrap();
+    let done = owner
+        .reconcile_from_trusted_observation_id("op-c2-1", "sensor-obs-99-ok")
+        .unwrap();
     assert_eq!(done.state, EffectLifecycleState::Verified);
     assert!(done.reward_emitted);
     // Reusing the same observation_id or late conflicting reconciliation is rejected!
-    assert!(owner.reconcile_with_evidence(&bad_sim).is_err());
+    assert!(owner
+        .reconcile_from_trusted_observation_id("op-c2-1", "sensor-obs-99-ok")
+        .is_err());
     assert!(owner
         .reconcile_unknown("op-c2-1", EffectLifecycleState::Failed, "late-conflict")
         .is_err());

@@ -785,6 +785,7 @@ fn score_concept_hypotheses(
 fn update_concept_with_admitted(
     concept: &mut ConceptRecord,
     ev: &AdmittedEvidence<'_>,
+    source_aliases: &BTreeMap<String, String>,
     has_contradiction: bool,
     timestamp_ms: i64,
     ambiguous: bool,
@@ -857,7 +858,9 @@ fn update_concept_with_admitted(
         if !val.is_finite() || !s.uncertainty.is_finite() || s.uncertainty < 0.0 {
             continue;
         }
-        concept.independent_sources.insert(s.sensor_id.clone());
+        concept
+            .independent_sources
+            .insert(canonical_source(source_aliases, &s.sensor_id).to_string());
         match (&concept.sensor_unit, concept.sensor_mean) {
             (Some(cu), Some(cm)) => {
                 let (ck, c_si, c_si_u) =
@@ -899,7 +902,9 @@ fn update_concept_with_admitted(
     }
 
     if let Some((t, _)) = ev.text {
-        concept.independent_sources.insert(t.source_id.clone());
+        concept
+            .independent_sources
+            .insert(canonical_source(source_aliases, &t.source_id).to_string());
         if let Some(ref ctx) = t.context_key {
             concept.context_tags.insert(ctx.clone());
         }
@@ -1303,6 +1308,7 @@ impl MultimodalCycleLearner {
                         update_concept_with_admitted(
                             &mut rec,
                             &ev,
+                            &cfg.source_aliases,
                             !win.contradictions.is_empty(),
                             anchor_ms,
                             false,
@@ -1338,7 +1344,14 @@ impl MultimodalCycleLearner {
                             created_ms: anchor_ms,
                             last_observed_ms: anchor_ms,
                         };
-                        update_concept_with_admitted(&mut rec, &ev, false, anchor_ms, ambiguous);
+                        update_concept_with_admitted(
+                            &mut rec,
+                            &ev,
+                            &cfg.source_aliases,
+                            false,
+                            anchor_ms,
+                            ambiguous,
+                        );
                         let why = if ambiguous {
                             "provisional_concept_created_due_to_ambiguous_competing_hypotheses"
                         } else {
@@ -2220,6 +2233,7 @@ impl MultimodalCycleLearner {
                     update_concept_with_admitted(
                         &mut concept,
                         &ev_admitted,
+                        &cfg.source_aliases,
                         false,
                         ev.vision.acquisition_ms,
                         false,

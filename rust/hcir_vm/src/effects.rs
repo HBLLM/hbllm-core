@@ -10,7 +10,7 @@
 //!   blocking blind retries until explicitly reconciled.
 //! - Restart restores default-deny ownership until explicitly re-granted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -202,26 +202,117 @@ pub enum TransportOutcome {
     LostAck,
 }
 
-/// Single authoritative dispatch owner for all actuator paths (`G04`).
+/// Single authoritative dispatch owner for all actuator paths (`G04`, `A4`).
 pub struct DeviceDispatchOwner {
     inner: Mutex<DispatchState>,
 }
 
 struct DispatchState {
     ledger: EffectOperationLedger,
+    observations_path: PathBuf,
+    observations: BTreeMap<String, TrustedObservationRecord>,
+    trusted_sources: BTreeSet<String>,
     ownership: BTreeMap<String, OwnershipGrant>,
 }
 
+fn is_eligible_verification_use(allowed_use: &str) -> bool {
+    matches!(
+        allowed_use,
+        "live_verification" | "sensor_verification" | "independent_observation"
+    )
+}
+
 impl DeviceDispatchOwner {
-    /// Open durable ledger with default-deny ownership (no grants restored implicitly).
+    /// Open durable ledger and sibling trusted observation store with default-deny
+    /// device ownership and default-deny trusted source registration on restart (`A4`).
     pub fn open(ledger_path: impl Into<PathBuf>) -> Result<Self, String> {
-        let ledger = EffectOperationLedger::open_or_create(ledger_path)?;
+        let lp = ledger_path.into();
+        let observations_path = lp.with_extension("observations.json");
+        let observations = if observations_path.exists() {
+            let raw = fs::read_to_string(&observations_path).map_err(|e| e.to_string())?;
+            serde_json::from_str(&raw).map_err(|e| e.to_string())?
+        } else {
+            BTreeMap::new()
+        };
+        let ledger = EffectOperationLedger::open_or_create(lp)?;
         Ok(Self {
             inner: Mutex::new(DispatchState {
                 ledger,
+                observations_path,
+                observations,
+                trusted_sources: BTreeSet::new(),
                 ownership: BTreeMap::new(),
             }),
         })
+    }
+
+    fn persist_observations_atomic(
+        path: &Path,
+        map: &BTreeMap<String, TrustedObservationRecord>,
+    ) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        let tmp = path.with_extension(format!("obs.tmp.{}", std::process::id()));
+        let bytes = serde_json::to_vec_pretty(map).map_err(|e| e.to_string())?;
+        {
+            let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(&bytes).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
+        }
+        fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        sync_parent(path)?;
+        Ok(())
+    }
+
+    /// Explicitly authorize a physical/independent observation source identity (`A4`).
+    /// Defaults to deny after restart until re-registered.
+    pub fn register_trusted_source(&self, source_id: &str) -> Result<(), String> {
+        if source_id.trim().is_empty() {
+            return Err("source_id must be non-empty".to_string());
+        }
+        self.inner
+            .lock()
+            .trusted_sources
+            .insert(source_id.to_string());
+        Ok(())
+    }
+
+    /// Record an observation inside the trusted observation owner (`A4`).
+    /// Rejects duplicate `observation_id` with conflicting contents and requires
+    /// registered source authority for non-simulated observations.
+    pub fn record_trusted_observation(&self, obs: TrustedObservationRecord) -> Result<(), String> {
+        if obs.observation_id.trim().is_empty()
+            || obs.source_id.trim().is_empty()
+            || obs.observed_postcondition_digest.trim().is_empty()
+        {
+            return Err(
+                "observation_id, source_id, and observed_postcondition_digest required".into(),
+            );
+        }
+        let mut st = self.inner.lock();
+        if !obs.simulated && !st.trusted_sources.contains(&obs.source_id) {
+            return Err(format!(
+                "untrusted observation source {:?}; register source before live verification",
+                obs.source_id
+            ));
+        }
+        if let Some(existing) = st.observations.get(&obs.observation_id) {
+            if existing != &obs {
+                return Err(format!(
+                    "observation_id conflict: {:?} already recorded with different content",
+                    obs.observation_id
+                ));
+            }
+            return Ok(());
+        }
+        let mut candidate = st.observations.clone();
+        candidate.insert(obs.observation_id.clone(), obs);
+        Self::persist_observations_atomic(&st.observations_path, &candidate)?;
+        st.observations = candidate;
+        Ok(())
     }
 
     /// Explicitly grant/assign an actuator to `(partition_key, principal_id)`,
@@ -318,112 +409,49 @@ impl DeviceDispatchOwner {
         Ok(rec)
     }
 
-    /// Reconcile an `Unknown`, `Sent`, or `Reported` operation into `Verified` (single
-    /// reward emission) strictly after validating typed [`IndependentOutcomeEvidence`] (`R04`).
+    /// Disabled for live verification/reward (`A4`): caller-supplied booleans cannot
+    /// establish real-world effect success or emit rewards. Use
+    /// [`Self::record_trusted_observation`] + [`Self::reconcile_from_trusted_observation_id`].
+    #[deprecated(
+        note = "caller-supplied boolean evidence is disabled for live reward; use reconcile_from_trusted_observation_id"
+    )]
     pub fn reconcile_with_evidence(
         &self,
-        evidence: &IndependentOutcomeEvidence,
+        _evidence: &IndependentOutcomeEvidence,
     ) -> Result<EffectRecord, String> {
-        if evidence.simulated {
-            return Err("simulated evidence cannot verify real-world effect or emit reward".into());
-        }
-        if evidence.observation_id.trim().is_empty()
-            || evidence.source_id.trim().is_empty()
-            || evidence.expected_postcondition_digest.trim().is_empty()
-        {
-            return Err(
-                "evidence requires non-empty observation_id, source_id, and postcondition digest"
-                    .into(),
-            );
-        }
-        if evidence.allowed_use == "simulated" || evidence.allowed_use == "non_executable" {
-            return Err(format!(
-                "evidence allowed_use {:?} cannot verify live reward",
-                evidence.allowed_use
-            ));
-        }
-        let mut st = self.inner.lock();
-        let dup_used = st
-            .ledger
-            .records()
-            .values()
-            .any(|r| r.evidence_id.as_deref() == Some(evidence.observation_id.as_str()));
-        if dup_used {
-            return Err(format!(
-                "duplicate observation_id {:?} already bound to another effect",
-                evidence.observation_id
-            ));
-        }
-        let Some(mut rec) = st.ledger.get(&evidence.operation_id).cloned() else {
-            return Err(format!("unknown operation_id {:?}", evidence.operation_id));
-        };
-        if rec.state != EffectLifecycleState::Unknown
-            && rec.state != EffectLifecycleState::Sent
-            && rec.state != EffectLifecycleState::Reported
-        {
-            return Err(format!(
-                "operation {:?} in state {:?} cannot transition to Verified",
-                rec.operation_id, rec.state
-            ));
-        }
-        if rec.payload_digest != evidence.intent_digest
-            || rec.actuator_id != evidence.actuator_id
-            || rec.device_generation != evidence.device_generation
-        {
-            return Err(
-                "evidence binding mismatch (digest, actuator, or device_generation)".into(),
-            );
-        }
-        if evidence.observed_at_ms > rec.deadline_ms {
-            return Err("evidence observation arrived after command deadline".into());
-        }
-        if !evidence.postcondition_verified {
-            rec.state = EffectLifecycleState::Failed;
-            rec.reward_emitted = false;
-            rec.evidence_id = Some(evidence.observation_id.clone());
-            rec.detail = Some(format!(
-                "postcondition_failed source={} obs={}",
-                evidence.source_id, evidence.observation_id
-            ));
-            st.ledger.upsert_and_persist(rec.clone())?;
-            return Ok(rec);
-        }
-        rec.state = EffectLifecycleState::Verified;
-        rec.reward_emitted = true;
-        rec.evidence_id = Some(evidence.observation_id.clone());
-        rec.detail = Some(format!(
-            "verified source={} obs={} post={}",
-            evidence.source_id, evidence.observation_id, evidence.expected_postcondition_digest
-        ));
-        st.ledger.upsert_and_persist(rec.clone())?;
-        Ok(rec)
+        Err(
+            "reconcile_with_evidence is disabled for live reward; record trusted observation and call reconcile_from_trusted_observation_id"
+                .to_string(),
+        )
     }
 
-    /// Derive postcondition verification internally from a trusted runtime observation
-    /// (`Phase 5 #39–45`): accepts NO caller boolean, rejects observations predating `sent_at_ms`,
-    /// rejects mismatched partition/device/gen/allowed_use/simulated, and binds the expected
-    /// postcondition digest recorded on the original effect intent.
-    pub fn reconcile_from_trusted_observation(
+    /// Resolve outcome evidence strictly by `observation_id` from the trusted scoped
+    /// observation owner (`A4`). Accepts NO caller boolean, NO caller expected digest,
+    /// and enforces registered source authority + strict `allowed_use` allowlist.
+    pub fn reconcile_from_trusted_observation_id(
         &self,
         operation_id: &str,
-        obs: &TrustedObservationRecord,
-        expected_postcondition_digest: &str,
+        observation_id: &str,
     ) -> Result<EffectRecord, String> {
-        if obs.simulated
-            || matches!(
-                obs.allowed_use.as_str(),
-                "simulated" | "self_output" | "non_executable" | "fictional" | "tainted"
-            )
-        {
-            return Err("observation ineligible for live effect verification".into());
-        }
-        if obs.observation_id.trim().is_empty()
-            || obs.source_id.trim().is_empty()
-            || expected_postcondition_digest.trim().is_empty()
-        {
-            return Err("observation_id, source_id, and expected digest required".into());
+        if observation_id.trim().is_empty() {
+            return Err("observation_id must be non-empty".into());
         }
         let mut st = self.inner.lock();
+        let Some(obs) = st.observations.get(observation_id).cloned() else {
+            return Err(format!("unknown trusted observation_id {observation_id:?}"));
+        };
+        if obs.simulated || !is_eligible_verification_use(&obs.allowed_use) {
+            return Err(format!(
+                "observation ineligible for live effect verification (simulated={}, allowed_use={:?})",
+                obs.simulated, obs.allowed_use
+            ));
+        }
+        if !st.trusted_sources.contains(&obs.source_id) {
+            return Err(format!(
+                "untrusted observation source {:?}; source not authorized",
+                obs.source_id
+            ));
+        }
         if st
             .ledger
             .records()
@@ -458,9 +486,6 @@ impl DeviceDispatchOwner {
                     .into(),
             );
         };
-        if bound != expected_postcondition_digest {
-            return Err("expected postcondition digest does not match bound intent".into());
-        }
         if obs.observed_at_ms < rec.sent_at_ms || obs.observed_at_ms > rec.deadline_ms {
             return Err("observation timestamp outside [sent_at_ms, deadline_ms] window".into());
         }
@@ -478,6 +503,46 @@ impl DeviceDispatchOwner {
         ));
         st.ledger.upsert_and_persist(rec.clone())?;
         Ok(rec)
+    }
+
+    /// Derive postcondition verification internally from a trusted runtime observation
+    /// (`Phase 5 #39–45`, `A4`): rejects unknown `allowed_use` and unregistered sources,
+    /// records the observation if new, and verifies strictly by ID.
+    pub fn reconcile_from_trusted_observation(
+        &self,
+        operation_id: &str,
+        obs: &TrustedObservationRecord,
+        expected_postcondition_digest: &str,
+    ) -> Result<EffectRecord, String> {
+        if expected_postcondition_digest.trim().is_empty() {
+            return Err("expected_postcondition_digest required".into());
+        }
+        if obs.simulated || !is_eligible_verification_use(&obs.allowed_use) {
+            return Err("observation ineligible for live effect verification".into());
+        }
+        {
+            let st = self.inner.lock();
+            let rec = st
+                .ledger
+                .get(operation_id)
+                .ok_or_else(|| format!("unknown operation_id {operation_id:?}"))?;
+            if rec.expected_postcondition_digest.as_deref() != Some(expected_postcondition_digest) {
+                return Err("expected postcondition digest does not match bound intent".into());
+            }
+            if rec.partition_key != obs.partition_key
+                || rec.actuator_id != obs.actuator_id
+                || rec.device_generation != obs.device_generation
+            {
+                return Err("observation partition/device/generation mismatch".into());
+            }
+            if obs.observed_at_ms < rec.sent_at_ms || obs.observed_at_ms > rec.deadline_ms {
+                return Err(
+                    "observation timestamp outside [sent_at_ms, deadline_ms] window".into(),
+                );
+            }
+        }
+        self.record_trusted_observation(obs.clone())?;
+        self.reconcile_from_trusted_observation_id(operation_id, &obs.observation_id)
     }
 
     /// Single guarded dispatch path used by EVERY actuator caller (`C2`):
@@ -563,7 +628,7 @@ impl DeviceDispatchOwner {
                     detail: Some("deadline expired".to_string()),
                     evidence_id: None,
                     sent_at_ms: 0,
-                    expected_postcondition_digest: None,
+                    expected_postcondition_digest: expected_opt,
                 };
                 st.ledger.upsert_and_persist(rec.clone())?;
                 return Ok(rec);
@@ -584,7 +649,7 @@ impl DeviceDispatchOwner {
                     detail: Some("simulated; zero live send".to_string()),
                     evidence_id: None,
                     sent_at_ms: now_ms,
-                    expected_postcondition_digest: None,
+                    expected_postcondition_digest: expected_opt,
                 };
                 st.ledger.upsert_and_persist(rec.clone())?;
                 return Ok(rec);
@@ -613,7 +678,7 @@ impl DeviceDispatchOwner {
                         detail: Some("missing or mismatched device ownership grant".to_string()),
                         evidence_id: None,
                         sent_at_ms: 0,
-                        expected_postcondition_digest: None,
+                        expected_postcondition_digest: expected_opt,
                     };
                     st.ledger.upsert_and_persist(denied.clone())?;
                     return Ok(denied);

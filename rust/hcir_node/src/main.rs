@@ -1033,6 +1033,7 @@ fn run() -> Result<String, String> {
                 // Simulated effect + independent trusted observation verification
                 let eff_owner = DeviceDispatchOwner::open(d.join("effects.json"))?;
                 let dgen = eff_owner.grant_device("sim-dev", "eval-t/eval-w", "eval-p");
+                eff_owner.register_trusted_source("sim-sensor")?;
                 let pjson = r#"{"cmd":"ping"}"#.to_string();
                 let intent = EffectIntent {
                     operation_id: format!("ev-op-{seed}"),

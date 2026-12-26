@@ -72,17 +72,34 @@ pub struct WorkspaceOperationalState {
     pub receipt_inbox: DurableReceiptInbox,
 }
 
+/// Non-optional final-publication authority verifier invoked inside the M1 transaction lock
+/// on every production write through [`ScopedWorkspacePort`] (`A4`).
+pub type CommitAuthVerifier = std::sync::Arc<
+    dyn Fn(&VerifiedGrant, crate::auth::OperationPermission) -> Result<(), KernelError>
+        + Send
+        + Sync,
+>;
+
 /// Zero-`tenant_id` sealed scoped handle bundling a verified [`VerifiedGrant`],
 /// [`WorkspaceRuntime`], homoiconic graph mind reads/writes, and atomic per-partition
-/// operational state transactions (`B1`).
+/// operational state transactions (`B1`, `A4`).
 pub struct ScopedWorkspacePort {
     grant: VerifiedGrant,
     rt: WorkspaceRuntime,
+    auth_verifier: CommitAuthVerifier,
 }
 
 impl ScopedWorkspacePort {
-    pub(crate) fn new(grant: VerifiedGrant, rt: WorkspaceRuntime) -> Self {
-        Self { grant, rt }
+    pub(crate) fn new(
+        grant: VerifiedGrant,
+        rt: WorkspaceRuntime,
+        auth_verifier: CommitAuthVerifier,
+    ) -> Self {
+        Self {
+            grant,
+            rt,
+            auth_verifier,
+        }
     }
 
     pub fn grant(&self) -> &VerifiedGrant {
@@ -150,21 +167,28 @@ impl ScopedWorkspacePort {
     }
 
     /// Atomically mutate per-partition operational state via M1 write-ahead commit.
-    /// Enforces `GraphWrite` permission at the final write boundary (`R03`).
+    /// Enforces `GraphWrite` permission at ingress and inside the M1 commit lock (`R03`, `A4`).
     pub fn mutate_operational<F, R>(&mut self, f: F) -> Result<R, String>
     where
         F: FnOnce(&mut WorkspaceOperationalState) -> Result<R, String>,
     {
         crate::auth::require_permission(&self.grant, crate::auth::OperationPermission::GraphWrite)?;
-        self.mutate_operational_checked(f)
+        self.mutate_operational_checked(crate::auth::OperationPermission::GraphWrite, f)
     }
 
-    fn mutate_operational_checked<F, R>(&mut self, f: F) -> Result<R, String>
+    fn mutate_operational_checked<F, R>(
+        &mut self,
+        perm: crate::auth::OperationPermission,
+        f: F,
+    ) -> Result<R, String>
     where
         F: FnOnce(&mut WorkspaceOperationalState) -> Result<R, String>,
     {
+        let grant = self.grant.clone();
+        let verifier = self.auth_verifier.clone();
         self.rt
             .transact_graph_and_extension(WORKSPACE_STATE_EXT_KEY, |_graph, prev_ext| {
+                verifier(&grant, perm)?;
                 let mut ops: WorkspaceOperationalState = match prev_ext {
                     Some(raw) => serde_json::from_str(raw).map_err(|e| {
                         KernelError::Codec(format!("corrupt operational state: {e}"))
@@ -182,7 +206,7 @@ impl ScopedWorkspacePort {
     /// Promote a verified executable skill as a typed v2 `skill_node` + `DEPENDS_ON` edges.
     /// Resolves `live_generation` strictly from the authoritative transaction `base_rev`
     /// INSIDE the snapshot + partition lock (`B3` — never trusts a caller-supplied generation!).
-    /// Enforces `LearningWrite` permission at the final write boundary (`R03`).
+    /// Enforces `LearningWrite` permission at the final write boundary (`R03`, `A4`).
     pub fn promote_skill(
         &mut self,
         candidate: &InducedSkill,
@@ -193,10 +217,13 @@ impl ScopedWorkspacePort {
             &self.grant,
             crate::auth::OperationPermission::LearningWrite,
         )?;
+        let grant = self.grant.clone();
+        let verifier = self.auth_verifier.clone();
         self.rt
             .transact_graph_and_extension_with_rev(
                 WORKSPACE_STATE_EXT_KEY,
                 |live_generation, graph, _prev_ext| {
+                    verifier(&grant, crate::auth::OperationPermission::LearningWrite)?;
                     let mut gov =
                         hbllm_hcir_cognition::hydrate_promotion_governor_from_graph(graph)?;
                     gov.promote(candidate, candidate_meta, live_generation, dependencies)?;
@@ -225,12 +252,15 @@ impl ScopedWorkspacePort {
     }
 
     /// Add a [`ClaimEntry`] as a typed v2 `claim_node` with `CLAIM_RELATES`/`DERIVED_FROM` edges.
-    /// Enforces `GraphWrite` permission at the final write boundary (`R03`).
+    /// Enforces `GraphWrite` permission at the final write boundary (`R03`, `A4`).
     pub fn add_claim(&mut self, claim: ClaimEntry) -> Result<(), String> {
         crate::auth::require_permission(&self.grant, crate::auth::OperationPermission::GraphWrite)?;
+        let grant = self.grant.clone();
+        let verifier = self.auth_verifier.clone();
         let (node, edges) = claim_to_graph_ops(&claim)?;
         self.rt
             .transact_graph_and_extension(WORKSPACE_STATE_EXT_KEY, |graph, _prev_ext| {
+                verifier(&grant, crate::auth::OperationPermission::GraphWrite)?;
                 let mut next = graph.with_node_added(node);
                 for edge in edges {
                     next = next.with_edge_added(edge);
@@ -242,15 +272,18 @@ impl ScopedWorkspacePort {
     }
 
     /// Retract an existing claim while retaining its historical provenance on the graph (`B3`).
-    /// Enforces `GraphWrite` permission at the final write boundary (`R03`).
+    /// Enforces `GraphWrite` permission at the final write boundary (`R03`, `A4`).
     pub fn retract_claim(&mut self, claim_id: &str, reason: &str) -> Result<(), String> {
         crate::auth::require_permission(&self.grant, crate::auth::OperationPermission::GraphWrite)?;
+        let grant = self.grant.clone();
+        let verifier = self.auth_verifier.clone();
         let cid = claim_id.to_string();
         let reason_s = reason.to_string();
         self.rt
             .transact_graph_and_extension_with_rev(
                 WORKSPACE_STATE_EXT_KEY,
                 |rev, graph, _prev_ext| {
+                    verifier(&grant, crate::auth::OperationPermission::GraphWrite)?;
                     *graph = retract_claim_in_graph(graph, &cid, &reason_s, rev)
                         .map_err(KernelError::Codec)?;
                     Ok((None, ()))
@@ -261,18 +294,21 @@ impl ScopedWorkspacePort {
 
     /// Supersede an existing claim with a new evidenced claim, preserving the prior
     /// claim as `SUPERSEDED` linked via a typed `SUPERSEDES` edge (`B3`, `E3`).
-    /// Enforces `GraphWrite` permission at the final write boundary (`R03`).
+    /// Enforces `GraphWrite` permission at the final write boundary (`R03`, `A4`).
     pub fn supersede_claim(
         &mut self,
         old_claim_id: &str,
         new_claim: ClaimEntry,
     ) -> Result<(), String> {
         crate::auth::require_permission(&self.grant, crate::auth::OperationPermission::GraphWrite)?;
+        let grant = self.grant.clone();
+        let verifier = self.auth_verifier.clone();
         let old_id = old_claim_id.to_string();
         self.rt
             .transact_graph_and_extension_with_rev(
                 WORKSPACE_STATE_EXT_KEY,
                 |rev, graph, _prev_ext| {
+                    verifier(&grant, crate::auth::OperationPermission::GraphWrite)?;
                     *graph = supersede_claim_in_graph(graph, &old_id, &new_claim, rev)
                         .map_err(KernelError::Codec)?;
                     Ok((None, ()))
@@ -310,10 +346,13 @@ impl ScopedWorkspacePort {
             }
         }
         let partition = self.rt.partition().clone();
+        let grant = self.grant.clone();
+        let verifier = self.auth_verifier.clone();
         let key_s = key.to_string();
         let val_s = value.to_string();
         self.rt
             .transact_graph_and_extension(WORKSPACE_STATE_EXT_KEY, |graph, _prev_ext| {
+                verifier(&grant, crate::auth::OperationPermission::GraphWrite)?;
                 let nid = preference_node_id(&key_s);
                 let next_rev = match graph.get_node(&nid) {
                     Some(existing) => {
@@ -384,7 +423,7 @@ impl ScopedWorkspacePort {
             &self.grant,
             crate::auth::OperationPermission::LearningWrite,
         )?;
-        self.mutate_operational_checked(|ops| {
+        self.mutate_operational_checked(crate::auth::OperationPermission::LearningWrite, |ops| {
             ops.receipt_inbox
                 .submit(receipt_digest, sequence, source_id)
                 .map_err(str::to_string)
@@ -400,7 +439,7 @@ impl ScopedWorkspacePort {
             &self.grant,
             crate::auth::OperationPermission::LearningWrite,
         )?;
-        self.mutate_operational_checked(|ops| {
+        self.mutate_operational_checked(crate::auth::OperationPermission::LearningWrite, |ops| {
             if let Some(i) = intent {
                 ops.feedback_gate.register_intent(i);
             }
@@ -409,7 +448,8 @@ impl ScopedWorkspacePort {
         })
     }
 
-    /// Permission-checked multimodal observation bound to this port's sealed grant.
+    /// Permission-checked multimodal observation bound to this port's sealed grant,
+    /// with mandatory in-transaction live authority verification (`A4`).
     pub fn observe_multimodal_batch(
         &mut self,
         batch: &hbllm_hcir_cognition::MultimodalBatch,
@@ -419,15 +459,19 @@ impl ScopedWorkspacePort {
             &self.grant,
             crate::auth::OperationPermission::LearningWrite,
         )?;
+        let grant = self.grant.clone();
+        let verifier = self.auth_verifier.clone();
+        let guard = move || verifier(&grant, crate::auth::OperationPermission::LearningWrite);
         hbllm_hcir_cognition::MultimodalCycleLearner::observe_batch_fused(
             &mut self.rt,
             batch,
             cfg,
-            None,
+            Some(&guard),
         )
     }
 
-    /// Permission-checked delayed concept attachment bound to this port's sealed grant.
+    /// Permission-checked delayed concept attachment bound to this port's sealed grant,
+    /// with mandatory in-transaction live authority verification (`A4`).
     #[allow(clippy::too_many_arguments)]
     pub fn attach_multimodal_to_concept(
         &mut self,
@@ -445,6 +489,9 @@ impl ScopedWorkspacePort {
             &self.grant,
             crate::auth::OperationPermission::LearningWrite,
         )?;
+        let grant = self.grant.clone();
+        let verifier = self.auth_verifier.clone();
+        let guard = move || verifier(&grant, crate::auth::OperationPermission::LearningWrite);
         hbllm_hcir_cognition::MultimodalCycleLearner::attach_to_concept_guarded(
             &mut self.rt,
             event_id,
@@ -456,7 +503,40 @@ impl ScopedWorkspacePort {
             context_key,
             provenance,
             meta,
-            None,
+            Some(&guard),
+        )
+    }
+
+    /// Permission-checked superseding correction bound to this port's sealed grant,
+    /// with mandatory in-transaction live authority verification (`A4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn correct_multimodal_binding(
+        &mut self,
+        form_surface: &str,
+        old_concept_id: &str,
+        new_concept_id: &str,
+        context_key: Option<&str>,
+        reason: &str,
+        provenance: &str,
+        dependent_skill_id: Option<&str>,
+    ) -> Result<(), String> {
+        crate::auth::require_permission(
+            &self.grant,
+            crate::auth::OperationPermission::LearningWrite,
+        )?;
+        let grant = self.grant.clone();
+        let verifier = self.auth_verifier.clone();
+        let guard = move || verifier(&grant, crate::auth::OperationPermission::LearningWrite);
+        hbllm_hcir_cognition::MultimodalCycleLearner::correct_name_binding_guarded(
+            &mut self.rt,
+            form_surface,
+            old_concept_id,
+            new_concept_id,
+            context_key,
+            reason,
+            provenance,
+            dependent_skill_id,
+            Some(&guard),
         )
     }
 }

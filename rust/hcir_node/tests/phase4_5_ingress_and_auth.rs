@@ -471,9 +471,10 @@ fn p5_in_tx_revocation_cross_process_grant_and_trusted_effect_verification() {
         .unwrap();
     assert_eq!(snap.nodes_of_type("concept_node").len(), 0);
 
-    // Phase 5 #39–45: Trusted runtime observation effect verification (no caller bool!).
+    // Phase 5 #39–45 + A4: Trusted runtime observation effect verification by ID (no caller bool!).
     let owner = DeviceDispatchOwner::open(dir.join("effects.json")).unwrap();
     let gen = owner.grant_device("valve-1", "t-p5/w-p5", "carol");
+    owner.register_trusted_source("flow-sensor-1").unwrap();
     let now = 10_000u64;
     let payload_json = r#"{"cmd":"open"}"#.to_string();
     let intent = EffectIntent {
@@ -511,7 +512,7 @@ fn p5_in_tx_revocation_cross_process_grant_and_trusted_effect_verification() {
 
     let intent_bound = EffectIntent {
         operation_id: "op-bound".into(),
-        ..intent
+        ..intent.clone()
     };
     owner
         .dispatch_with_postcondition(&intent_bound, Some("post-open-ok"), now, None, &|_| {
@@ -519,32 +520,248 @@ fn p5_in_tx_revocation_cross_process_grant_and_trusted_effect_verification() {
         })
         .unwrap();
 
-    // Reject pre-operation timestamp, simulated, self_output, wrong postcondition expectation.
+    // Reject pre-operation timestamp, simulated, self_output, unknown allowed_use, unregistered source, wrong postcondition expectation.
     let mut pre_op = obs_ok.clone();
+    pre_op.observation_id = "obs-pre-op".into();
     pre_op.observed_at_ms = now - 1;
     assert!(owner
         .reconcile_from_trusted_observation("op-bound", &pre_op, "post-open-ok")
         .is_err());
     let mut sim_obs = obs_ok.clone();
+    sim_obs.observation_id = "obs-sim".into();
     sim_obs.simulated = true;
     assert!(owner
         .reconcile_from_trusted_observation("op-bound", &sim_obs, "post-open-ok")
         .is_err());
     let mut self_obs = obs_ok.clone();
+    self_obs.observation_id = "obs-self".into();
     self_obs.allowed_use = "self_output".into();
     assert!(owner
         .reconcile_from_trusted_observation("op-bound", &self_obs, "post-open-ok")
         .is_err());
+    let mut unk_use = obs_ok.clone();
+    unk_use.observation_id = "obs-unk".into();
+    unk_use.allowed_use = "unlisted_claim".into();
+    assert!(owner
+        .reconcile_from_trusted_observation("op-bound", &unk_use, "post-open-ok")
+        .is_err());
+    let mut untrusted_src = obs_ok.clone();
+    untrusted_src.observation_id = "obs-untrusted".into();
+    untrusted_src.source_id = "rogue-sensor".into();
+    assert!(owner.record_trusted_observation(untrusted_src).is_err());
     assert!(owner
         .reconcile_from_trusted_observation("op-bound", &obs_ok, "wrong-digest")
         .is_err());
 
-    // Valid matching trusted observation derives Verified + single reward emission!
+    // Valid matching trusted observation recorded & verified strictly by ID derives Verified + single reward!
+    owner.record_trusted_observation(obs_ok.clone()).unwrap();
     let verified = owner
-        .reconcile_from_trusted_observation("op-bound", &obs_ok, "post-open-ok")
+        .reconcile_from_trusted_observation_id("op-bound", "obs-v1")
         .unwrap();
     assert_eq!(verified.state, EffectLifecycleState::Verified);
     assert!(verified.reward_emitted);
+
+    // A4 #4: Simulated, Denied, and Expired retries with non-empty expected_postcondition_digest
+    // return identical non-rewarding outcomes (0 sends) and reject changed digest!
+    let sim_intent = EffectIntent {
+        operation_id: "op-sim-digest".into(),
+        simulated: true,
+        ..intent.clone()
+    };
+    let s1 = owner
+        .dispatch_with_postcondition(&sim_intent, Some("post-sim"), now, None, &|_| {
+            panic!("simulated must never send")
+        })
+        .unwrap();
+    let s2 = owner
+        .dispatch_with_postcondition(&sim_intent, Some("post-sim"), now, None, &|_| {
+            panic!("simulated retry must never send")
+        })
+        .unwrap();
+    assert_eq!(s1.state, EffectLifecycleState::Simulated);
+    assert_eq!(s1, s2);
+    assert!(!s1.reward_emitted && s1.send_attempts == 0);
+    assert!(owner
+        .dispatch_with_postcondition(&sim_intent, Some("post-sim-CHANGED"), now, None, &|_| {
+            TransportOutcome::LostAck
+        })
+        .is_err());
+
+    let exp_intent = EffectIntent {
+        operation_id: "op-exp-digest".into(),
+        deadline_ms: now - 1,
+        ..intent.clone()
+    };
+    let e1 = owner
+        .dispatch_with_postcondition(&exp_intent, Some("post-exp"), now, None, &|_| {
+            panic!("expired must never send")
+        })
+        .unwrap();
+    let e2 = owner
+        .dispatch_with_postcondition(&exp_intent, Some("post-exp"), now, None, &|_| {
+            panic!("expired retry must never send")
+        })
+        .unwrap();
+    assert_eq!(e1.state, EffectLifecycleState::Denied);
+    assert_eq!(e1, e2);
+    assert!(owner
+        .dispatch_with_postcondition(&exp_intent, Some("post-exp-CHANGED"), now, None, &|_| {
+            TransportOutcome::LostAck
+        })
+        .is_err());
+
+    let denied_intent = EffectIntent {
+        operation_id: "op-den-digest".into(),
+        actuator_id: "unowned-valve".into(),
+        ..intent
+    };
+    let d1 = owner
+        .dispatch_with_postcondition(&denied_intent, Some("post-den"), now, None, &|_| {
+            panic!("unowned must never send")
+        })
+        .unwrap();
+    let d2 = owner
+        .dispatch_with_postcondition(&denied_intent, Some("post-den"), now, None, &|_| {
+            panic!("unowned retry must never send")
+        })
+        .unwrap();
+    assert_eq!(d1.state, EffectLifecycleState::Denied);
+    assert_eq!(d1, d2);
+    assert!(owner
+        .dispatch_with_postcondition(&denied_intent, Some("post-den-CHANGED"), now, None, &|_| {
+            TransportOutcome::LostAck
+        })
+        .is_err());
+
+    // A4 #1: Direct ScopedWorkspacePort writer enforces live revocation via non-optional verifier!
+    let direct_key = SessionKey {
+        tenant_id: "t-p5".into(),
+        workspace_id: "w-direct".into(),
+        principal_id: "dana".into(),
+    };
+    let direct_grant = state
+        .issue_local_grant(
+            direct_key.clone(),
+            BTreeSet::from(["kb.read".into(), "kb.write".into(), "learning.write".into()]),
+            false,
+            60_000,
+        )
+        .unwrap();
+    let mut direct_port = state.open_workspace_for_grant(&direct_grant).unwrap();
+    let dir_hook = dir.clone();
+    let dk_hook = direct_key.clone();
+    *state.pre_commit_hook.lock().unwrap() = Some(Arc::new(move || {
+        let mut ext_auth = AuthService::new("test-secret-p5-auth");
+        ext_auth
+            .load_and_merge_state(&dir_hook.join("auth_state.json"))
+            .unwrap();
+        ext_auth.revoke_principal(dk_hook.clone());
+        ext_auth
+            .save_state_to_file(&dir_hook.join("auth_state.json"))
+            .unwrap();
+    }));
+    let direct_res = direct_port.observe_multimodal_batch(
+        &hbllm_hcir_cognition::MultimodalBatch {
+            event_id: "direct-revoked".into(),
+            sensor: Some(hbllm_hcir_cognition::RawSensorStimulus {
+                sample: hbllm_hcir_cognition::SensorSample {
+                    sample_id: "ds1".into(),
+                    sensor_id: "th1".into(),
+                    value: Some(25.0),
+                    timestamp_ms: 1000,
+                    unit: "C".into(),
+                    reference_frame: "lab".into(),
+                    calibration_rev: 1,
+                    uncertainty: 0.2,
+                },
+                clock_domain: "mono".into(),
+            }),
+            ..Default::default()
+        },
+        &hbllm_hcir_cognition::MultimodalLearnerConfig::default(),
+    );
+    *state.pre_commit_hook.lock().unwrap() = None;
+    assert!(
+        direct_res.is_err(),
+        "direct ScopedWorkspacePort writer must deny revoked grant at commit lock"
+    );
+
+    // A4 #5: source_aliases collapses multiple client labels of one physical source to 1 source!
+    let alias_key = SessionKey {
+        tenant_id: "t-p5".into(),
+        workspace_id: "w-alias".into(),
+        principal_id: "eve".into(),
+    };
+    let alias_grant = state
+        .issue_local_grant(
+            alias_key,
+            BTreeSet::from(["kb.read".into(), "kb.write".into(), "learning.write".into()]),
+            false,
+            60_000,
+        )
+        .unwrap();
+    let mut alias_port = state.open_workspace_for_grant(&alias_grant).unwrap();
+    let mut alias_cfg = hbllm_hcir_cognition::MultimodalLearnerConfig::default();
+    alias_cfg
+        .source_aliases
+        .insert("th_usb_alias".into(), "phys_therm_0".into());
+    alias_cfg
+        .source_aliases
+        .insert("th_http_alias".into(), "phys_therm_0".into());
+    let oa1 = alias_port
+        .observe_multimodal_batch(
+            &hbllm_hcir_cognition::MultimodalBatch {
+                event_id: "al-1".into(),
+                sensor: Some(hbllm_hcir_cognition::RawSensorStimulus {
+                    sample: hbllm_hcir_cognition::SensorSample {
+                        sample_id: "as1".into(),
+                        sensor_id: "th_usb_alias".into(),
+                        value: Some(25.0),
+                        timestamp_ms: 1000,
+                        unit: "C".into(),
+                        reference_frame: "lab".into(),
+                        calibration_rev: 1,
+                        uncertainty: 0.2,
+                    },
+                    clock_domain: "mono".into(),
+                }),
+                ..Default::default()
+            },
+            &alias_cfg,
+        )
+        .unwrap();
+    let oa2 = alias_port
+        .observe_multimodal_batch(
+            &hbllm_hcir_cognition::MultimodalBatch {
+                event_id: "al-2".into(),
+                sensor: Some(hbllm_hcir_cognition::RawSensorStimulus {
+                    sample: hbllm_hcir_cognition::SensorSample {
+                        sample_id: "as2".into(),
+                        sensor_id: "th_http_alias".into(),
+                        value: Some(25.0),
+                        timestamp_ms: 5000,
+                        unit: "C".into(),
+                        reference_frame: "lab".into(),
+                        calibration_rev: 1,
+                        uncertainty: 0.2,
+                    },
+                    clock_domain: "mono".into(),
+                }),
+                ..Default::default()
+            },
+            &alias_cfg,
+        )
+        .unwrap();
+    assert_eq!(oa1.concept_id, oa2.concept_id);
+    let snap_al = alias_port.read_view().snapshot().unwrap();
+    let rec_al =
+        hbllm_hcir_cognition::node_to_concept(snap_al.get_node(&oa1.concept_id).unwrap()).unwrap();
+    assert_eq!(
+        rec_al.independent_sources.len(),
+        1,
+        "aliases of one physical sensor must collapse to 1 source: {:?}",
+        rec_al.independent_sources
+    );
 
     // Duplicate observation_id rejected on any subsequent effect!
     let intent_2 = EffectIntent {
@@ -557,7 +774,7 @@ fn p5_in_tx_revocation_cross_process_grant_and_trusted_effect_verification() {
         })
         .unwrap();
     assert!(owner
-        .reconcile_from_trusted_observation("op-bound-2", &obs_ok, "post-open-bad")
+        .reconcile_from_trusted_observation_id("op-bound-2", "obs-v1")
         .is_err());
     // Non-matching observation derives Failed (reward_emitted == false)!
     let obs_mismatch = TrustedObservationRecord {
@@ -565,8 +782,9 @@ fn p5_in_tx_revocation_cross_process_grant_and_trusted_effect_verification() {
         observed_postcondition_digest: "still-closed".into(),
         ..obs_ok
     };
+    owner.record_trusted_observation(obs_mismatch).unwrap();
     let failed = owner
-        .reconcile_from_trusted_observation("op-bound-2", &obs_mismatch, "post-open-bad")
+        .reconcile_from_trusted_observation_id("op-bound-2", "obs-v2")
         .unwrap();
     assert_eq!(failed.state, EffectLifecycleState::Failed);
     assert!(!failed.reward_emitted);
