@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
-"""Reproducible strict validator for additive `reports/migration-current/` closure tables.
+"""Reproducible strict validator for additive `reports/migration-current/` closure tables (`B3`).
 
 Checks:
 1. All baseline TSV keys in `HBLLM_Rust_Migration/audit/` match 1:1 with the corresponding
    `reports/migration-current/*.tsv` table (zero missing keys, zero extra keys, zero duplicates).
 2. Every row referencing a Rust owner file or test target resolves to a real path / real test
    identifier in `rust/`.
-3. `summary.json` counts match the exact row counts computed from the TSV files (rejects
+3. With `--test-outcomes`, joins referenced test names against actual executed `cargo test`
+   outcomes (rejects tests that were only discovered, skipped, ignored, or failed).
+4. `summary.json` counts match the exact row counts computed from the TSV files (rejects
    aggregate reports that hide missing or unverified rows).
+5. `--strict-release` additionally enforces candidate SHA, deep parity report flags
+   (`oracle_available`, `schema_valid`, `semantic_digest_cross_lang_match`,
+   `negative_controls_passed`), executed test outcomes, zero open/blocked/owner-review rows,
+   and exact retirement approval count (`103`).
 """
 
 from __future__ import annotations
@@ -37,25 +43,49 @@ def load_tsv(path: pathlib.Path) -> list[dict[str, str]]:
         return list(csv.DictReader(fh, delimiter="\t"))
 
 
+def parse_test_outcomes(path: pathlib.Path) -> dict[str, str]:
+    """Parse `cargo test` output lines (`test <name> ... ok|FAILED|ignored`) into status map."""
+    outcomes: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = line.strip()
+        if not s.startswith("test ") or " ... " not in s:
+            continue
+        left, right = s[5:].split(" ... ", 1)
+        name = left.strip()
+        status = right.strip().split()[0]
+        prev = outcomes.get(name)
+        if prev == "FAILED" or status == "FAILED":
+            outcomes[name] = "FAILED"
+        elif status == "ok":
+            outcomes[name] = "ok"
+        elif prev is None:
+            outcomes[name] = status
+    return outcomes
+
+
 def validate_all(
     *,
     discovered_tests: set[str] | None = None,
+    test_outcomes: dict[str, str] | None = None,
     expected_sha: str | None = None,
     strict_release: bool = False,
     parity_report: pathlib.Path | None = None,
 ) -> tuple[bool, dict]:
     errors: list[str] = []
+    mode = "source_symbol_fallback"
+    if test_outcomes is not None:
+        mode = "executed_test_outcomes"
+    elif discovered_tests is not None:
+        mode = "discovered_test_list"
+
     report: dict = {
         "tables": {},
         "discovery_records": 0,
-        "test_verification_mode": (
-            "discovered_test_list" if discovered_tests is not None else "source_symbol_fallback"
-        ),
+        "test_verification_mode": mode,
         "strict_release": strict_release,
         "errors": errors,
     }
 
-    # Pre-index Rust test file names & test function names for real identifier checks.
     rust_files = {str(p.relative_to(ROOT)) for p in (ROOT / "rust").rglob("*.rs")}
     rust_test_stems = {p.stem for p in (ROOT / "rust").rglob("tests/*.rs")}
     rust_all_text = "\n".join(
@@ -86,9 +116,9 @@ def validate_all(
         if extra:
             errors.append(f"{cur_name}: extra {len(extra)} unknown keys (e.g. {extra[:3]})")
 
-        # Validate referenced owner files & evidence test identifiers.
         missing_owners = 0
         missing_tests = 0
+        unpassed_tests = 0
         unresolved_rows = 0
         for row in cur_rows:
             owner = row.get("current_rust_owner", "")
@@ -102,14 +132,25 @@ def validate_all(
                     ident = part.split("::")[-1].strip()
                     if not ident:
                         continue
-                    if discovered_tests is not None:
+                    if test_outcomes is not None:
+                        hits = [
+                            st
+                            for tname, st in test_outcomes.items()
+                            if tname == ident or tname.endswith(f"::{ident}")
+                        ]
+                        if not hits:
+                            missing_tests += 1
+                        elif not any(st == "ok" for st in hits):
+                            unpassed_tests += 1
+                    elif discovered_tests is not None:
                         matched = any(
                             dt == ident or dt.endswith(f"::{ident}") for dt in discovered_tests
                         )
+                        if not matched:
+                            missing_tests += 1
                     else:
-                        matched = ident in rust_test_stems or ident in rust_all_text
-                    if not matched:
-                        missing_tests += 1
+                        if ident not in rust_test_stems and ident not in rust_all_text:
+                            missing_tests += 1
             disp_val = (
                 row.get("current_disposition")
                 or row.get("current_rust_disposition")
@@ -123,14 +164,17 @@ def validate_all(
             )
         if missing_tests:
             errors.append(
-                f"{cur_name}: {missing_tests} rows reference nonexistent Rust test identifier"
+                f"{cur_name}: {missing_tests} rows reference nonexistent/unexecuted Rust test identifier"
+            )
+        if unpassed_tests:
+            errors.append(
+                f"{cur_name}: {unpassed_tests} rows reference skipped/ignored/failed Rust test outcome"
             )
         if strict_release and unresolved_rows > 0:
             errors.append(
                 f"{cur_name}: strict_release rejected {unresolved_rows} unresolved/open/blocked rows"
             )
 
-        # Disposition breakdown
         disp_counts: dict[str, int] = {}
         for row in cur_rows:
             disp = (
@@ -147,10 +191,10 @@ def validate_all(
             "extra_keys": len(extra),
             "missing_owners": missing_owners,
             "missing_tests": missing_tests,
+            "unpassed_tests": unpassed_tests,
             "dispositions": disp_counts,
         }
 
-    # Discovery summary check (8 tables summing to 51,680)
     disc_path = CURRENT / "discovery_summary_51680.tsv"
     if not disc_path.exists():
         errors.append("missing discovery_summary_51680.tsv")
@@ -174,7 +218,6 @@ def validate_all(
         if total != 51_680:
             errors.append(f"discovery total mismatch: expected 51680, got {total}")
 
-    # Summary.json cross-check (reject aggregate drift hiding missing rows)
     summary_path = CURRENT / "summary.json"
     if summary_path.exists():
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -210,6 +253,10 @@ def validate_all(
         errors.append("missing summary.json")
 
     if strict_release:
+        if test_outcomes is None:
+            errors.append(
+                "strict_release requires --test-outcomes proving referenced tests actually passed"
+            )
         if parity_report is None or not parity_report.exists():
             errors.append(
                 "strict_release requires --parity-report pointing to a PASS parity JSON artifact"
@@ -221,16 +268,29 @@ def validate_all(
                 errors.append(
                     f"strict_release rejected behavioral_parity status={bp.get('status')!r}"
                 )
+            if not bp.get("schema_valid"):
+                errors.append("strict_release rejected parity report with schema_valid != true")
+            if not bp.get("semantic_digest_cross_lang_match"):
+                errors.append(
+                    "strict_release rejected parity report with semantic_digest_cross_lang_match != true"
+                )
+            if not bp.get("negative_controls_passed"):
+                errors.append(
+                    "strict_release rejected parity report without negative_controls_passed == true"
+                )
             if expected_sha and par.get("binary_build_sha") != expected_sha:
                 errors.append(
                     f"strict_release rejected stale parity binary_build_sha={par.get('binary_build_sha')!r}"
                 )
-        summary_p = CURRENT / "summary.json"
-        if summary_p.exists():
-            sdata = json.loads(summary_p.read_text(encoding="utf-8"))
+        if summary_path.exists():
+            sdata = json.loads(summary_path.read_text(encoding="utf-8"))
             if not sdata.get("retirement_approvals_signed", False):
                 errors.append(
                     "strict_release rejected unsigned retirement_approvals_signed in summary.json"
+                )
+            if sdata.get("retirement_approved_count", 0) != 103:
+                errors.append(
+                    f"strict_release rejected retirement_approved_count={sdata.get('retirement_approved_count', 0)} != 103"
                 )
 
     return len(errors) == 0, report
@@ -246,11 +306,16 @@ def main() -> int:
         type=pathlib.Path,
         help="File containing `cargo test -- --list` output for exact test verification",
     )
+    parser.add_argument(
+        "--test-outcomes",
+        type=pathlib.Path,
+        help="File containing executed `cargo test` output verifying actual `ok` outcomes",
+    )
     parser.add_argument("--expected-sha", help="Reject stale summary.json SHA")
     parser.add_argument(
         "--strict-release",
         action="store_true",
-        help="Fail on any open, blocked, or owner-review-required rows",
+        help="Fail on any open, blocked, owner-review, unexecuted, or unsigned retirement rows",
     )
     parser.add_argument(
         "--parity-report",
@@ -262,8 +327,10 @@ def main() -> int:
     if args.discovered_tests:
         raw_lines = args.discovered_tests.read_text(encoding="utf-8").splitlines()
         discovered = {ln.split(": test", 1)[0].strip() for ln in raw_lines if ln.endswith(": test")}
+    outcomes = parse_test_outcomes(args.test_outcomes) if args.test_outcomes else None
     ok, report = validate_all(
         discovered_tests=discovered,
+        test_outcomes=outcomes,
         expected_sha=args.expected_sha,
         strict_release=args.strict_release,
         parity_report=args.parity_report,
@@ -277,7 +344,7 @@ def main() -> int:
         )
         for name, info in report["tables"].items():
             print(
-                f"  {name}: {info['current_rows']}/{info['baseline_rows']} missing={info['missing_keys']} extra={info['extra_keys']} bad_owners={info['missing_owners']} bad_tests={info['missing_tests']}"
+                f"  {name}: {info['current_rows']}/{info['baseline_rows']} missing={info['missing_keys']} extra={info['extra_keys']} bad_owners={info['missing_owners']} bad_tests={info['missing_tests']} unpassed={info['unpassed_tests']}"
             )
         for err in report["errors"]:
             print(f"  ERROR: {err}", file=sys.stderr)

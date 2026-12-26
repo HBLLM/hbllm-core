@@ -353,7 +353,14 @@ impl InstructionStream {
         }
         let mut root = BTreeMap::new();
         root.insert("instructions".to_string(), HcirValue::List(ins_list));
-        HcirValue::Map(root).semantic_digest()
+        // Match Python `hbllm.hcir.sexpr_digest.semantic_digest`:
+        // prepend `HCIR_SEMANTIC_V1\n` and wrap the canonical map in `["stream", <tagged>]`.
+        let inner = HcirValue::Map(root).to_digest_json()?;
+        let wrapped = serde_json::json!(["stream", inner]);
+        let mut payload = Vec::from(b"HCIR_SEMANTIC_V1\n".as_slice());
+        serde_json::to_writer(&mut payload, &wrapped)
+            .map_err(|e| ParseError::new(e.to_string(), 0, 0))?;
+        Ok(blake3::hash(&payload).to_hex().to_string())
     }
 
     /// Exact BLAKE3 digest preserving stream/instruction IDs, author, and description.

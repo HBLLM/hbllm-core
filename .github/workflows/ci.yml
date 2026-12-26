@@ -184,6 +184,14 @@ jobs:
           python scripts/compare_python_rust_parity.py --self-test
           python scripts/compare_python_rust_parity.py --binary target/debug/hbllm-node --expected-sha "$(git rev-parse HEAD)" --require-oracle --out /tmp/parity_report.json
 
+      - name: Upload parity report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: parity-report
+          path: /tmp/parity_report.json
+          if-no-files-found: warn
+
       - name: Profile 32x32 cognitive cycle latency
         run: python -m hbllm bench profile --steps 20 --warmup 5 --strict
 

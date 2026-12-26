@@ -1,0 +1,34 @@
+{
+  "schema_version": "hbllm.eval_manifest.v1",
+  "dataset_kind": "deterministic_synthetic_only",
+  "third_party_recorded_datasets": "BLOCKED",
+  "physical_actuator_hardware": "BLOCKED",
+  "splits": {
+    "train": {
+      "seeds": [1, 2, 3, 4, 5],
+      "brightness_shifts": [0, 4],
+      "speaker_f0_offsets": [0.0],
+      "description": "Initial concept acquisition plus one repeated shifted observation (img_a_shift) used only to measure retention."
+    },
+    "val": {
+      "seeds": [101, 102],
+      "brightness_shifts": [8],
+      "speaker_f0_offsets": [28.0],
+      "description": "Hyperparameter sanity split disjoint from train and held-out."
+    },
+    "held_out": {
+      "seeds": [1, 2, 3, 4, 5],
+      "vision_unseen_brightness_shift": 14,
+      "vision_unseen_noise_offset": 700,
+      "speaker_unseen_f0_hz": 178.0,
+      "withheld_modality": "vision_for_audio_trained_concept",
+      "description": "Strictly disjoint unseen-view / unseen-speaker / unseen-object samples; duplicate BLAKE3 guard enforces zero overlap with train bytes."
+    }
+  },
+  "control_arms": [
+    "adaptive",
+    "frozen",
+    "shuffled",
+    "target_only"
+  ]
+}

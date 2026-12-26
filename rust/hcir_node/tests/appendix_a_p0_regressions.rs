@@ -233,13 +233,72 @@ fn p0_cu_027() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// MM-002: Multilingual Sinhala & Tamil lower natively without an English pivot.
+/// MM-002: Multilingual Sinhala, Tamil, and Latin lower natively through a single
+/// `NodeServerState` owner without an English pivot and persist across restart.
 #[test]
 fn p0_mm_002() {
+    let dir = tmp_dir("mm002");
+    let state = new_state(&dir);
+    let rw = state
+        .issue_local_grant(
+            key("t-mm002", "w", "alice"),
+            BTreeSet::from([
+                "kb.read".into(),
+                "kb.write".into(),
+                "learning.write".into(),
+                "turn.execute".into(),
+            ]),
+            false,
+            300_000,
+        )
+        .unwrap();
     let ir_si = lower_to_meaning_ir("වතුර", Some("si"));
     let ir_ta = lower_to_meaning_ir("நீர்", Some("ta"));
     assert_eq!(ir_si.tokens[0].surface, "වතුර");
     assert_eq!(ir_ta.tokens[0].surface, "நீர்");
+
+    // Public dialogue trace through single NodeServerState owner for all three scripts.
+    let mut first_receipt_digest = String::new();
+    for (idx, word) in ["වතුර", "நீர்", "aqua"].iter().enumerate() {
+        let rcpt = state
+            .process_dialogue(
+                &rw,
+                &IntegratedRequest {
+                    idempotency_key: format!("mm002-{idx}"),
+                    text_query: (*word).to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(rcpt.turn.meaning.tokens[0].surface, *word);
+        if idx == 0 {
+            first_receipt_digest = rcpt.turn.receipt_digest.clone();
+        }
+    }
+    // Restart owner and confirm replay matches preserved state and Unicode token.
+    let state2 = new_state(&dir);
+    let rw2 = state2
+        .issue_local_grant(
+            key("t-mm002", "w", "alice"),
+            BTreeSet::from(["kb.read".into(), "turn.execute".into()]),
+            false,
+            300_000,
+        )
+        .unwrap();
+    let replayed = state2
+        .process_dialogue(
+            &rw2,
+            &IntegratedRequest {
+                idempotency_key: "mm002-0".into(),
+                text_query: "වතුර".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(replayed.turn.meaning.tokens[0].surface, "වතුර");
+    assert_eq!(replayed.turn.receipt_digest, first_receipt_digest);
+    assert!(replayed.turn.replayed);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// MM-003: Self-echo utterances never corroborate beliefs or evidence.
@@ -302,7 +361,8 @@ fn p0_mm_014() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// MM-025: Modality weights default equally (no hardcoded WAV/visual precedence) & read-only rejects writes.
+/// MM-025: Modality weights default equally (no hardcoded WAV/visual precedence),
+/// authorized conflicting text+WAV accounts for every input observation, and read-only rejects writes.
 #[test]
 fn p0_mm_025() {
     let w = hbllm_hcir_cognition::ModalityWeights::default();
@@ -319,6 +379,14 @@ fn p0_mm_025() {
             300_000,
         )
         .unwrap();
+    let rw = state
+        .issue_local_grant(
+            key("t-mm025", "w", "bob"),
+            BTreeSet::from(["kb.read".into(), "kb.write".into(), "learning.write".into()]),
+            false,
+            300_000,
+        )
+        .unwrap();
     let req = IntegratedRequest {
         idempotency_key: "mm025".into(),
         text_query: "q".into(),
@@ -329,6 +397,98 @@ fn p0_mm_025() {
         ..Default::default()
     };
     assert!(state.process_dialogue(&ro, &req).is_err());
+
+    // Authorized text + WAV conflicting cues: seed two distinct concepts, then present
+    // text matching concept A with WAV matching concept B; both inputs must be recorded!
+    let mut port = state.open_workspace_for_grant(&rw).unwrap();
+    let cfg = hbllm_hcir_cognition::MultimodalLearnerConfig::default();
+    let core = hbllm_hcir_cognition::hbllm_perception_rs::ffi::NativePerceptionCore;
+    let wav_a = core
+        .synthesize_text_wav("kalo", 16_000, 125.0, 0.06)
+        .unwrap();
+    let wav_b = core
+        .synthesize_text_wav("vire", 16_000, 175.0, 0.06)
+        .unwrap();
+    port.observe_multimodal_batch(
+        &hbllm_hcir_cognition::MultimodalBatch {
+            event_id: "mm025-a".into(),
+            text: Some(hbllm_hcir_cognition::RawTextStimulus {
+                obs_id: "mm025-ta".into(),
+                source_id: "kbd".into(),
+                acquisition_ms: 1000,
+                clock_domain: "mono".into(),
+                text: "kalo".into(),
+                language_tag: "art".into(),
+                context_key: None,
+            }),
+            audio: Some(hbllm_hcir_cognition::RawAudioStimulus {
+                obs_id: "mm025-aa".into(),
+                source_id: "mic".into(),
+                acquisition_ms: 1010,
+                clock_domain: "mono".into(),
+                wav_bytes: wav_a,
+            }),
+            ..Default::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    port.observe_multimodal_batch(
+        &hbllm_hcir_cognition::MultimodalBatch {
+            event_id: "mm025-b".into(),
+            text: Some(hbllm_hcir_cognition::RawTextStimulus {
+                obs_id: "mm025-tb".into(),
+                source_id: "kbd".into(),
+                acquisition_ms: 5000,
+                clock_domain: "mono".into(),
+                text: "vire".into(),
+                language_tag: "art".into(),
+                context_key: None,
+            }),
+            audio: Some(hbllm_hcir_cognition::RawAudioStimulus {
+                obs_id: "mm025-ab".into(),
+                source_id: "mic".into(),
+                acquisition_ms: 5010,
+                clock_domain: "mono".into(),
+                wav_bytes: wav_b.clone(),
+            }),
+            ..Default::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    let conflict = port
+        .observe_multimodal_batch(
+            &hbllm_hcir_cognition::MultimodalBatch {
+                event_id: "mm025-conflict".into(),
+                text: Some(hbllm_hcir_cognition::RawTextStimulus {
+                    obs_id: "mm025-tc".into(),
+                    source_id: "kbd".into(),
+                    acquisition_ms: 9000,
+                    clock_domain: "mono".into(),
+                    text: "kalo".into(),
+                    language_tag: "art".into(),
+                    context_key: None,
+                }),
+                audio: Some(hbllm_hcir_cognition::RawAudioStimulus {
+                    obs_id: "mm025-ac".into(),
+                    source_id: "mic".into(),
+                    acquisition_ms: 9010,
+                    clock_domain: "mono".into(),
+                    wav_bytes: wav_b,
+                }),
+                ..Default::default()
+            },
+            &cfg,
+        )
+        .unwrap();
+    let snap = port.read_view().snapshot().unwrap();
+    assert!(snap.get_node("obs:mm025-tc").is_some());
+    assert!(snap.get_node("obs:mm025-ac").is_some());
+    assert!(
+        conflict.competing_hypotheses.len() >= 2,
+        "conflicting text+WAV cues must expose competing hypotheses: {conflict:?}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

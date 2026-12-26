@@ -670,8 +670,13 @@ fn run() -> Result<String, String> {
                 .read_view()
                 .node_count()
                 .map_err(|e| format!("{e:?}"))?;
+            let digest_before_replay = port2
+                .read_view()
+                .snapshot()
+                .map_err(|e| format!("{e:?}"))?
+                .canonical_hash();
 
-            // Replay identical first event -> must return replayed=true & zero extra nodes!
+            // Replay identical first event -> must return replayed=true & identical full graph digest!
             let f00 = &fix["concepts"][0]["forms"][0];
             let replay_out = port2.observe_multimodal_batch(
                 &MultimodalBatch {
@@ -700,10 +705,16 @@ fn run() -> Result<String, String> {
                 .read_view()
                 .node_count()
                 .map_err(|e| format!("{e:?}"))?;
+            let digest_after_replay = port2
+                .read_view()
+                .snapshot()
+                .map_err(|e| format!("{e:?}"))?
+                .canonical_hash();
 
-            // Evaluate permission cases dynamically.
+            // Evaluate permission cases dynamically (full canonical_hash check, not node count!).
             let mut permission_outcomes: BTreeMap<String, String> = BTreeMap::new();
             let mut denied_extra_writes = 0usize;
+            let mut denied_graph_digest_unchanged = true;
             for pcase in fix["permission_cases"]
                 .as_array()
                 .ok_or("permission_cases must be array")?
@@ -734,10 +745,11 @@ fn run() -> Result<String, String> {
                 let ok = require_permission(&g, req_perm).is_ok();
                 if !ok && req_perm == OperationPermission::LearningWrite {
                     let mut p_denied = state2.open_workspace_for_grant(&g)?;
-                    let before = p_denied
+                    let before_h = p_denied
                         .read_view()
-                        .node_count()
-                        .map_err(|e| format!("{e:?}"))?;
+                        .snapshot()
+                        .map_err(|e| format!("{e:?}"))?
+                        .canonical_hash();
                     let denied_res = p_denied.observe_multimodal_batch(
                         &MultimodalBatch {
                             event_id: format!("denied-{pid}"),
@@ -757,11 +769,15 @@ fn run() -> Result<String, String> {
                     if denied_res.is_ok() {
                         return Err("unauthorized learning write unexpectedly succeeded".into());
                     }
-                    let after = p_denied
+                    let after_h = p_denied
                         .read_view()
-                        .node_count()
-                        .map_err(|e| format!("{e:?}"))?;
-                    denied_extra_writes += after.saturating_sub(before);
+                        .snapshot()
+                        .map_err(|e| format!("{e:?}"))?
+                        .canonical_hash();
+                    if after_h != before_h {
+                        denied_graph_digest_unchanged = false;
+                        denied_extra_writes += 1;
+                    }
                 }
                 permission_outcomes.insert(
                     pid,
@@ -772,6 +788,50 @@ fn run() -> Result<String, String> {
                     },
                 );
             }
+
+            // Positive control in isolated workspace: authorized write MUST mutate canonical_hash!
+            let pos_grant = state2.issue_local_grant(
+                SessionKey {
+                    tenant_id: cfg.tenant_id.clone(),
+                    workspace_id: format!("{}-pos-ctrl", cfg.workspace_id),
+                    principal_id: "pos-ctrl".to_string(),
+                },
+                BTreeSet::from([
+                    "kb.read".to_string(),
+                    "kb.write".to_string(),
+                    "learning.write".to_string(),
+                ]),
+                false,
+                60_000,
+            )?;
+            let mut pos_port = state2.open_workspace_for_grant(&pos_grant)?;
+            let pos_before = pos_port
+                .read_view()
+                .snapshot()
+                .map_err(|e| format!("{e:?}"))?
+                .canonical_hash();
+            pos_port.observe_multimodal_batch(
+                &MultimodalBatch {
+                    event_id: "pos-ctrl-ev".into(),
+                    text: Some(RawTextStimulus {
+                        obs_id: "pos-ctrl-obs".into(),
+                        source_id: "parity-fixture".into(),
+                        acquisition_ms: 12_000,
+                        clock_domain: "mono".into(),
+                        text: "pos_ctrl_marker".into(),
+                        language_tag: "art".into(),
+                        context_key: None,
+                    }),
+                    ..Default::default()
+                },
+                &mm_cfg,
+            )?;
+            let pos_after = pos_port
+                .read_view()
+                .snapshot()
+                .map_err(|e| format!("{e:?}"))?
+                .canonical_hash();
+            let positive_control_mutated = pos_after != pos_before;
 
             // Evaluate queries on the restarted workspace using alias normalization (not opaque IDs!).
             let rv = port2.read_view();
@@ -802,6 +862,7 @@ fn run() -> Result<String, String> {
             }
 
             serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": "hbllm.parity_result.v2",
                 "build_sha": env!("HBLLM_BUILD_SHA"),
                 "opcodes_sorted": opcodes_sorted,
                 "valid_stream_accepted": valid_stream_accepted,
@@ -810,20 +871,70 @@ fn run() -> Result<String, String> {
                 "queries": queries_out,
                 "permission_outcomes": permission_outcomes,
                 "denied_extra_writes": denied_extra_writes,
+                "denied_graph_digest_unchanged": denied_graph_digest_unchanged,
+                "positive_control_mutated": positive_control_mutated,
                 "restart_persisted": replayed_cid == replay_event_cid && !replay_event_cid.is_empty(),
                 "replay_idempotent": replayed,
                 "replay_node_delta": nodes_after_replay.saturating_sub(nodes_before_replay),
+                "replay_graph_digest_unchanged": digest_after_replay == digest_before_replay,
             }))
             .map_err(|e| e.to_string())
         }
         "eval-multimodal" => {
+            fn dir_size_recursive(path: &Path) -> u64 {
+                let Ok(rd) = fs::read_dir(path) else {
+                    return 0;
+                };
+                let mut total = 0u64;
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if let Ok(md) = entry.metadata() {
+                        if md.is_dir() {
+                            total += dir_size_recursive(&p);
+                        } else {
+                            total += md.len();
+                        }
+                    }
+                }
+                total
+            }
+            fn wilson_95(k: usize, n: usize) -> (f64, f64) {
+                if n == 0 {
+                    return (0.0, 0.0);
+                }
+                let z = 1.959_964f64;
+                let nf = n as f64;
+                let p = k as f64 / nf;
+                let denom = 1.0 + z * z / nf;
+                let center = (p + z * z / (2.0 * nf)) / denom;
+                let half = (z * ((p * (1.0 - p) + z * z / (4.0 * nf)) / nf).sqrt()) / denom;
+                (
+                    ((center - half).max(0.0) * 10_000.0).round() / 10_000.0,
+                    ((center + half).min(1.0) * 10_000.0).round() / 10_000.0,
+                )
+            }
+            fn pct(vals: &mut [f64], q: usize) -> f64 {
+                if vals.is_empty() {
+                    return 0.0;
+                }
+                vals.sort_by(|a, b| a.total_cmp(b));
+                let idx = ((vals.len() * q) / 100).min(vals.len() - 1);
+                (vals[idx] * 100.0).round() / 100.0
+            }
+
             let out_path = args.get(2).map(PathBuf::from);
             let mm_cfg = MultimodalLearnerConfig::default();
             let core = NativePerceptionCore;
-            let mut latencies_ms: Vec<f64> = Vec::new();
+            let mut decode_ms: Vec<f64> = Vec::new();
+            let mut query_ms: Vec<f64> = Vec::new();
+            let mut commit_ms: Vec<f64> = Vec::new();
+            let mut recovery_ms: Vec<f64> = Vec::new();
+            let mut e2e_ms: Vec<f64> = Vec::new();
             let mut brier_sq: Vec<f64> = Vec::new();
-            let mut cls_ok = 0usize;
-            let mut cls_tot = 0usize;
+            let mut trials: Vec<serde_json::Value> = Vec::new();
+
+            let mut unseen_ok = 0usize;
+            let mut unseen_tot = 0usize;
             let mut xfer_ok = 0usize;
             let mut xfer_tot = 0usize;
             let mut retain_ok = 0usize;
@@ -836,9 +947,21 @@ fn run() -> Result<String, String> {
             let mut merge_trials = 0usize;
             let mut false_splits = 0usize;
             let mut split_trials = 0usize;
+            let mut frozen_ok = 0usize;
+            let mut shuffled_ok = 0usize;
+            let mut target_only_ok = 0usize;
+            let mut control_tot = 0usize;
             let mut disk_bytes_list: Vec<u64> = Vec::new();
-            let mut node_counts: Vec<usize> = Vec::new();
+            let mut high_water_nodes: Vec<usize> = Vec::new();
             let mut modes_report: Vec<serde_json::Value> = Vec::new();
+
+            // Warmup iterations (excluded from reported latency percentiles; B2 #4).
+            for w in 0..3u64 {
+                let tmp_img = render_synthetic_rgba(48, 48, [16, 20, 24], [200, 70, 60], 0, 0, w);
+                let _ = core.visual_descriptor_from_rgba(&tmp_img, 48, 48)?;
+                let tmp_wav = core.synthesize_text_wav("kalo", 16_000, 128.0, 0.06)?;
+                let _ = core.speech_frames_from_wav_robust(&tmp_wav, true)?;
+            }
 
             for seed in 1..=5u64 {
                 let d =
@@ -864,6 +987,16 @@ fn run() -> Result<String, String> {
                     render_synthetic_rgba(48, 48, [16, 20, 24], [220, 60, 50], 0, 0, seed * 10 + 1);
                 let img_a_shift =
                     render_synthetic_rgba(48, 48, [16, 20, 24], [220, 60, 50], 0, 4, seed * 10 + 2);
+                // Strictly disjoint held-out view (never seen in training!).
+                let img_a_heldout = render_synthetic_rgba(
+                    48,
+                    48,
+                    [16, 20, 24],
+                    [220, 60, 50],
+                    0,
+                    14,
+                    seed * 10 + 700,
+                );
                 let img_b =
                     render_synthetic_rgba(48, 48, [16, 20, 24], [30, 200, 90], 1, 0, seed * 10 + 3);
                 let img_unseen =
@@ -875,8 +1008,31 @@ fn run() -> Result<String, String> {
                 let wav_b =
                     core.synthesize_text_wav("vire", 16_000, 140.0 + seed as f32 * 2.0, 0.06)?;
 
+                // Duplicate-bytes train/held-out split leak guard (B2 #1)!
+                let train_digests: BTreeSet<String> =
+                    [&img_a, &img_a_shift, &img_b, &wav_a, &wav_b]
+                        .iter()
+                        .map(|b| blake3::hash(b).to_hex().to_string())
+                        .collect();
+                for (name, hbytes) in [
+                    ("img_a_heldout", &img_a_heldout),
+                    ("img_unseen", &img_unseen),
+                    ("wav_a_spk2", &wav_a_spk2),
+                ] {
+                    let h = blake3::hash(hbytes).to_hex().to_string();
+                    if train_digests.contains(&h) {
+                        return Err(format!("eval split leak detected for {name}"));
+                    }
+                }
+
+                // Separate decode measurement
+                let td0 = Instant::now();
+                let _ = core.visual_descriptor_from_rgba(&img_a, 48, 48)?;
+                decode_ms.push(td0.elapsed().as_secs_f64() * 1000.0);
+
                 // 1. Sound-first lifecycle
-                let t0 = Instant::now();
+                let te0 = Instant::now();
+                let tc0 = Instant::now();
                 let o_snd = MultimodalCycleLearner::observe_batch_fused(
                     &mut rt,
                     &MultimodalBatch {
@@ -894,8 +1050,10 @@ fn run() -> Result<String, String> {
                     None,
                 )
                 .map_err(|e| format!("s{seed}:o_snd: {e}"))?;
-                latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-                // Bind delayed view + written name
+                commit_ms.push(tc0.elapsed().as_secs_f64() * 1000.0);
+                e2e_ms.push(te0.elapsed().as_secs_f64() * 1000.0);
+
+                // Bind delayed view + written name (adaptive arm gets full view+shift; frozen arm does NOT get shift)
                 MultimodalCycleLearner::attach_to_concept_guarded(
                     &mut rt,
                     &format!("s{seed}-att"),
@@ -915,7 +1073,7 @@ fn run() -> Result<String, String> {
                         source_id: "mic1".into(),
                         acquisition_ms: 1100,
                         clock_domain: "mono".into(),
-                        wav_bytes: wav_a,
+                        wav_bytes: wav_a.clone(),
                     }),
                     "art",
                     None,
@@ -928,8 +1086,6 @@ fn run() -> Result<String, String> {
                     },
                     None,
                 )?;
-                // 2. Vision-first distinct concept
-                let t1 = Instant::now();
                 let o_vis = MultimodalCycleLearner::observe_batch_fused(
                     &mut rt,
                     &MultimodalBatch {
@@ -941,14 +1097,14 @@ fn run() -> Result<String, String> {
                             clock_domain: "mono".into(),
                             width: 48,
                             height: 48,
-                            rgba: img_b,
+                            rgba: img_b.clone(),
                         }),
                         audio: Some(RawAudioStimulus {
                             obs_id: format!("a{seed}-b"),
                             source_id: "mic1".into(),
                             acquisition_ms: 4000,
                             clock_domain: "mono".into(),
-                            wav_bytes: wav_b,
+                            wav_bytes: wav_b.clone(),
                         }),
                         ..Default::default()
                     },
@@ -956,12 +1112,10 @@ fn run() -> Result<String, String> {
                     None,
                 )
                 .map_err(|e| format!("s{seed}:o_vis: {e}"))?;
-                latencies_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
                 merge_trials += 1;
                 if o_vis.concept_id == o_snd.concept_id {
                     false_merges += 1;
                 }
-                // Lighting shift of concept A should attach to o_snd (not split!).
                 let o_shift = MultimodalCycleLearner::observe_batch_fused(
                     &mut rt,
                     &MultimodalBatch {
@@ -985,7 +1139,6 @@ fn run() -> Result<String, String> {
                 if o_shift.concept_id != o_snd.concept_id {
                     false_splits += 1;
                 }
-                // 3. Sensor-first concept
                 let o_sen = MultimodalCycleLearner::observe_batch_fused(
                     &mut rt,
                     &MultimodalBatch {
@@ -1009,7 +1162,6 @@ fn run() -> Result<String, String> {
                     None,
                 )
                 .map_err(|e| format!("s{seed}:o_sen: {e}"))?;
-                // 4. Text-first unseen Unicode symbol
                 let o_txt = MultimodalCycleLearner::observe_batch_fused(
                     &mut rt,
                     &MultimodalBatch {
@@ -1030,7 +1182,132 @@ fn run() -> Result<String, String> {
                 )
                 .map_err(|e| format!("s{seed}:o_txt: {e}"))?;
 
-                // Simulated effect + independent trusted observation verification
+                let mut peak_nc = rt
+                    .workspace()
+                    .read_view()
+                    .node_count()
+                    .map_err(|e| format!("{e:?}"))?;
+
+                // Paired control arms (frozen, shuffled, target_only) evaluated on exact same held-out sample!
+                let mk_ctrl_rt = |tag: &str| -> Result<(PathBuf, WorkspaceRuntime), String> {
+                    let cd = d.join(tag);
+                    fs::create_dir_all(&cd).map_err(|e| e.to_string())?;
+                    let ch = Host::new();
+                    ch.set_access("eval-t", "eval-w", "eval-p", true)
+                        .map_err(|e| format!("{e:?}"))?;
+                    let (crt, _) = WorkspaceRuntime::open_or_init(
+                        ch,
+                        "eval-t",
+                        "eval-w",
+                        "eval-p",
+                        cd.join("ws.snap"),
+                        vec![],
+                        &BTreeSet::new(),
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
+                    Ok((cd, crt))
+                };
+                // Frozen arm: single initial prototype only (no shift update)
+                let (_d_fr, mut rt_fr) = mk_ctrl_rt("frozen")?;
+                let fr_a = MultimodalCycleLearner::observe_batch_fused(
+                    &mut rt_fr,
+                    &MultimodalBatch {
+                        event_id: "fr-a".into(),
+                        vision: Some(RawVisionStimulus {
+                            obs_id: "fr-va".into(),
+                            source_id: "cam1".into(),
+                            acquisition_ms: 1000,
+                            clock_domain: "mono".into(),
+                            width: 48,
+                            height: 48,
+                            rgba: img_a.clone(),
+                        }),
+                        ..Default::default()
+                    },
+                    &mm_cfg,
+                    None,
+                )?;
+                let q_fr = MultimodalCycleLearner::query_visual(
+                    &rt_fr.workspace().read_view(),
+                    "qfr",
+                    &img_a_heldout,
+                    48,
+                    48,
+                    &mm_cfg,
+                )?;
+                if q_fr.concept_id.as_deref() == Some(fr_a.concept_id.as_str()) {
+                    frozen_ok += 1;
+                }
+                // Shuffled arm: audio_a wrongly attached to vision_b
+                let (_d_sh, mut rt_sh) = mk_ctrl_rt("shuffled")?;
+                let sh_b = MultimodalCycleLearner::observe_batch_fused(
+                    &mut rt_sh,
+                    &MultimodalBatch {
+                        event_id: "sh-b".into(),
+                        vision: Some(RawVisionStimulus {
+                            obs_id: "sh-vb".into(),
+                            source_id: "cam1".into(),
+                            acquisition_ms: 1000,
+                            clock_domain: "mono".into(),
+                            width: 48,
+                            height: 48,
+                            rgba: img_b,
+                        }),
+                        audio: Some(RawAudioStimulus {
+                            obs_id: "sh-ab".into(),
+                            source_id: "mic1".into(),
+                            acquisition_ms: 1000,
+                            clock_domain: "mono".into(),
+                            wav_bytes: wav_a,
+                        }),
+                        ..Default::default()
+                    },
+                    &mm_cfg,
+                    None,
+                )?;
+                let q_sh = MultimodalCycleLearner::query_visual(
+                    &rt_sh.workspace().read_view(),
+                    "qsh",
+                    &img_a_heldout,
+                    48,
+                    48,
+                    &mm_cfg,
+                )?;
+                if q_sh.concept_id.as_deref() == Some(sh_b.concept_id.as_str()) {
+                    shuffled_ok += 1;
+                }
+                // Target-only arm: no visual training for sound concept -> cross-modal vision query must abstain!
+                let (_d_to, mut rt_to) = mk_ctrl_rt("target_only")?;
+                let _to_a = MultimodalCycleLearner::observe_batch_fused(
+                    &mut rt_to,
+                    &MultimodalBatch {
+                        event_id: "to-a".into(),
+                        audio: Some(RawAudioStimulus {
+                            obs_id: "to-aa".into(),
+                            source_id: "mic1".into(),
+                            acquisition_ms: 1000,
+                            clock_domain: "mono".into(),
+                            wav_bytes: wav_b,
+                        }),
+                        ..Default::default()
+                    },
+                    &mm_cfg,
+                    None,
+                )?;
+                let q_to = MultimodalCycleLearner::query_visual(
+                    &rt_to.workspace().read_view(),
+                    "qto",
+                    &img_a_heldout,
+                    48,
+                    48,
+                    &mm_cfg,
+                )?;
+                if !q_to.abstained {
+                    target_only_ok += 1;
+                }
+                control_tot += 1;
+
+                // Simulated effect + trusted observation verification strictly by ID (A4)
                 let eff_owner = DeviceDispatchOwner::open(d.join("effects.json"))?;
                 let dgen = eff_owner.grant_device("sim-dev", "eval-t/eval-w", "eval-p");
                 eff_owner.register_trusted_source("sim-sensor")?;
@@ -1052,25 +1329,26 @@ fn run() -> Result<String, String> {
                     None,
                     &|_| TransportOutcome::AckReported("ack".into()),
                 )?;
-                let verified = eff_owner.reconcile_from_trusted_observation(
+                eff_owner.record_trusted_observation(TrustedObservationRecord {
+                    observation_id: format!("ev-obs-{seed}"),
+                    partition_key: "eval-t/eval-w".into(),
+                    actuator_id: "sim-dev".into(),
+                    device_generation: dgen,
+                    source_id: "sim-sensor".into(),
+                    observed_at_ms: 15_050,
+                    allowed_use: "live_verification".into(),
+                    observed_postcondition_digest: "post-ok".into(),
+                    simulated: false,
+                })?;
+                let verified = eff_owner.reconcile_from_trusted_observation_id(
                     &intent.operation_id,
-                    &TrustedObservationRecord {
-                        observation_id: format!("ev-obs-{seed}"),
-                        partition_key: "eval-t/eval-w".into(),
-                        actuator_id: "sim-dev".into(),
-                        device_generation: dgen,
-                        source_id: "sim-sensor".into(),
-                        observed_at_ms: 15_050,
-                        allowed_use: "live_verification".into(),
-                        observed_postcondition_digest: "post-ok".into(),
-                        simulated: false,
-                    },
-                    "post-ok",
+                    &format!("ev-obs-{seed}"),
                 )?;
                 assert_eq!(verified.state, EffectLifecycleState::Verified);
 
-                // Full workspace restart!
+                // Full workspace restart + recovery timing!
                 drop(rt);
+                let tr0 = Instant::now();
                 let host2 = Host::new();
                 host2
                     .set_access("eval-t", "eval-w", "eval-p", true)
@@ -1085,30 +1363,71 @@ fn run() -> Result<String, String> {
                     &BTreeSet::new(),
                 )
                 .map_err(|e| format!("s{seed}:restart_open: {e:?}"))?;
+                recovery_ms.push(tr0.elapsed().as_secs_f64() * 1000.0);
                 let rv = rt2.workspace().read_view();
 
-                // Held-out cross-modal queries (speaker 2 audio + lighting shift visual + Kelvin + unseen abstention)
+                // 1) Held-out unseen speaker audio transfer
+                let tq0 = Instant::now();
                 let qa = MultimodalCycleLearner::query_audio_only(&rv, "qa", &wav_a_spk2, &mm_cfg)?;
+                query_ms.push(tq0.elapsed().as_secs_f64() * 1000.0);
                 let a_hit = qa.concept_id.as_deref() == Some(o_snd.concept_id.as_str());
-                cls_tot += 1;
+                unseen_tot += 1;
                 xfer_tot += 1;
                 if a_hit {
-                    cls_ok += 1;
+                    unseen_ok += 1;
                     xfer_ok += 1;
                 }
                 brier_sq.push((qa.confidence - f64::from(u8::from(a_hit))).powi(2));
+                trials.push(serde_json::json!({
+                    "trial_id": format!("s{seed}_audio_unseen_spk"),
+                    "split": "held_out", "arm": "adaptive", "seed": seed,
+                    "expected": o_snd.concept_id, "predicted": qa.concept_id,
+                    "correct": a_hit, "confidence": qa.confidence, "abstained": qa.abstained,
+                    "competing_count": qa.ambiguous_candidates.len(),
+                    "evidence_obs_ids": qa.evidence_obs_ids,
+                }));
 
-                let qv =
-                    MultimodalCycleLearner::query_visual(&rv, "qv", &img_a_shift, 48, 48, &mm_cfg)?;
-                let v_hit = qv.concept_id.as_deref() == Some(o_snd.concept_id.as_str());
-                cls_tot += 1;
+                // 2) Held-out genuinely unseen view (brightness +14, distinct noise seed)
+                let tq1 = Instant::now();
+                let qv_u = MultimodalCycleLearner::query_visual(
+                    &rv,
+                    "qv_u",
+                    &img_a_heldout,
+                    48,
+                    48,
+                    &mm_cfg,
+                )?;
+                query_ms.push(tq1.elapsed().as_secs_f64() * 1000.0);
+                let vu_hit = qv_u.concept_id.as_deref() == Some(o_snd.concept_id.as_str());
+                unseen_tot += 1;
                 xfer_tot += 1;
-                if v_hit {
-                    cls_ok += 1;
+                if vu_hit {
+                    unseen_ok += 1;
                     xfer_ok += 1;
                 }
-                brier_sq.push((qv.confidence - f64::from(u8::from(v_hit))).powi(2));
+                brier_sq.push((qv_u.confidence - f64::from(u8::from(vu_hit))).powi(2));
+                trials.push(serde_json::json!({
+                    "trial_id": format!("s{seed}_vision_unseen_view"),
+                    "split": "held_out", "arm": "adaptive", "seed": seed,
+                    "expected": o_snd.concept_id, "predicted": qv_u.concept_id,
+                    "correct": vu_hit, "confidence": qv_u.confidence, "abstained": qv_u.abstained,
+                    "competing_count": qv_u.ambiguous_candidates.len(),
+                    "evidence_obs_ids": qv_u.evidence_obs_ids,
+                }));
 
+                // 3) Retention checks (seen shifted view + Kelvin equivalent + Unicode symbol)
+                let qv_r = MultimodalCycleLearner::query_visual(
+                    &rv,
+                    "qv_r",
+                    &img_a_shift,
+                    48,
+                    48,
+                    &mm_cfg,
+                )?;
+                retain_tot += 1;
+                if qv_r.concept_id.as_deref() == Some(o_snd.concept_id.as_str()) {
+                    retain_ok += 1;
+                }
                 let qs = MultimodalCycleLearner::query_sensor_only(
                     &rv,
                     "qs",
@@ -1123,20 +1442,17 @@ fn run() -> Result<String, String> {
                         uncertainty: 0.2,
                     },
                 )?;
-                let s_hit = qs.concept_id.as_deref() == Some(o_sen.concept_id.as_str());
-                cls_tot += 1;
                 retain_tot += 1;
-                if s_hit {
-                    cls_ok += 1;
+                if qs.concept_id.as_deref() == Some(o_sen.concept_id.as_str()) {
                     retain_ok += 1;
                 }
-
                 let qt = MultimodalCycleLearner::query_text_only(&rv, "qt", "◈⟡", Some("glyph"))?;
                 retain_tot += 1;
                 if qt.concept_id.as_deref() == Some(o_txt.concept_id.as_str()) {
                     retain_ok += 1;
                 }
 
+                // 4) Unseen object abstention
                 let qu =
                     MultimodalCycleLearner::query_visual(&rv, "qu", &img_unseen, 48, 48, &mm_cfg)?;
                 abst_tot += 1;
@@ -1144,7 +1460,7 @@ fn run() -> Result<String, String> {
                     abst_ok += 1;
                 }
 
-                // Correction effectiveness after restart
+                // 5) Correction effectiveness after restart
                 MultimodalCycleLearner::correct_name_binding(
                     &mut rt2,
                     "kalo",
@@ -1166,54 +1482,92 @@ fn run() -> Result<String, String> {
                     corr_ok += 1;
                 }
 
-                let nc = rt2
+                let nc_end = rt2
                     .workspace()
                     .read_view()
                     .node_count()
                     .map_err(|e| format!("{e:?}"))?;
-                node_counts.push(nc);
-                let bytes = fs::read_dir(&d)
-                    .map_err(|e| e.to_string())?
-                    .filter_map(|e| e.ok().and_then(|x| x.metadata().ok()).map(|m| m.len()))
-                    .sum::<u64>();
-                disk_bytes_list.push(bytes);
+                peak_nc = peak_nc.max(nc_end);
+                high_water_nodes.push(peak_nc);
+                // Measure recursive bytes on the adaptive workspace dir (exclude sibling ctrl dirs).
+                let main_bytes = fs::metadata(&snap).map(|m| m.len()).unwrap_or(0)
+                    + dir_size_recursive(&d.join("effects.json"));
+                let total_bytes = dir_size_recursive(&d);
+                disk_bytes_list.push(total_bytes);
                 modes_report.push(serde_json::json!({
                     "seed": seed,
                     "sound_first_id": o_snd.concept_id,
                     "vision_first_id": o_vis.concept_id,
                     "sensor_first_id": o_sen.concept_id,
                     "text_first_id": o_txt.concept_id,
-                    "node_count": nc,
-                    "disk_bytes": bytes,
+                    "high_water_node_count": peak_nc,
+                    "adaptive_snap_bytes": main_bytes,
+                    "recursive_dir_bytes": total_bytes,
                 }));
                 let _ = fs::remove_dir_all(&d);
             }
 
-            latencies_ms.sort_by(|a, b| a.total_cmp(b));
-            let p50 = latencies_ms[latencies_ms.len() / 2];
-            let p95 = latencies_ms[((latencies_ms.len() * 95) / 100).min(latencies_ms.len() - 1)];
             let brier = brier_sq.iter().sum::<f64>() / brier_sq.len().max(1) as f64;
             let report = serde_json::json!({
-                "schema_version": "hbllm.multimodal_eval.v1",
+                "schema_version": "hbllm.multimodal_eval.v2",
+                "manifest_path": "tests/fixtures/eval_manifest.json",
                 "build_sha": env!("HBLLM_BUILD_SHA"),
                 "seeds": 5,
+                "warmup_iterations": 3,
                 "dataset_kind": "deterministic_synthetic_only",
                 "third_party_recorded_datasets": "BLOCKED",
                 "physical_actuator_hardware": "BLOCKED",
+                "split_leak_guard": "PASS",
                 "metrics": {
-                    "classification_accuracy": cls_ok as f64 / cls_tot.max(1) as f64,
+                    "unseen_generalization": {
+                        "correct": unseen_ok, "total": unseen_tot,
+                        "rate": unseen_ok as f64 / unseen_tot.max(1) as f64,
+                        "wilson_95_ci": wilson_95(unseen_ok, unseen_tot),
+                    },
+                    "cross_modal_transfer": {
+                        "correct": xfer_ok, "total": xfer_tot,
+                        "rate": xfer_ok as f64 / xfer_tot.max(1) as f64,
+                        "wilson_95_ci": wilson_95(xfer_ok, xfer_tot),
+                    },
+                    "retention_after_restart": {
+                        "correct": retain_ok, "total": retain_tot,
+                        "rate": retain_ok as f64 / retain_tot.max(1) as f64,
+                        "wilson_95_ci": wilson_95(retain_ok, retain_tot),
+                    },
+                    "correction_effectiveness": {
+                        "correct": corr_ok, "total": corr_tot,
+                        "rate": corr_ok as f64 / corr_tot.max(1) as f64,
+                        "wilson_95_ci": wilson_95(corr_ok, corr_tot),
+                    },
+                    "abstention_accuracy": {
+                        "correct": abst_ok, "total": abst_tot,
+                        "rate": abst_ok as f64 / abst_tot.max(1) as f64,
+                        "wilson_95_ci": wilson_95(abst_ok, abst_tot),
+                    },
+                    "control_arms": {
+                        "frozen_hit_rate": frozen_ok as f64 / control_tot.max(1) as f64,
+                        "shuffled_hit_rate": shuffled_ok as f64 / control_tot.max(1) as f64,
+                        "target_only_false_positive_rate": target_only_ok as f64 / control_tot.max(1) as f64,
+                    },
                     "brier_calibration_error": (brier * 10_000.0).round() / 10_000.0,
                     "false_merge_rate": false_merges as f64 / merge_trials.max(1) as f64,
                     "false_split_rate": false_splits as f64 / split_trials.max(1) as f64,
-                    "cross_modal_transfer_accuracy": xfer_ok as f64 / xfer_tot.max(1) as f64,
-                    "retention_after_restart_rate": retain_ok as f64 / retain_tot.max(1) as f64,
-                    "correction_effectiveness_rate": corr_ok as f64 / corr_tot.max(1) as f64,
-                    "abstention_accuracy": abst_ok as f64 / abst_tot.max(1) as f64,
-                    "latency_ms_p50": (p50 * 100.0).round() / 100.0,
-                    "latency_ms_p95": (p95 * 100.0).round() / 100.0,
-                    "disk_bytes_mean": disk_bytes_list.iter().sum::<u64>() / disk_bytes_list.len().max(1) as u64,
-                    "peak_node_count_mean": node_counts.iter().sum::<usize>() / node_counts.len().max(1),
+                    "timings_ms": {
+                        "decode_p50": pct(&mut decode_ms, 50),
+                        "decode_p95": pct(&mut decode_ms, 95),
+                        "query_p50": pct(&mut query_ms, 50),
+                        "query_p95": pct(&mut query_ms, 95),
+                        "commit_p50": pct(&mut commit_ms, 50),
+                        "commit_p95": pct(&mut commit_ms, 95),
+                        "recovery_p50": pct(&mut recovery_ms, 50),
+                        "recovery_p95": pct(&mut recovery_ms, 95),
+                        "end_to_end_p50": pct(&mut e2e_ms, 50),
+                        "end_to_end_p95": pct(&mut e2e_ms, 95),
+                    },
+                    "recursive_disk_bytes_mean": disk_bytes_list.iter().sum::<u64>() / disk_bytes_list.len().max(1) as u64,
+                    "high_water_node_count_mean": high_water_nodes.iter().sum::<usize>() / high_water_nodes.len().max(1),
                 },
+                "trials": trials,
                 "runs": modes_report,
             });
             let pretty = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
