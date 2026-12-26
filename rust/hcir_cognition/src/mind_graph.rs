@@ -20,6 +20,7 @@ use hbllm_hcir_graph::{FastEdge, FastNode, GraphState};
 use hbllm_hcir_kernel::{
     KernelError, Partition, PreferenceEntry, ReadView, RESERVED_PREFERENCE_METADATA_KEYS,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::learning::{PromotedSkill, PromotionGovernor, DEFAULT_NEGATIVE_EVIDENCE_SUSPEND};
 use crate::modalities::{TrackedObject, VisionPipeline};
@@ -2003,6 +2004,108 @@ fn recompute_concept_from_obs(
     Ok(rec)
 }
 
+/// Combined sensor sufficient statistics `(unit, mean, uncertainty, count)`.
+pub type CombinedSensorStats = (Option<String>, Option<f64>, Option<f64>, u64);
+
+/// Combine sensor sufficient statistics `(unit, mean, uncertainty, count)` symmetrically
+/// when raw `OBSERVED_AS` observation records are unavailable (`Phase 4 #14`, `V29`).
+/// Uses exact count-weighted SI mean and pooled standard error of the mean.
+pub fn combine_sensor_sufficient_stats(
+    rec_a: &ConceptRecord,
+    rec_b: &ConceptRecord,
+) -> Result<CombinedSensorStats, String> {
+    match (rec_a.sensor_mean, rec_b.sensor_mean) {
+        (Some(ma), Some(mb)) => {
+            let ua = rec_a
+                .sensor_unit
+                .as_deref()
+                .ok_or_else(|| "sensor merge rejected: operand A missing unit".to_string())?;
+            let ub = rec_b
+                .sensor_unit
+                .as_deref()
+                .ok_or_else(|| "sensor merge rejected: operand B missing unit".to_string())?;
+            let ca = rec_a.sensor_count;
+            let cb = rec_b.sensor_count;
+            if ca == 0 || cb == 0 {
+                return Err(
+                    "sensor merge rejected: non-zero sample count required with sensor mean"
+                        .to_string(),
+                );
+            }
+            let (Some(unc_a), Some(unc_b)) = (rec_a.sensor_uncertainty, rec_b.sensor_uncertainty)
+            else {
+                return Err(
+                    "sensor merge rejected: missing uncertainty on sufficient statistics"
+                        .to_string(),
+                );
+            };
+            if !ma.is_finite()
+                || !mb.is_finite()
+                || !unc_a.is_finite()
+                || !unc_b.is_finite()
+                || unc_a < 0.0
+                || unc_b < 0.0
+            {
+                return Err("sensor merge rejected: non-finite or negative statistics".to_string());
+            }
+            let (ka, ma_si, ua_si) = normalize_sensor_unit_value(ua, ma, unc_a);
+            let (kb, mb_si, ub_si) = normalize_sensor_unit_value(ub, mb, unc_b);
+            if ka != kb || (ka == "custom" && ua != ub) {
+                return Err(format!("incompatible sensor units {ua:?} vs {ub:?}"));
+            }
+            let caf = ca as f64;
+            let cbf = cb as f64;
+            let tot_f = caf + cbf;
+            let mean_si = (caf * ma_si + cbf * mb_si) / tot_f;
+            let unc_si = (caf * ua_si).hypot(cbf * ub_si) / tot_f;
+            let out_unit = if ua == ub {
+                ua
+            } else {
+                match ka {
+                    "temperature" => "K",
+                    "length" => "m",
+                    "pressure" => "Pa",
+                    _ => ua,
+                }
+            };
+            let (out_mean, out_unc) = if out_unit == ua && ua == ub {
+                match ua {
+                    "C" => (mean_si - 273.15, unc_si),
+                    "F" => (
+                        (mean_si - 273.15) * (9.0 / 5.0) + 32.0,
+                        unc_si * (9.0 / 5.0),
+                    ),
+                    "cm" => (mean_si * 100.0, unc_si * 100.0),
+                    "mm" => (mean_si * 1_000.0, unc_si * 1_000.0),
+                    "kPa" => (mean_si * 0.001, unc_si * 0.001),
+                    _ => (mean_si, unc_si),
+                }
+            } else {
+                (mean_si, unc_si)
+            };
+            Ok((
+                Some(out_unit.to_string()),
+                Some(out_mean),
+                Some(out_unc),
+                ca.saturating_add(cb),
+            ))
+        }
+        (Some(ma), None) => Ok((
+            rec_a.sensor_unit.clone(),
+            Some(ma),
+            rec_a.sensor_uncertainty,
+            rec_a.sensor_count,
+        )),
+        (None, Some(mb)) => Ok((
+            rec_b.sensor_unit.clone(),
+            Some(mb),
+            rec_b.sensor_uncertainty,
+            rec_b.sensor_count,
+        )),
+        (None, None) => Ok((None, None, None, 0)),
+    }
+}
+
 /// Reversible, evidence-preserving concept merge (`A2`):
 /// - Requires both concepts to be `ACTIVE` and distinct.
 /// - Deduplicates shared `OBSERVED_AS` observations by `obs_id` (zero double counting!).
@@ -2131,12 +2234,11 @@ pub fn merge_concepts_in_graph(
             .take(MAX_AUDIO_PROTOTYPES)
             .collect();
         r.audio_prototype = r.audio_prototypes.first().cloned().unwrap_or_default();
-        r.sensor_unit = rec_a
-            .sensor_unit
-            .clone()
-            .or_else(|| rec_b.sensor_unit.clone());
-        r.sensor_mean = rec_a.sensor_mean.or(rec_b.sensor_mean);
-        r.sensor_uncertainty = rec_a.sensor_uncertainty.or(rec_b.sensor_uncertainty);
+        let (su, sm, sunc, scnt) = combine_sensor_sufficient_stats(&rec_a, &rec_b)?;
+        r.sensor_unit = su;
+        r.sensor_mean = sm;
+        r.sensor_uncertainty = sunc;
+        r.sensor_count = scnt;
         r.independent_sources = rec_a
             .independent_sources
             .union(&rec_b.independent_sources)
@@ -2150,13 +2252,11 @@ pub fn merge_concepts_in_graph(
     if all_obs.iter().all(|o| o.modality != "sensor")
         && (rec_a.sensor_mean.is_some() || rec_b.sensor_mean.is_some())
     {
-        merged.sensor_count = rec_a.sensor_count.saturating_add(rec_b.sensor_count);
-        merged.sensor_unit = rec_a
-            .sensor_unit
-            .clone()
-            .or_else(|| rec_b.sensor_unit.clone());
-        merged.sensor_mean = rec_a.sensor_mean.or(rec_b.sensor_mean);
-        merged.sensor_uncertainty = rec_a.sensor_uncertainty.or(rec_b.sensor_uncertainty);
+        let (su, sm, sunc, scnt) = combine_sensor_sufficient_stats(&rec_a, &rec_b)?;
+        merged.sensor_unit = su;
+        merged.sensor_mean = sm;
+        merged.sensor_uncertainty = sunc;
+        merged.sensor_count = scnt;
     }
 
     let mut merged_node = concept_to_node(&merged)?;
@@ -2523,38 +2623,40 @@ pub fn extract_acoustic_segment_codes(mfcc_frames: &[Vec<f32>]) -> Vec<u8> {
     codes
 }
 
-fn is_combining_or_virama(c: char) -> bool {
-    let cp = u32::from(c);
-    (0x0300..=0x036F).contains(&cp)
-        || (0x0DCA..=0x0DDF).contains(&cp) // Sinhala dependent vowel signs & al-lakuna
-        || (0x0BCD..=0x0BCD).contains(&cp) // Tamil pulli/virama
-        || (0x0BBE..=0x0BCC).contains(&cp) // Tamil dependent vowel signs
-        || cp == 0x200D // ZWJ
+/// Distinct Unicode text representations kept strictly separate (`Phase 4 #15`, `V30`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct UnicodeTextViews {
+    pub byte_len: usize,
+    pub scalar_values: Vec<char>,
+    pub grapheme_clusters: Vec<Vec<String>>,
+    pub grapheme_bigrams: Vec<String>,
+    pub codepoint_bigrams: Vec<String>,
 }
 
-/// Segment text into word-boundary-preserving grapheme-like clusters (keeping Sinhala/Tamil
-/// combining marks attached to base letters; zero hardcoded language lexicon; `B2 #6`).
+/// Segment text into whitespace-delimited words of UAX #29 extended grapheme clusters
+/// via the maintained `unicode-segmentation` crate (`Phase 4 #15`, `V30`).
+/// Zero hardcoded language lexicon or character table.
 pub fn segment_grapheme_clusters(text: &str) -> Vec<Vec<String>> {
+    use unicode_segmentation::UnicodeSegmentation;
     let mut words = Vec::new();
     for raw_word in text.split_whitespace() {
-        let mut clusters: Vec<String> = Vec::new();
-        let mut join_next = false;
-        for ch in raw_word.chars() {
-            if let Some(last) = clusters.last_mut() {
-                if join_next || is_combining_or_virama(ch) {
-                    last.push(ch);
-                    join_next = matches!(ch, '\u{0DCA}' | '\u{0BCD}' | '\u{200D}');
-                    continue;
-                }
-            }
-            clusters.push(ch.to_string());
-            join_next = false;
-        }
+        let clusters: Vec<String> = raw_word.graphemes(true).map(str::to_string).collect();
         if !clusters.is_empty() {
             words.push(clusters);
         }
     }
     words
+}
+
+/// Expose distinct byte, Unicode scalar, extended grapheme, and bigram views (`Phase 4 #15`).
+pub fn segment_unicode_views(text: &str) -> UnicodeTextViews {
+    UnicodeTextViews {
+        byte_len: text.len(),
+        scalar_values: text.chars().collect(),
+        grapheme_clusters: segment_grapheme_clusters(text),
+        grapheme_bigrams: discover_grapheme_bigrams(text),
+        codepoint_bigrams: discover_codepoint_bigrams(text),
+    }
 }
 
 /// Explicit code-point bigram feature extractor (does not cross word boundaries; `B2 #6`).

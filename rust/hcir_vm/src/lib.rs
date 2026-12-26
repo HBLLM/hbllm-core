@@ -25,9 +25,10 @@ pub use capabilities::{
     CapabilityOutcome, CapabilitySyscallRouter, NativeCapabilityRegistry, ALL_84_CAPABILITY_NAMES,
 };
 pub use effects::{
-    ActionValidationGateway, AfterReserveHook, DeviceDispatchOwner, EffectIntent,
-    EffectLifecycleState, EffectOperationLedger, EffectRecord, IndependentOutcomeEvidence,
-    TransportOutcome, TrustedObservationRecord,
+    ActionDispatchHandle, ActionValidationGateway, AfterReserveHook, DeviceDispatchOwner,
+    EffectIntent, EffectLifecycleState, EffectOperationLedger, EffectRecord,
+    IndependentOutcomeEvidence, ObservationIngestorHandle, ReconciliationHandle,
+    RewardIssuanceHandle, SourceAdminHandle, TransportOutcome, TrustedObservationRecord,
 };
 pub use executive::{
     BusEvent, ConsolidationBatch, ConsolidationRun, ConsolidationState, EpistemicSupport, EventBus,

@@ -391,6 +391,7 @@ dependencies = [
  "hbllm_structure_matcher",
  "serde",
  "serde_json",
+ "unicode-segmentation",
 ]
 
 [[package]]

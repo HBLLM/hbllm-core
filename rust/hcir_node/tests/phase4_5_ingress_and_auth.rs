@@ -471,10 +471,14 @@ fn p5_in_tx_revocation_cross_process_grant_and_trusted_effect_verification() {
         .unwrap();
     assert_eq!(snap.nodes_of_type("concept_node").len(), 0);
 
-    // Phase 5 #39–45 + A4: Trusted runtime observation effect verification by ID (no caller bool!).
-    let owner = DeviceDispatchOwner::open(dir.join("effects.json")).unwrap();
+    // Phase 5 #39–45 + Phase 2 #8: Separated observation/reconciliation/reward handles (no caller bool!).
+    let owner = Arc::new(DeviceDispatchOwner::open(dir.join("effects.json")).unwrap());
     let gen = owner.grant_device("valve-1", "t-p5/w-p5", "carol");
-    owner.register_trusted_source("flow-sensor-1").unwrap();
+    let src_admin = owner.source_admin_handle();
+    let obs_ing = owner.observation_ingestor_handle(Some("t-p5/w-p5".into()));
+    let reconciler = owner.reconciliation_handle();
+    let rewarder = owner.reward_issuance_handle();
+    src_admin.register_source("flow-sensor-1").unwrap();
     let now = 10_000u64;
     let payload_json = r#"{"cmd":"open"}"#.to_string();
     let intent = EffectIntent {
@@ -488,7 +492,8 @@ fn p5_in_tx_revocation_cross_process_grant_and_trusted_effect_verification() {
         simulated: false,
     };
     owner
-        .dispatch(&intent, now, None, &|_| {
+        .action_dispatch_handle()
+        .dispatch_with_postcondition(&intent, None, now, None, &|_| {
             TransportOutcome::AckReported("ack".into())
         })
         .unwrap();
@@ -503,9 +508,10 @@ fn p5_in_tx_revocation_cross_process_grant_and_trusted_effect_verification() {
         observed_postcondition_digest: "post-open-ok".into(),
         simulated: false,
     };
+    obs_ing.ingest(obs_ok.clone()).unwrap();
     assert!(
-        owner
-            .reconcile_from_trusted_observation("op-unbound", &obs_ok, "post-open-ok")
+        reconciler
+            .reconcile_by_ref("t-p5/w-p5", "op-unbound", "obs-v1")
             .is_err(),
         "unbound effect intent must fail trusted-observation verification"
     );
@@ -515,51 +521,69 @@ fn p5_in_tx_revocation_cross_process_grant_and_trusted_effect_verification() {
         ..intent.clone()
     };
     owner
+        .action_dispatch_handle()
         .dispatch_with_postcondition(&intent_bound, Some("post-open-ok"), now, None, &|_| {
             TransportOutcome::AckReported("ack".into())
         })
         .unwrap();
 
-    // Reject pre-operation timestamp, simulated, self_output, unknown allowed_use, unregistered source, wrong postcondition expectation.
+    // Combined insert+verify API is disabled in production!
+    #[allow(deprecated)]
+    let combined_err =
+        owner.reconcile_from_trusted_observation("op-bound", &obs_ok, "post-open-ok");
+    assert!(combined_err.is_err());
+
+    // Reject pre-operation timestamp, simulated, self_output, unknown allowed_use, unregistered source.
     let mut pre_op = obs_ok.clone();
     pre_op.observation_id = "obs-pre-op".into();
     pre_op.observed_at_ms = now - 1;
-    assert!(owner
-        .reconcile_from_trusted_observation("op-bound", &pre_op, "post-open-ok")
+    obs_ing.ingest(pre_op).unwrap();
+    assert!(reconciler
+        .reconcile_by_ref("t-p5/w-p5", "op-bound", "obs-pre-op")
         .is_err());
     let mut sim_obs = obs_ok.clone();
     sim_obs.observation_id = "obs-sim".into();
     sim_obs.simulated = true;
-    assert!(owner
-        .reconcile_from_trusted_observation("op-bound", &sim_obs, "post-open-ok")
+    obs_ing.ingest(sim_obs).unwrap();
+    assert!(reconciler
+        .reconcile_by_ref("t-p5/w-p5", "op-bound", "obs-sim")
         .is_err());
     let mut self_obs = obs_ok.clone();
     self_obs.observation_id = "obs-self".into();
     self_obs.allowed_use = "self_output".into();
-    assert!(owner
-        .reconcile_from_trusted_observation("op-bound", &self_obs, "post-open-ok")
+    obs_ing.ingest(self_obs).unwrap();
+    assert!(reconciler
+        .reconcile_by_ref("t-p5/w-p5", "op-bound", "obs-self")
         .is_err());
     let mut unk_use = obs_ok.clone();
     unk_use.observation_id = "obs-unk".into();
     unk_use.allowed_use = "unlisted_claim".into();
-    assert!(owner
-        .reconcile_from_trusted_observation("op-bound", &unk_use, "post-open-ok")
+    obs_ing.ingest(unk_use).unwrap();
+    assert!(reconciler
+        .reconcile_by_ref("t-p5/w-p5", "op-bound", "obs-unk")
         .is_err());
     let mut untrusted_src = obs_ok.clone();
     untrusted_src.observation_id = "obs-untrusted".into();
     untrusted_src.source_id = "rogue-sensor".into();
-    assert!(owner.record_trusted_observation(untrusted_src).is_err());
-    assert!(owner
-        .reconcile_from_trusted_observation("op-bound", &obs_ok, "wrong-digest")
-        .is_err());
+    assert!(obs_ing.ingest(untrusted_src).is_err());
+    // Cross-partition ingest rejected by scoped handle!
+    let mut xpart = obs_ok.clone();
+    xpart.observation_id = "obs-xpart".into();
+    xpart.partition_key = "other/ws".into();
+    assert!(obs_ing.ingest(xpart).is_err());
 
-    // Valid matching trusted observation recorded & verified strictly by ID derives Verified + single reward!
-    owner.record_trusted_observation(obs_ok.clone()).unwrap();
-    let verified = owner
-        .reconcile_from_trusted_observation_id("op-bound", "obs-v1")
+    // Valid matching trusted observation verified strictly by scoped ref + explicit reward once!
+    let verified = reconciler
+        .reconcile_by_ref("t-p5/w-p5", "op-bound", "obs-v1")
         .unwrap();
     assert_eq!(verified.state, EffectLifecycleState::Verified);
-    assert!(verified.reward_emitted);
+    assert!(!verified.reward_emitted);
+    assert!(rewarder
+        .issue_once("t-p5/w-p5", "op-bound", now + 60)
+        .unwrap());
+    assert!(!rewarder
+        .issue_once("t-p5/w-p5", "op-bound", now + 61)
+        .unwrap());
 
     // A4 #4: Simulated, Denied, and Expired retries with non-empty expected_postcondition_digest
     // return identical non-rewarding outcomes (0 sends) and reject changed digest!

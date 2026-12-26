@@ -325,7 +325,13 @@ fn g04_a08_pause_after_reserve_revoke_lost_ack_and_restart_default_deny() {
         .reconcile_from_trusted_observation_id("op-lost-1", "obs-valve-1")
         .expect("reconcile by trusted observation id");
     assert_eq!(reconciled.state, EffectLifecycleState::Verified);
-    assert!(reconciled.reward_emitted);
+    assert!(!reconciled.reward_emitted);
+    assert!(owner
+        .issue_verified_reward_once("t1/w1", "op-lost-1", 1_550)
+        .unwrap());
+    assert!(!owner
+        .issue_verified_reward_once("t1/w1", "op-lost-1", 1_551)
+        .unwrap());
     assert_eq!(reconciled.evidence_id.as_deref(), Some("obs-valve-1"));
 
     // 3. Restart restores default-deny ownership!
@@ -706,7 +712,13 @@ fn c2_effect_ledger_protects_unknown_and_rejects_mismatched_retries() {
         .reconcile_from_trusted_observation_id("op-c2-1", "sensor-obs-99-ok")
         .unwrap();
     assert_eq!(done.state, EffectLifecycleState::Verified);
-    assert!(done.reward_emitted);
+    assert!(!done.reward_emitted);
+    assert!(owner
+        .issue_verified_reward_once("t1/w1", "op-c2-1", 1_250)
+        .unwrap());
+    assert!(!owner
+        .issue_verified_reward_once("t1/w1", "op-c2-1", 1_251)
+        .unwrap());
     // Reusing the same observation_id or late conflicting reconciliation is rejected!
     assert!(owner
         .reconcile_from_trusted_observation_id("op-c2-1", "sensor-obs-99-ok")

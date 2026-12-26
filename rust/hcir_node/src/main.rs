@@ -1307,10 +1307,14 @@ fn run() -> Result<String, String> {
                 }
                 control_tot += 1;
 
-                // Simulated effect + trusted observation verification strictly by ID (A4)
-                let eff_owner = DeviceDispatchOwner::open(d.join("effects.json"))?;
+                // Simulated effect + separated trusted observation verification handles (Phase 2 #8)
+                let eff_owner = Arc::new(DeviceDispatchOwner::open(d.join("effects.json"))?);
                 let dgen = eff_owner.grant_device("sim-dev", "eval-t/eval-w", "eval-p");
-                eff_owner.register_trusted_source("sim-sensor")?;
+                let src_admin = eff_owner.source_admin_handle();
+                let obs_ing = eff_owner.observation_ingestor_handle(Some("eval-t/eval-w".into()));
+                let reconciler = eff_owner.reconciliation_handle();
+                let rewarder = eff_owner.reward_issuance_handle();
+                src_admin.register_source("sim-sensor")?;
                 let pjson = r#"{"cmd":"ping"}"#.to_string();
                 let intent = EffectIntent {
                     operation_id: format!("ev-op-{seed}"),
@@ -1322,14 +1326,12 @@ fn run() -> Result<String, String> {
                     deadline_ms: 20_000,
                     simulated: false,
                 };
-                eff_owner.dispatch_with_postcondition(
-                    &intent,
-                    Some("post-ok"),
-                    15_000,
-                    None,
-                    &|_| TransportOutcome::AckReported("ack".into()),
-                )?;
-                eff_owner.record_trusted_observation(TrustedObservationRecord {
+                eff_owner
+                    .action_dispatch_handle()
+                    .dispatch_with_postcondition(&intent, Some("post-ok"), 15_000, None, &|_| {
+                        TransportOutcome::AckReported("ack".into())
+                    })?;
+                obs_ing.ingest(TrustedObservationRecord {
                     observation_id: format!("ev-obs-{seed}"),
                     partition_key: "eval-t/eval-w".into(),
                     actuator_id: "sim-dev".into(),
@@ -1340,11 +1342,15 @@ fn run() -> Result<String, String> {
                     observed_postcondition_digest: "post-ok".into(),
                     simulated: false,
                 })?;
-                let verified = eff_owner.reconcile_from_trusted_observation_id(
+                let verified = reconciler.reconcile_by_ref(
+                    "eval-t/eval-w",
                     &intent.operation_id,
                     &format!("ev-obs-{seed}"),
                 )?;
                 assert_eq!(verified.state, EffectLifecycleState::Verified);
+                assert!(!verified.reward_emitted);
+                assert!(rewarder.issue_once("eval-t/eval-w", &intent.operation_id, 15_060)?);
+                assert!(!rewarder.issue_once("eval-t/eval-w", &intent.operation_id, 15_061)?);
 
                 // Full workspace restart + recovery timing!
                 drop(rt);

@@ -211,8 +211,109 @@ struct DispatchState {
     ledger: EffectOperationLedger,
     observations_path: PathBuf,
     observations: BTreeMap<String, TrustedObservationRecord>,
+    rewards_path: PathBuf,
+    rewards_issued: BTreeMap<String, u64>,
     trusted_sources: BTreeSet<String>,
     ownership: BTreeMap<String, OwnershipGrant>,
+}
+
+/// Unforgeable separated capability handle: action dispatch ONLY (`Phase 2 #8`).
+/// Cannot register sources, ingest observations, reconcile outcomes, or issue rewards.
+#[derive(Clone)]
+pub struct ActionDispatchHandle {
+    owner: Arc<DeviceDispatchOwner>,
+}
+
+impl ActionDispatchHandle {
+    pub fn dispatch_with_postcondition(
+        &self,
+        intent: &EffectIntent,
+        expected_postcondition_digest: Option<&str>,
+        now_ms: u64,
+        after_reserve_hook: Option<&AfterReserveHook>,
+        transport: &dyn Fn(&EffectIntent) -> TransportOutcome,
+    ) -> Result<EffectRecord, String> {
+        self.owner.dispatch_with_postcondition(
+            intent,
+            expected_postcondition_digest,
+            now_ms,
+            after_reserve_hook,
+            transport,
+        )
+    }
+}
+
+/// Unforgeable separated capability handle: trusted source registration ONLY (`Phase 2 #8`).
+#[derive(Clone)]
+pub struct SourceAdminHandle {
+    owner: Arc<DeviceDispatchOwner>,
+}
+
+impl SourceAdminHandle {
+    pub fn register_source(&self, source_id: &str) -> Result<(), String> {
+        self.owner.register_trusted_source(source_id)
+    }
+
+    pub fn revoke_source(&self, source_id: &str) {
+        self.owner.revoke_trusted_source(source_id);
+    }
+}
+
+/// Unforgeable separated capability handle: independent sensor observation ingestion ONLY (`Phase 2 #8`).
+#[derive(Clone)]
+pub struct ObservationIngestorHandle {
+    owner: Arc<DeviceDispatchOwner>,
+    allowed_partition_key: Option<String>,
+}
+
+impl ObservationIngestorHandle {
+    pub fn ingest(&self, obs: TrustedObservationRecord) -> Result<(), String> {
+        if let Some(ref pk) = self.allowed_partition_key {
+            if &obs.partition_key != pk {
+                return Err(format!(
+                    "observation partition mismatch: handle scoped to {pk:?}, got {:?}",
+                    obs.partition_key
+                ));
+            }
+        }
+        self.owner.record_trusted_observation(obs)
+    }
+}
+
+/// Unforgeable separated capability handle: outcome reconciliation by scoped observation ID ONLY (`Phase 2 #8`).
+#[derive(Clone)]
+pub struct ReconciliationHandle {
+    owner: Arc<DeviceDispatchOwner>,
+}
+
+impl ReconciliationHandle {
+    pub fn reconcile_by_ref(
+        &self,
+        partition_key: &str,
+        operation_id: &str,
+        observation_id: &str,
+    ) -> Result<EffectRecord, String> {
+        self.owner
+            .reconcile_scoped_observation_id(partition_key, operation_id, observation_id)
+    }
+}
+
+/// Unforgeable separated capability handle: exactly-once reward issuance ONLY (`Phase 2 #8`, `V25`).
+#[derive(Clone)]
+pub struct RewardIssuanceHandle {
+    owner: Arc<DeviceDispatchOwner>,
+}
+
+impl RewardIssuanceHandle {
+    pub fn issue_once(
+        &self,
+        partition_key: &str,
+        operation_id: &str,
+        now_ms: u64,
+    ) -> Result<bool, String> {
+        self.owner
+            .issue_verified_reward_once(partition_key, operation_id, now_ms)
+    }
 }
 
 fn is_eligible_verification_use(allowed_use: &str) -> bool {
@@ -234,16 +335,138 @@ impl DeviceDispatchOwner {
         } else {
             BTreeMap::new()
         };
+        let rewards_path = lp.with_extension("rewards.json");
+        let rewards_issued = if rewards_path.exists() {
+            let raw = fs::read_to_string(&rewards_path).map_err(|e| e.to_string())?;
+            serde_json::from_str(&raw).map_err(|e| e.to_string())?
+        } else {
+            BTreeMap::new()
+        };
         let ledger = EffectOperationLedger::open_or_create(lp)?;
         Ok(Self {
             inner: Mutex::new(DispatchState {
                 ledger,
                 observations_path,
                 observations,
+                rewards_path,
+                rewards_issued,
                 trusted_sources: BTreeSet::new(),
                 ownership: BTreeMap::new(),
             }),
         })
+    }
+
+    /// Issue separated capability handles (`Phase 2 #8`).
+    pub fn action_dispatch_handle(self: &Arc<Self>) -> ActionDispatchHandle {
+        ActionDispatchHandle {
+            owner: Arc::clone(self),
+        }
+    }
+
+    pub fn source_admin_handle(self: &Arc<Self>) -> SourceAdminHandle {
+        SourceAdminHandle {
+            owner: Arc::clone(self),
+        }
+    }
+
+    pub fn observation_ingestor_handle(
+        self: &Arc<Self>,
+        partition_key: Option<String>,
+    ) -> ObservationIngestorHandle {
+        ObservationIngestorHandle {
+            owner: Arc::clone(self),
+            allowed_partition_key: partition_key,
+        }
+    }
+
+    pub fn reconciliation_handle(self: &Arc<Self>) -> ReconciliationHandle {
+        ReconciliationHandle {
+            owner: Arc::clone(self),
+        }
+    }
+
+    pub fn reward_issuance_handle(self: &Arc<Self>) -> RewardIssuanceHandle {
+        RewardIssuanceHandle {
+            owner: Arc::clone(self),
+        }
+    }
+
+    fn persist_rewards_atomic(path: &Path, map: &BTreeMap<String, u64>) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        let tmp = path.with_extension(format!("rew.tmp.{}", std::process::id()));
+        let bytes = serde_json::to_vec_pretty(map).map_err(|e| e.to_string())?;
+        {
+            let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(&bytes).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
+        }
+        fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        sync_parent(path)?;
+        Ok(())
+    }
+
+    /// Revoke a previously authorized observation source identity (`Phase 2 #8`).
+    pub fn revoke_trusted_source(&self, source_id: &str) {
+        self.inner.lock().trusted_sources.remove(source_id);
+    }
+
+    /// Reconcile strictly within `partition_key` resolving evidence by `observation_id`,
+    /// transitioning matching effects to `Verified` WITHOUT issuing reward yet.
+    /// Reward emission requires [`Self::issue_verified_reward_once`] via `RewardIssuanceHandle`.
+    pub fn reconcile_scoped_observation_id(
+        &self,
+        partition_key: &str,
+        operation_id: &str,
+        observation_id: &str,
+    ) -> Result<EffectRecord, String> {
+        {
+            let st = self.inner.lock();
+            let rec = st
+                .ledger
+                .get(operation_id)
+                .ok_or_else(|| format!("unknown operation_id {operation_id:?}"))?;
+            if rec.partition_key != partition_key {
+                return Err("cross-partition reconciliation denied".into());
+            }
+        }
+        self.reconcile_from_trusted_observation_id(operation_id, observation_id)
+    }
+
+    /// Issue reward strictly ONCE per verified non-simulated effect across restarts (`V25`).
+    /// Returns `Ok(true)` on first issuance, `Ok(false)` on duplicate/replay attempt.
+    pub fn issue_verified_reward_once(
+        &self,
+        partition_key: &str,
+        operation_id: &str,
+        now_ms: u64,
+    ) -> Result<bool, String> {
+        let mut st = self.inner.lock();
+        let Some(mut rec) = st.ledger.get(operation_id).cloned() else {
+            return Err(format!("unknown operation_id {operation_id:?}"));
+        };
+        if rec.partition_key != partition_key {
+            return Err("cross-partition reward issuance denied".into());
+        }
+        if rec.state != EffectLifecycleState::Verified {
+            return Err(format!(
+                "reward denied: operation {operation_id:?} in state {:?} is not Verified",
+                rec.state
+            ));
+        }
+        if st.rewards_issued.contains_key(operation_id) || rec.reward_emitted {
+            return Ok(false);
+        }
+        let mut next_rewards = st.rewards_issued.clone();
+        next_rewards.insert(operation_id.to_string(), now_ms);
+        Self::persist_rewards_atomic(&st.rewards_path, &next_rewards)?;
+        st.rewards_issued = next_rewards;
+        rec.reward_emitted = true;
+        st.ledger.upsert_and_persist(rec)?;
+        Ok(true)
     }
 
     fn persist_observations_atomic(
@@ -496,7 +719,8 @@ impl DeviceDispatchOwner {
         } else {
             EffectLifecycleState::Failed
         };
-        rec.reward_emitted = matched;
+        // Phase 2 #8: reconciliation NEVER auto-issues reward; caller must hold RewardIssuanceHandle!
+        rec.reward_emitted = false;
         rec.detail = Some(format!(
             "runtime_derived_match={matched} source={} obs={}",
             obs.source_id, obs.observation_id
@@ -505,44 +729,22 @@ impl DeviceDispatchOwner {
         Ok(rec)
     }
 
-    /// Derive postcondition verification internally from a trusted runtime observation
-    /// (`Phase 5 #39–45`, `A4`): rejects unknown `allowed_use` and unregistered sources,
-    /// records the observation if new, and verifies strictly by ID.
+    /// Disabled combined insert+verify method (`Phase 2 #8`): production callers must
+    /// separate `ObservationIngestorHandle::ingest` -> `ReconciliationHandle::reconcile_by_ref`
+    /// -> `RewardIssuanceHandle::issue_once`.
+    #[deprecated(
+        note = "combined insert+verify disabled; use separated ObservationIngestorHandle + ReconciliationHandle + RewardIssuanceHandle"
+    )]
     pub fn reconcile_from_trusted_observation(
         &self,
-        operation_id: &str,
-        obs: &TrustedObservationRecord,
-        expected_postcondition_digest: &str,
+        _operation_id: &str,
+        _obs: &TrustedObservationRecord,
+        _expected_postcondition_digest: &str,
     ) -> Result<EffectRecord, String> {
-        if expected_postcondition_digest.trim().is_empty() {
-            return Err("expected_postcondition_digest required".into());
-        }
-        if obs.simulated || !is_eligible_verification_use(&obs.allowed_use) {
-            return Err("observation ineligible for live effect verification".into());
-        }
-        {
-            let st = self.inner.lock();
-            let rec = st
-                .ledger
-                .get(operation_id)
-                .ok_or_else(|| format!("unknown operation_id {operation_id:?}"))?;
-            if rec.expected_postcondition_digest.as_deref() != Some(expected_postcondition_digest) {
-                return Err("expected postcondition digest does not match bound intent".into());
-            }
-            if rec.partition_key != obs.partition_key
-                || rec.actuator_id != obs.actuator_id
-                || rec.device_generation != obs.device_generation
-            {
-                return Err("observation partition/device/generation mismatch".into());
-            }
-            if obs.observed_at_ms < rec.sent_at_ms || obs.observed_at_ms > rec.deadline_ms {
-                return Err(
-                    "observation timestamp outside [sent_at_ms, deadline_ms] window".into(),
-                );
-            }
-        }
-        self.record_trusted_observation(obs.clone())?;
-        self.reconcile_from_trusted_observation_id(operation_id, &obs.observation_id)
+        Err(
+            "combined insert+verify disabled; use separated ObservationIngestorHandle, ReconciliationHandle, and RewardIssuanceHandle"
+                .to_string(),
+        )
     }
 
     /// Single guarded dispatch path used by EVERY actuator caller (`C2`):
