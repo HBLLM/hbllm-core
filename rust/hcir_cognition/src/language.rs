@@ -134,13 +134,20 @@ impl AnswerPlanner {
         let claims: Vec<ResponseClaim> = evidence
             .iter()
             .map(|c| {
-                let text = dialogue
-                    .corrections
-                    .get(&c.claim_id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("{} {} {}", c.subject, c.relation, c.object));
+                // E3: never inherit the superseded claim's Entailed status or original
+                // citations onto an unverified dialogue correction override.
+                if let Some(corrected) = dialogue.corrections.get(&c.claim_id) {
+                    return ResponseClaim {
+                        text: corrected.clone(),
+                        support: EpistemicSupport::Uncertain,
+                        polarity: "corrected".to_string(),
+                        unit: c.unit.clone(),
+                        citations: vec![format!("correction:{}", c.claim_id)],
+                        uncertainty: Some(c.uncertainty.unwrap_or(0.5).max(0.5)),
+                    };
+                }
                 ResponseClaim {
-                    text,
+                    text: format!("{} {} {}", c.subject, c.relation, c.object),
                     support: if c.entailed {
                         EpistemicSupport::Entailed
                     } else {

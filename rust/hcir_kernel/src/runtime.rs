@@ -660,13 +660,16 @@ impl WorkspaceRuntime {
 
     /// Atomically mutate graph state and a validated optional extension inside one
     /// write-ahead durable transaction, preserving document-owned node invariants.
-    pub fn transact_graph_and_extension<F, R>(
+    /// Atomically mutate graph state and an optional extension inside one M1 transaction,
+    /// passing the authoritative `base_rev` resolved under the snapshot + partition locks (`B3`).
+    pub fn transact_graph_and_extension_with_rev<F, R>(
         &mut self,
         extension_key: &str,
         mutate: F,
     ) -> Result<R, KernelError>
     where
         F: FnOnce(
+            u64,
             &mut hbllm_hcir_graph::GraphState,
             Option<&str>,
         ) -> Result<(Option<String>, R), KernelError>,
@@ -681,7 +684,7 @@ impl WorkspaceRuntime {
         let (base_rev, mut candidate) = self.host.capture_candidate(&self.ws)?;
         let mut next_graph = candidate.graph.snapshot();
         let prev_ext = candidate.optional_extensions.get(extension_key).cloned();
-        let (next_ext, out) = mutate(&mut next_graph, prev_ext.as_deref())?;
+        let (next_ext, out) = mutate(base_rev, &mut next_graph, prev_ext.as_deref())?;
         candidate.replace_graph_preserving_ownership(next_graph)?;
         if let Some(val) = next_ext {
             candidate
@@ -694,6 +697,22 @@ impl WorkspaceRuntime {
             .ok_or(KernelError::Exhausted)?;
         self.save_and_install_candidate_locked(base_rev, candidate)?;
         Ok(out)
+    }
+
+    pub fn transact_graph_and_extension<F, R>(
+        &mut self,
+        extension_key: &str,
+        mutate: F,
+    ) -> Result<R, KernelError>
+    where
+        F: FnOnce(
+            &mut hbllm_hcir_graph::GraphState,
+            Option<&str>,
+        ) -> Result<(Option<String>, R), KernelError>,
+    {
+        self.transact_graph_and_extension_with_rev(extension_key, |_rev, graph, prev| {
+            mutate(graph, prev)
+        })
     }
 
     pub fn execute_registered_publish(

@@ -163,9 +163,17 @@ pub enum AudioError {
     ModelUnavailable,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SelfOutputRecord {
+    pub output_event_id: String,
+    pub text: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+}
+
 pub struct AudioPipeline {
     model_available: bool,
-    emitted_utterances: Vec<String>,
+    emitted_utterances: Vec<SelfOutputRecord>,
 }
 
 impl AudioPipeline {
@@ -177,7 +185,28 @@ impl AudioPipeline {
     }
 
     pub fn register_self_output(&mut self, text: &str) {
-        self.emitted_utterances.push(text.to_string());
+        self.emitted_utterances.push(SelfOutputRecord {
+            output_event_id: format!("self-{}", self.emitted_utterances.len()),
+            text: text.to_string(),
+            start_ms: i64::MIN,
+            end_ms: i64::MAX,
+        });
+    }
+
+    /// Record self-generated speech with output event ID and playback time window (`E4`).
+    pub fn register_self_output_window(
+        &mut self,
+        output_event_id: &str,
+        text: &str,
+        start_ms: i64,
+        end_ms: i64,
+    ) {
+        self.emitted_utterances.push(SelfOutputRecord {
+            output_event_id: output_event_id.to_string(),
+            text: text.to_string(),
+            start_ms,
+            end_ms: end_ms.max(start_ms),
+        });
     }
 
     pub fn validate_pcm(&self, sample_rate_hz: u32, channels: u8) -> Result<(), AudioError> {
@@ -196,10 +225,26 @@ impl AudioPipeline {
         text: &str,
         is_final: bool,
     ) -> Result<TranscriptEvent, AudioError> {
+        self.emit_transcript_at(utterance_id, speaker_id, text, is_final, 0)
+    }
+
+    /// Time-windowed echo suppression (`E4`): distinguishes overlapping self-playback
+    /// from an independent speaker repeating the same phrase outside the echo window.
+    pub fn emit_transcript_at(
+        &self,
+        utterance_id: &str,
+        speaker_id: &str,
+        text: &str,
+        is_final: bool,
+        timestamp_ms: i64,
+    ) -> Result<TranscriptEvent, AudioError> {
         if !self.model_available {
             return Err(AudioError::ModelUnavailable);
         }
-        let is_self_echo = self.emitted_utterances.iter().any(|u| u == text);
+        let is_self_echo = self
+            .emitted_utterances
+            .iter()
+            .any(|u| u.text == text && timestamp_ms >= u.start_ms && timestamp_ms <= u.end_ms);
         Ok(TranscriptEvent {
             utterance_id: utterance_id.to_string(),
             speaker_id: speaker_id.to_string(),
@@ -281,8 +326,9 @@ impl SensorFusionEngine {
         &self.samples
     }
 
-    /// Compute a verified `SampleDelta` between two absolute samples (`G07`).
-    /// Never turns missing readings into `0.0`; rejects clock reversal & incompatible metadata.
+    /// Compute a verified `SampleDelta` between two absolute samples (`G07`, `E4`).
+    /// Never turns missing readings into `0.0`; rejects unrelated sensors, negative
+    /// uncertainty, clock reversal/overflow, non-finite rates & incompatible metadata.
     pub fn compute_delta(
         &self,
         prev: &SensorSample,
@@ -291,12 +337,17 @@ impl SensorFusionEngine {
         let (Some(v0), Some(v1)) = (prev.value, curr.value) else {
             return Err("missing sensor reading");
         };
+        if prev.sensor_id != curr.sensor_id {
+            return Err("incompatible sensor identity");
+        }
         if !v0.is_finite()
             || !v1.is_finite()
             || !prev.uncertainty.is_finite()
             || !curr.uncertainty.is_finite()
+            || prev.uncertainty < 0.0
+            || curr.uncertainty < 0.0
         {
-            return Err("non-finite sensor reading or uncertainty");
+            return Err("invalid sensor reading or negative/non-finite uncertainty");
         }
         if prev.unit != curr.unit {
             return Err("incompatible sensor units");
@@ -307,13 +358,20 @@ impl SensorFusionEngine {
         if prev.calibration_rev != curr.calibration_rev {
             return Err("incompatible calibration revision");
         }
-        let dt_ms = curr.timestamp_ms - prev.timestamp_ms;
+        let dt_ms = curr
+            .timestamp_ms
+            .checked_sub(prev.timestamp_ms)
+            .ok_or("timestamp subtraction overflow")?;
         if dt_ms <= 0 {
             return Err("clock reversal or zero interval");
         }
         let dt_s = dt_ms as f64 / 1000.0;
         let delta = v1 - v0;
         let rate_per_sec = delta / dt_s;
+        let combined_uncertainty = prev.uncertainty.hypot(curr.uncertainty);
+        if !delta.is_finite() || !rate_per_sec.is_finite() || !combined_uncertainty.is_finite() {
+            return Err("non-finite derived sensor delta");
+        }
         Ok(SampleDelta {
             from_sample_id: prev.sample_id.clone(),
             to_sample_id: curr.sample_id.clone(),
@@ -325,7 +383,7 @@ impl SensorFusionEngine {
             unit: curr.unit.clone(),
             reference_frame: curr.reference_frame.clone(),
             calibration_rev: curr.calibration_rev,
-            combined_uncertainty: (prev.uncertainty.powi(2) + curr.uncertainty.powi(2)).sqrt(),
+            combined_uncertainty,
         })
     }
 }

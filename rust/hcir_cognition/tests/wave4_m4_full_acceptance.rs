@@ -1439,3 +1439,261 @@ fn b2_trusted_verification_env_blocks_forged_claims_oversize_and_drift() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn b3_e3_e4_typed_mind_graph_range_inbox_correction_provenance_and_sensor_bounds() {
+    use hbllm_hcir_cognition::{
+        affordance_to_node, causal_law_to_node, claim_to_graph_ops, node_to_affordances,
+        node_to_causal_law, node_to_claim, node_to_preference, node_to_skill,
+        node_to_tracked_object, preference_to_node, skill_to_graph_ops, tracked_object_to_node,
+        MAX_FEEDBACK_REWARD_ABS, MIND_SCHEMA_VERSION,
+    };
+    use hbllm_hcir_kernel::PreferenceEntry;
+
+    // B3: Typed v2 graph round-trips with ZERO opaque domain JSON blobs (except bytecode stream).
+    let claim = ClaimEntry {
+        claim_id: "cl-typed".into(),
+        subject: "valve".into(),
+        predicate: "state".into(),
+        object: "open".into(),
+        negated: false,
+        epistemic_confidence: 0.85,
+        source_id: "src-1".into(),
+    };
+    let (cnode, cedges) = claim_to_graph_ops(&claim).unwrap();
+    assert_eq!(cnode.properties["schema_version"], MIND_SCHEMA_VERSION);
+    assert!(!cnode.properties.contains_key("claim_json"));
+    assert_eq!(cedges.len(), 2);
+    assert_eq!(node_to_claim(&cnode).unwrap(), claim);
+
+    let mut bad_schema = cnode.clone();
+    bad_schema
+        .properties
+        .insert("schema_version".into(), "hcir.mind.v99".into());
+    assert!(node_to_claim(&bad_schema).is_err());
+
+    let track = hbllm_hcir_cognition::TrackedObject {
+        object_id: "obj-t".into(),
+        bbox: [1.0, 2.0, 3.0, 4.0],
+        occluded: false,
+        last_seen_frame: 7,
+        rendering_lineage_digest: "lin-7".into(),
+    };
+    let tnode = tracked_object_to_node(&track).unwrap();
+    assert!(!tnode.properties.contains_key("track_json"));
+    assert_eq!(node_to_tracked_object(&tnode).unwrap(), track);
+
+    let aff = BTreeSet::from(["open".to_string(), "inspect".to_string()]);
+    let anode = affordance_to_node("door", &aff).unwrap();
+    assert!(!anode.properties.contains_key("actions_json"));
+    assert_eq!(node_to_affordances(&anode).unwrap(), ("door".into(), aff));
+
+    let mut wm = WorldModel::new();
+    let _ = wm
+        .observe_transition_checked("law-1", "open", "unlocked", "flowing", false, true)
+        .unwrap();
+    // E4: semantic collision rejected, observational never silently upgrades to interventional.
+    assert!(wm
+        .observe_transition_checked("law-1", "close", "unlocked", "flowing", true, true)
+        .is_err());
+    assert!(wm
+        .counterfactual_do(&BTreeSet::from(["unlocked".into()]), "open")
+        .1
+        .is_empty());
+    let law = wm.law("law-1").unwrap().clone();
+    let lnode = causal_law_to_node(&law).unwrap();
+    assert!(!lnode.properties.contains_key("law_json"));
+    assert_eq!(node_to_causal_law(&lnode).unwrap(), law);
+
+    let host_p = Host::new();
+    host_p.set_access("t1", "w1", "alice", true).unwrap();
+    host_p.set_access("t1", "w1", "bob", true).unwrap();
+    let part = host_p
+        .open("t1", "w1", "alice")
+        .unwrap()
+        .partition()
+        .clone();
+    let part_bob = host_p.open("t1", "w1", "bob").unwrap().partition().clone();
+    let pref = PreferenceEntry {
+        partition: part.clone(),
+        key: "units".into(),
+        value: "metric".into(),
+        metadata: BTreeMap::from([("origin".into(), "user".into())]),
+        revision: 3,
+    };
+    let pnode = preference_to_node(&pref).unwrap();
+    assert!(!pnode.properties.contains_key("pref_json"));
+    assert_eq!(node_to_preference(&pnode, &part).unwrap(), pref);
+    assert!(node_to_preference(&pnode, &part_bob).is_err());
+
+    // E3: DurableReceiptInbox per-source bounded range gaps near u64::MAX (zero OOM).
+    let mut inbox = DurableReceiptInbox::new();
+    assert_eq!(inbox.submit("r-s1-0", 0, "src-a"), Ok(true));
+    assert_eq!(inbox.submit("r-s1-huge", 1_000_000, "src-a"), Ok(true));
+    assert_eq!(inbox.submit("r-s2-0", 0, "src-b"), Ok(true));
+    assert_eq!(inbox.submit("r-s1-dup", 1_000_000, "src-a"), Ok(true));
+    assert_eq!(inbox.source_state("src-a").unwrap().gap_ranges.len(), 1);
+    assert!(inbox.source_state("src-a").unwrap().contains_gap(500));
+    assert!(!inbox.source_state("src-b").unwrap().has_gaps());
+    assert_eq!(inbox.submit("r-s1-fill", 500, "src-a"), Ok(true));
+    assert!(!inbox.source_state("src-a").unwrap().contains_gap(500));
+    assert!(inbox.submit("r-max", u64::MAX, "src-c").is_err());
+
+    // E3: PromotionGovernor rejects mismatched candidate_id, tampered digest, and auto-suspends.
+    let mk = |id: &str| InstructionStream {
+        id: id.into(),
+        author: "sim".into(),
+        description: "".into(),
+        instructions: vec![
+            Instruction {
+                id: "1".into(),
+                opcode: Opcode::Query,
+                params: BTreeMap::new(),
+                label: None,
+                cost_estimate: 1,
+            },
+            Instruction {
+                id: "2".into(),
+                opcode: Opcode::Assert,
+                params: BTreeMap::new(),
+                label: None,
+                cost_estimate: 1,
+            },
+        ],
+    };
+    let cands = induce_repeated_skills(&[mk("t1"), mk("t2")], 2, 2);
+    let mut gov = PromotionGovernor::new();
+    assert!(gov
+        .promote(
+            &cands[0],
+            &hbllm_hcir_kernel::CandidatePromotion {
+                candidate_id: "wrong-id".into(),
+                base_generation: 1,
+                synthetic_only: false,
+                approved: true,
+            },
+            1,
+            BTreeSet::new(),
+        )
+        .is_err());
+    let mut tampered = cands[0].clone();
+    tampered.semantic_digest = "deadbeef".into();
+    assert!(gov
+        .promote(
+            &tampered,
+            &hbllm_hcir_kernel::CandidatePromotion {
+                candidate_id: tampered.skill_id.clone(),
+                base_generation: 1,
+                synthetic_only: false,
+                approved: true,
+            },
+            1,
+            BTreeSet::new(),
+        )
+        .is_err());
+    gov.promote(
+        &cands[0],
+        &hbllm_hcir_kernel::CandidatePromotion {
+            candidate_id: cands[0].skill_id.clone(),
+            base_generation: 1,
+            synthetic_only: false,
+            approved: true,
+        },
+        1,
+        BTreeSet::from(["dep:x".into()]),
+    )
+    .unwrap();
+    let (snode, sedges) =
+        skill_to_graph_ops(gov.active_skill(&cands[0].skill_id).unwrap()).unwrap();
+    assert_eq!(sedges.len(), 1);
+    assert_eq!(node_to_skill(&snode).unwrap().skill_id, cands[0].skill_id);
+    assert!(!gov.record_negative_evidence(&cands[0].skill_id));
+    assert!(!gov.record_negative_evidence(&cands[0].skill_id));
+    assert!(gov.record_negative_evidence(&cands[0].skill_id));
+    assert!(gov.active_skill(&cands[0].skill_id).is_none());
+
+    // E3: Reward bound & AnswerPlanner correction provenance separation.
+    let mut gate = LearningFeedbackGate::new();
+    gate.register_intent(PendingIntent {
+        intent_id: "i1".into(),
+        operation_id: "o1".into(),
+        device_generation: 1,
+        expected_source_id: "s1".into(),
+    });
+    assert_eq!(
+        gate.admit(&FeedbackOutcome {
+            receipt_id: "huge".into(),
+            intent_id: Some("i1".into()),
+            operation_id: Some("o1".into()),
+            device_generation: Some(1),
+            source_id: "s1".into(),
+            bridge_present: true,
+            verified: true,
+            reward: MAX_FEEDBACK_REWARD_ABS + 1,
+        }),
+        FeedbackDisposition::DiagnosticOnly
+    );
+    let mut dlg = DialogueState::new();
+    dlg.record_correction("c1", "updated assertion");
+    let rc = RoleBoundClaim {
+        claim_id: "c1".into(),
+        subject: "v".into(),
+        relation: "is".into(),
+        object: "ok".into(),
+        polarity: "pos".into(),
+        timestamp_ms: Some(1),
+        unit: None,
+        provenance: "doc:orig".into(),
+        scope: "s".into(),
+        entailed: true,
+        uncertainty: Some(0.1),
+    };
+    let plan = AnswerPlanner::new()
+        .plan("t1", "rcpt", &[&rc], &dlg, "none")
+        .unwrap();
+    assert_eq!(
+        plan.claims[0].support,
+        hbllm_hcir_vm::EpistemicSupport::Uncertain
+    );
+    assert_eq!(plan.claims[0].citations, vec!["correction:c1"]);
+
+    // E4: Rational i128::MIN, SensorFusionEngine identity/negative-uncertainty/overflow, audio echo window.
+    let r_min = Rational::new(i128::MIN, 2).unwrap();
+    assert_eq!(r_min.num, i128::MIN / 2);
+    assert_eq!(r_min.den, 1);
+    assert!(Rational::new(i128::MIN, -1).is_err());
+
+    let sf = SensorFusionEngine::new();
+    let s0 = SensorSample {
+        sample_id: "0".into(),
+        sensor_id: "a".into(),
+        value: Some(10.0),
+        timestamp_ms: 100,
+        unit: "m".into(),
+        reference_frame: "f".into(),
+        calibration_rev: 1,
+        uncertainty: 0.1,
+    };
+    let mut s_other = s0.clone();
+    s_other.sensor_id = "b".into();
+    s_other.timestamp_ms = 200;
+    assert!(sf.compute_delta(&s0, &s_other).is_err());
+    let mut s_neg_u = s0.clone();
+    s_neg_u.timestamp_ms = 200;
+    s_neg_u.uncertainty = -0.1;
+    assert!(sf.compute_delta(&s0, &s_neg_u).is_err());
+
+    let mut audio = AudioPipeline::new(true);
+    audio.register_self_output_window("out-1", "valve open", 1_000, 2_000);
+    assert!(
+        audio
+            .emit_transcript_at("u1", "spk", "valve open", true, 1_500)
+            .unwrap()
+            .is_self_echo
+    );
+    let indep = audio
+        .emit_transcript_at("u2", "human", "valve open", true, 5_000)
+        .unwrap();
+    assert!(!indep.is_self_echo);
+    assert!(indep.corroborates_evidence);
+}

@@ -122,8 +122,17 @@ pub enum FeedbackDisposition {
     RejectedDuplicate,
 }
 
+/// Max absolute reward accepted by [`LearningFeedbackGate`] per outcome (`E3`).
+pub const MAX_FEEDBACK_REWARD_ABS: i64 = 1_000;
+/// Default negative-evidence threshold that automatically suspends an active skill (`E3`).
+pub const DEFAULT_NEGATIVE_EVIDENCE_SUSPEND: u64 = 3;
+
+fn default_negative_evidence_threshold() -> u64 {
+    DEFAULT_NEGATIVE_EVIDENCE_SUSPEND
+}
+
 /// Strictly enforces `G05`: requires explicit `intent_id`, `operation_id`,
-/// `device_generation`, `bridge_present`, matching source, and verified evidence.
+/// `device_generation`, `bridge_present`, matching source, bounded reward, and verified evidence.
 /// Unverified/mismatched/delayed outcomes stay diagnostic with ZERO reward/rule/promotion updates.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LearningFeedbackGate {
@@ -148,6 +157,13 @@ impl LearningFeedbackGate {
         if self.seen_receipts.contains(&out.receipt_id) {
             return FeedbackDisposition::RejectedDuplicate;
         }
+        if out.receipt_id.trim().is_empty()
+            || out.source_id.trim().is_empty()
+            || out.reward.saturating_abs() > MAX_FEEDBACK_REWARD_ABS
+        {
+            self.diagnostic_observations += 1;
+            return FeedbackDisposition::DiagnosticOnly;
+        }
         let (Some(intent_id), Some(op_id), Some(dev_gen)) =
             (&out.intent_id, &out.operation_id, out.device_generation)
         else {
@@ -171,19 +187,88 @@ impl LearningFeedbackGate {
         }
         self.seen_receipts.insert(out.receipt_id.clone());
         self.pending.remove(intent_id);
-        self.total_reward += out.reward;
+        self.total_reward = self.total_reward.saturating_add(out.reward);
         self.rule_updates += 1;
         FeedbackDisposition::AcceptedForLearning
     }
+
+    /// Admit an outcome only when paired with an independently recorded receipt digest
+    /// (`E3`: avoids trusting caller booleans alone).
+    pub fn admit_with_verified_receipt(
+        &mut self,
+        out: &FeedbackOutcome,
+        verified_operation_id: &str,
+        verified_device_generation: u64,
+        verified_source_id: &str,
+    ) -> FeedbackDisposition {
+        if out.operation_id.as_deref() != Some(verified_operation_id)
+            || out.device_generation != Some(verified_device_generation)
+            || out.source_id != verified_source_id
+        {
+            self.diagnostic_observations += 1;
+            return FeedbackDisposition::DiagnosticOnly;
+        }
+        self.admit(out)
+    }
 }
 
-// ── A10 · Durable eviction-safe receipt inbox (> 1,024 events) ──────────────
+// ── A10 · Durable eviction-safe receipt inbox (> 1,024 events, range gaps) ──
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SourceSequenceState {
+    pub expected_next_seq: u64,
+    /// Disjoint inclusive gap ranges `(start -> end)` preventing OOM near `u64::MAX`.
+    pub gap_ranges: BTreeMap<u64, u64>,
+}
+
+impl SourceSequenceState {
+    fn record_seq(&mut self, sequence: u64) -> Result<(), &'static str> {
+        if sequence == self.expected_next_seq {
+            self.expected_next_seq = self
+                .expected_next_seq
+                .checked_add(1)
+                .ok_or("sequence overflow")?;
+            return Ok(());
+        }
+        if sequence > self.expected_next_seq {
+            let gap_start = self.expected_next_seq;
+            let gap_end = sequence.checked_sub(1).ok_or("sequence underflow")?;
+            self.gap_ranges.insert(gap_start, gap_end);
+            self.expected_next_seq = sequence.checked_add(1).ok_or("sequence overflow")?;
+            return Ok(());
+        }
+        // Late fill: split or shrink the containing inclusive gap range if present.
+        if let Some((&start, &end)) = self.gap_ranges.range(..=sequence).next_back() {
+            if sequence <= end {
+                self.gap_ranges.remove(&start);
+                if start < sequence {
+                    self.gap_ranges.insert(start, sequence - 1);
+                }
+                if sequence < end {
+                    self.gap_ranges.insert(sequence + 1, end);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn has_gaps(&self) -> bool {
+        !self.gap_ranges.is_empty()
+    }
+
+    pub fn contains_gap(&self, seq: u64) -> bool {
+        self.gap_ranges
+            .range(..=seq)
+            .next_back()
+            .is_some_and(|(&_s, &e)| seq <= e)
+    }
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DurableReceiptInbox {
     seen_receipt_digests: BTreeSet<String>,
-    expected_next_seq: u64,
-    sequence_gaps: BTreeSet<u64>,
+    #[serde(default)]
+    per_source: BTreeMap<String, SourceSequenceState>,
     poison_receipts: BTreeMap<String, String>,
 }
 
@@ -196,37 +281,47 @@ impl DurableReceiptInbox {
         self.seen_receipt_digests.len()
     }
 
-    pub fn sequence_gaps(&self) -> &BTreeSet<u64> {
-        &self.sequence_gaps
+    pub fn source_state(&self, source_id: &str) -> Option<&SourceSequenceState> {
+        self.per_source.get(source_id)
     }
 
-    /// Admit a training receipt with durable dedup well beyond `1,024` events.
-    /// Rejects anonymous receipts (empty `source_id`) and duplicate digests forever.
+    pub fn sequence_gaps_for(&self, source_id: &str) -> Option<&BTreeMap<u64, u64>> {
+        self.per_source.get(source_id).map(|s| &s.gap_ranges)
+    }
+
+    /// Backwards-compatible summary of gap starts across all sources.
+    pub fn sequence_gaps(&self) -> BTreeSet<u64> {
+        self.per_source
+            .values()
+            .flat_map(|s| s.gap_ranges.keys().copied())
+            .collect()
+    }
+
+    /// Admit a training receipt with durable dedup well beyond `1,024` events,
+    /// per-source bounded gap ranges, and checked arithmetic near `u64::MAX`.
     pub fn submit(
         &mut self,
         receipt_digest: &str,
         sequence: u64,
         source_id: &str,
     ) -> Result<bool, &'static str> {
+        if receipt_digest.trim().is_empty() {
+            return Err("empty receipt digest rejected");
+        }
         if source_id.trim().is_empty() {
             self.poison_receipts
                 .insert(receipt_digest.to_string(), "anonymous_source".to_string());
             return Err("anonymous training receipt rejected");
         }
-        if !self.seen_receipt_digests.insert(receipt_digest.to_string()) {
+        if self.seen_receipt_digests.contains(receipt_digest) {
             return Ok(false); // duplicate permanently rejected (no eviction window!)
         }
-        if sequence > self.expected_next_seq {
-            for gap in self.expected_next_seq..sequence {
-                self.sequence_gaps.insert(gap);
-            }
-            self.expected_next_seq = sequence + 1;
-        } else {
-            self.sequence_gaps.remove(&sequence);
-            if sequence == self.expected_next_seq {
-                self.expected_next_seq += 1;
-            }
-        }
+        let state = self.per_source.entry(source_id.to_string()).or_default();
+        // Validate checked arithmetic BEFORE recording digest so overflow leaves state clean.
+        let mut next_state = state.clone();
+        next_state.record_seq(sequence)?;
+        *state = next_state;
+        self.seen_receipt_digests.insert(receipt_digest.to_string());
         Ok(true)
     }
 }
@@ -261,9 +356,11 @@ pub struct PromotedSkill {
     pub dependencies: BTreeSet<String>,
     pub active: bool,
     pub negative_evidence_count: u64,
+    #[serde(default = "default_negative_evidence_threshold")]
+    pub negative_evidence_threshold: u64,
 }
 
-/// Generation-gated skill promotion registry enforcing `G29` & `A09`.
+/// Generation-gated skill promotion registry enforcing `G29`, `A09`, and `E3`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PromotionGovernor {
     skills: BTreeMap<String, PromotedSkill>,
@@ -282,10 +379,23 @@ impl PromotionGovernor {
         dependencies: BTreeSet<String>,
     ) -> Result<(), hbllm_hcir_kernel::KernelError> {
         hbllm_hcir_kernel::validate_promotion(candidate_meta, live_generation)?;
+        if candidate_meta.candidate_id != candidate.skill_id {
+            return Err(hbllm_hcir_kernel::KernelError::Denied);
+        }
+        if !candidate.verified || candidate.auto_activated {
+            return Err(hbllm_hcir_kernel::KernelError::Denied);
+        }
         if verify_stream(&candidate.stream, StreamLimits::default()).is_err() {
             return Err(hbllm_hcir_kernel::KernelError::InvalidReceipt(
                 "invalid skill bytecode".to_string(),
             ));
+        }
+        let actual_digest = candidate
+            .stream
+            .semantic_digest()
+            .map_err(|e| hbllm_hcir_kernel::KernelError::InvalidReceipt(format!("{e:?}")))?;
+        if actual_digest != candidate.semantic_digest {
+            return Err(hbllm_hcir_kernel::KernelError::Conflict);
         }
         self.skills.insert(
             candidate.skill_id.clone(),
@@ -296,6 +406,7 @@ impl PromotionGovernor {
                 dependencies,
                 active: true,
                 negative_evidence_count: 0,
+                negative_evidence_threshold: DEFAULT_NEGATIVE_EVIDENCE_SUSPEND,
             },
         );
         Ok(())
@@ -313,10 +424,20 @@ impl PromotionGovernor {
         invalidated
     }
 
-    pub fn record_negative_evidence(&mut self, skill_id: &str) {
+    /// Record negative evidence against a promoted skill; auto-suspends once
+    /// `negative_evidence_count >= negative_evidence_threshold` (`E3`).
+    pub fn record_negative_evidence(&mut self, skill_id: &str) -> bool {
         if let Some(s) = self.skills.get_mut(skill_id) {
-            s.negative_evidence_count += 1;
+            s.negative_evidence_count = s.negative_evidence_count.saturating_add(1);
+            if s.active
+                && s.negative_evidence_threshold > 0
+                && s.negative_evidence_count >= s.negative_evidence_threshold
+            {
+                s.active = false;
+                return true;
+            }
         }
+        false
     }
 
     pub fn active_skill(&self, skill_id: &str) -> Option<&PromotedSkill> {

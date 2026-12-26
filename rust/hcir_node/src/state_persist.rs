@@ -18,10 +18,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hbllm_hcir_cognition::{
-    claim_to_node, hydrate_promotion_governor, hydrate_reasoning_engine, node_to_preference,
-    preference_node_id, preference_to_node, skill_to_node, ClaimEntry, DurableReceiptInbox,
-    FeedbackDisposition, FeedbackOutcome, InducedSkill, LearningFeedbackGate, PendingIntent,
-    PromotedSkill, PromotionGovernor, ReasoningEngine,
+    claim_to_graph_ops, hydrate_promotion_governor, hydrate_reasoning_engine,
+    inactive_claims_from_graph, node_to_preference, preference_node_id, preference_to_node,
+    retract_claim_in_graph, skill_to_graph_ops, supersede_claim_in_graph, ClaimEntry,
+    DurableReceiptInbox, FeedbackDisposition, FeedbackOutcome, InducedSkill, LearningFeedbackGate,
+    PendingIntent, PromotedSkill, PromotionGovernor, ReasoningEngine,
 };
 use hbllm_hcir_kernel::{
     CandidatePromotion, KernelError, Partition, PreferenceEntry, ReadView, WorkspaceHandle,
@@ -112,6 +113,10 @@ impl ScopedWorkspacePort {
         self.rt.durable_replay_count()
     }
 
+    pub fn current_revision(&self) -> Result<u64, KernelError> {
+        self.rt.tx_revision()
+    }
+
     /// Decode per-partition operational state fail-closed on corrupt JSON.
     pub fn read_operational(&self) -> Result<WorkspaceOperationalState, String> {
         let exts = self
@@ -146,26 +151,36 @@ impl ScopedWorkspacePort {
             .map_err(|e| format!("{e:?}"))
     }
 
-    /// Promote a verified executable skill as a homoiconic `skill_node` in this workspace's graph.
+    /// Promote a verified executable skill as a typed v2 `skill_node` + `DEPENDS_ON` edges.
+    /// Resolves `live_generation` strictly from the authoritative transaction `base_rev`
+    /// INSIDE the snapshot + partition lock (`B3` — never trusts a caller-supplied generation!).
     pub fn promote_skill(
         &mut self,
         candidate: &InducedSkill,
         candidate_meta: &CandidatePromotion,
-        live_generation: u64,
         dependencies: BTreeSet<String>,
     ) -> Result<PromotedSkill, String> {
         self.rt
-            .transact_graph_and_extension(WORKSPACE_STATE_EXT_KEY, |graph, _prev_ext| {
-                let mut gov = hbllm_hcir_cognition::hydrate_promotion_governor_from_graph(graph)?;
-                gov.promote(candidate, candidate_meta, live_generation, dependencies)?;
-                let promoted = gov
-                    .active_skill(&candidate.skill_id)
-                    .cloned()
-                    .ok_or(KernelError::Conflict)?;
-                let node = skill_to_node(&promoted).map_err(KernelError::Codec)?;
-                *graph = graph.with_node_added(node);
-                Ok((None, promoted))
-            })
+            .transact_graph_and_extension_with_rev(
+                WORKSPACE_STATE_EXT_KEY,
+                |live_generation, graph, _prev_ext| {
+                    let mut gov =
+                        hbllm_hcir_cognition::hydrate_promotion_governor_from_graph(graph)?;
+                    gov.promote(candidate, candidate_meta, live_generation, dependencies)?;
+                    let promoted = gov
+                        .active_skill(&candidate.skill_id)
+                        .cloned()
+                        .ok_or(KernelError::Conflict)?;
+                    let (node, edges) =
+                        skill_to_graph_ops(&promoted).map_err(KernelError::Codec)?;
+                    let mut next = graph.with_node_added(node);
+                    for edge in edges {
+                        next = next.with_edge_added(edge);
+                    }
+                    *graph = next;
+                    Ok((None, promoted))
+                },
+            )
             .map_err(|e| format!("{e:?}"))
     }
 
@@ -176,15 +191,61 @@ impl ScopedWorkspacePort {
         Ok(gov.active_skills().into_iter().cloned().collect())
     }
 
-    /// Add a [`ClaimEntry`] as a homoiconic `claim_node` in this workspace's graph.
+    /// Add a [`ClaimEntry`] as a typed v2 `claim_node` with `CLAIM_RELATES`/`DERIVED_FROM` edges.
     pub fn add_claim(&mut self, claim: ClaimEntry) -> Result<(), String> {
-        let node = claim_to_node(&claim)?;
+        let (node, edges) = claim_to_graph_ops(&claim)?;
         self.rt
             .transact_graph_and_extension(WORKSPACE_STATE_EXT_KEY, |graph, _prev_ext| {
-                *graph = graph.with_node_added(node);
+                let mut next = graph.with_node_added(node);
+                for edge in edges {
+                    next = next.with_edge_added(edge);
+                }
+                *graph = next;
                 Ok((None, ()))
             })
             .map_err(|e| format!("{e:?}"))
+    }
+
+    /// Retract an existing claim while retaining its historical provenance on the graph (`B3`).
+    pub fn retract_claim(&mut self, claim_id: &str, reason: &str) -> Result<(), String> {
+        let cid = claim_id.to_string();
+        let reason_s = reason.to_string();
+        self.rt
+            .transact_graph_and_extension_with_rev(
+                WORKSPACE_STATE_EXT_KEY,
+                |rev, graph, _prev_ext| {
+                    *graph = retract_claim_in_graph(graph, &cid, &reason_s, rev)
+                        .map_err(KernelError::Codec)?;
+                    Ok((None, ()))
+                },
+            )
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    /// Supersede an existing claim with a new evidenced claim, preserving the prior
+    /// claim as `SUPERSEDED` linked via a typed `SUPERSEDES` edge (`B3`, `E3`).
+    pub fn supersede_claim(
+        &mut self,
+        old_claim_id: &str,
+        new_claim: ClaimEntry,
+    ) -> Result<(), String> {
+        let old_id = old_claim_id.to_string();
+        self.rt
+            .transact_graph_and_extension_with_rev(
+                WORKSPACE_STATE_EXT_KEY,
+                |rev, graph, _prev_ext| {
+                    *graph = supersede_claim_in_graph(graph, &old_id, &new_claim, rev)
+                        .map_err(KernelError::Codec)?;
+                    Ok((None, ()))
+                },
+            )
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    /// Query historical `RETRACTED` / `SUPERSEDED` claims preserved for provenance audit.
+    pub fn inactive_claims(&self) -> Result<Vec<(ClaimEntry, String)>, String> {
+        let snap = self.read_view().snapshot().map_err(|e| format!("{e:?}"))?;
+        inactive_claims_from_graph(&snap).map_err(|e| format!("{e:?}"))
     }
 
     /// Hydrate [`ReasoningEngine`] strictly from this workspace's graph `claim_node`s.

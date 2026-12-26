@@ -23,6 +23,10 @@ pub struct CausalLaw {
     pub interventional: bool,
     pub observations: u64,
     pub successes: u64,
+    #[serde(default)]
+    pub observational_count: u64,
+    #[serde(default)]
+    pub interventional_count: u64,
 }
 
 impl CausalLaw {
@@ -63,6 +67,55 @@ impl WorldModel {
             .is_some_and(|s| s.contains(action))
     }
 
+    /// Update a causal law checking semantic compatibility and keeping observational
+    /// counts distinct from interventional evidence (`E4`).
+    pub fn observe_transition_checked(
+        &mut self,
+        law_id: &str,
+        action: &str,
+        precondition: &str,
+        predicted_effect: &str,
+        interventional: bool,
+        observed_match: bool,
+    ) -> Result<f64, &'static str> {
+        if let Some(existing) = self.laws.get(law_id) {
+            if existing.action != action
+                || existing.precondition != precondition
+                || existing.predicted_effect != predicted_effect
+            {
+                return Err("causal law semantic mismatch for existing law_id");
+            }
+        }
+        let entry = self
+            .laws
+            .entry(law_id.to_string())
+            .or_insert_with(|| CausalLaw {
+                law_id: law_id.to_string(),
+                action: action.to_string(),
+                precondition: precondition.to_string(),
+                predicted_effect: predicted_effect.to_string(),
+                interventional: false,
+                observations: 0,
+                successes: 0,
+                observational_count: 0,
+                interventional_count: 0,
+            });
+        let prior = entry.success_rate();
+        entry.observations = entry.observations.saturating_add(1);
+        if observed_match {
+            entry.successes = entry.successes.saturating_add(1);
+        }
+        if interventional {
+            entry.interventional_count = entry.interventional_count.saturating_add(1);
+            entry.interventional = true;
+        } else {
+            entry.observational_count = entry.observational_count.saturating_add(1);
+        }
+        self.model_revision = self.model_revision.saturating_add(1);
+        let actual = if observed_match { 1.0 } else { 0.0 };
+        Ok((actual - prior).abs())
+    }
+
     /// Update a causal law and return absolute prediction error (`0.0` = match, `1.0` = surprise).
     pub fn observe_transition(
         &mut self,
@@ -73,32 +126,19 @@ impl WorldModel {
         interventional: bool,
         observed_match: bool,
     ) -> f64 {
-        let entry = self
-            .laws
-            .entry(law_id.to_string())
-            .or_insert_with(|| CausalLaw {
-                law_id: law_id.to_string(),
-                action: action.to_string(),
-                precondition: precondition.to_string(),
-                predicted_effect: predicted_effect.to_string(),
-                interventional,
-                observations: 0,
-                successes: 0,
-            });
-        let prior = entry.success_rate();
-        entry.observations += 1;
-        if observed_match {
-            entry.successes += 1;
-        }
-        if interventional {
-            entry.interventional = true;
-        }
-        self.model_revision += 1;
-        let actual = if observed_match { 1.0 } else { 0.0 };
-        (actual - prior).abs()
+        self.observe_transition_checked(
+            law_id,
+            action,
+            precondition,
+            predicted_effect,
+            interventional,
+            observed_match,
+        )
+        .unwrap_or(1.0)
     }
 
     /// Evaluate a counterfactual intervention on an isolated clone (zero live mutation).
+    /// Requires actual interventional evidence (`interventional_count > 0`, never observational pooling).
     pub fn counterfactual_do(
         &self,
         facts: &BTreeSet<String>,
@@ -108,6 +148,7 @@ impl WorldModel {
         let mut applied = Vec::new();
         for law in self.laws.values() {
             if law.interventional
+                && law.interventional_count > 0
                 && law.action == action
                 && simulated.contains(&law.precondition)
                 && law.success_rate() >= 0.5
@@ -308,9 +349,7 @@ pub struct Rational {
     pub den: i128,
 }
 
-fn gcd(mut a: i128, mut b: i128) -> i128 {
-    a = a.abs();
-    b = b.abs();
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let t = a % b;
         a = b;
@@ -320,15 +359,31 @@ fn gcd(mut a: i128, mut b: i128) -> i128 {
 }
 
 impl Rational {
+    /// Construct a reduced rational safely handling `i128::MIN` without overflow (`E4`).
     pub fn new(num: i128, den: i128) -> Result<Self, &'static str> {
         if den == 0 {
             return Err("division by zero in Rational");
         }
-        let sign = if den < 0 { -1 } else { 1 };
-        let g = gcd(num, den);
+        if num == 0 {
+            return Ok(Self { num: 0, den: 1 });
+        }
+        let negative = (num < 0) ^ (den < 0);
+        let g = gcd_u128(num.unsigned_abs(), den.unsigned_abs());
+        let mag_n = num.unsigned_abs() / g;
+        let mag_d = den.unsigned_abs() / g;
+        let r_den = i128::try_from(mag_d).map_err(|_| "rational denominator overflow")?;
+        let r_num = if negative {
+            if mag_n == (i128::MAX as u128) + 1 {
+                i128::MIN
+            } else {
+                -(i128::try_from(mag_n).map_err(|_| "rational numerator overflow")?)
+            }
+        } else {
+            i128::try_from(mag_n).map_err(|_| "rational numerator overflow")?
+        };
         Ok(Self {
-            num: (num * sign) / g,
-            den: (den * sign) / g,
+            num: r_num,
+            den: r_den,
         })
     }
 

@@ -766,16 +766,16 @@ fn priority_1_2_hardening_restart_persistence_and_real_studio_admin_reads() {
         ],
     };
     let cands = induce_repeated_skills(&[mk("t1"), mk("t2")], 2, 2);
+    let rev = alice_port.current_revision().unwrap();
     alice_port
         .promote_skill(
             &cands[0],
             &CandidatePromotion {
                 candidate_id: cands[0].skill_id.clone(),
-                base_generation: 1,
+                base_generation: rev,
                 synthetic_only: false,
                 approved: true,
             },
-            1,
             BTreeSet::new(),
         )
         .unwrap();
@@ -982,15 +982,15 @@ fn scoped_workspace_port_multi_tenant_isolation_and_doc_forget_isolation() {
     let cands = induce_repeated_skills(&[mk("t1"), mk("t2")], 2, 2);
     {
         let mut ap = state.open_workspace_for_grant(&alice_claims).unwrap();
+        let rev = ap.current_revision().unwrap();
         ap.promote_skill(
             &cands[0],
             &CandidatePromotion {
                 candidate_id: cands[0].skill_id.clone(),
-                base_generation: 1,
+                base_generation: rev,
                 synthetic_only: false,
                 approved: true,
             },
-            1,
             BTreeSet::new(),
         )
         .unwrap();
@@ -1575,6 +1575,164 @@ fn b1_authorization_epoch_revocation_cross_process_and_same_tenant_isolation() {
     assert!(state
         .read_operational_for_admin_audit(&g_a_new, &p_w1_b)
         .is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn b3_typed_mind_graph_in_tx_promotion_retraction_and_supersession() {
+    use hbllm_hcir_codec::{Instruction, InstructionStream, Opcode};
+    use hbllm_hcir_cognition::{
+        induce_repeated_skills, ClaimEntry, EDGE_TYPE_DEPENDS_ON, EDGE_TYPE_SUPERSEDES,
+        MIND_SCHEMA_VERSION, VALIDITY_RETRACTED, VALIDITY_SUPERSEDED,
+    };
+    use hbllm_hcir_kernel::CandidatePromotion;
+    use hbllm_node::{AtomicDocumentStore, AuthClaims, AuthService, NodeServerState, SessionKey};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let dir = std::env::temp_dir().join(format!(
+        "hbllm_b3_mind_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let pk = SessionKey {
+        tenant_id: "t1".into(),
+        workspace_id: "w1".into(),
+        principal_id: "alice".into(),
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let mut auth = AuthService::new("b3-secret-key-0123456789abcdef01");
+    auth.open_session("s1".into(), pk.clone(), now + 60_000);
+    std::fs::create_dir_all(&dir).unwrap();
+    auth.save_state_to_file(&dir.join("auth_state.json"))
+        .unwrap();
+    let tok = auth
+        .mint_bearer(&AuthClaims {
+            token_id: "tok-b3".into(),
+            key: pk.clone(),
+            is_admin: false,
+            scopes: BTreeSet::from(["kb.read".into(), "kb.write".into()]),
+            expires_at_ms: now + 60_000,
+            issued_epoch: 0,
+        })
+        .unwrap();
+    let docs = AtomicDocumentStore::open_or_create(dir.join("docs.json")).unwrap();
+    let state = NodeServerState::try_new(auth, docs, dir.clone()).unwrap();
+    let grant = state.verify_bearer_grant(&tok, now).unwrap();
+    let mut port = state.open_workspace_for_grant(&grant).unwrap();
+
+    // 1. Stale base_generation rejected atomically inside transaction lock (zero caller override).
+    let mk = |id: &str| InstructionStream {
+        id: id.into(),
+        author: "sim".into(),
+        description: "".into(),
+        instructions: vec![
+            Instruction {
+                id: "1".into(),
+                opcode: Opcode::Query,
+                params: BTreeMap::new(),
+                label: None,
+                cost_estimate: 1,
+            },
+            Instruction {
+                id: "2".into(),
+                opcode: Opcode::Assert,
+                params: BTreeMap::new(),
+                label: None,
+                cost_estimate: 1,
+            },
+        ],
+    };
+    let cands = induce_repeated_skills(&[mk("t1"), mk("t2")], 2, 2);
+    let rev0 = port.current_revision().unwrap();
+    assert!(port
+        .promote_skill(
+            &cands[0],
+            &CandidatePromotion {
+                candidate_id: cands[0].skill_id.clone(),
+                base_generation: rev0 + 99,
+                synthetic_only: false,
+                approved: true,
+            },
+            BTreeSet::from(["dep:valve".into()]),
+        )
+        .is_err());
+    assert!(port.active_skills().unwrap().is_empty());
+
+    // Matching authoritative rev succeeds and writes typed v2 skill_node + DEPENDS_ON edge.
+    let promoted = port
+        .promote_skill(
+            &cands[0],
+            &CandidatePromotion {
+                candidate_id: cands[0].skill_id.clone(),
+                base_generation: rev0,
+                synthetic_only: false,
+                approved: true,
+            },
+            BTreeSet::from(["dep:valve".into()]),
+        )
+        .unwrap();
+    assert_eq!(promoted.base_generation, rev0);
+    let snap = port.read_view().snapshot().unwrap();
+    let sk_node = snap
+        .get_node(&hbllm_hcir_cognition::skill_node_id(&cands[0].skill_id))
+        .unwrap();
+    assert_eq!(
+        sk_node.properties.get("schema_version").map(String::as_str),
+        Some(MIND_SCHEMA_VERSION)
+    );
+    assert!(snap
+        .edges
+        .values()
+        .any(|e| e.edge_type == EDGE_TYPE_DEPENDS_ON && e.targets == vec!["dep:valve"]));
+
+    // 2. Claim creation, supersession & retraction preserve provenance & edges across reopen.
+    port.add_claim(ClaimEntry {
+        claim_id: "c-old".into(),
+        subject: "valve-1".into(),
+        predicate: "state".into(),
+        object: "closed".into(),
+        negated: false,
+        epistemic_confidence: 0.8,
+        source_id: "sensor-1".into(),
+    })
+    .unwrap();
+    port.supersede_claim(
+        "c-old",
+        ClaimEntry {
+            claim_id: "c-new".into(),
+            subject: "valve-1".into(),
+            predicate: "state".into(),
+            object: "open".into(),
+            negated: false,
+            epistemic_confidence: 0.95,
+            source_id: "sensor-2".into(),
+        },
+    )
+    .unwrap();
+    port.retract_claim("c-new", "sensor recalibrated").unwrap();
+    drop(port);
+
+    let reopened = state.open_workspace_for_grant(&grant).unwrap();
+    assert!(reopened.reasoning_engine().unwrap().claims().is_empty());
+    let inactive = reopened.inactive_claims().unwrap();
+    assert_eq!(inactive.len(), 2);
+    assert!(inactive
+        .iter()
+        .any(|(c, st)| c.claim_id == "c-old" && st == VALIDITY_SUPERSEDED));
+    assert!(inactive
+        .iter()
+        .any(|(c, st)| c.claim_id == "c-new" && st == VALIDITY_RETRACTED));
+    let rsnap = reopened.read_view().snapshot().unwrap();
+    assert!(rsnap
+        .edges
+        .values()
+        .any(|e| e.edge_type == EDGE_TYPE_SUPERSEDES));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

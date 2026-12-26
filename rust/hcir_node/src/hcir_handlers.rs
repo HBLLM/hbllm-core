@@ -1293,10 +1293,10 @@ pub fn dispatch_catalog_http_real(
                     )
                 }
             };
-            let claim_node = if let Some(claim) = payload.get("claim") {
+            let claim_ops = if let Some(claim) = payload.get("claim") {
                 match serde_json::from_value::<ClaimEntry>(claim.clone()) {
-                    Ok(entry) => match hbllm_hcir_cognition::claim_to_node(&entry) {
-                        Ok(n) => Some(n),
+                    Ok(entry) => match hbllm_hcir_cognition::claim_to_graph_ops(&entry) {
+                        Ok(ops) => Some(ops),
                         Err(e) => {
                             return HttpReply::json(
                                 400,
@@ -1371,8 +1371,11 @@ pub fn dispatch_catalog_http_real(
                             }
                         }
                     }
-                    if let Some(cn) = claim_node {
+                    if let Some((cn, c_edges)) = claim_ops {
                         *graph = graph.with_node_added(cn);
+                        for ce in c_edges {
+                            *graph = graph.with_edge_added(ce);
+                        }
                     }
                     Ok((None, (nodes_added, edges_added)))
                 },
