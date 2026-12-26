@@ -111,6 +111,7 @@ kaggle_submission/environment_files/
 !/reports/heldout/
 !/reports/ablation/
 !/reports/audit/
+!/reports/migration-current/
 /reports/audit/probes/
 !/reports/dev/
 !/reports/adversarial/

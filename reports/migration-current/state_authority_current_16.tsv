@@ -1,0 +1,17 @@
+state_id	store_id	baseline_status	current_rust_owner	commit_sha	evidence_test	current_disposition
+STATE-001	hcir_working_tier	REVIEWED	rust/hcir_kernel/src/tiers.rs::TieredWorkspaceStore(Working)	a8bc2696	appendix_b1_b5	HARDENED_GRAPH_BACKED_LOCAL
+STATE-002	hcir_brain_tier	REVIEWED	rust/hcir_kernel/src/tiers.rs::TieredWorkspaceStore(Brain)	a8bc2696	appendix_b1_b5	HARDENED_GRAPH_BACKED_LOCAL
+STATE-003	hcir_persistent_tier	REVIEWED	rust/hcir_kernel/src/tiers.rs::TieredWorkspaceStore(Persistent)	a8bc2696	appendix_b1_b5	HARDENED_GRAPH_BACKED_LOCAL
+STATE-004	hcir_meta_tier	INVENTORIED	rust/hcir_kernel/src/tiers.rs::TieredWorkspaceStore(Meta)	a8bc2696	appendix_b1_b5	HARDENED_GRAPH_BACKED_LOCAL
+STATE-005	span_store_and_index	PARTIAL	rust/hcir_kernel/src/tiers.rs::NativeSpanStore	a8bc2696	appendix_b1_b5	HARDENED_STAGED_PERSIST_LOCAL
+STATE-006	lexical_ontology_store	VERIFIED	rust/hcir_kernel/src/tiers.rs::NativeOntologyStore	a8bc2696	appendix_b1_b5	HARDENED_STAGED_PERSIST_LOCAL
+STATE-007	grounded_concept_registry	PARTIAL	rust/hcir_cognition/src/learning.rs::DurableReceiptInbox	6e04ee55	b3_e3_e4	HARDENED_PER_SOURCE_RANGE_GAPS
+STATE-008	registry_session_turns	FINDING_OPEN	rust/hcir_node/src/state_persist.rs::ScopedWorkspacePort	bdce6a71	b1_authorization	HARDENED_VERIFIED_GRANT_SCOPED
+STATE-009	studio_fallback_workspace	PARTIAL	rust/hcir_node/src/state_persist.rs::ScopedWorkspacePort	6e04ee55	b3_typed_mind_graph	HARDENED_ZERO_TENANT_ARG
+STATE-010	proactive_sse_queues	FINDING_OPEN	rust/hcir_vm/src/executive.rs::EventBus+server.rs::SSE/WS	bdce6a71	b1_authorization+a05_a06	LIVE_GRANT_REVALIDATED
+STATE-011	scheduler_task_queue	PARTIAL	rust/hcir_vm/src/executive.rs::ExecutiveRuntime+Scheduler	a8bc2696	appendix_c3	HARDENED_BOUNDS_CHECKED
+STATE-012	personalization_values	FINDING_OPEN	rust/hcir_cognition/src/mind_graph.rs::preference_to_node	6e04ee55	b3_e3_e4	TYPED_V2_PARTITION_BOUND
+STATE-013	kernel_event_bus_history	VERIFIED	rust/hcir_kernel/src/tiers.rs::DurableEventJournal	a8bc2696	appendix_b1_b5	OS_LOCKED_HASH_CHAINED
+STATE-014	studio_emotion_state	FINDING_OPEN	rust/hcir_node/src/state_persist.rs::WorkspaceOperationalState.emotion	bdce6a71	wave5_m5_full_acceptance	PARTITION_SCOPED_EXTENSION
+STATE-015	vision_and_audio_caches	FINDING_OPEN	rust/hcir_node/src/large_io.rs::AtomicDocumentStore(ManifestV3)	51597b96	b4_full_partition_isolation	HARDENED_FULL_PARTITION_STAGED
+STATE-016	autonomy_calibration_history	FINDING_OPEN	rust/hcir_cognition/src/world.rs::AutonomyCalibrationHistory	6e04ee55	state_007_to_016	STRICT_BOOL_VALIDATED

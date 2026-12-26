@@ -1,0 +1,43 @@
+{
+  "head_before_reports": "a8bc2696efd722cf6cbf0a7f67c03d00b5bd5ce9",
+  "m6_python_removal": "NOT_IMPLEMENTED",
+  "entrypoint_211": {
+    "CONSOLIDATED_ALIAS": 28,
+    "REQUIRED_HCIR_CORE": 80,
+    "RETIRED_NON_CORE_410": 103
+  },
+  "capability_84": {
+    "PURE_RUST_HANDLER_CONTRACT_TESTED": 83,
+    "UNAVAILABLE_FAIL_CLOSED": 1
+  },
+  "finding_register_99": {
+    "VERIFIED_BASELINE_PRESERVED": 46,
+    "NATIVE_PROBE_PASSING_DEEP_AUDIT_OPEN": 52,
+    "BLOCKED_ENV": 1
+  },
+  "state_authority_16": 16,
+  "inventory_2028": {
+    "RETAINED_ASSET": 321,
+    "OPEN_NEEDS_CLASSIFICATION": 106,
+    "TEST_OR_BENCHMARK_ORACLE": 535,
+    "TEMPORARY_PYTHON_RUNTIME_OPEN_M6": 699,
+    "TEMPORARY_PYTHON_PLUGIN_OPEN_M6": 313,
+    "RUST_NATIVE_SOURCE": 54
+  },
+  "test_port_3600": {
+    "OPEN_NEEDS_ROW_LEVEL_PORT": 1738,
+    "PYTHON_ARCH_GATE_ACTIVE": 245,
+    "OPEN_NEEDS_ROW_LEVEL_RUST_PORT": 1617
+  },
+  "discovery_51680_total": 51680,
+  "discovery_by_source": {
+    "dependencies": 16135,
+    "enum-values": 1967,
+    "groups": 105,
+    "literal-candidates": 405,
+    "review-signals": 14385,
+    "route-decorators": 207,
+    "sql-candidates": 85,
+    "symbols": 18391
+  }
+}

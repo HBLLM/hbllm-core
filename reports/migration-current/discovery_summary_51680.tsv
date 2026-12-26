@@ -1,0 +1,9 @@
+source_table	record_count	source_file	per_record_semantic_status	notes
+dependencies	16135	HBLLM_Rust_Migration/audit/dependencies.tsv	OPEN_M6_REVIEW	Baseline record indices preserved; category ownership is not equated to per-record port proof.
+enum-values	1967	HBLLM_Rust_Migration/audit/enum-values.tsv	OPEN_M6_REVIEW	Baseline record indices preserved; category ownership is not equated to per-record port proof.
+groups	105	HBLLM_Rust_Migration/audit/groups.tsv	OPEN_M6_REVIEW	Baseline record indices preserved; category ownership is not equated to per-record port proof.
+literal-candidates	405	HBLLM_Rust_Migration/audit/literal-candidates.tsv	OPEN_M6_REVIEW	Baseline record indices preserved; category ownership is not equated to per-record port proof.
+review-signals	14385	HBLLM_Rust_Migration/audit/review-signals.tsv	OPEN_M6_REVIEW	Baseline record indices preserved; category ownership is not equated to per-record port proof.
+route-decorators	207	HBLLM_Rust_Migration/audit/route-decorators.tsv	OPEN_M6_REVIEW	Baseline record indices preserved; category ownership is not equated to per-record port proof.
+sql-candidates	85	HBLLM_Rust_Migration/audit/sql-candidates.tsv	OPEN_M6_REVIEW	Baseline record indices preserved; category ownership is not equated to per-record port proof.
+symbols	18391	HBLLM_Rust_Migration/audit/symbols.tsv	OPEN_M6_REVIEW	Baseline record indices preserved; category ownership is not equated to per-record port proof.
