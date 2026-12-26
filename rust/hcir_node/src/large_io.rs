@@ -75,6 +75,35 @@ struct ManifestV3 {
     #[serde(default)]
     forgotten_doc_ids_any_tenant: BTreeSet<String>,
     index_generation_seq: u64,
+    #[serde(default)]
+    manifest_digest: String,
+}
+
+impl ManifestV3 {
+    fn compute_digest(&self) -> String {
+        let mut copy = self.clone();
+        copy.manifest_digest = String::new();
+        let bytes = serde_json::to_vec(&copy).unwrap_or_default();
+        blake3::hash(&bytes).to_hex().to_string()
+    }
+
+    fn verify_digest(&self) -> Result<(), String> {
+        if self.manifest_digest.is_empty() {
+            return Ok(());
+        }
+        let expected = self.compute_digest();
+        if self.manifest_digest != expected {
+            return Err(format!(
+                "manifest integrity check failed: expected {expected}, got {}",
+                self.manifest_digest
+            ));
+        }
+        Ok(())
+    }
+
+    fn seal_digest(&mut self) {
+        self.manifest_digest = self.compute_digest();
+    }
 }
 
 impl Default for ManifestV3 {
@@ -86,6 +115,7 @@ impl Default for ManifestV3 {
             erasure_fence: ErasureFence::default(),
             forgotten_doc_ids_any_tenant: BTreeSet::new(),
             index_generation_seq: 0,
+            manifest_digest: String::new(),
         }
     }
 }
@@ -133,23 +163,25 @@ pub fn scoped_doc_key(tenant_id: &str, doc_id: &str) -> String {
     format!("{}:{}:{}", tenant_id.len(), tenant_id, doc_id)
 }
 
-/// Read-only scoped document view bound to a kernel [`ReadView`] (zero `tenant_id` args).
+/// Read-only scoped document view bound to a kernel [`ReadView`]'s FULL canonical
+/// [`Partition`] (`tenant_id + workspace_id + principal_id`; `B4`).
+/// Zero `tenant_id` args; distinct workspaces and principals never share private documents.
 pub struct ScopedDocumentReader<'a> {
     store: &'a AtomicDocumentStore,
-    tenant_id: &'a str,
+    scope_id: String,
 }
 
 impl<'a> ScopedDocumentReader<'a> {
     pub fn pin_active(&self, doc_id: &str) -> Option<PinnedRead> {
-        self.store.pin_active(doc_id, self.tenant_id)
+        self.store.pin_active(doc_id, &self.scope_id)
     }
 
     pub fn read_pinned(&self, doc_id: &str, generation: u64) -> Option<PinnedRead> {
-        self.store.read_pinned(doc_id, self.tenant_id, generation)
+        self.store.read_pinned(doc_id, &self.scope_id, generation)
     }
 
     pub fn is_forgotten(&self, doc_id: &str) -> bool {
-        let skey = scoped_doc_key(self.tenant_id, doc_id);
+        let skey = scoped_doc_key(&self.scope_id, doc_id);
         !self.store.manifest.erasure_fence.allow_restore(&skey)
     }
 
@@ -160,15 +192,15 @@ impl<'a> ScopedDocumentReader<'a> {
         doc_ids: Option<Vec<String>>,
     ) -> Vec<SpanSearchHit> {
         self.store
-            .query_spans(self.tenant_id, query_text, top_k, doc_ids)
+            .query_spans(&self.scope_id, query_text, top_k, doc_ids)
     }
 
     pub fn list_docs(&self) -> Vec<StagedDocument> {
-        self.store.list_tenant_docs(self.tenant_id)
+        self.store.list_tenant_docs(&self.scope_id)
     }
 
     pub fn doc_count(&self) -> usize {
-        let prefix = format!("{}:{}:", self.tenant_id.len(), self.tenant_id);
+        let prefix = format!("{}:{}:", self.scope_id.len(), self.scope_id);
         self.store
             .manifest
             .active_generations
@@ -180,10 +212,11 @@ impl<'a> ScopedDocumentReader<'a> {
     }
 }
 
-/// Read/write scoped document port bound to a kernel [`WorkspaceHandle`] (zero `tenant_id` args).
+/// Read/write scoped document port bound to a kernel [`WorkspaceHandle`]'s FULL canonical
+/// [`Partition`] (`tenant_id + workspace_id + principal_id`; `B4`).
 pub struct ScopedDocumentPort<'a> {
     store: &'a mut AtomicDocumentStore,
-    tenant_id: &'a str,
+    scope_id: String,
 }
 
 impl<'a> ScopedDocumentPort<'a> {
@@ -197,7 +230,7 @@ impl<'a> ScopedDocumentPort<'a> {
     ) -> Result<u64, String> {
         self.store.publish_generation(
             doc_id,
-            self.tenant_id,
+            &self.scope_id,
             expected_active_gen,
             spans,
             claims,
@@ -206,19 +239,19 @@ impl<'a> ScopedDocumentPort<'a> {
     }
 
     pub fn forget(&mut self, doc_id: &str) -> Result<bool, String> {
-        self.store.forget_document(doc_id, self.tenant_id)
+        self.store.forget_document(doc_id, &self.scope_id)
     }
 
     pub fn pin_active(&self, doc_id: &str) -> Option<PinnedRead> {
-        self.store.pin_active(doc_id, self.tenant_id)
+        self.store.pin_active(doc_id, &self.scope_id)
     }
 
     pub fn read_pinned(&self, doc_id: &str, generation: u64) -> Option<PinnedRead> {
-        self.store.read_pinned(doc_id, self.tenant_id, generation)
+        self.store.read_pinned(doc_id, &self.scope_id, generation)
     }
 
     pub fn is_forgotten(&self, doc_id: &str) -> bool {
-        let skey = scoped_doc_key(self.tenant_id, doc_id);
+        let skey = scoped_doc_key(&self.scope_id, doc_id);
         !self.store.manifest.erasure_fence.allow_restore(&skey)
     }
 
@@ -229,11 +262,11 @@ impl<'a> ScopedDocumentPort<'a> {
         doc_ids: Option<Vec<String>>,
     ) -> Vec<SpanSearchHit> {
         self.store
-            .query_spans(self.tenant_id, query_text, top_k, doc_ids)
+            .query_spans(&self.scope_id, query_text, top_k, doc_ids)
     }
 
     pub fn list_docs(&self) -> Vec<StagedDocument> {
-        self.store.list_tenant_docs(self.tenant_id)
+        self.store.list_tenant_docs(&self.scope_id)
     }
 }
 
@@ -257,19 +290,22 @@ impl AtomicDocumentStore {
             match val.get("format_version").and_then(|v| v.as_u64()) {
                 Some(v) if v == u64::from(MANIFEST_FORMAT_V3) => {
                     let m: ManifestV3 = serde_json::from_value(val).map_err(|e| e.to_string())?;
+                    m.verify_digest()?;
                     (m, false)
                 }
                 Some(v) if v == u64::from(MANIFEST_FORMAT_V2) => {
                     let legacy: LegacyManifestV2 =
                         serde_json::from_value(val).map_err(|e| e.to_string())?;
-                    let m = migrate_v2_to_v3(&store_dir, legacy)?;
+                    let mut m = migrate_v2_to_v3(&store_dir, legacy)?;
+                    m.seal_digest();
                     write_json_atomic(&manifest_path, &m)?;
                     (m, true)
                 }
                 _ => {
                     let legacy: LegacyCatalogV1 =
                         serde_json::from_value(val).map_err(|e| e.to_string())?;
-                    let m = migrate_v1_to_v3(&store_dir, legacy)?;
+                    let mut m = migrate_v1_to_v3(&store_dir, legacy)?;
+                    m.seal_digest();
                     write_json_atomic(&manifest_path, &m)?;
                     (m, true)
                 }
@@ -296,19 +332,21 @@ impl AtomicDocumentStore {
         })
     }
 
-    /// Obtain a zero-`tenant_id` read-only view bound to a verified kernel [`ReadView`].
+    /// Obtain a zero-`tenant_id` read-only view bound to a verified kernel [`ReadView`]'s
+    /// FULL canonical [`Partition`] (`tenant_id + workspace_id + principal_id`; `B4`).
     pub fn read_scoped<'a>(&'a self, view: &'a ReadView) -> ScopedDocumentReader<'a> {
         ScopedDocumentReader {
             store: self,
-            tenant_id: view.partition().tenant_id(),
+            scope_id: view.partition().canonical_id(),
         }
     }
 
-    /// Obtain a zero-`tenant_id` read/write port bound to a verified kernel [`WorkspaceHandle`].
+    /// Obtain a zero-`tenant_id` read/write port bound to a verified kernel [`WorkspaceHandle`]'s
+    /// FULL canonical [`Partition`] (`tenant_id + workspace_id + principal_id`; `B4`).
     pub fn scoped<'a>(&'a mut self, ws: &'a WorkspaceHandle) -> ScopedDocumentPort<'a> {
         ScopedDocumentPort {
             store: self,
-            tenant_id: ws.partition().tenant_id(),
+            scope_id: ws.partition().canonical_id(),
         }
     }
 
@@ -382,32 +420,22 @@ impl AtomicDocumentStore {
             ));
         }
 
-        // 2. Load previous active doc (single doc only) for rollback if index/manifest write fails.
-        let prev_doc = current_gen
-            .and_then(|g| {
-                self.manifest
-                    .generation_meta
-                    .get(&skey)
-                    .and_then(|m| m.get(&g))
-            })
-            .and_then(|meta| load_generation(&self.store_dir, meta).ok());
-
-        // 3. Incrementally update the single document in index & persist index.<next_seq>.hbhs FIRST.
+        // 2. Stage delta into a PRIVATE candidate index (live `self.index` stays untouched
+        //    until durable manifest commit succeeds — zero partial reader visibility; `B4`).
         let prev_seq = self.manifest.index_generation_seq;
         let next_seq = prev_seq.saturating_add(1);
-        self.index.remove_document(tenant_id, doc_id);
-        index_doc_spans(&mut self.index, &staged);
+        let mut candidate_index = self.stage_candidate_index(prev_seq)?;
+        candidate_index.remove_document(tenant_id, doc_id);
+        index_doc_spans(&mut candidate_index, &staged);
         let next_idx_path = index_seq_file(&self.store_dir, next_seq);
-        if let Err(e) = persist_index_snapshot_file(&self.store_dir, &self.index, &next_idx_path) {
-            self.index.remove_document(tenant_id, doc_id);
-            if let Some(ref old) = prev_doc {
-                index_doc_spans(&mut self.index, old);
-            }
+        if let Err(e) =
+            persist_index_snapshot_file(&self.store_dir, &candidate_index, &next_idx_path)
+        {
             let _ = fs::remove_file(&abs_gen_path);
             return Err(e);
         }
 
-        // 4. Atomically swap compact manifest pointer referencing `next_seq`.
+        // 3. Atomically swap sealed compact manifest pointer referencing `next_seq`.
         let mut next_manifest = self.manifest.clone();
         next_manifest
             .generation_meta
@@ -427,22 +455,50 @@ impl AtomicDocumentStore {
             );
         next_manifest.active_generations.insert(skey, next_gen);
         next_manifest.index_generation_seq = next_seq;
+        next_manifest.seal_digest();
         if let Err(e) = write_json_atomic(&self.manifest_path, &next_manifest) {
-            self.index.remove_document(tenant_id, doc_id);
-            if let Some(ref old) = prev_doc {
-                index_doc_spans(&mut self.index, old);
-            }
             let _ = fs::remove_file(&next_idx_path);
             let _ = fs::remove_file(&abs_gen_path);
             return Err(e);
         }
 
+        // 4. Publish into live memory ONLY after durable manifest swap + dir-sync succeeded.
+        self.index = candidate_index;
         self.manifest = next_manifest;
-        // 5. Best-effort cleanup of superseded index snapshot (manifest already points to next_seq).
         if prev_seq != next_seq {
             let _ = fs::remove_file(index_seq_file(&self.store_dir, prev_seq));
         }
         Ok(next_gen)
+    }
+
+    fn stage_candidate_index(&self, prev_seq: u64) -> Result<NativeHybridSpanIndex, String> {
+        let prev_path = index_seq_file(&self.store_dir, prev_seq);
+        if prev_seq > 0 && prev_path.exists() {
+            NativeHybridSpanIndex::load_from_snapshot(path_to_str(&prev_path)?)
+                .map_err(|e| format!("failed to load prior index snapshot: {e}"))
+        } else {
+            let mut rebuilt = NativeHybridSpanIndex::new();
+            for (skey, &gen) in &self.manifest.active_generations {
+                if !self.manifest.erasure_fence.allow_restore(skey) {
+                    continue;
+                }
+                let meta = self
+                    .manifest
+                    .generation_meta
+                    .get(skey)
+                    .and_then(|m| m.get(&gen))
+                    .ok_or_else(|| format!("missing generation metadata for {skey}@g{gen}"))?;
+                let doc = load_generation(&self.store_dir, meta)?;
+                if doc.digest != meta.digest {
+                    return Err(format!(
+                        "digest mismatch for prior generation {}@g{gen}",
+                        doc.doc_id
+                    ));
+                }
+                index_doc_spans(&mut rebuilt, &doc);
+            }
+            Ok(rebuilt)
+        }
     }
 
     /// Pin a reader to the currently active immutable generation (returns `None` if forgotten).
@@ -488,32 +544,23 @@ impl AtomicDocumentStore {
     /// and physically purge ONLY that tenant's generation files from disk (`G15`, `G25`).
     pub fn forget_document(&mut self, doc_id: &str, tenant_id: &str) -> Result<bool, String> {
         let skey = scoped_doc_key(tenant_id, doc_id);
-        let Some(&gen) = self.manifest.active_generations.get(&skey) else {
+        let Some(&_gen) = self.manifest.active_generations.get(&skey) else {
             let mut next = self.manifest.clone();
             next.erasure_fence.forget(&skey);
             next.forgotten_doc_ids_any_tenant.insert(doc_id.to_string());
+            next.seal_digest();
             write_json_atomic(&self.manifest_path, &next)?;
             self.manifest = next;
             return Ok(false);
         };
-        let prev_doc = self
-            .manifest
-            .generation_meta
-            .get(&skey)
-            .and_then(|m| m.get(&gen))
-            .and_then(|meta| load_generation(&self.store_dir, meta).ok());
 
-        // Persist updated index snapshot BEFORE manifest swap (rollback single doc on error).
+        // Stage removal in a PRIVATE candidate index BEFORE durable manifest swap (`B4`).
         let prev_seq = self.manifest.index_generation_seq;
         let next_seq = prev_seq.saturating_add(1);
-        self.index.remove_document(tenant_id, doc_id);
+        let mut candidate_index = self.stage_candidate_index(prev_seq)?;
+        candidate_index.remove_document(tenant_id, doc_id);
         let next_idx_path = index_seq_file(&self.store_dir, next_seq);
-        if let Err(e) = persist_index_snapshot_file(&self.store_dir, &self.index, &next_idx_path) {
-            if let Some(ref old) = prev_doc {
-                index_doc_spans(&mut self.index, old);
-            }
-            return Err(e);
-        }
+        persist_index_snapshot_file(&self.store_dir, &candidate_index, &next_idx_path)?;
 
         let mut next = self.manifest.clone();
         next.erasure_fence.forget(&skey);
@@ -521,19 +568,18 @@ impl AtomicDocumentStore {
         next.active_generations.remove(&skey);
         next.generation_meta.remove(&skey);
         next.index_generation_seq = next_seq;
+        next.seal_digest();
         if let Err(e) = write_json_atomic(&self.manifest_path, &next) {
-            if let Some(ref old) = prev_doc {
-                index_doc_spans(&mut self.index, old);
-            }
             let _ = fs::remove_file(&next_idx_path);
             return Err(e);
         }
+        self.index = candidate_index;
         self.manifest = next;
         if prev_seq != next_seq {
             let _ = fs::remove_file(index_seq_file(&self.store_dir, prev_seq));
         }
 
-        // Physically unlink all immutable generation files for this `(tenant_id, doc_id)`.
+        // Physically unlink all immutable generation files for this scoped document.
         let doc_dir = self.store_dir.join("gens").join(doc_storage_key(&skey));
         if doc_dir.exists() {
             let _ = fs::remove_dir_all(&doc_dir);
@@ -750,7 +796,7 @@ fn persist_index_snapshot_file(
         .map_err(|e| e.to_string())?;
     sync_file(&tmp_idx)?;
     fs::rename(&tmp_idx, dst).map_err(|e| e.to_string())?;
-    sync_parent_dir(store_dir);
+    sync_parent_dir(store_dir)?;
     Ok(())
 }
 
@@ -839,7 +885,7 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::rename(&tmp, path).map_err(|e| e.to_string())?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            sync_parent_dir(parent);
+            sync_parent_dir(parent)?;
         }
     }
     Ok(())
@@ -851,14 +897,16 @@ fn sync_file(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn sync_parent_dir(dir: &Path) {
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
+fn sync_parent_dir(dir: &Path) -> Result<(), String> {
+    let d = File::open(dir).map_err(|e| format!("open parent dir {dir:?}: {e}"))?;
+    d.sync_all()
+        .map_err(|e| format!("sync parent dir {dir:?}: {e}"))
 }
 
 #[cfg(not(unix))]
-fn sync_parent_dir(_dir: &Path) {}
+fn sync_parent_dir(_dir: &Path) -> Result<(), String> {
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -1012,6 +1060,120 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
         assert_eq!(raw_v3["format_version"], MANIFEST_FORMAT_V3);
         assert!(raw_v3.get("generations").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b4_full_partition_isolation_manifest_digest_tamper_and_private_index_staging() {
+        let dir = tmp_dir("b4_acl_digest");
+        let manifest = dir.join("docs.json");
+        let mut store = AtomicDocumentStore::open_or_create(&manifest).unwrap();
+
+        let host = hbllm_hcir_kernel::Host::new();
+        host.set_access("t1", "w1", "alice", true).unwrap();
+        host.set_access("t1", "w1", "bob", true).unwrap();
+        host.set_access("t1", "w2", "alice", true).unwrap();
+        let ws_w1_a = host.open("t1", "w1", "alice").unwrap();
+        let ws_w1_b = host.open("t1", "w1", "bob").unwrap();
+        let ws_w2_a = host.open("t1", "w2", "alice").unwrap();
+
+        // Publish identical doc_id into three distinct partitions of the same tenant.
+        store
+            .scoped(&ws_w1_a)
+            .publish("doc-same", None, vec!["zephyr".into()], vec![], None)
+            .unwrap();
+        store
+            .scoped(&ws_w1_b)
+            .publish("doc-same", None, vec!["quasar".into()], vec![], None)
+            .unwrap();
+        store
+            .scoped(&ws_w2_a)
+            .publish("doc-same", None, vec!["cobalt".into()], vec![], None)
+            .unwrap();
+
+        // Each partition sees strictly its own document.
+        let rv_w1_a = ws_w1_a.read_view();
+        let rv_w1_b = ws_w1_b.read_view();
+        let rv_w2_a = ws_w2_a.read_view();
+        assert_eq!(
+            store
+                .read_scoped(&rv_w1_a)
+                .pin_active("doc-same")
+                .unwrap()
+                .spans,
+            vec!["zephyr"]
+        );
+        assert_eq!(
+            store
+                .read_scoped(&rv_w1_b)
+                .pin_active("doc-same")
+                .unwrap()
+                .spans,
+            vec!["quasar"]
+        );
+        assert_eq!(
+            store
+                .read_scoped(&rv_w2_a)
+                .pin_active("doc-same")
+                .unwrap()
+                .spans,
+            vec!["cobalt"]
+        );
+        assert_eq!(
+            store
+                .read_scoped(&rv_w1_a)
+                .query_spans("zephyr", 5, None)
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .read_scoped(&rv_w1_b)
+                .query_spans("zephyr", 5, None)
+                .len(),
+            0
+        );
+        assert_eq!(
+            store
+                .read_scoped(&rv_w2_a)
+                .query_spans("zephyr", 5, None)
+                .len(),
+            0
+        );
+
+        // Failed staged publish leaves live index and manifest untouched.
+        assert!(store
+            .scoped(&ws_w1_a)
+            .publish(
+                "doc-same",
+                Some(1),
+                vec!["failed update".into()],
+                vec![],
+                Some(PublishFaultPoint::IndexStore),
+            )
+            .is_err());
+        assert_eq!(
+            store
+                .read_scoped(&rv_w1_a)
+                .pin_active("doc-same")
+                .unwrap()
+                .spans,
+            vec!["zephyr"]
+        );
+
+        // Forget in w1/alice leaves w1/bob and w2/alice intact.
+        assert!(store.scoped(&ws_w1_a).forget("doc-same").unwrap());
+        assert!(store.read_scoped(&rv_w1_a).pin_active("doc-same").is_none());
+        assert!(store.read_scoped(&rv_w1_b).pin_active("doc-same").is_some());
+        assert!(store.read_scoped(&rv_w2_a).pin_active("doc-same").is_some());
+
+        // Tampered manifest fails closed on reopen.
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+        raw["index_generation_seq"] = serde_json::json!(999);
+        fs::write(&manifest, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert!(AtomicDocumentStore::open_or_create(&manifest).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

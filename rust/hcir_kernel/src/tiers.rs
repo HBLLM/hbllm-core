@@ -52,9 +52,8 @@ fn write_atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<(), KernelE
     })?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            if let Ok(dir) = fs::File::open(parent) {
-                let _ = dir.sync_all();
-            }
+            let dir = fs::File::open(parent).map_err(|e| KernelError::Io(e.to_string()))?;
+            dir.sync_all().map_err(|e| KernelError::Io(e.to_string()))?;
         }
     }
     Ok(())
