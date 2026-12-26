@@ -279,15 +279,32 @@ fn g04_a08_pause_after_reserve_revoke_lost_ack_and_restart_default_deny() {
         })
         .is_err());
 
-    let reconciled = owner
+    // R04: bare detail string cannot authorize Verified/reward!
+    assert!(owner
         .reconcile_unknown(
             "op-lost-1",
             EffectLifecycleState::Verified,
             "sensor confirmed",
         )
-        .expect("reconcile");
+        .is_err());
+    let reconciled = owner
+        .reconcile_with_evidence(&hbllm_hcir_vm::IndependentOutcomeEvidence {
+            operation_id: "op-lost-1".into(),
+            intent_digest: intent_lost.payload_digest.clone(),
+            actuator_id: intent_lost.actuator_id.clone(),
+            device_generation: rec2.device_generation,
+            observation_id: "obs-valve-1".into(),
+            source_id: "flow-sensor-1".into(),
+            observed_at_ms: 1_500,
+            allowed_use: "live_verification".into(),
+            expected_postcondition_digest: "post-open-ok".into(),
+            postcondition_verified: true,
+            simulated: false,
+        })
+        .expect("reconcile with typed evidence");
     assert_eq!(reconciled.state, EffectLifecycleState::Verified);
     assert!(reconciled.reward_emitted);
+    assert_eq!(reconciled.evidence_id.as_deref(), Some("obs-valve-1"));
 
     // 3. Restart restores default-deny ownership!
     drop(gateway);
@@ -606,15 +623,40 @@ fn c2_effect_ledger_protects_unknown_and_rejects_mismatched_retries() {
         .dispatch(&diff_tenant, 1_000, None, &|_| TransportOutcome::LostAck)
         .is_err());
 
-    // 5. Empty evidence rejected; valid independent evidence reconciles once and blocks re-reconcile.
+    // 5. Bare string / simulated / wrong gen / late evidence rejected; valid independent evidence reconciles once.
     assert!(owner
         .reconcile_unknown("op-c2-1", EffectLifecycleState::Verified, "   ")
         .is_err());
-    let done = owner
+    assert!(owner
         .reconcile_unknown("op-c2-1", EffectLifecycleState::Verified, "sensor-obs-99")
-        .unwrap();
+        .is_err());
+    let mut bad_sim = hbllm_hcir_vm::IndependentOutcomeEvidence {
+        operation_id: "op-c2-1".into(),
+        intent_digest: intent.payload_digest.clone(),
+        actuator_id: intent.actuator_id.clone(),
+        device_generation: rec.device_generation,
+        observation_id: "sensor-obs-99".into(),
+        source_id: "flow-sensor-9".into(),
+        observed_at_ms: 1_200,
+        allowed_use: "live_verification".into(),
+        expected_postcondition_digest: "post-99".into(),
+        postcondition_verified: true,
+        simulated: true,
+    };
+    assert!(owner.reconcile_with_evidence(&bad_sim).is_err());
+    bad_sim.simulated = false;
+    bad_sim.device_generation = rec.device_generation + 99;
+    assert!(owner.reconcile_with_evidence(&bad_sim).is_err());
+    bad_sim.device_generation = rec.device_generation;
+    bad_sim.observed_at_ms = intent.deadline_ms + 1;
+    assert!(owner.reconcile_with_evidence(&bad_sim).is_err());
+    bad_sim.observed_at_ms = 1_200;
+
+    let done = owner.reconcile_with_evidence(&bad_sim).unwrap();
     assert_eq!(done.state, EffectLifecycleState::Verified);
     assert!(done.reward_emitted);
+    // Reusing the same observation_id or late conflicting reconciliation is rejected!
+    assert!(owner.reconcile_with_evidence(&bad_sim).is_err());
     assert!(owner
         .reconcile_unknown("op-c2-1", EffectLifecycleState::Failed, "late-conflict")
         .is_err());

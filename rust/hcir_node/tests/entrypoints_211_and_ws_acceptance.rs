@@ -550,7 +550,9 @@ fn concurrent_http_410_retirements_real_handlers_ws_transport_and_mobile_bridge(
             .encode_line()
         })
         .unwrap();
-    assert_eq!(rec.state, EffectLifecycleState::Verified);
+    // R04: device ACK alone lands in Reported (reward_emitted=false) until independent evidence verifies outcome.
+    assert_eq!(rec.state, EffectLifecycleState::Reported);
+    assert!(!rec.reward_emitted);
     assert_eq!(frame.sequence, 1);
 
     // 7. Handle-safe MobileRuntimeBridge (Flutter/mobile JSON ABI) requires verified bearer token.

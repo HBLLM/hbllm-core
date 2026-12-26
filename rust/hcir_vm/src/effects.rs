@@ -68,6 +68,25 @@ pub struct EffectRecord {
     pub send_attempts: u32,
     pub reward_emitted: bool,
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_id: Option<String>,
+}
+
+/// Typed independent observation evidence required to verify a real-world effect
+/// and authorize reward emission (`R04`). Bare description strings are insufficient.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct IndependentOutcomeEvidence {
+    pub operation_id: String,
+    pub intent_digest: String,
+    pub actuator_id: String,
+    pub device_generation: u64,
+    pub observation_id: String,
+    pub source_id: String,
+    pub observed_at_ms: u64,
+    pub allowed_use: String,
+    pub expected_postcondition_digest: String,
+    pub postcondition_verified: bool,
+    pub simulated: bool,
 }
 
 /// Persistent single-writer ledger storing effect reservations & outcomes.
@@ -232,8 +251,9 @@ impl DeviceDispatchOwner {
         self.inner.lock().ledger.get(operation_id).cloned()
     }
 
-    /// Reconcile an `Unknown` or `Sent` operation once an independent observation is available.
-    /// Requires non-empty `detail` evidence and never allows reconciling terminal states (`C2`).
+    /// Reconcile an `Unknown`, `Sent`, or `Reported` operation into a non-rewarded
+    /// terminal outcome (`Failed`, `Denied`, or `Unknown`). `Verified` MUST go through
+    /// [`Self::reconcile_with_evidence`] with typed [`IndependentOutcomeEvidence`] (`R04`).
     pub fn reconcile_unknown(
         &self,
         operation_id: &str,
@@ -243,11 +263,20 @@ impl DeviceDispatchOwner {
         if detail.trim().is_empty() {
             return Err("reconciliation requires non-empty independent evidence".to_string());
         }
+        if outcome == EffectLifecycleState::Verified {
+            return Err(
+                "bare detail string cannot establish Verified/reward; use reconcile_with_evidence"
+                    .to_string(),
+            );
+        }
         let mut st = self.inner.lock();
         let Some(mut rec) = st.ledger.get(operation_id).cloned() else {
             return Err(format!("unknown operation_id {operation_id:?}"));
         };
-        if rec.state != EffectLifecycleState::Unknown && rec.state != EffectLifecycleState::Sent {
+        if rec.state != EffectLifecycleState::Unknown
+            && rec.state != EffectLifecycleState::Sent
+            && rec.state != EffectLifecycleState::Reported
+        {
             return Err(format!(
                 "operation {operation_id:?} in state {:?} does not require reconciliation",
                 rec.state
@@ -264,8 +293,89 @@ impl DeviceDispatchOwner {
             return Err(format!("invalid reconciliation target state {outcome:?}"));
         }
         rec.state = outcome;
-        rec.reward_emitted = outcome == EffectLifecycleState::Verified;
+        rec.reward_emitted = false;
         rec.detail = Some(detail.to_string());
+        st.ledger.upsert_and_persist(rec.clone())?;
+        Ok(rec)
+    }
+
+    /// Reconcile an `Unknown`, `Sent`, or `Reported` operation into `Verified` (single
+    /// reward emission) strictly after validating typed [`IndependentOutcomeEvidence`] (`R04`).
+    pub fn reconcile_with_evidence(
+        &self,
+        evidence: &IndependentOutcomeEvidence,
+    ) -> Result<EffectRecord, String> {
+        if evidence.simulated {
+            return Err("simulated evidence cannot verify real-world effect or emit reward".into());
+        }
+        if evidence.observation_id.trim().is_empty()
+            || evidence.source_id.trim().is_empty()
+            || evidence.expected_postcondition_digest.trim().is_empty()
+        {
+            return Err(
+                "evidence requires non-empty observation_id, source_id, and postcondition digest"
+                    .into(),
+            );
+        }
+        if evidence.allowed_use == "simulated" || evidence.allowed_use == "non_executable" {
+            return Err(format!(
+                "evidence allowed_use {:?} cannot verify live reward",
+                evidence.allowed_use
+            ));
+        }
+        let mut st = self.inner.lock();
+        let dup_used = st
+            .ledger
+            .records()
+            .values()
+            .any(|r| r.evidence_id.as_deref() == Some(evidence.observation_id.as_str()));
+        if dup_used {
+            return Err(format!(
+                "duplicate observation_id {:?} already bound to another effect",
+                evidence.observation_id
+            ));
+        }
+        let Some(mut rec) = st.ledger.get(&evidence.operation_id).cloned() else {
+            return Err(format!("unknown operation_id {:?}", evidence.operation_id));
+        };
+        if rec.state != EffectLifecycleState::Unknown
+            && rec.state != EffectLifecycleState::Sent
+            && rec.state != EffectLifecycleState::Reported
+        {
+            return Err(format!(
+                "operation {:?} in state {:?} cannot transition to Verified",
+                rec.operation_id, rec.state
+            ));
+        }
+        if rec.payload_digest != evidence.intent_digest
+            || rec.actuator_id != evidence.actuator_id
+            || rec.device_generation != evidence.device_generation
+        {
+            return Err(
+                "evidence binding mismatch (digest, actuator, or device_generation)".into(),
+            );
+        }
+        if evidence.observed_at_ms > rec.deadline_ms {
+            return Err("evidence observation arrived after command deadline".into());
+        }
+        if !evidence.postcondition_verified {
+            rec.state = EffectLifecycleState::Failed;
+            rec.reward_emitted = false;
+            rec.evidence_id = Some(evidence.observation_id.clone());
+            rec.detail = Some(format!(
+                "postcondition_failed source={} obs={}",
+                evidence.source_id, evidence.observation_id
+            ));
+            st.ledger.upsert_and_persist(rec.clone())?;
+            return Ok(rec);
+        }
+        rec.state = EffectLifecycleState::Verified;
+        rec.reward_emitted = true;
+        rec.evidence_id = Some(evidence.observation_id.clone());
+        rec.detail = Some(format!(
+            "verified source={} obs={} post={}",
+            evidence.source_id, evidence.observation_id, evidence.expected_postcondition_digest
+        ));
         st.ledger.upsert_and_persist(rec.clone())?;
         Ok(rec)
     }
@@ -331,6 +441,7 @@ impl DeviceDispatchOwner {
                     send_attempts: 0,
                     reward_emitted: false,
                     detail: Some("deadline expired".to_string()),
+                    evidence_id: None,
                 };
                 st.ledger.upsert_and_persist(rec.clone())?;
                 return Ok(rec);
@@ -349,6 +460,7 @@ impl DeviceDispatchOwner {
                     send_attempts: 0,
                     reward_emitted: false,
                     detail: Some("simulated; zero live send".to_string()),
+                    evidence_id: None,
                 };
                 st.ledger.upsert_and_persist(rec.clone())?;
                 return Ok(rec);
@@ -375,6 +487,7 @@ impl DeviceDispatchOwner {
                         send_attempts: 0,
                         reward_emitted: false,
                         detail: Some("missing or mismatched device ownership grant".to_string()),
+                        evidence_id: None,
                     };
                     st.ledger.upsert_and_persist(denied.clone())?;
                     return Ok(denied);
@@ -393,6 +506,7 @@ impl DeviceDispatchOwner {
                 send_attempts: 0,
                 reward_emitted: false,
                 detail: None,
+                evidence_id: None,
             };
             st.ledger.upsert_and_persist(rec.clone())?;
             rec
@@ -438,9 +552,11 @@ impl DeviceDispatchOwner {
                 final_rec.detail = Some(msg);
             }
             TransportOutcome::VerifiedEffect(msg) => {
-                final_rec.state = EffectLifecycleState::Verified;
-                final_rec.reward_emitted = true;
-                final_rec.detail = Some(msg);
+                // R04: transport claim alone NEVER emits reward; independent outcome
+                // verification must call `reconcile_with_evidence(...)`.
+                final_rec.state = EffectLifecycleState::Reported;
+                final_rec.reward_emitted = false;
+                final_rec.detail = Some(format!("awaiting_independent_evidence: {msg}"));
             }
             TransportOutcome::Failed(msg) => {
                 final_rec.state = EffectLifecycleState::Failed;
