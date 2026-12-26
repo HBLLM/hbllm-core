@@ -54,7 +54,9 @@ pub use receipt::{
     LEGACY_TURN_V0_RECEIPT_KIND,
 };
 pub use runtime::{AbsenceVerifier, ProjectionTransformer, WorkspaceRuntime};
-pub use store::{DurablePublicationStore, DurableWorkspaceStore, PreparedRecoveryChoice};
+pub use store::{
+    acquire_file_lock, DurablePublicationStore, DurableWorkspaceStore, PreparedRecoveryChoice,
+};
 pub use tiers::{
     BrainView, DocumentManifest, DurableEventJournal, JournalEntry, MetadataView,
     NativeOntologyStore, NativeSpanStore, PersistentGraph, PreferenceEntry, RedirectEntry,

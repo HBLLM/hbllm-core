@@ -29,8 +29,8 @@ pub use entrypoints::{
 pub use ffi_bridge::MobileRuntimeBridge;
 pub use hcir_handlers::{dispatch_catalog_http_real, HttpReply, InterventionRecord};
 pub use large_io::{
-    scoped_doc_key, AtomicDocumentStore, PinnedRead, PublishFaultPoint, ScopedDocumentPort,
-    ScopedDocumentReader, SpanSearchHit, StagedDocument,
+    scoped_doc_key, AtomicDocumentStore, MigrationOwnershipMap, PinnedRead, PublishFaultPoint,
+    ScopedDocumentPort, ScopedDocumentReader, SpanSearchHit, StagedDocument, UpgradeReport,
 };
 pub use migration::{
     classify_sql_table, DataMigrationEngine, LegacySourceRecord, MigratedRecord, MigrationReport,

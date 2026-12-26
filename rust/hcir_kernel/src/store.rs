@@ -491,6 +491,12 @@ fn ensure_meta_dir_durable(meta_dir: &Path) -> Result<(), KernelError> {
 
 /// Unambiguous OS-managed lock for `DurableWorkspaceStore` and `WorkspaceRuntime`
 /// keyed by the full snapshot filename hash inside `.hcir_meta/` (`Session 23 §2`).
+/// Public cross-process advisory OS lock bound to a durable store/manifest path.
+/// Reuses the exact same lock implementation as [`acquire_snapshot_os_lock`].
+pub fn acquire_file_lock(path: &Path) -> Result<File, KernelError> {
+    acquire_snapshot_os_lock(path)
+}
+
 pub(crate) fn acquire_snapshot_os_lock(snapshot_path: &Path) -> Result<File, KernelError> {
     let paths = derive_snapshot_meta_paths(snapshot_path)?;
     ensure_meta_dir_durable(&paths.meta_dir)?;

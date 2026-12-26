@@ -76,7 +76,32 @@ struct ManifestV3 {
     forgotten_doc_ids_any_tenant: BTreeSet<String>,
     index_generation_seq: u64,
     #[serde(default)]
+    store_revision: u64,
+    #[serde(default)]
+    sealed: bool,
+    #[serde(default)]
     manifest_digest: String,
+    #[serde(default)]
+    quarantined_legacy: BTreeMap<String, Vec<StagedDocument>>,
+}
+
+/// Explicit trusted ownership mapping for upgrading legacy tenant-keyed V1/V2
+/// documents into canonical full-partition scopes (Changeset 2).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MigrationOwnershipMap {
+    /// Maps `scoped_doc_key(legacy_tenant_id, doc_id)` (or fallback `doc_id`) -> canonical partition ID.
+    pub owners: BTreeMap<String, String>,
+}
+
+/// Non-mutating or completed report emitted by legacy document upgrade routines.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct UpgradeReport {
+    pub source_format: String,
+    pub dry_run: bool,
+    pub migrated_docs: usize,
+    pub quarantined_docs: usize,
+    pub forgotten_fences_preserved: usize,
+    pub backup_path: Option<String>,
 }
 
 impl ManifestV3 {
@@ -88,20 +113,36 @@ impl ManifestV3 {
     }
 
     fn verify_digest(&self) -> Result<(), String> {
-        if self.manifest_digest.is_empty() {
+        if self.sealed {
+            if self.manifest_digest.is_empty() {
+                return Err(
+                    "sealed ManifestV3 missing required manifest_digest (fail closed)".to_string(),
+                );
+            }
+            let expected = self.compute_digest();
+            if self.manifest_digest != expected {
+                return Err(format!(
+                    "manifest integrity check failed: expected {expected}, got {}",
+                    self.manifest_digest
+                ));
+            }
             return Ok(());
         }
-        let expected = self.compute_digest();
-        if self.manifest_digest != expected {
-            return Err(format!(
-                "manifest integrity check failed: expected {expected}, got {}",
-                self.manifest_digest
-            ));
+        // Historical unsealed V3: still reject tampered non-empty digests.
+        if !self.manifest_digest.is_empty() {
+            let expected = self.compute_digest();
+            if self.manifest_digest != expected {
+                return Err(format!(
+                    "unsealed manifest integrity check failed: expected {expected}, got {}",
+                    self.manifest_digest
+                ));
+            }
         }
         Ok(())
     }
 
     fn seal_digest(&mut self) {
+        self.sealed = true;
         self.manifest_digest = self.compute_digest();
     }
 }
@@ -115,7 +156,10 @@ impl Default for ManifestV3 {
             erasure_fence: ErasureFence::default(),
             forgotten_doc_ids_any_tenant: BTreeSet::new(),
             index_generation_seq: 0,
+            store_revision: 0,
+            sealed: false,
             manifest_digest: String::new(),
+            quarantined_legacy: BTreeMap::new(),
         }
     }
 }
@@ -280,34 +324,195 @@ pub struct AtomicDocumentStore {
 
 impl AtomicDocumentStore {
     pub fn open_or_create(path: impl Into<PathBuf>) -> Result<Self, String> {
+        Self::open_internal(path, None)
+    }
+
+    /// Non-mutating dry-run analyzing a legacy V1/V2/unsealed-V3 manifest against an
+    /// explicit trusted [`MigrationOwnershipMap`] without writing any files.
+    pub fn dry_run_upgrade(
+        path: impl Into<PathBuf>,
+        ownership: &MigrationOwnershipMap,
+    ) -> Result<UpgradeReport, String> {
+        let manifest_path = path.into();
+        let store_dir = derive_store_dir(&manifest_path);
+        if !manifest_path.exists() {
+            return Ok(UpgradeReport {
+                source_format: "absent".into(),
+                dry_run: true,
+                migrated_docs: 0,
+                quarantined_docs: 0,
+                forgotten_fences_preserved: 0,
+                backup_path: None,
+            });
+        }
+        let raw = fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
+        let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        match val.get("format_version") {
+            Some(v) if v.as_u64() == Some(u64::from(MANIFEST_FORMAT_V3)) => {
+                let m: ManifestV3 = serde_json::from_value(val).map_err(|e| e.to_string())?;
+                m.verify_digest()?;
+                Ok(UpgradeReport {
+                    source_format: if m.sealed { "v3_sealed" } else { "v3_unsealed" }.into(),
+                    dry_run: true,
+                    migrated_docs: m.active_generations.len(),
+                    quarantined_docs: m.quarantined_legacy.len(),
+                    forgotten_fences_preserved: m.forgotten_doc_ids_any_tenant.len(),
+                    backup_path: None,
+                })
+            }
+            Some(v) if v.as_u64() == Some(u64::from(MANIFEST_FORMAT_V2)) => {
+                let legacy: LegacyManifestV2 =
+                    serde_json::from_value(val).map_err(|e| e.to_string())?;
+                let (m, mig, quar) = plan_v2_to_v3(&store_dir, legacy, Some(ownership), true)?;
+                Ok(UpgradeReport {
+                    source_format: "v2".into(),
+                    dry_run: true,
+                    migrated_docs: mig,
+                    quarantined_docs: quar,
+                    forgotten_fences_preserved: m.forgotten_doc_ids_any_tenant.len(),
+                    backup_path: None,
+                })
+            }
+            None => {
+                if !val.get("generations").is_some_and(|g| g.is_object())
+                    || !val.get("active_generations").is_some_and(|g| g.is_object())
+                {
+                    return Err(
+                        "unknown manifest format (missing format_version and v1 keys)".into(),
+                    );
+                }
+                let legacy: LegacyCatalogV1 =
+                    serde_json::from_value(val).map_err(|e| e.to_string())?;
+                let (m, mig, quar) = plan_v1_to_v3(&store_dir, legacy, Some(ownership), true)?;
+                Ok(UpgradeReport {
+                    source_format: "v1".into(),
+                    dry_run: true,
+                    migrated_docs: mig,
+                    quarantined_docs: quar,
+                    forgotten_fences_preserved: m.forgotten_doc_ids_any_tenant.len(),
+                    backup_path: None,
+                })
+            }
+            Some(other) => Err(format!("unsupported manifest format_version: {other}")),
+        }
+    }
+
+    /// Upgrade a legacy V1/V2/unsealed-V3 manifest using explicit ownership evidence,
+    /// quarantining ambiguous docs instead of assigning them to the first opener,
+    /// and backing up the original manifest to `<manifest>.bak` before replacement.
+    pub fn open_or_upgrade_with_ownership(
+        path: impl Into<PathBuf>,
+        ownership: &MigrationOwnershipMap,
+    ) -> Result<(Self, UpgradeReport), String> {
+        let manifest_path = path.into();
+        let report = Self::dry_run_upgrade(&manifest_path, ownership)?;
+        let bak_path = backup_manifest_path(&manifest_path);
+        let store = Self::open_internal(&manifest_path, Some(ownership))?;
+        let mut final_report = report;
+        final_report.dry_run = false;
+        if bak_path.exists() {
+            final_report.backup_path = Some(bak_path.display().to_string());
+        }
+        Ok((store, final_report))
+    }
+
+    /// Roll back a manifest upgrade from `<manifest>.bak` atomically (Changeset 2).
+    pub fn rollback_upgrade(path: impl Into<PathBuf>) -> Result<(), String> {
+        let manifest_path = path.into();
+        let _lock = hbllm_hcir_kernel::acquire_file_lock(&manifest_path)
+            .map_err(|e| format!("lock manifest: {e:?}"))?;
+        let bak = backup_manifest_path(&manifest_path);
+        if !bak.exists() {
+            return Err("no manifest backup found for rollback".into());
+        }
+        let bytes = fs::read(&bak).map_err(|e| e.to_string())?;
+        write_bytes_atomic(&manifest_path, &bytes)
+    }
+
+    pub fn quarantined_legacy_count(&self) -> usize {
+        self.manifest.quarantined_legacy.len()
+    }
+
+    pub fn store_revision(&self) -> u64 {
+        self.manifest.store_revision
+    }
+
+    fn open_internal(
+        path: impl Into<PathBuf>,
+        ownership: Option<&MigrationOwnershipMap>,
+    ) -> Result<Self, String> {
         let manifest_path = path.into();
         let store_dir = derive_store_dir(&manifest_path);
         fs::create_dir_all(store_dir.join("gens")).map_err(|e| e.to_string())?;
+        let _lock = hbllm_hcir_kernel::acquire_file_lock(&manifest_path)
+            .map_err(|e| format!("lock manifest: {e:?}"))?;
 
         let (manifest, migrated) = if manifest_path.exists() {
             let raw = fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
             let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-            match val.get("format_version").and_then(|v| v.as_u64()) {
-                Some(v) if v == u64::from(MANIFEST_FORMAT_V3) => {
-                    let m: ManifestV3 = serde_json::from_value(val).map_err(|e| e.to_string())?;
+            match val.get("format_version") {
+                Some(v) if v.as_u64() == Some(u64::from(MANIFEST_FORMAT_V3)) => {
+                    let mut m: ManifestV3 =
+                        serde_json::from_value(val).map_err(|e| e.to_string())?;
                     m.verify_digest()?;
-                    (m, false)
+                    if !m.sealed {
+                        // Validate referenced generations before sealing historical unsealed V3.
+                        for (skey, &gen) in &m.active_generations {
+                            if !m.erasure_fence.allow_restore(skey) {
+                                continue;
+                            }
+                            let meta = m
+                                .generation_meta
+                                .get(skey)
+                                .and_then(|g| g.get(&gen))
+                                .ok_or_else(|| {
+                                    format!("missing generation meta for {skey}@g{gen}")
+                                })?;
+                            let doc = load_generation(&store_dir, meta)?;
+                            if doc.digest != meta.digest {
+                                return Err(format!(
+                                    "generation digest mismatch before seal: {skey}@g{gen}"
+                                ));
+                            }
+                        }
+                        write_bytes_atomic(&backup_manifest_path(&manifest_path), raw.as_bytes())?;
+                        m.store_revision = m.store_revision.saturating_add(1);
+                        m.seal_digest();
+                        write_json_atomic(&manifest_path, &m)?;
+                        (m, true)
+                    } else {
+                        (m, false)
+                    }
                 }
-                Some(v) if v == u64::from(MANIFEST_FORMAT_V2) => {
+                Some(v) if v.as_u64() == Some(u64::from(MANIFEST_FORMAT_V2)) => {
                     let legacy: LegacyManifestV2 =
                         serde_json::from_value(val).map_err(|e| e.to_string())?;
-                    let mut m = migrate_v2_to_v3(&store_dir, legacy)?;
+                    write_bytes_atomic(&backup_manifest_path(&manifest_path), raw.as_bytes())?;
+                    let (mut m, _mig, _quar) = plan_v2_to_v3(&store_dir, legacy, ownership, false)?;
+                    m.store_revision = 1;
                     m.seal_digest();
                     write_json_atomic(&manifest_path, &m)?;
                     (m, true)
                 }
-                _ => {
+                None => {
+                    if !val.get("generations").is_some_and(|g| g.is_object())
+                        || !val.get("active_generations").is_some_and(|g| g.is_object())
+                    {
+                        return Err(
+                            "unknown manifest format (missing format_version and v1 keys)".into(),
+                        );
+                    }
                     let legacy: LegacyCatalogV1 =
                         serde_json::from_value(val).map_err(|e| e.to_string())?;
-                    let mut m = migrate_v1_to_v3(&store_dir, legacy)?;
+                    write_bytes_atomic(&backup_manifest_path(&manifest_path), raw.as_bytes())?;
+                    let (mut m, _mig, _quar) = plan_v1_to_v3(&store_dir, legacy, ownership, false)?;
+                    m.store_revision = 1;
                     m.seal_digest();
                     write_json_atomic(&manifest_path, &m)?;
                     (m, true)
+                }
+                Some(other) => {
+                    return Err(format!("unsupported manifest format_version: {other}"));
                 }
             }
         } else {
@@ -330,6 +535,27 @@ impl AtomicDocumentStore {
             manifest,
             index,
         })
+    }
+
+    fn reload_if_disk_newer_locked(&mut self) -> Result<(), String> {
+        if !self.manifest_path.exists() {
+            return Ok(());
+        }
+        let raw = fs::read_to_string(&self.manifest_path).map_err(|e| e.to_string())?;
+        let disk_m: ManifestV3 = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        disk_m.verify_digest()?;
+        if disk_m.store_revision > self.manifest.store_revision {
+            let idx_file = index_seq_file(&self.store_dir, disk_m.index_generation_seq);
+            let idx = if idx_file.exists() {
+                NativeHybridSpanIndex::load_from_snapshot(path_to_str(&idx_file)?)
+                    .map_err(|e| format!("failed to load newer index: {e}"))?
+            } else {
+                rebuild_and_save_index(&self.store_dir, &disk_m)?
+            };
+            self.manifest = disk_m;
+            self.index = idx;
+        }
+        Ok(())
     }
 
     /// Obtain a zero-`tenant_id` read-only view bound to a verified kernel [`ReadView`]'s
@@ -385,6 +611,10 @@ impl AtomicDocumentStore {
         claims: Vec<String>,
         inject_fault: Option<PublishFaultPoint>,
     ) -> Result<u64, String> {
+        let _lock = hbllm_hcir_kernel::acquire_file_lock(&self.manifest_path)
+            .map_err(|e| format!("lock manifest: {e:?}"))?;
+        self.reload_if_disk_newer_locked()?;
+
         let skey = scoped_doc_key(tenant_id, doc_id);
         if !self.manifest.erasure_fence.allow_restore(&skey) {
             return Err(format!(
@@ -455,11 +685,24 @@ impl AtomicDocumentStore {
             );
         next_manifest.active_generations.insert(skey, next_gen);
         next_manifest.index_generation_seq = next_seq;
+        next_manifest.store_revision = next_manifest.store_revision.saturating_add(1);
         next_manifest.seal_digest();
-        if let Err(e) = write_json_atomic(&self.manifest_path, &next_manifest) {
-            let _ = fs::remove_file(&next_idx_path);
-            let _ = fs::remove_file(&abs_gen_path);
-            return Err(e);
+        if let Err(err) = write_json_atomic_phased(&self.manifest_path, &next_manifest) {
+            match err {
+                WriteAtomicErr::BeforeRename(msg) => {
+                    let _ = fs::remove_file(&next_idx_path);
+                    let _ = fs::remove_file(&abs_gen_path);
+                    return Err(msg);
+                }
+                WriteAtomicErr::AfterRenameDirSync(msg) => {
+                    // Rename already committed the new manifest pointing at next_seq/next_gen;
+                    // NEVER delete referenced generation/index files. Surface explicit error
+                    // so retry/reopen cleanly observes the complete new generation.
+                    return Err(format!(
+                        "manifest renamed but parent directory sync failed (files preserved for recovery): {msg}"
+                    ));
+                }
+            }
         }
 
         // 4. Publish into live memory ONLY after durable manifest swap + dir-sync succeeded.
@@ -543,11 +786,15 @@ impl AtomicDocumentStore {
     /// Durably forget `(tenant_id, doc_id)` with a tenant-scoped tombstone & `ErasureFence`
     /// and physically purge ONLY that tenant's generation files from disk (`G15`, `G25`).
     pub fn forget_document(&mut self, doc_id: &str, tenant_id: &str) -> Result<bool, String> {
+        let _lock = hbllm_hcir_kernel::acquire_file_lock(&self.manifest_path)
+            .map_err(|e| format!("lock manifest: {e:?}"))?;
+        self.reload_if_disk_newer_locked()?;
         let skey = scoped_doc_key(tenant_id, doc_id);
         let Some(&_gen) = self.manifest.active_generations.get(&skey) else {
             let mut next = self.manifest.clone();
             next.erasure_fence.forget(&skey);
             next.forgotten_doc_ids_any_tenant.insert(doc_id.to_string());
+            next.store_revision = next.store_revision.saturating_add(1);
             next.seal_digest();
             write_json_atomic(&self.manifest_path, &next)?;
             self.manifest = next;
@@ -568,10 +815,20 @@ impl AtomicDocumentStore {
         next.active_generations.remove(&skey);
         next.generation_meta.remove(&skey);
         next.index_generation_seq = next_seq;
+        next.store_revision = next.store_revision.saturating_add(1);
         next.seal_digest();
-        if let Err(e) = write_json_atomic(&self.manifest_path, &next) {
-            let _ = fs::remove_file(&next_idx_path);
-            return Err(e);
+        if let Err(err) = write_json_atomic_phased(&self.manifest_path, &next) {
+            match err {
+                WriteAtomicErr::BeforeRename(msg) => {
+                    let _ = fs::remove_file(&next_idx_path);
+                    return Err(msg);
+                }
+                WriteAtomicErr::AfterRenameDirSync(msg) => {
+                    return Err(format!(
+                        "forget manifest renamed but parent directory sync failed (index preserved for recovery): {msg}"
+                    ));
+                }
+            }
         }
         self.index = candidate_index;
         self.manifest = next;
@@ -683,23 +940,100 @@ impl AtomicDocumentStore {
     }
 }
 
-fn migrate_v1_to_v3(store_dir: &Path, legacy: LegacyCatalogV1) -> Result<ManifestV3, String> {
+fn backup_manifest_path(manifest_path: &Path) -> PathBuf {
+    let mut name = manifest_path
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| "documents.json".into());
+    name.push(".bak");
+    manifest_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(name)
+}
+
+fn resolve_legacy_owner(
+    legacy_tenant: &str,
+    doc_id: &str,
+    ownership: Option<&MigrationOwnershipMap>,
+) -> Option<String> {
+    let Some(map) = ownership else {
+        return Some(legacy_tenant.to_string());
+    };
+    let skey = scoped_doc_key(legacy_tenant, doc_id);
+    map.owners
+        .get(&skey)
+        .or_else(|| map.owners.get(doc_id))
+        .cloned()
+}
+
+fn plan_v1_to_v3(
+    store_dir: &Path,
+    legacy: LegacyCatalogV1,
+    ownership: Option<&MigrationOwnershipMap>,
+    dry_run: bool,
+) -> Result<(ManifestV3, usize, usize), String> {
     let mut m = ManifestV3 {
         format_version: MANIFEST_FORMAT_V3,
         index_generation_seq: 1,
         ..ManifestV3::default()
     };
+    let mut migrated = 0usize;
+    let mut quarantined = 0usize;
     for (doc_id, gens) in legacy.generations {
         if !legacy.erasure_fence.allow_restore(&doc_id) {
-            m.forgotten_doc_ids_any_tenant.insert(doc_id);
+            m.forgotten_doc_ids_any_tenant.insert(doc_id.clone());
+            if let Some(first_doc) = gens.values().next() {
+                if let Some(resolved_owner) =
+                    resolve_legacy_owner(&first_doc.tenant_id, &first_doc.doc_id, ownership)
+                {
+                    m.erasure_fence
+                        .forget(scoped_doc_key(&resolved_owner, &doc_id));
+                } else {
+                    m.erasure_fence.forget(&doc_id);
+                }
+            } else {
+                m.erasure_fence.forget(&doc_id);
+            }
             continue;
         }
-        for (gen, doc) in gens {
+        for (gen, mut doc) in gens {
+            let Some(resolved_owner) = resolve_legacy_owner(&doc.tenant_id, &doc.doc_id, ownership)
+            else {
+                let qkey = scoped_doc_key(&doc.tenant_id, &doc.doc_id);
+                m.quarantined_legacy.entry(qkey).or_default().push(doc);
+                quarantined += 1;
+                continue;
+            };
+            let expected_d = compute_doc_digest(
+                &doc.doc_id,
+                &doc.tenant_id,
+                doc.generation,
+                &doc.spans,
+                &doc.claims,
+            );
+            if doc.digest != expected_d {
+                return Err(format!(
+                    "legacy v1 generation digest mismatch for {}@g{}",
+                    doc.doc_id, doc.generation
+                ));
+            }
+            doc.tenant_id = resolved_owner;
+            doc.digest = compute_doc_digest(
+                &doc.doc_id,
+                &doc.tenant_id,
+                doc.generation,
+                &doc.spans,
+                &doc.claims,
+            );
             let skey = scoped_doc_key(&doc.tenant_id, &doc.doc_id);
             let rel = gen_rel_path(&doc.tenant_id, &doc.doc_id, gen);
-            write_json_atomic(&store_dir.join(&rel), &doc)?;
+            if !dry_run {
+                write_json_atomic(&store_dir.join(&rel), &doc)?;
+            }
             if legacy.active_generations.get(&doc_id).copied() == Some(gen) {
                 m.active_generations.insert(skey.clone(), gen);
+                migrated += 1;
             }
             m.generation_meta.entry(skey).or_default().insert(
                 gen,
@@ -715,27 +1049,70 @@ fn migrate_v1_to_v3(store_dir: &Path, legacy: LegacyCatalogV1) -> Result<Manifes
             );
         }
     }
-    Ok(m)
+    Ok((m, migrated, quarantined))
 }
 
-fn migrate_v2_to_v3(store_dir: &Path, legacy: LegacyManifestV2) -> Result<ManifestV3, String> {
+fn plan_v2_to_v3(
+    store_dir: &Path,
+    legacy: LegacyManifestV2,
+    ownership: Option<&MigrationOwnershipMap>,
+    dry_run: bool,
+) -> Result<(ManifestV3, usize, usize), String> {
     let mut m = ManifestV3 {
         format_version: MANIFEST_FORMAT_V3,
         index_generation_seq: 1,
         ..ManifestV3::default()
     };
+    let mut migrated = 0usize;
+    let mut quarantined = 0usize;
     for (doc_id, gens) in legacy.generation_meta {
         if !legacy.erasure_fence.allow_restore(&doc_id) {
-            m.forgotten_doc_ids_any_tenant.insert(doc_id);
+            m.forgotten_doc_ids_any_tenant.insert(doc_id.clone());
+            if let Some(first_meta) = gens.values().next() {
+                if let Some(resolved_owner) =
+                    resolve_legacy_owner(&first_meta.tenant_id, &first_meta.doc_id, ownership)
+                {
+                    m.erasure_fence
+                        .forget(scoped_doc_key(&resolved_owner, &doc_id));
+                } else {
+                    m.erasure_fence.forget(&doc_id);
+                }
+            } else {
+                m.erasure_fence.forget(&doc_id);
+            }
             continue;
         }
         for (gen, old_meta) in gens {
-            let doc = load_generation(store_dir, &old_meta)?;
+            let mut doc = load_generation(store_dir, &old_meta)?;
+            if doc.digest != old_meta.digest {
+                return Err(format!(
+                    "legacy v2 generation digest mismatch for {}@g{}",
+                    doc.doc_id, doc.generation
+                ));
+            }
+            let Some(resolved_owner) = resolve_legacy_owner(&doc.tenant_id, &doc.doc_id, ownership)
+            else {
+                let qkey = scoped_doc_key(&doc.tenant_id, &doc.doc_id);
+                m.quarantined_legacy.entry(qkey).or_default().push(doc);
+                quarantined += 1;
+                continue;
+            };
+            doc.tenant_id = resolved_owner;
+            doc.digest = compute_doc_digest(
+                &doc.doc_id,
+                &doc.tenant_id,
+                doc.generation,
+                &doc.spans,
+                &doc.claims,
+            );
             let skey = scoped_doc_key(&doc.tenant_id, &doc.doc_id);
             let rel = gen_rel_path(&doc.tenant_id, &doc.doc_id, gen);
-            write_json_atomic(&store_dir.join(&rel), &doc)?;
+            if !dry_run {
+                write_json_atomic(&store_dir.join(&rel), &doc)?;
+            }
             if legacy.active_generations.get(&doc_id).copied() == Some(gen) {
                 m.active_generations.insert(skey.clone(), gen);
+                migrated += 1;
             }
             m.generation_meta.entry(skey).or_default().insert(
                 gen,
@@ -751,7 +1128,7 @@ fn migrate_v2_to_v3(store_dir: &Path, legacy: LegacyManifestV2) -> Result<Manife
             );
         }
     }
-    Ok(m)
+    Ok((m, migrated, quarantined))
 }
 
 fn derive_store_dir(manifest_path: &Path) -> PathBuf {
@@ -864,28 +1241,64 @@ fn compute_doc_digest(
     blake3::hash(&raw).to_hex().to_string()
 }
 
+enum WriteAtomicErr {
+    BeforeRename(String),
+    AfterRenameDirSync(String),
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_NEXT_MANIFEST_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-    write_bytes_atomic(path, &bytes)
+    write_bytes_atomic_inner(path, &bytes, false).map_err(|e| match e {
+        WriteAtomicErr::BeforeRename(m) | WriteAtomicErr::AfterRenameDirSync(m) => m,
+    })
+}
+
+fn write_json_atomic_phased<T: Serialize>(path: &Path, value: &T) -> Result<(), WriteAtomicErr> {
+    let bytes =
+        serde_json::to_vec(value).map_err(|e| WriteAtomicErr::BeforeRename(e.to_string()))?;
+    write_bytes_atomic_inner(path, &bytes, true)
 }
 
 fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_bytes_atomic_inner(path, bytes, false).map_err(|e| match e {
+        WriteAtomicErr::BeforeRename(m) | WriteAtomicErr::AfterRenameDirSync(m) => m,
+    })
+}
+
+fn write_bytes_atomic_inner(
+    path: &Path,
+    bytes: &[u8],
+    _is_manifest_swap: bool,
+) -> Result<(), WriteAtomicErr> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            fs::create_dir_all(parent).map_err(|e| WriteAtomicErr::BeforeRename(e.to_string()))?;
         }
     }
     let seq_val = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{seq_val}", std::process::id()));
     {
-        let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(bytes).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
+        let mut f = File::create(&tmp).map_err(|e| WriteAtomicErr::BeforeRename(e.to_string()))?;
+        f.write_all(bytes)
+            .map_err(|e| WriteAtomicErr::BeforeRename(e.to_string()))?;
+        f.sync_all()
+            .map_err(|e| WriteAtomicErr::BeforeRename(e.to_string()))?;
     }
-    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| WriteAtomicErr::BeforeRename(e.to_string()))?;
+    #[cfg(test)]
+    if _is_manifest_swap && FAIL_NEXT_MANIFEST_DIR_SYNC.with(|c| c.replace(false)) {
+        return Err(WriteAtomicErr::AfterRenameDirSync(
+            "injected post-rename parent dir sync failure".to_string(),
+        ));
+    }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            sync_parent_dir(parent)?;
+            sync_parent_dir(parent).map_err(WriteAtomicErr::AfterRenameDirSync)?;
         }
     }
     Ok(())
@@ -1174,6 +1587,225 @@ mod tests {
         fs::write(&manifest, serde_json::to_vec(&raw).unwrap()).unwrap();
         assert!(AtomicDocumentStore::open_or_create(&manifest).is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changeset2_sealed_digest_unknown_format_ownership_quarantine_rollback_and_multiwriter() {
+        let dir = tmp_dir("cs2_upgrade");
+        let manifest = dir.join("docs.json");
+
+        // 1. Sealed manifest with empty/missing digest MUST fail closed.
+        let mut s = AtomicDocumentStore::open_or_create(&manifest).unwrap();
+        s.publish_generation("d1", "t1", None, vec!["seed".into()], vec![], None)
+            .unwrap();
+        drop(s);
+        let mut sealed_empty: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+        assert_eq!(sealed_empty["sealed"], true);
+        sealed_empty["manifest_digest"] = serde_json::json!("");
+        fs::write(&manifest, serde_json::to_vec(&sealed_empty).unwrap()).unwrap();
+        assert!(AtomicDocumentStore::open_or_create(&manifest).is_err());
+
+        // 2. Unknown format_version MUST fail closed (never fall into v1 decoder).
+        let bad_fmt = serde_json::json!({"format_version": 99, "active_generations": {}});
+        fs::write(&manifest, serde_json::to_vec(&bad_fmt).unwrap()).unwrap();
+        assert!(AtomicDocumentStore::open_or_create(&manifest).is_err());
+
+        // 3. Historical unsealed V3 upgrades cleanly to sealed V3 with backup.
+        let dir_u = tmp_dir("cs2_unsealed");
+        let man_u = dir_u.join("docs.json");
+        let unsealed_v3 = serde_json::json!({
+            "format_version": 3,
+            "active_generations": {},
+            "generation_meta": {},
+            "erasure_fence": {"erased_ids": []},
+            "index_generation_seq": 0
+        });
+        fs::write(&man_u, serde_json::to_vec(&unsealed_v3).unwrap()).unwrap();
+        let reopened_u = AtomicDocumentStore::open_or_create(&man_u).unwrap();
+        assert!(reopened_u.manifest.sealed);
+        assert!(!reopened_u.manifest.manifest_digest.is_empty());
+        assert!(backup_manifest_path(&man_u).exists());
+        let _ = fs::remove_dir_all(&dir_u);
+
+        // 4. Legacy V1 explicit ownership dry-run, quarantine of unmapped doc, upgrade & rollback.
+        let dir_m = tmp_dir("cs2_mig");
+        let man_m = dir_m.join("docs.json");
+        let d_own = compute_doc_digest("d_own", "t1", 1, &["owned span".into()], &[]);
+        let d_amb = compute_doc_digest("d_amb", "t1", 1, &["ambiguous span".into()], &[]);
+        let v1 = serde_json::json!({
+            "active_generations": {"d_own": 1, "d_amb": 1},
+            "generations": {
+                "d_own": {"1": {"doc_id": "d_own", "tenant_id": "t1", "generation": 1, "spans": ["owned span"], "claims": [], "digest": d_own}},
+                "d_amb": {"1": {"doc_id": "d_amb", "tenant_id": "t1", "generation": 1, "spans": ["ambiguous span"], "claims": [], "digest": d_amb}}
+            },
+            "erasure_fence": {"erased_ids": []}
+        });
+        fs::write(&man_m, serde_json::to_vec(&v1).unwrap()).unwrap();
+        let ownership = MigrationOwnershipMap {
+            owners: BTreeMap::from([(scoped_doc_key("t1", "d_own"), "t1/w1/alice".to_string())]),
+        };
+        let dry = AtomicDocumentStore::dry_run_upgrade(&man_m, &ownership).unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.migrated_docs, 1);
+        assert_eq!(dry.quarantined_docs, 1);
+        // Dry-run must not rewrite manifest.
+        let raw_after_dry: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&man_m).unwrap()).unwrap();
+        assert!(raw_after_dry.get("format_version").is_none());
+
+        let (mut upg, rep) =
+            AtomicDocumentStore::open_or_upgrade_with_ownership(&man_m, &ownership).unwrap();
+        assert_eq!(rep.migrated_docs, 1);
+        assert_eq!(upg.quarantined_legacy_count(), 1);
+        assert!(upg.pin_active("d_own", "t1/w1/alice").is_some());
+        assert!(upg.pin_active("d_amb", "t1/w1/alice").is_none());
+        assert!(upg.pin_active("d_amb", "t1").is_none());
+
+        // 5. Two independent AtomicDocumentStore writers sharing manifest coordinate via OS lock.
+        let mut w2 = AtomicDocumentStore::open_or_create(&man_m).unwrap();
+        w2.publish_generation(
+            "d_peer",
+            "t1/w1/bob",
+            None,
+            vec!["peer".into()],
+            vec![],
+            None,
+        )
+        .unwrap();
+        upg.publish_generation(
+            "d_own",
+            "t1/w1/alice",
+            Some(1),
+            vec!["updated".into()],
+            vec![],
+            None,
+        )
+        .unwrap();
+        assert!(upg.pin_active("d_peer", "t1/w1/bob").is_some());
+        assert_eq!(
+            upg.pin_active("d_own", "t1/w1/alice").unwrap().spans,
+            vec!["updated"]
+        );
+
+        // Rollback restores original V1 bytes cleanly.
+        drop(w2);
+        drop(upg);
+        AtomicDocumentStore::rollback_upgrade(&man_m).unwrap();
+        let rolled_back: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&man_m).unwrap()).unwrap();
+        assert!(rolled_back.get("format_version").is_none());
+
+        // 6. V2 upgrade preserves erased legacy fences and isolates same doc_id across workspaces.
+        let dir_v2 = tmp_dir("cs2_v2");
+        let man_v2 = dir_v2.join("docs.json");
+        let sd_v2 = derive_store_dir(&man_v2);
+        fs::create_dir_all(sd_v2.join("gens")).unwrap();
+        let d_er = compute_doc_digest("d_erased", "t1", 1, &["gone".into()], &[]);
+        let rel_er = gen_rel_path("t1", "d_erased", 1);
+        write_json_atomic(
+            &sd_v2.join(&rel_er),
+            &StagedDocument {
+                doc_id: "d_erased".into(),
+                tenant_id: "t1".into(),
+                generation: 1,
+                spans: vec!["gone".into()],
+                claims: vec![],
+                digest: d_er.clone(),
+            },
+        )
+        .unwrap();
+        let d_sh = compute_doc_digest("d_shared", "t1", 1, &["alpha".into()], &[]);
+        let rel_sh = gen_rel_path("t1", "d_shared", 1);
+        write_json_atomic(
+            &sd_v2.join(&rel_sh),
+            &StagedDocument {
+                doc_id: "d_shared".into(),
+                tenant_id: "t1".into(),
+                generation: 1,
+                spans: vec!["alpha".into()],
+                claims: vec![],
+                digest: d_sh.clone(),
+            },
+        )
+        .unwrap();
+        let v2 = serde_json::json!({
+            "format_version": 2,
+            "active_generations": {"d_erased": 1, "d_shared": 1},
+            "generation_meta": {
+                "d_erased": {"1": {"doc_id": "d_erased", "tenant_id": "t1", "generation": 1, "span_count": 1, "claim_count": 0, "digest": d_er, "rel_path": rel_er}},
+                "d_shared": {"1": {"doc_id": "d_shared", "tenant_id": "t1", "generation": 1, "span_count": 1, "claim_count": 0, "digest": d_sh, "rel_path": rel_sh}}
+            },
+            "erasure_fence": {"erased_ids": ["d_erased"]}
+        });
+        fs::write(&man_v2, serde_json::to_vec(&v2).unwrap()).unwrap();
+        let own_v2 = MigrationOwnershipMap {
+            owners: BTreeMap::from([
+                (scoped_doc_key("t1", "d_erased"), "t1/w1/alice".to_string()),
+                (scoped_doc_key("t1", "d_shared"), "t1/w1/alice".to_string()),
+            ]),
+        };
+        let (mut st_v2, rep_v2) =
+            AtomicDocumentStore::open_or_upgrade_with_ownership(&man_v2, &own_v2).unwrap();
+        assert_eq!(rep_v2.source_format, "v2");
+        assert_eq!(rep_v2.migrated_docs, 1);
+        assert!(st_v2
+            .publish_generation(
+                "d_erased",
+                "t1/w1/alice",
+                None,
+                vec!["revive".into()],
+                vec![],
+                None
+            )
+            .is_err());
+        st_v2
+            .publish_generation(
+                "d_shared",
+                "t1/w2/bob",
+                None,
+                vec!["beta".into()],
+                vec![],
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            st_v2.pin_active("d_shared", "t1/w1/alice").unwrap().spans,
+            vec!["alpha"]
+        );
+        assert_eq!(
+            st_v2.pin_active("d_shared", "t1/w2/bob").unwrap().spans,
+            vec!["beta"]
+        );
+
+        // 7. Post-rename dir-sync failure MUST preserve newly referenced gen & index files.
+        FAIL_NEXT_MANIFEST_DIR_SYNC.with(|c| c.set(true));
+        let err = st_v2
+            .publish_generation(
+                "d_shared",
+                "t1/w1/alice",
+                Some(1),
+                vec!["after_rename_sync_fail".into()],
+                vec![],
+                None,
+            )
+            .unwrap_err();
+        assert!(err.contains("directory sync failed"));
+        drop(st_v2);
+        let recovered = AtomicDocumentStore::open_or_create(&man_v2).unwrap();
+        let rec_doc = recovered.pin_active("d_shared", "t1/w1/alice").unwrap();
+        assert_eq!(rec_doc.generation, 2);
+        assert_eq!(rec_doc.spans, vec!["after_rename_sync_fail"]);
+        assert_eq!(
+            recovered
+                .query_spans("t1/w1/alice", "after_rename_sync_fail", 5, None)
+                .len(),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&dir_v2);
+        let _ = fs::remove_dir_all(&dir_m);
         let _ = fs::remove_dir_all(&dir);
     }
 }
