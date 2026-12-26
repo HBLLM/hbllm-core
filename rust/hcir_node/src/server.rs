@@ -22,7 +22,9 @@ use hbllm_hcir_vm::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{AuthError, AuthService, SessionKey, VerifiedGrant};
+use crate::auth::{
+    require_permission, AuthError, AuthService, OperationPermission, SessionKey, VerifiedGrant,
+};
 use crate::entrypoints::{
     all_211_entrypoints, compute_ws_accept_key, entrypoint_audit_summary, find_entrypoint,
     EntrypointDisposition,
@@ -350,6 +352,11 @@ pub struct NodeServerState {
     pub admin_directory: Mutex<AdminDirectory>,
     pub device_owner: Arc<DeviceDispatchOwner>,
     pub device_transport: Mutex<Option<DeviceTransportFn>>,
+    pub supported_policy_versions: BTreeSet<String>,
+    pub active_policy_version: String,
+    pub policy_allows_turns: bool,
+    pub supported_schemas: BTreeSet<String>,
+    pub pre_commit_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     seq_counter: AtomicU64,
 }
 
@@ -395,6 +402,16 @@ impl NodeServerState {
             admin_directory: Mutex::new(admin_dir),
             device_owner,
             device_transport: Mutex::new(None),
+            supported_policy_versions: BTreeSet::from(["node-v1".to_string(), "p1".to_string()]),
+            active_policy_version: "node-v1".to_string(),
+            policy_allows_turns: true,
+            supported_schemas: BTreeSet::from([
+                "hcir-schema/1.0".to_string(),
+                "hcir.mind.v2".to_string(),
+                "node-v1".to_string(),
+                "k1".to_string(),
+            ]),
+            pre_commit_hook: Mutex::new(None),
             seq_counter: AtomicU64::new(1),
         })
     }
@@ -633,23 +650,65 @@ impl NodeServerState {
         grant: &VerifiedGrant,
         req: &IntegratedRequest,
     ) -> Result<hbllm_hcir_cognition::IntegratedReceipt, String> {
+        require_permission(grant, OperationPermission::TurnExecute)?;
+        if req.text_query.len() > 64 * 1024 || req.snn_stimulus.len() > 4096 {
+            return Err("invalid input: request exceeds size limits".to_string());
+        }
+        let policy_ver = if req.policy_version.is_empty() {
+            self.active_policy_version.as_str()
+        } else {
+            req.policy_version.as_str()
+        };
+        let policy_version_ok = self.supported_policy_versions.contains(policy_ver);
+        let schema_ok = req.knowledge_version.is_empty()
+            || self.supported_schemas.contains(&req.knowledge_version);
+        if !policy_version_ok || !schema_ok || !self.policy_allows_turns {
+            return Err(format!(
+                "denied by policy/schema gate: policy_ok={policy_version_ok} schema_ok={schema_ok} turns_allowed={}",
+                self.policy_allows_turns
+            ));
+        }
+
         let mut port = self.open_workspace_for_grant(grant)?;
         let now = now_ms();
+        let revoked_now = self.verify_grant_live(grant, now).is_err();
+        if revoked_now || now > grant.expires_at_ms() {
+            return Err("unauthorized: grant revoked or expired".to_string());
+        }
         let env = hbllm_hcir_cognition::TrustedVerificationEnv {
             principal: Some(grant.key().principal_id.clone()),
             granted_scopes: grant.scopes().clone(),
             authority_epoch: grant.epoch(),
-            grant_expired: now > grant.expires_at_ms(),
-            grant_revoked: self.verify_grant_live(grant, now).is_err(),
+            grant_expired: false,
+            grant_revoked: false,
             now_ms: now,
             deadline_ms: grant.expires_at_ms(),
-            policy_version: "node-v1".to_string(),
-            policy_allows: true,
-            schema_version_supported: true,
+            policy_version: policy_ver.to_string(),
+            policy_allows: self.policy_allows_turns && policy_version_ok,
+            schema_version_supported: schema_ok,
             ..hbllm_hcir_cognition::TrustedVerificationEnv::default()
         };
-        IntegratedRuntime::new()
-            .execute_durable_turn_with_env(
+        let guard = || -> Result<(), hbllm_hcir_kernel::KernelError> {
+            let hook = self
+                .pre_commit_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(h) = hook {
+                h();
+            }
+            // Check persisted auth state WITHOUT re-entering `self.host.revoke(...)`,
+            // because the caller already holds `partition_tx_lock` (strict lock ordering).
+            let auth_path = self.data_dir.join("auth_state.json");
+            let mut auth = self.auth.lock().unwrap_or_else(|e| e.into_inner());
+            if auth.load_and_merge_state(&auth_path).is_err() {
+                return Err(hbllm_hcir_kernel::KernelError::Denied);
+            }
+            auth.check_grant_live(grant, now_ms())
+                .map_err(|_| hbllm_hcir_kernel::KernelError::Denied)
+        };
+        let result = IntegratedRuntime::new()
+            .execute_durable_turn_with_commit_guard(
                 port.runtime_mut(),
                 req,
                 &BTreeSet::new(),
@@ -657,8 +716,12 @@ impl NodeServerState {
                 None,
                 None,
                 None,
+                Some(&guard),
             )
-            .map_err(|e| format!("{e:?}"))
+            .map_err(|e| format!("{e:?}"));
+        // Propagate any newly discovered revocations to `self.host` after `partition_tx_lock` drops.
+        let _ = self.sync_auth_and_host();
+        result
     }
 
     /// 2. `SVC:CognitiveSystemRegistry.execute_capability`
@@ -701,6 +764,7 @@ impl NodeServerState {
         job_id: &str,
         payload: serde_json::Value,
     ) -> Result<(), String> {
+        require_permission(grant, OperationPermission::GraphWrite)?;
         let key = grant.key();
         let mut port = self.open_workspace_for_grant(grant)?;
         let job = ScheduledJob {
@@ -724,6 +788,7 @@ impl NodeServerState {
         topic: &str,
         payload: serde_json::Value,
     ) -> Result<usize, String> {
+        require_permission(grant, OperationPermission::GraphWrite)?;
         let key = grant.key();
         let seq = self.next_seq();
         let mut port = self.open_workspace_for_grant(grant)?;
@@ -1146,7 +1211,33 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     )
                 }
             };
-            let receipt = state.process_dialogue(&claims, &req)?;
+            let receipt = match state.process_dialogue(&claims, &req) {
+                Ok(r) => r,
+                Err(e) if e.starts_with("forbidden:") => {
+                    return write_json(
+                        &mut stream,
+                        403,
+                        "Forbidden",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+                Err(e) if e.starts_with("unauthorized:") => {
+                    return write_json(
+                        &mut stream,
+                        401,
+                        "Unauthorized",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        409,
+                        "Conflict",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
             write_json(
                 &mut stream,
                 200,
@@ -1317,6 +1408,14 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     )
                 }
             };
+            if let Err(e) = require_permission(&claims, OperationPermission::DocsWrite) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                );
+            }
             let v = match parse_json_object(&body, false) {
                 Ok(v) => v,
                 Err(msg) => {
@@ -1382,6 +1481,14 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     )
                 }
             };
+            if let Err(e) = require_permission(&claims, OperationPermission::DocsForget) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                );
+            }
             let v = match parse_json_object(&body, false) {
                 Ok(v) => v,
                 Err(msg) => {
@@ -1438,6 +1545,14 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     );
                 }
             };
+            if let Err(e) = require_permission(&claims, OperationPermission::StateRead) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                );
+            }
             let port = match state.open_workspace_for_grant(&claims) {
                 Ok(p) => p,
                 Err(e) => {
@@ -1522,6 +1637,14 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     );
                 }
             };
+            if let Err(e) = require_permission(&claims, OperationPermission::StateRead) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                );
+            }
             let port = match state.open_workspace_for_grant(&claims) {
                 Ok(p) => p,
                 Err(e) => {
@@ -1575,6 +1698,14 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     );
                 }
             };
+            if let Err(e) = require_permission(&claims, OperationPermission::StateRead) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                );
+            }
             let port = match state.open_workspace_for_grant(&claims) {
                 Ok(p) => p,
                 Err(e) => {

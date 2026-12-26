@@ -92,7 +92,7 @@ fn a05_a06_live_loopback_http_sse_revocation_mcp_admin_and_ws_codec() {
             token_id: "tok-user".into(),
             key: user_key.clone(),
             is_admin: false,
-            scopes: BTreeSet::new(),
+            scopes: BTreeSet::from(["kb.read".into(), "kb.write".into(), "state.write".into()]),
             expires_at_ms: future_ms,
             issued_epoch: 0,
         })
@@ -654,7 +654,7 @@ fn priority_1_2_hardening_restart_persistence_and_real_studio_admin_reads() {
             token_id: "tok-a".into(),
             key: alice.clone(),
             is_admin: false,
-            scopes: BTreeSet::new(),
+            scopes: BTreeSet::from(["kb.read".into(), "kb.write".into(), "state.write".into()]),
             expires_at_ms: future_ms,
             issued_epoch: 0,
         })
@@ -664,7 +664,7 @@ fn priority_1_2_hardening_restart_persistence_and_real_studio_admin_reads() {
             token_id: "tok-b".into(),
             key: bob.clone(),
             is_admin: false,
-            scopes: BTreeSet::new(),
+            scopes: BTreeSet::from(["kb.read".into(), "kb.write".into(), "state.write".into()]),
             expires_at_ms: future_ms,
             issued_epoch: 0,
         })
@@ -931,7 +931,7 @@ fn scoped_workspace_port_multi_tenant_isolation_and_doc_forget_isolation() {
         token_id: "tok-a".into(),
         key: alice.clone(),
         is_admin: false,
-        scopes: BTreeSet::new(),
+        scopes: BTreeSet::from(["kb.read".into(), "kb.write".into(), "state.write".into()]),
         expires_at_ms: future_ms,
         issued_epoch: 0,
     };
@@ -939,7 +939,7 @@ fn scoped_workspace_port_multi_tenant_isolation_and_doc_forget_isolation() {
         token_id: "tok-c".into(),
         key: carol.clone(),
         is_admin: false,
-        scopes: BTreeSet::new(),
+        scopes: BTreeSet::from(["kb.read".into(), "kb.write".into(), "state.write".into()]),
         expires_at_ms: future_ms,
         issued_epoch: 0,
     };
@@ -1271,7 +1271,7 @@ fn fail_closed_startup_on_corrupt_auth_and_catalog_malformed_json_400() {
         token_id: "tok-a".into(),
         key: alice.clone(),
         is_admin: false,
-        scopes: BTreeSet::new(),
+        scopes: BTreeSet::from(["kb.read".into(), "kb.write".into(), "state.write".into()]),
         expires_at_ms: future_ms,
         issued_epoch: 0,
     };
@@ -1356,22 +1356,24 @@ fn migrate_sqlite_into_workspace_zero_tenant_arg_quarantine_and_idempotency() {
         principal_id: "alice".into(),
     };
     let alice_grant = state
-        .issue_local_grant(alice, BTreeSet::new(), false, 60_000)
+        .issue_local_grant(
+            alice,
+            BTreeSet::from([
+                "kb.read".into(),
+                "kb.write".into(),
+                "docs.write".into(),
+                "state.write".into(),
+            ]),
+            false,
+            60_000,
+        )
         .unwrap();
     let mut port = state.open_workspace_for_grant(&alice_grant).unwrap();
     let mut aliases = LegacyAliasMap::new();
-    let engine = DataMigrationEngine::new();
 
     let r1 = {
         let mut docs_guard = state.docs.lock().unwrap();
-        engine
-            .migrate_sqlite_into_workspace(
-                &db_path,
-                port.runtime_mut(),
-                &mut docs_guard,
-                &mut aliases,
-                1,
-            )
+        port.import_sqlite_database(&db_path, &mut docs_guard, &mut aliases, 1)
             .unwrap()
     };
     assert_eq!(
@@ -1400,14 +1402,7 @@ fn migrate_sqlite_into_workspace_zero_tenant_arg_quarantine_and_idempotency() {
     // Second pass is strictly idempotent: zero writes, identical digest.
     let r2 = {
         let mut docs_guard = state.docs.lock().unwrap();
-        engine
-            .migrate_sqlite_into_workspace(
-                &db_path,
-                port.runtime_mut(),
-                &mut docs_guard,
-                &mut aliases,
-                1,
-            )
+        port.import_sqlite_database(&db_path, &mut docs_guard, &mut aliases, 1)
             .unwrap()
     };
     assert_eq!(r2.migration.writes_performed, 0);
@@ -1733,6 +1728,177 @@ fn b3_typed_mind_graph_in_tx_promotion_retraction_and_supersession() {
         .edges
         .values()
         .any(|e| e.edge_type == EDGE_TYPE_SUPERSEDES));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn changeset1_permission_matrix_policy_gate_and_cross_process_pre_commit_revocation() {
+    use hbllm_hcir_cognition::IntegratedRequest;
+    use hbllm_node::{
+        AtomicDocumentStore, AuthClaims, AuthService, NodeServer, NodeServerState, SessionKey,
+    };
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    let dir = std::env::temp_dir().join(format!(
+        "hbllm_cs1_auth_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let secret = "cs1-secret-key-0123456789abcdef01";
+    let mut auth = AuthService::new(secret);
+    let mk_key = |p: &str| SessionKey {
+        tenant_id: "t1".into(),
+        workspace_id: "w1".into(),
+        principal_id: p.into(),
+    };
+    let k_empty = mk_key("empty");
+    let k_ro = mk_key("reader");
+    let k_rw = mk_key("writer");
+    let k_rev = mk_key("revoked_mid_tx");
+    for k in [&k_empty, &k_ro, &k_rw, &k_rev] {
+        auth.open_session(format!("s-{}", k.principal_id), k.clone(), now + 60_000);
+    }
+    let mint = |a: &AuthService, id: &str, k: &SessionKey, scopes: &[&str]| {
+        a.mint_bearer(&AuthClaims {
+            token_id: id.into(),
+            key: k.clone(),
+            is_admin: false,
+            scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
+            expires_at_ms: now + 60_000,
+            issued_epoch: 0,
+        })
+        .unwrap()
+    };
+    let t_empty = mint(&auth, "e1", &k_empty, &[]);
+    let t_ro = mint(&auth, "r1", &k_ro, &["kb.read"]);
+    let t_rw = mint(
+        &auth,
+        "w1",
+        &k_rw,
+        &["kb.read", "docs.write", "docs.forget", "state.write"],
+    );
+    let t_rev = mint(&auth, "v1", &k_rev, &["kb.read", "state.write"]);
+    auth.save_state_to_file(&dir.join("auth_state.json"))
+        .unwrap();
+
+    let docs = AtomicDocumentStore::open_or_create(dir.join("docs.json")).unwrap();
+    let state = Arc::new(NodeServerState::try_new(auth, docs, dir.clone()).unwrap());
+    let server = NodeServer::bind("127.0.0.1:0", Arc::clone(&state)).unwrap();
+    let addr = server.local_addr();
+
+    // Empty scopes denied on documents, studio reads, and turns.
+    let (c, _) = http_req(
+        addr,
+        "POST",
+        "/v1/documents",
+        Some(&t_empty),
+        r#"{"doc_id":"d1","spans":["x"]}"#,
+    );
+    assert_eq!(c, 403);
+    let (c, _) = http_req(addr, "GET", "/v1/studio/graph", Some(&t_empty), "");
+    assert_eq!(c, 403);
+    let (c, _) = http_req(
+        addr,
+        "POST",
+        "/v1/turn",
+        Some(&t_empty),
+        r#"{"idempotency_key":"e1","text_query":"hi"}"#,
+    );
+    assert_eq!(c, 403);
+
+    // Read-only allowed on studio/graph, denied on document write & forget.
+    let (c, _) = http_req(addr, "GET", "/v1/studio/graph", Some(&t_ro), "");
+    assert_eq!(c, 200);
+    let (c, _) = http_req(
+        addr,
+        "POST",
+        "/v1/documents",
+        Some(&t_ro),
+        r#"{"doc_id":"d1","spans":["x"]}"#,
+    );
+    assert_eq!(c, 403);
+    let (c, _) = http_req(
+        addr,
+        "POST",
+        "/v1/documents/forget",
+        Some(&t_ro),
+        r#"{"doc_id":"d1"}"#,
+    );
+    assert_eq!(c, 403);
+
+    // Writer succeeds on document ingest & forget.
+    let (c, _) = http_req(
+        addr,
+        "POST",
+        "/v1/documents",
+        Some(&t_rw),
+        r#"{"doc_id":"d1","spans":["alpha"]}"#,
+    );
+    assert_eq!(c, 200);
+    let (c, _) = http_req(
+        addr,
+        "POST",
+        "/v1/documents/forget",
+        Some(&t_rw),
+        r#"{"doc_id":"d1"}"#,
+    );
+    assert_eq!(c, 200);
+    server.shutdown();
+
+    // Unknown policy version fails closed (zero unconditional approval!).
+    let g_rw = state.verify_bearer_grant(&t_rw, now).unwrap();
+    let bad_policy = IntegratedRequest {
+        idempotency_key: "cs1-bad-pol".into(),
+        text_query: "hi".into(),
+        policy_version: "unapproved-policy-v99".into(),
+        ..IntegratedRequest::default()
+    };
+    assert!(state.process_dialogue(&g_rw, &bad_policy).is_err());
+
+    // Deterministic pre-commit cross-process revocation blocks commit with ZERO graph mutations!
+    let g_rev = state.verify_bearer_grant(&t_rev, now).unwrap();
+    let auth_path = dir.join("auth_state.json");
+    let k_rev_hook = k_rev.clone();
+    *state.pre_commit_hook.lock().unwrap() = Some(Arc::new(move || {
+        let mut ext = AuthService::new(secret);
+        ext.load_and_merge_state(&auth_path).unwrap();
+        ext.revoke_principal(k_rev_hook.clone());
+        ext.save_state_to_file(&auth_path).unwrap();
+    }));
+    let req_rev = IntegratedRequest {
+        idempotency_key: "cs1-revoked-mid".into(),
+        text_query: "should not commit".into(),
+        ..IntegratedRequest::default()
+    };
+    assert!(state.process_dialogue(&g_rev, &req_rev).is_err());
+    *state.pre_commit_hook.lock().unwrap() = None;
+    let adm_tok = state
+        .auth
+        .lock()
+        .unwrap()
+        .mint_bearer(&AuthClaims {
+            token_id: "adm".into(),
+            key: mk_key("root"),
+            is_admin: true,
+            scopes: BTreeSet::new(),
+            expires_at_ms: now + 60_000,
+            issued_epoch: 0,
+        })
+        .unwrap();
+    let admin_audit = state.verify_bearer_grant(&adm_tok, now).unwrap();
+    let ops = state
+        .read_operational_for_admin_audit(&admin_audit, &k_rev)
+        .unwrap();
+    assert_eq!(ops.feedback_gate.rule_updates, 0);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

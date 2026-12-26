@@ -18,7 +18,7 @@ use hbllm_hcir_cognition::{ClaimEntry, FeedbackOutcome, IntegratedRequest, Pendi
 use hbllm_hcir_vm::{BranchMode, CognitiveMode, CognitiveStatus, EffectIntent, TransportOutcome};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::VerifiedGrant;
+use crate::auth::{require_permission, route_permission, VerifiedGrant};
 use crate::entrypoints::{base64_encode, EntrypointDescriptor, EntrypointDisposition};
 use crate::plugins::adapter_disposition_manifest;
 use crate::server::NodeServerState;
@@ -248,7 +248,7 @@ pub fn dispatch_catalog_http_real(
         );
     }
 
-    // All non-health routes require authenticated claims.
+    // All non-health routes require authenticated claims + centralized permission gate.
     let Some(grant) = claims else {
         return HttpReply::json(
             401,
@@ -256,6 +256,10 @@ pub fn dispatch_catalog_http_real(
             &serde_json::json!({"error": "unauthorized"}),
         );
     };
+    let required_perm = route_permission(ep.method, canonical_path);
+    if let Err(e) = require_permission(grant, required_perm) {
+        return HttpReply::json(403, "Forbidden", &serde_json::json!({"error": e}));
+    }
     let key = grant.key();
 
     match (ep.method, canonical_path) {

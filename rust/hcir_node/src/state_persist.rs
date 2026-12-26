@@ -105,7 +105,26 @@ impl ScopedWorkspacePort {
         &self.rt
     }
 
-    pub fn runtime_mut(&mut self) -> &mut WorkspaceRuntime {
+    /// Permission-checked SQLite migration import bound to this port's sealed `VerifiedGrant`.
+    pub fn import_sqlite_database(
+        &mut self,
+        db_path: &Path,
+        docs: &mut crate::large_io::AtomicDocumentStore,
+        aliases: &mut hbllm_hcir_kernel::LegacyAliasMap,
+        watermark_rev: u64,
+    ) -> Result<crate::migration::SqliteMigrationReport, String> {
+        crate::auth::require_permission(&self.grant, crate::auth::OperationPermission::DocsWrite)?;
+        crate::auth::require_permission(&self.grant, crate::auth::OperationPermission::GraphWrite)?;
+        crate::migration::DataMigrationEngine::new().migrate_sqlite_into_workspace(
+            db_path,
+            &mut self.rt,
+            docs,
+            aliases,
+            watermark_rev,
+        )
+    }
+
+    pub(crate) fn runtime_mut(&mut self) -> &mut WorkspaceRuntime {
         &mut self.rt
     }
 

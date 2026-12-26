@@ -201,6 +201,22 @@ fn concurrent_http_410_retirements_real_handlers_ws_transport_and_mobile_bridge(
             issued_epoch: 0,
         })
         .unwrap();
+    let token_a_writer = auth
+        .mint_bearer(&AuthClaims {
+            token_id: "tok-aw-211".into(),
+            key: key_a.clone(),
+            is_admin: false,
+            scopes: BTreeSet::from([
+                "kb.read".into(),
+                "kb.write".into(),
+                "docs.write".into(),
+                "motor.actuate".into(),
+                "math.read".into(),
+            ]),
+            expires_at_ms: now_ms() + 60_000,
+            issued_epoch: 0,
+        })
+        .unwrap();
     let key_m = SessionKey {
         tenant_id: "tM".into(),
         workspace_id: "wM".into(),
@@ -218,6 +234,9 @@ fn concurrent_http_410_retirements_real_handlers_ws_transport_and_mobile_bridge(
         .unwrap();
     let state = Arc::new(NodeServerState::new(auth, docs, dir.clone()));
     let grant_a = state.verify_bearer_grant(&token_a, now_ms()).unwrap();
+    let grant_aw = state
+        .verify_bearer_grant(&token_a_writer, now_ms())
+        .unwrap();
     let srv = NodeServer::bind("127.0.0.1:0", Arc::clone(&state)).unwrap();
     let addr = srv.local_addr();
 
@@ -267,11 +286,23 @@ fn concurrent_http_410_retirements_real_handlers_ws_transport_and_mobile_bridge(
 
     // 3. Real pure-Rust HTTP handlers end-to-end.
     // Large-I/O ingest -> BM25 query hit.
+    // Read-only token denied on ingest; writer token succeeds.
+    assert_eq!(
+        http_req_body(
+            addr,
+            "POST",
+            "/v1/large-io/ingest",
+            Some(&token_a),
+            r#"{"doc_id":"d1","spans":["denied"]}"#,
+        )
+        .0,
+        403
+    );
     let (ic, _) = http_req_body(
         addr,
         "POST",
         "/v1/large-io/ingest",
-        Some(&token_a),
+        Some(&token_a_writer),
         r#"{"doc_id":"d1","spans":["valve pressure exceeded threshold"]}"#,
     );
     assert_eq!(ic, 200);
@@ -286,12 +317,23 @@ fn concurrent_http_410_retirements_real_handlers_ws_transport_and_mobile_bridge(
     let qjson: serde_json::Value = serde_json::from_str(&qbody).unwrap();
     assert!(qjson["count"].as_u64().unwrap() >= 1, "query: {qjson}");
 
-    // Semantic sync -> BFS /knowledge/path hit.
+    // Semantic sync -> BFS /knowledge/path hit (read-only denied, writer succeeds).
+    assert_eq!(
+        http_req_body(
+            addr,
+            "POST",
+            "/sync/semantic",
+            Some(&token_a),
+            r#"{"nodes":[{"id":"bad","label":"x"}]}"#,
+        )
+        .0,
+        403
+    );
     let (sc, _) = http_req_body(
         addr,
         "POST",
         "/sync/semantic",
-        Some(&token_a),
+        Some(&token_a_writer),
         r#"{"nodes":[{"id":"n1","label":"key"},{"id":"n2","label":"door"}],"edges":[{"source":"n1","target":"n2","edge_type":"opens"}]}"#,
     );
     assert_eq!(sc, 200);
@@ -429,29 +471,43 @@ fn concurrent_http_410_retirements_real_handlers_ws_transport_and_mobile_bridge(
     );
     assert_eq!(cap_out.status, CognitiveStatus::Ok);
     assert_eq!(cap_out.payload["value"], 4.0);
+    assert!(state
+        .schedule_task(&grant_a, "job-deny", serde_json::json!({"ok": false}))
+        .is_err());
     state
-        .schedule_task(&grant_a, "job-1", serde_json::json!({"ok": true}))
+        .schedule_task(&grant_aw, "job-1", serde_json::json!({"ok": true}))
         .unwrap();
-    state.emit_proactive_event(&grant_a, "alerts", serde_json::json!({"m": 1}));
+    state.emit_proactive_event(&grant_aw, "alerts", serde_json::json!({"m": 1}));
     assert_eq!(
         state
-            .coordinate_agents(&grant_a, serde_json::json!({"msg": "sync"}))
+            .coordinate_agents(&grant_aw, serde_json::json!({"msg": "sync"}))
             .unwrap(),
         1
     );
     let dev_res = state
-        .dispatch_device_event(&grant_a, "lamp-1", serde_json::json!({"on": true}))
+        .dispatch_device_event(&grant_aw, "lamp-1", serde_json::json!({"on": true}))
         .unwrap();
     assert_eq!(dev_res["device_id"], "lamp-1");
-    assert_eq!(state.sleep_consolidate(&grant_a).unwrap(), 1);
+    assert_eq!(state.sleep_consolidate(&grant_aw).unwrap(), 1);
 
-    // Device action fails closed with 503 when no physical transport is registered,
-    // and persists Simulated (zero live send) when simulated=true.
+    // Read-only token denied on device action (403); authorized motor.actuate fails closed (503)
+    // when no physical transport is registered, and persists Simulated when simulated=true.
+    assert_eq!(
+        http_req_body(
+            addr,
+            "POST",
+            "/v1/devices/lamp-1/action",
+            Some(&token_a),
+            r#"{"on":true}"#,
+        )
+        .0,
+        403
+    );
     let (dc_unavail, dbody_unavail) = http_req_body(
         addr,
         "POST",
         "/v1/devices/lamp-1/action",
-        Some(&token_a),
+        Some(&token_a_writer),
         r#"{"on":true}"#,
     );
     assert_eq!(dc_unavail, 503, "expected 503 fail-closed: {dbody_unavail}");
@@ -460,7 +516,7 @@ fn concurrent_http_410_retirements_real_handlers_ws_transport_and_mobile_bridge(
         addr,
         "POST",
         "/v1/devices/lamp-1/action",
-        Some(&token_a),
+        Some(&token_a_writer),
         r#"{"operation_id":"sim-1","on":true,"simulated":true}"#,
     );
     assert_eq!(dc_sim, 200, "expected 200 simulated: {dbody_sim}");

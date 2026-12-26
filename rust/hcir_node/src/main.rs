@@ -353,17 +353,22 @@ fn run() -> Result<String, String> {
                 workspace_id: cfg.workspace_id.clone(),
                 principal_id: cfg.principal_id.clone(),
             };
-            let grant = state.issue_local_grant(key, BTreeSet::new(), false, 300_000)?;
+            let grant = state.issue_local_grant(
+                key,
+                BTreeSet::from([
+                    "kb.read".to_string(),
+                    "kb.write".to_string(),
+                    "state.write".to_string(),
+                    "docs.write".to_string(),
+                ]),
+                false,
+                300_000,
+            )?;
             let mut port = state.open_workspace_for_grant(&grant)?;
             let mut docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
             let mut aliases = LegacyAliasMap::new();
-            let report = DataMigrationEngine::new().migrate_sqlite_into_workspace(
-                Path::new(db_path),
-                port.runtime_mut(),
-                &mut docs_guard,
-                &mut aliases,
-                1,
-            )?;
+            let report =
+                port.import_sqlite_database(Path::new(db_path), &mut docs_guard, &mut aliases, 1)?;
             serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
         }
         "serve" => {

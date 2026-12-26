@@ -698,6 +698,32 @@ impl IntegratedRuntime {
         stage_hook: Option<&dyn Fn(TurnStageHook)>,
         on_cognitive_eval: Option<&dyn Fn()>,
     ) -> Result<IntegratedReceipt, IntegratedError> {
+        self.execute_durable_turn_with_commit_guard(
+            runtime,
+            req,
+            satisfied_facts,
+            env,
+            cancel_token,
+            stage_hook,
+            on_cognitive_eval,
+            None,
+        )
+    }
+
+    /// Same as [`Self::execute_durable_turn_with_env`], additionally running `pre_commit_guard`
+    /// right inside the authoritative M1 commit lock (for live authority epoch/revocation checks).
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_durable_turn_with_commit_guard(
+        &self,
+        runtime: &mut WorkspaceRuntime,
+        req: &IntegratedRequest,
+        satisfied_facts: &BTreeSet<String>,
+        env: &TrustedVerificationEnv,
+        cancel_token: Option<&Arc<AtomicBool>>,
+        stage_hook: Option<&dyn Fn(TurnStageHook)>,
+        on_cognitive_eval: Option<&dyn Fn()>,
+        pre_commit_guard: Option<&dyn Fn() -> Result<(), KernelError>>,
+    ) -> Result<IntegratedReceipt, IntegratedError> {
         if req.idempotency_key.is_empty() {
             return Err(IntegratedError::Turn(TurnError::EmptyIdempotencyKey));
         }
@@ -714,6 +740,9 @@ impl IntegratedRuntime {
             )
             .map_err(|e| IntegratedError::Turn(TurnError::from(e)))?
         {
+            if let Some(guard) = pre_commit_guard {
+                guard().map_err(|e| IntegratedError::Turn(TurnError::from(e)))?;
+            }
             let mut receipt: IntegratedReceipt = serde_json::from_str(&existing.response_json)
                 .map_err(|e| IntegratedError::Turn(TurnError::InvalidReceipt(e.to_string())))?;
             receipt.turn.replayed = true;
@@ -761,6 +790,9 @@ impl IntegratedRuntime {
                 || {
                     if let Some(cb) = stage_hook {
                         cb(TurnStageHook::BeforeDurableCommit);
+                    }
+                    if let Some(guard) = pre_commit_guard {
+                        guard()?;
                     }
                     if cancel_token.is_some_and(|c| c.load(Ordering::SeqCst)) {
                         return Err(KernelError::Cancelled);

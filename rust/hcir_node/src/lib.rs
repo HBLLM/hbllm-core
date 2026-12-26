@@ -17,7 +17,8 @@ pub mod sqlite_reader;
 pub mod state_persist;
 
 pub use auth::{
-    AuthClaims, AuthError, AuthService, OidcClaims, SessionEntry, SessionKey, VerifiedGrant,
+    require_permission, route_permission, AuthClaims, AuthError, AuthService, OidcClaims,
+    OperationPermission, SessionEntry, SessionKey, VerifiedGrant,
 };
 pub use config::{parse_deployment_profile, resolve_auth_secret, NodeConfig};
 pub use entrypoints::{

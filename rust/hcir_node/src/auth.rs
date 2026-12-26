@@ -459,3 +459,129 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
     }
     Some(out)
 }
+
+/// Centralized operation-to-permission contract enforced across HTTP, aliases, MCP,
+/// SSE, WebSocket, CLI, FFI, and internal service entrypoints (Changeset 1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OperationPermission {
+    StateRead,
+    TurnExecute,
+    DocsRead,
+    DocsWrite,
+    DocsForget,
+    GraphRead,
+    GraphWrite,
+    LearningWrite,
+    DeviceActuate,
+    ExportData,
+    Admin,
+    AuditRead,
+}
+
+/// Evaluate a sealed [`VerifiedGrant`] against an [`OperationPermission`].
+/// Empty scopes fail closed on every non-admin operation.
+pub fn require_permission(
+    grant: &VerifiedGrant,
+    permission: OperationPermission,
+) -> Result<(), String> {
+    let scopes = grant.scopes();
+    let has_any = |allowed: &[&str]| allowed.iter().any(|s| scopes.contains(*s));
+    let ok = match permission {
+        OperationPermission::Admin | OperationPermission::AuditRead => grant.is_admin(),
+        OperationPermission::StateRead | OperationPermission::GraphRead => {
+            has_any(&["kb.read", "state.read", "kb.write", "state.write"])
+        }
+        OperationPermission::DocsRead => has_any(&[
+            "docs.read",
+            "docs.write",
+            "kb.read",
+            "kb.write",
+            "state.read",
+            "state.write",
+        ]),
+        OperationPermission::DocsWrite => has_any(&["docs.write", "kb.write", "state.write"]),
+        OperationPermission::DocsForget => {
+            has_any(&["docs.forget", "docs.write", "kb.write", "state.write"])
+        }
+        OperationPermission::GraphWrite => has_any(&["kb.write", "state.write"]),
+        OperationPermission::LearningWrite => {
+            has_any(&["learning.write", "kb.write", "state.write"])
+        }
+        OperationPermission::TurnExecute => {
+            has_any(&["turn.execute", "kb.write", "state.write", "kb.read"])
+        }
+        OperationPermission::DeviceActuate => has_any(&["motor.actuate", "device.actuate"]),
+        OperationPermission::ExportData => has_any(&["export.read", "kb.read", "state.read"]),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "forbidden: grant lacks required permission {permission:?}"
+        ))
+    }
+}
+
+/// Map a canonical HTTP route `(method, canonical_path)` to its required [`OperationPermission`].
+pub fn route_permission(method: &str, canonical_path: &str) -> OperationPermission {
+    if canonical_path.starts_with("/v1/admin") {
+        return OperationPermission::Admin;
+    }
+    if canonical_path.starts_with("/v1/devices/") && method == "POST" {
+        return OperationPermission::DeviceActuate;
+    }
+    if canonical_path == "/v1/large-io/query" || canonical_path == "/v1/large-io/search" {
+        return OperationPermission::DocsRead;
+    }
+    if canonical_path.starts_with("/v1/large-io/forget")
+        || canonical_path.starts_with("/v1/documents/forget")
+    {
+        return OperationPermission::DocsForget;
+    }
+    if canonical_path.starts_with("/v1/large-io/") {
+        return OperationPermission::DocsWrite;
+    }
+    if canonical_path.starts_with("/v1/documents")
+        || canonical_path.starts_with("/v1/knowledge/ingest")
+        || canonical_path.starts_with("/v1/kb/")
+    {
+        return if method == "GET" {
+            OperationPermission::DocsRead
+        } else if method == "DELETE" {
+            OperationPermission::DocsForget
+        } else {
+            OperationPermission::DocsWrite
+        };
+    }
+    if canonical_path == "/v1/turn" || canonical_path == "/v1/turn/stream" {
+        return OperationPermission::TurnExecute;
+    }
+    if canonical_path.contains("/export") || canonical_path.contains("/backup") {
+        return OperationPermission::ExportData;
+    }
+    if canonical_path.contains("/learn")
+        || canonical_path.contains("/feedback")
+        || canonical_path.contains("/promote")
+        || canonical_path.contains("/skill")
+        || canonical_path.contains("/consolidat")
+    {
+        return if method == "GET" {
+            OperationPermission::StateRead
+        } else {
+            OperationPermission::LearningWrite
+        };
+    }
+    if canonical_path.starts_with("/sync/") {
+        return OperationPermission::GraphWrite;
+    }
+    if matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") {
+        if canonical_path.starts_with("/v1/audio/")
+            || canonical_path.starts_with("/v1/vision/")
+            || canonical_path.starts_with("/v1/perception/")
+        {
+            return OperationPermission::TurnExecute;
+        }
+        return OperationPermission::GraphWrite;
+    }
+    OperationPermission::StateRead
+}
