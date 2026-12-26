@@ -66,7 +66,6 @@ def run_python_oracle_subprocess(py_exe: str) -> tuple[bool, dict]:
     script = """
 import json
 from hbllm.hcir import bytecode as bc
-from hbllm.hcir.compiler import compile_instruction
 payload = {
     "opcodes_sorted": sorted(op.name for op in bc.Opcode),
     "oracle_sha_marker": "python-oracle-v1",
