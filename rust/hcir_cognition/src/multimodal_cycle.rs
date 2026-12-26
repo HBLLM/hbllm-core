@@ -134,7 +134,7 @@ pub struct RawVisionStimulus {
 }
 
 /// Raw PCM16 WAV waveform stimulus — carries NO transcript text.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RawAudioStimulus {
     pub obs_id: String,
     pub source_id: String,
@@ -144,7 +144,7 @@ pub struct RawAudioStimulus {
 }
 
 /// Sensor reading paired with its explicit clock domain (distinct from spatial `reference_frame`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RawSensorStimulus {
     pub sample: SensorSample,
     pub clock_domain: String,

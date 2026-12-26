@@ -321,6 +321,46 @@ pub fn route_catalog() -> Vec<RouteDescriptor> {
             transport: "http",
             description: "Query learned concept, form, pronunciation, and lineage relationships",
         },
+        RouteDescriptor {
+            method: "POST",
+            path: "/v1/video/submit",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Bounded chunked timed-frame video ingestion into typed motion nodes",
+        },
+        RouteDescriptor {
+            method: "GET",
+            path: "/v1/video/status",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Query video stream ingestion status and cancellation flag",
+        },
+        RouteDescriptor {
+            method: "POST",
+            path: "/v1/video/cancel",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Cancel an active or pending video stream job",
+        },
+        RouteDescriptor {
+            method: "GET",
+            path: "/v1/video/events",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Query active motion events (excludes erased streams)",
+        },
+        RouteDescriptor {
+            method: "POST",
+            path: "/v1/video/erase",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Erase raw frame digests and derived motion nodes for a stream",
+        },
     ]
 }
 
@@ -725,6 +765,8 @@ pub struct NodeServerState {
     pub policy_allows_turns: bool,
     pub supported_schemas: BTreeSet<String>,
     pub pre_commit_hook: Arc<Mutex<Option<PreCommitHookFn>>>,
+    pub video_cancel_flags: Arc<Mutex<BTreeMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
+    pub video_jobs: Arc<Mutex<BTreeMap<String, serde_json::Value>>>,
     seq_counter: AtomicU64,
 }
 
@@ -780,6 +822,8 @@ impl NodeServerState {
                 "k1".to_string(),
             ]),
             pre_commit_hook: Arc::new(Mutex::new(None)),
+            video_cancel_flags: Arc::new(Mutex::new(BTreeMap::new())),
+            video_jobs: Arc::new(Mutex::new(BTreeMap::new())),
             seq_counter: AtomicU64::new(1),
         })
     }
@@ -2905,6 +2949,462 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 "OK",
                 &serde_json::json!({"relationships": edges, "count": edges.len()}),
             )
+        }
+        ("POST", "/v1/video/submit") => {
+            let claims = match verify_auth(false) {
+                Ok(c) => c,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
+            if let Err(e) = require_permission(&claims, OperationPermission::LearningWrite) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                );
+            }
+            let v = match parse_json_object(&body, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
+            let stream_id = v
+                .get("stream_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let frames_arr = match v.get("frames").and_then(|x| x.as_array()) {
+                Some(a) => a,
+                None => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": "frames array required"}),
+                    )
+                }
+            };
+            let mut frames = Vec::with_capacity(frames_arr.len());
+            for (fi, fv) in frames_arr.iter().enumerate() {
+                let b64 = match fv.get("rgba_base64").and_then(|x| x.as_str()) {
+                    Some(s) => s,
+                    None => {
+                        return write_json(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &serde_json::json!({"error": format!("frame {fi} missing rgba_base64")}),
+                        )
+                    }
+                };
+                let rgba = match base64_decode(b64) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return write_json(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &serde_json::json!({"error": e}),
+                        )
+                    }
+                };
+                frames.push(hbllm_hcir_cognition::VideoFramePixel {
+                    pts_ms: fv
+                        .get("pts_ms")
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or(fi as i64 * 100),
+                    frame_seq: fv
+                        .get("frame_seq")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(fi as u64),
+                    keyframe: fv
+                        .get("keyframe")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(fi == 0),
+                    discontinuity: fv
+                        .get("discontinuity")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false),
+                    width: fv.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                    height: fv.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                    rgba,
+                });
+            }
+            let packet = hbllm_hcir_cognition::VideoClipPacket {
+                stream_id: stream_id.clone(),
+                source_clock: v
+                    .get("source_clock")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("mono")
+                    .to_string(),
+                source_id: v
+                    .get("source_id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("http_video")
+                    .to_string(),
+                allowed_use: v
+                    .get("allowed_use")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("learning")
+                    .to_string(),
+                provenance: v
+                    .get("provenance")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("http_video")
+                    .to_string(),
+                frames,
+                ..Default::default()
+            };
+            let mut port = match state.open_workspace_for_grant(&claims) {
+                Ok(p) => p,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let job_key = format!(
+                "{}:{}",
+                port.workspace().partition().canonical_id(),
+                stream_id
+            );
+            let sess = hbllm_hcir_cognition::VideoStreamSession::new(
+                hbllm_hcir_cognition::VideoStreamConfig::default(),
+            );
+            let pre_cancelled = state
+                .video_cancel_flags
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&job_key)
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst));
+            if pre_cancelled {
+                sess.cancel();
+            } else {
+                state
+                    .video_cancel_flags
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(job_key.clone(), sess.cancel_handle());
+            }
+            let guard =
+                || state.check_in_tx_learning_guard(&claims, OperationPermission::LearningWrite);
+            let res = sess.ingest_clip(port.runtime_mut(), &packet, Some(&guard));
+            let _ = state.sync_auth_and_host();
+            match res {
+                Ok(rep) => {
+                    let summary = serde_json::json!({
+                        "stream_id": rep.stream_id,
+                        "status": "completed",
+                        "frames_processed": rep.frames_processed,
+                        "frames_deduplicated": rep.frames_deduplicated,
+                        "cuts_detected": rep.cuts_detected,
+                        "track_count": rep.tracks.len(),
+                        "event_count": rep.events.len(),
+                        "pattern": rep.pattern,
+                    });
+                    state
+                        .video_jobs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(job_key, summary.clone());
+                    write_json(&mut stream, 200, "OK", &summary)
+                }
+                Err(hbllm_hcir_cognition::VideoError::Cancelled) => {
+                    let summary =
+                        serde_json::json!({"stream_id": stream_id, "status": "cancelled"});
+                    state
+                        .video_jobs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(job_key, summary.clone());
+                    write_json(&mut stream, 409, "Conflict", &summary)
+                }
+                Err(hbllm_hcir_cognition::VideoError::PolicyDenied(e)) => write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                ),
+                Err(e) => write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({"error": e.to_string()}),
+                ),
+            }
+        }
+        ("GET", "/v1/video/status") => {
+            let claims = match verify_auth(false) {
+                Ok(c) => c,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
+            if let Err(e) = require_permission(&claims, OperationPermission::StateRead) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                );
+            }
+            let qp = parse_query_map(query);
+            let stream_id = qp.get("stream_id").map(String::as_str).unwrap_or("");
+            let port = match state.open_workspace_for_grant(&claims) {
+                Ok(p) => p,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let job_key = format!(
+                "{}:{}",
+                port.workspace().partition().canonical_id(),
+                stream_id
+            );
+            let job = state
+                .video_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&job_key)
+                .cloned();
+            match job {
+                Some(j) => write_json(&mut stream, 200, "OK", &j),
+                None => write_json(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    &serde_json::json!({"error": "unknown stream_id"}),
+                ),
+            }
+        }
+        ("POST", "/v1/video/cancel") => {
+            let claims = match verify_auth(false) {
+                Ok(c) => c,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
+            if let Err(e) = require_permission(&claims, OperationPermission::LearningWrite) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                );
+            }
+            let v = match parse_json_object(&body, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
+            let stream_id = v.get("stream_id").and_then(|x| x.as_str()).unwrap_or("");
+            if stream_id.is_empty() {
+                return write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({"error": "stream_id required"}),
+                );
+            }
+            let port = match state.open_workspace_for_grant(&claims) {
+                Ok(p) => p,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let job_key = format!(
+                "{}:{}",
+                port.workspace().partition().canonical_id(),
+                stream_id
+            );
+            state
+                .video_cancel_flags
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(job_key.clone())
+                .or_insert_with(|| Arc::new(std::sync::atomic::AtomicBool::new(false)))
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let out = serde_json::json!({"stream_id": stream_id, "status": "cancelled"});
+            state
+                .video_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(job_key, out.clone());
+            write_json(&mut stream, 200, "OK", &out)
+        }
+        ("GET", "/v1/video/events") => {
+            let claims = match verify_auth(false) {
+                Ok(c) => c,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
+            if let Err(e) = require_permission(&claims, OperationPermission::StateRead) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                );
+            }
+            let qp = parse_query_map(query);
+            let filter_sid = qp.get("stream_id").map(String::as_str);
+            let port = match state.open_workspace_for_grant(&claims) {
+                Ok(p) => p,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let snap = match port.read_view().snapshot() {
+                Ok(s) => s,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": format!("{e:?}")}),
+                    )
+                }
+            };
+            let events = hbllm_hcir_cognition::list_active_motion_events(&snap, filter_sid);
+            write_json(
+                &mut stream,
+                200,
+                "OK",
+                &serde_json::json!({"events": events, "count": events.len()}),
+            )
+        }
+        ("POST", "/v1/video/erase") => {
+            let claims = match verify_auth(false) {
+                Ok(c) => c,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
+            if let Err(e) = require_permission(&claims, OperationPermission::LearningWrite) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                );
+            }
+            let v = match parse_json_object(&body, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    )
+                }
+            };
+            let stream_id = v.get("stream_id").and_then(|x| x.as_str()).unwrap_or("");
+            if stream_id.is_empty() {
+                return write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({"error": "stream_id required"}),
+                );
+            }
+            let mut port = match state.open_workspace_for_grant(&claims) {
+                Ok(p) => p,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let guard =
+                || state.check_in_tx_learning_guard(&claims, OperationPermission::LearningWrite);
+            let res = hbllm_hcir_cognition::erase_stream_evidence(
+                port.runtime_mut(),
+                stream_id,
+                Some(&guard),
+            );
+            let _ = state.sync_auth_and_host();
+            match res {
+                Ok(erased_nodes) => write_json(
+                    &mut stream,
+                    200,
+                    "OK",
+                    &serde_json::json!({"stream_id": stream_id, "erased_nodes": erased_nodes}),
+                ),
+                Err(hbllm_hcir_cognition::VideoError::PolicyDenied(e)) => write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                ),
+                Err(e) => write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({"error": e.to_string()}),
+                ),
+            }
         }
         ("GET", "/v1/studio/graph") => {
             let claims = match verify_auth(false) {

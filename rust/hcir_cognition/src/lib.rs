@@ -17,6 +17,7 @@ pub mod mind_graph;
 pub mod modalities;
 pub mod multimodal_cycle;
 pub mod planning;
+pub mod video_motion;
 pub mod world;
 
 pub use cortical::{
@@ -90,6 +91,15 @@ pub use planning::{
     validate_and_order_plan, AlternativePlan, CompiledPlan, CounterfactualPlanEvaluator,
     EvaluatedPlan, InterruptionPolicy, OutputCompiler, PlanError, PlanStep, SubgoalDecomposer,
     SubgoalSpec,
+};
+pub use video_motion::{
+    demux_video_with_ffmpeg, erase_stream_evidence, extract_motion_pattern_signature,
+    list_active_motion_events, plan_simulated_from_pattern, predict_track_suffix,
+    query_motion_pattern, reconstruct_track_with_evidence, validate_clip_packet, MotionEventRecord,
+    MotionIntervalRecord, MotionPatternSignature, MotionTrackRecord, TrackSample2D,
+    VideoClipPacket, VideoError, VideoFramePixel, VideoIngestReport, VideoStreamConfig,
+    VideoStreamSession, NODE_TYPE_MOTION_EVENT, NODE_TYPE_MOTION_INTERVAL,
+    NODE_TYPE_MOTION_PATTERN, NODE_TYPE_MOTION_TRACK, VIDEO_DEDUP_EXT_KEY, VIDEO_SCHEMA_VERSION,
 };
 pub use world::{
     AbductiveHypothesis, AutonomyCalibrationHistory, CalibrationRecord, CausalLaw, ClaimEntry,
