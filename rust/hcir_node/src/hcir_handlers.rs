@@ -1314,6 +1314,26 @@ pub fn dispatch_catalog_http_real_with_content_type(
                 },
             }
         }
+        // ── W04 Presence Leases, Heartbeats, Selection & Single-Owner Handoff ─
+        ("POST", "/v1/devices/presence/register") => {
+            crate::w04_presence::handle_presence_register(state, grant, &payload, now_ms)
+        }
+        ("POST", "/v1/devices/presence/{device_id}/heartbeat") => {
+            let dev_id = path_params
+                .get("device_id")
+                .map(String::as_str)
+                .unwrap_or("");
+            crate::w04_presence::handle_presence_heartbeat(state, grant, dev_id, &payload, now_ms)
+        }
+        ("GET", "/v1/devices/presence/active") => {
+            crate::w04_presence::handle_presence_active(state, grant, now_ms)
+        }
+        ("GET", "/v1/devices/presence/best") => {
+            crate::w04_presence::handle_presence_best(state, grant, &qparams, now_ms)
+        }
+        ("POST", "/v1/devices/presence/handoff") => {
+            crate::w04_presence::handle_presence_handoff(state, grant, &payload, now_ms)
+        }
         ("DELETE", "/v1/devices/{device_id}") => {
             let dev_id = path_params
                 .get("device_id")

@@ -100,6 +100,12 @@ pub struct WorkspaceOperationalState {
     pub twin_state: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub capability_idem: BTreeMap<String, hbllm_hcir_vm::CapabilityIdemRecord>,
+    #[serde(default)]
+    pub device_presence: BTreeMap<String, crate::w04_presence::DevicePresenceRecord>,
+    #[serde(default)]
+    pub applied_reward_ops: BTreeSet<String>,
+    #[serde(default)]
+    pub cumulative_verified_reward: f64,
 }
 
 /// Non-optional final-publication authority verifier invoked inside the M1 transaction lock

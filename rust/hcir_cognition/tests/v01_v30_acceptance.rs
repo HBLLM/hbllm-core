@@ -877,11 +877,16 @@ fn v20_obs_ref_validation_missing_clock_inactive_duplicate_rejected() {
 #[test]
 fn v21_real_decoded_mp4_clip_to_symbolic_events() {
     if !ffmpeg_available() {
+        if std::env::var("HBLLM_REQUIRE_FFMPEG").as_deref() == Ok("1") {
+            panic!("HBLLM_REQUIRE_FFMPEG=1 but ffmpeg is not installed on host");
+        }
         eprintln!("SKIPPED v21: ffmpeg not installed on host");
         return;
     }
     let dir = temp_dir("v21");
-    let mp4 = dir.join("real.mp4");
+    let mp4 = dir.join("real_two_obj.mp4");
+    // Render a real two-object moving scene (stationary gray box + approaching white box)
+    // purely via FFmpeg lavfi — zero injected coordinates!
     let st = Command::new("ffmpeg")
         .args([
             "-y",
@@ -890,7 +895,13 @@ fn v21_real_decoded_mp4_clip_to_symbolic_events() {
             "-f",
             "lavfi",
             "-i",
-            "testsrc=duration=0.8:size=64x48:rate=10",
+            "color=c=black:s=64x48:r=10:d=1.2",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=white:s=12x12:r=10:d=1.2",
+            "-filter_complex",
+            "[0:v]drawbox=x=46:y=18:w=12:h=12:color=gray:t=fill[bg];[bg][1:v]overlay=x='4+t*34':y=18",
             "-pix_fmt",
             "yuv420p",
             &mp4.to_string_lossy(),
@@ -904,10 +915,10 @@ fn v21_real_decoded_mp4_clip_to_symbolic_events() {
         None,
         &StreamingDecodeOptions {
             fps: 10.0,
-            max_frames: 16,
+            max_frames: 20,
             width: 64,
             height: 48,
-            max_decoded_bytes: 64 * 48 * 4 * 20,
+            max_decoded_bytes: 64 * 48 * 4 * 24,
             timeout_ms: 5_000,
             pts_offset_ms: 0,
             stream_id: "v21-real".into(),
@@ -916,11 +927,20 @@ fn v21_real_decoded_mp4_clip_to_symbolic_events() {
         &flag,
     )
     .unwrap();
-    assert!(pkt.frames.len() >= 5 && usage.frames_decoded == pkt.frames.len());
+    assert!(pkt.frames.len() >= 8 && usage.frames_decoded == pkt.frames.len());
     let mut rt = open_rt(&dir);
     let sess = VideoStreamSession::new(VideoStreamConfig::default());
     let rep = sess.ingest_clip(&mut rt, &pkt, None).unwrap();
     assert_eq!(rep.frames_processed, pkt.frames.len());
+    assert!(
+        !rep.tracks.is_empty(),
+        "real moving MP4 must yield at least one extracted track (got 0)"
+    );
+    assert!(
+        rep.tracks.iter().any(|t| t.samples.len() >= 3),
+        "expected multi-frame timed track trajectory from real MP4: {:?}",
+        rep.tracks
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

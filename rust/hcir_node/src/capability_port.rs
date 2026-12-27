@@ -14,16 +14,25 @@
 //! - `BranchMode::Simulation` never mutates durable snapshot state (`effects_committed == 0`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use hbllm_hcir_cognition::hbllm_hcir_graph::{FastEdge, FastNode};
+use hbllm_hcir_cognition::hbllm_perception_rs::ffi::NativePerceptionCore;
+use hbllm_hcir_cognition::{
+    MultimodalBatch, MultimodalCycleLearner, MultimodalLearnerConfig, RawAudioStimulus,
+    RawVisionStimulus,
+};
 use hbllm_hcir_kernel::KernelError;
 use hbllm_hcir_vm::{
     validate_capability_key, validate_capability_node_type, CapabilityAuthoritySnapshot,
-    CapabilityIdemRecord, CognitiveStatus, ScopedCapabilityPort, CAP_KB_PREFIX, CAP_MEM_PREFIX,
-    MAX_CAP_IDEM_ENTRIES,
+    CapabilityIdemRecord, CognitiveStatus, DeviceDispatchOwner, EffectIntent, ScopedCapabilityPort,
+    TransportOutcome, CAP_KB_PREFIX, CAP_MEM_PREFIX, MAX_CAP_IDEM_ENTRIES,
 };
 
 use crate::auth::{require_permission, OperationPermission};
+use crate::entrypoints::base64_encode;
+use crate::hcir_handlers::base64_decode;
+use crate::server::DeviceTransportFn;
 use crate::state_persist::{
     ScopedWorkspacePort, WorkspaceOperationalState, WORKSPACE_STATE_EXT_KEY,
 };
@@ -36,6 +45,8 @@ pub struct NodeScopedCapabilityPort<'a> {
     tainted_evidence: bool,
     requires_human_intervention: bool,
     simulation: bool,
+    device_owner: Option<Arc<DeviceDispatchOwner>>,
+    device_transport: Option<DeviceTransportFn>,
     sim_mem: BTreeMap<String, serde_json::Value>,
     sim_agents: BTreeMap<String, serde_json::Value>,
     sim_buffers: BTreeMap<String, Vec<serde_json::Value>>,
@@ -55,10 +66,22 @@ impl<'a> NodeScopedCapabilityPort<'a> {
             tainted_evidence: false,
             requires_human_intervention: false,
             simulation,
+            device_owner: None,
+            device_transport: None,
             sim_mem: BTreeMap::new(),
             sim_agents: BTreeMap::new(),
             sim_buffers: BTreeMap::new(),
         }
+    }
+
+    pub fn with_device_dispatch(
+        mut self,
+        owner: Arc<DeviceDispatchOwner>,
+        transport: Option<DeviceTransportFn>,
+    ) -> Self {
+        self.device_owner = Some(owner);
+        self.device_transport = transport;
+        self
     }
 
     pub fn with_taint(mut self, tainted: bool) -> Self {
@@ -965,27 +988,166 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
         args: &serde_json::Value,
     ) -> Result<(CognitiveStatus, u64, serde_json::Value), (CognitiveStatus, String)> {
         validate_capability_key(label)?;
-        let raw = serde_json::to_vec(args).unwrap_or_default();
-        let digest = blake3::hash(&raw).to_hex().to_string();
+        let allowed_use = args
+            .get("allowed_use")
+            .and_then(|v| v.as_str())
+            .unwrap_or("learning")
+            .to_string();
+        let provenance = args
+            .get("provenance")
+            .and_then(|v| v.as_str())
+            .unwrap_or("capability_input")
+            .to_string();
+        if !hbllm_hcir_cognition::is_permitted_for_learning(&allowed_use, &provenance) {
+            return Err((
+                CognitiveStatus::Denied,
+                format!(
+                    "learning denied for allowed_use={allowed_use:?}, provenance={provenance:?}"
+                ),
+            ));
+        }
+
+        let obs_id = args
+            .get("obs_id")
+            .or_else(|| args.get("event_id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("cap_obs:{capability}:{label}:{}", self.now_ms));
+        let source_id = args
+            .get("source_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("cap_sensor")
+            .to_string();
+        let clock_domain = args
+            .get("clock_domain")
+            .and_then(|v| v.as_str())
+            .unwrap_or("mono")
+            .to_string();
+        let acq_ms = args
+            .get("acquisition_ms")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(self.now_ms as i64);
+
+        let mut batch = MultimodalBatch {
+            event_id: obs_id.clone(),
+            allowed_use,
+            provenance,
+            ..MultimodalBatch::default()
+        };
+
+        if capability == "multimodal.learn_visual" {
+            let (Some(w), Some(h), Some(rgba_arr)) = (
+                args.get("width").and_then(|v| v.as_u64()),
+                args.get("height").and_then(|v| v.as_u64()),
+                args.get("rgba").and_then(|v| v.as_array()),
+            ) else {
+                return Err((
+                    CognitiveStatus::InvalidInput,
+                    "multimodal.learn_visual requires raw rgba, width, and height (no label-only shortcut)"
+                        .into(),
+                ));
+            };
+            let rgba: Result<Vec<u8>, _> = rgba_arr
+                .iter()
+                .map(|x| {
+                    x.as_u64()
+                        .filter(|&n| n <= 255)
+                        .map(|n| n as u8)
+                        .ok_or_else(|| {
+                            (
+                                CognitiveStatus::InvalidInput,
+                                "rgba values must be 0..=255 integers".to_string(),
+                            )
+                        })
+                })
+                .collect();
+            let rgba = rgba?;
+            if rgba.len() != (w as usize).saturating_mul(h as usize).saturating_mul(4) {
+                return Err((
+                    CognitiveStatus::InvalidInput,
+                    "rgba length must equal width * height * 4".into(),
+                ));
+            }
+            batch.vision = Some(RawVisionStimulus {
+                obs_id,
+                source_id,
+                acquisition_ms: acq_ms,
+                clock_domain,
+                width: w as u32,
+                height: h as u32,
+                rgba,
+            });
+        } else {
+            let Some(b64) = args
+                .get("wav_base64")
+                .or_else(|| args.get("audio_base64"))
+                .and_then(|v| v.as_str())
+            else {
+                return Err((
+                    CognitiveStatus::InvalidInput,
+                    "multimodal.learn_speech requires raw wav_base64 or audio_base64 (no label-only shortcut)"
+                        .into(),
+                ));
+            };
+            let wav_bytes = base64_decode(b64).map_err(|e| (CognitiveStatus::InvalidInput, e))?;
+            batch.audio = Some(RawAudioStimulus {
+                obs_id,
+                source_id,
+                acquisition_ms: acq_ms,
+                clock_domain,
+                wav_bytes,
+            });
+        }
+
         if self.simulation {
             return Ok((
                 CognitiveStatus::Accepted,
                 0,
-                serde_json::json!({"capability": capability, "label": label, "simulated": true, "prototype_digest": digest}),
+                serde_json::json!({
+                    "capability": capability,
+                    "label": label,
+                    "simulated": true,
+                    "routed_through": "MultimodalCycleLearner",
+                }),
             ));
         }
-        let key = format!("{capability}:{label}");
-        let rec = serde_json::json!({"digest": digest, "label": label});
+
         let grant = self.port.grant().clone();
         let verifier = self.port.auth_verifier();
+        let guard = move || verifier(&grant, OperationPermission::LearningWrite);
+        let cfg = MultimodalLearnerConfig::default();
+        let outcome = MultimodalCycleLearner::observe_batch_fused(
+            self.port.runtime_mut(),
+            &batch,
+            &cfg,
+            Some(&guard),
+        )
+        .map_err(|e| {
+            if e.contains("policy_denied") {
+                (CognitiveStatus::Denied, e)
+            } else {
+                (CognitiveStatus::InvalidInput, e)
+            }
+        })?;
+        let key = format!("{capability}:{label}");
+        let rec = serde_json::json!({
+            "label": label,
+            "concept_id": outcome.concept_id,
+            "provisional": outcome.provisional,
+            "ambiguous": outcome.ambiguous,
+            "routed_through": "MultimodalCycleLearner",
+        });
+        let grant2 = self.port.grant().clone();
+        let verifier2 = self.port.auth_verifier();
+        let rec_clone = rec.clone();
         self.port
             .runtime_mut()
             .transact_graph_and_extension_with_rev(
                 WORKSPACE_STATE_EXT_KEY,
                 move |_rev, _graph, prev_ext| {
-                    verifier(&grant, OperationPermission::LearningWrite)?;
+                    verifier2(&grant2, OperationPermission::LearningWrite)?;
                     let mut ops = Self::decode_ops(prev_ext)?;
-                    ops.prototypes.insert(key, rec);
+                    ops.prototypes.insert(key, rec_clone);
                     let encoded = serde_json::to_string(&ops)
                         .map_err(|e| KernelError::Codec(e.to_string()))?;
                     Ok((Some(encoded), ()))
@@ -994,9 +1156,157 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
             .map_err(Self::map_kernel_err)?;
         Ok((
             CognitiveStatus::Accepted,
-            1,
-            serde_json::json!({"capability": capability, "label": label, "prototype_digest": digest}),
+            u64::from(!outcome.replayed),
+            serde_json::json!({
+                "capability": capability,
+                "label": label,
+                "concept_id": outcome.concept_id,
+                "replayed": outcome.replayed,
+                "provisional": outcome.provisional,
+                "ambiguous": outcome.ambiguous,
+                "hypotheses": outcome.competing_hypotheses,
+                "explanation": outcome.explanation,
+                "routed_through": "MultimodalCycleLearner",
+            }),
         ))
+    }
+
+    fn synthesize_speech(
+        &mut self,
+        args: &serde_json::Value,
+    ) -> Result<(CognitiveStatus, u64, serde_json::Value), (CognitiveStatus, String)> {
+        let text = if let Some(t) = args.get("text").and_then(|v| v.as_str()) {
+            t.trim().to_string()
+        } else if let Some(toks) = args.get("articulatory_tokens").and_then(|v| v.as_array()) {
+            toks.iter()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            String::new()
+        };
+        if text.is_empty() || text.len() > 512 {
+            return Err((
+                CognitiveStatus::InvalidInput,
+                "synthesize_speech requires non-empty text or articulatory_tokens (<=512 bytes)"
+                    .into(),
+            ));
+        }
+        let sr = args
+            .get("sample_rate")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(16_000) as u32;
+        let f0 = args.get("f0_hz").and_then(|v| v.as_f64()).unwrap_or(130.0) as f32;
+        let dur = args
+            .get("phone_duration_s")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.06) as f32;
+        if !(8_000..=48_000).contains(&sr)
+            || !f0.is_finite()
+            || !(50.0..=500.0).contains(&f0)
+            || !dur.is_finite()
+            || !(0.02..=0.5).contains(&dur)
+        {
+            return Err((
+                CognitiveStatus::InvalidInput,
+                "speech synthesis parameter out of safe range".into(),
+            ));
+        }
+        let wav = NativePerceptionCore
+            .synthesize_text_wav(&text, sr, f0, dur)
+            .map_err(|e| (CognitiveStatus::InvalidInput, e))?;
+        Ok((
+            CognitiveStatus::Ok,
+            0,
+            serde_json::json!({
+                "format": "wav",
+                "sample_rate": sr,
+                "bytes_len": wav.len(),
+                "wav_size_bytes": wav.len(),
+                "audio_wav_b64": base64_encode(&wav),
+                "self_generated": true,
+                "allowed_use": "self_output",
+                "provenance": "self:speech_synth",
+            }),
+        ))
+    }
+
+    fn dispatch_motor(
+        &mut self,
+        capability: &str,
+        op: &str,
+        args: &serde_json::Value,
+    ) -> Result<(CognitiveStatus, u64, serde_json::Value), (CognitiveStatus, String)> {
+        let Some(ref owner) = self.device_owner else {
+            return Err((
+                CognitiveStatus::UnavailableProvider,
+                "DeviceDispatchOwner unavailable".into(),
+            ));
+        };
+        let target = args
+            .get("target")
+            .or_else(|| args.get("actuator_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("default");
+        let simulated = self.simulation
+            || args
+                .get("simulated")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        if !simulated && self.device_transport.is_none() {
+            return Err((
+                CognitiveStatus::UnavailableProvider,
+                "physical device transport unavailable (fail closed)".into(),
+            ));
+        }
+        let op_id = args
+            .get("operation_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("motor:{op}:{target}:{}", self.now_ms));
+        let part_key = self.port.workspace().partition().canonical_id();
+        let pjson = serde_json::json!({
+            "capability": capability,
+            "op": op,
+            "target": target,
+            "args": args,
+        })
+        .to_string();
+        let intent = EffectIntent {
+            operation_id: op_id,
+            actuator_id: target.to_string(),
+            partition_key: part_key,
+            principal_id: self.port.grant().key().principal_id.clone(),
+            payload_digest: EffectIntent::compute_payload_digest(&pjson),
+            payload_json: pjson,
+            deadline_ms: self.now_ms.saturating_add(30_000),
+            simulated,
+        };
+        let expected_post = args
+            .get("expected_postcondition_digest")
+            .and_then(|v| v.as_str());
+        let res = if simulated {
+            owner.dispatch_with_postcondition(&intent, expected_post, self.now_ms, None, &|_| {
+                TransportOutcome::LostAck
+            })
+        } else {
+            let t = self.device_transport.as_ref().unwrap();
+            owner.dispatch_with_postcondition(&intent, expected_post, self.now_ms, None, &|i| t(i))
+        };
+        match res {
+            Ok(rec) => Ok((
+                CognitiveStatus::Accepted,
+                u64::from(!simulated),
+                serde_json::json!({
+                    "capability": capability,
+                    "action": op,
+                    "target": target,
+                    "simulated": simulated,
+                    "effect_record": rec,
+                }),
+            )),
+            Err(e) => Err((CognitiveStatus::Conflict, e)),
+        }
     }
 
     fn twin_sync(

@@ -88,7 +88,7 @@ pub fn execute_non_math_handler(
         }
         "multimodal.resolve_curiosity" => return handle_mm_resolve_curiosity(args),
         "multimodal.dialogue" => return handle_mm_dialogue(args),
-        "multimodal.synthesize_speech" => return handle_mm_synthesize_speech(args),
+        "multimodal.synthesize_speech" => return handle_mm_synthesize_speech(args, port),
         // ── Discourse & Routing ──────────────────────────────────────────────
         "discourse.compose" => return handle_discourse_compose(args),
         "routing.resolve_route" => return handle_routing_resolve(args),
@@ -108,7 +108,7 @@ pub fn execute_non_math_handler(
             return handle_modality_op(modality, op, args, port);
         }
         if modality == "motor" {
-            return handle_motor_action(name, op, args);
+            return handle_motor_action(name, op, args, port);
         }
     }
 
@@ -524,7 +524,12 @@ fn handle_modality_op(
 
 // ── Motor Action Handlers (7 capabilities) ──────────────────────────────────
 
-fn handle_motor_action(name: &str, op: &str, args: &serde_json::Value) -> HandlerResult {
+fn handle_motor_action(
+    name: &str,
+    op: &str,
+    args: &serde_json::Value,
+    port: Option<&mut dyn ScopedCapabilityPort>,
+) -> HandlerResult {
     if let Some(coords) = args.get("coordinates").and_then(|v| v.as_array()) {
         for c in coords {
             let Some(f) = c.as_f64() else {
@@ -535,22 +540,12 @@ fn handle_motor_action(name: &str, op: &str, args: &serde_json::Value) -> Handle
             }
         }
     }
-    let target = args
-        .get("target")
-        .and_then(|v| v.as_str())
-        .unwrap_or("default");
-    let raw = serde_json::to_vec(&serde_json::json!({"op": op, "target": target, "args": args}))
-        .unwrap_or_default();
-    Ok((
-        CognitiveStatus::Accepted,
-        1,
-        serde_json::json!({
-            "capability": name,
-            "action": op,
-            "target": target,
-            "intent_digest": blake3_hex(&raw),
-        }),
-    ))
+    let p = port.ok_or_else(|| {
+        unavail(format!(
+            "{name} requires a live scoped port backed by DeviceDispatchOwner"
+        ))
+    })?;
+    p.dispatch_motor(name, op, args)
 }
 
 // ── Planning Expand ─────────────────────────────────────────────────────────
@@ -931,17 +926,14 @@ fn handle_mm_dialogue(args: &serde_json::Value) -> HandlerResult {
     ))
 }
 
-fn handle_mm_synthesize_speech(args: &serde_json::Value) -> HandlerResult {
-    let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
-    let sr = args
-        .get("sample_rate")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(16_000);
-    Ok((
-        CognitiveStatus::Ok,
-        0,
-        serde_json::json!({"text": text, "sample_rate": sr, "format": "pcm16_wav"}),
-    ))
+fn handle_mm_synthesize_speech(
+    args: &serde_json::Value,
+    port: Option<&mut dyn ScopedCapabilityPort>,
+) -> HandlerResult {
+    let p = port.ok_or_else(|| {
+        unavail("multimodal.synthesize_speech requires a live scoped speech WAV provider")
+    })?;
+    p.synthesize_speech(args)
 }
 
 // ── Discourse & Routing Handlers ────────────────────────────────────────────

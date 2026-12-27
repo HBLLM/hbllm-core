@@ -1251,14 +1251,60 @@ impl NodeServerState {
                 };
             }
         };
+        let transport_opt = self
+            .device_transport
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut cap_port = crate::capability_port::NodeScopedCapabilityPort::new(
             &mut ws_port,
             now,
             self.policy_allows_turns,
             branch == BranchMode::Simulation,
-        );
+        )
+        .with_device_dispatch(Arc::clone(&self.device_owner), transport_opt);
         self.capabilities
             .dispatch_scoped(capability_id, branch, mode, &mut cap_port, args)
+    }
+
+    /// Idempotent outbox reward consumer (`W04`): reads an `Applied` verified effect
+    /// reward from `DeviceDispatchOwner`, applies `reward_delta` **exactly once** to
+    /// `WorkspaceOperationalState`, then acknowledges the outbox entry (`Acknowledged`).
+    /// Safe across repeated invocations and restarts (never double-applies delta).
+    pub fn consume_verified_reward_once(
+        &self,
+        grant: &VerifiedGrant,
+        operation_id: &str,
+        reward_delta: f64,
+    ) -> Result<(bool, f64), String> {
+        if !reward_delta.is_finite() {
+            return Err("reward_delta must be finite".into());
+        }
+        let mut port = self.open_workspace_for_grant(grant)?;
+        let part_key = port.workspace().partition().canonical_id();
+        let Some(rec) = self.device_owner.record(operation_id) else {
+            return Err(format!("unknown operation_id {operation_id:?}"));
+        };
+        if rec.partition_key != part_key {
+            return Err("cross-partition reward consumption denied".into());
+        }
+        if !rec.reward_emitted {
+            return Err("reward has not been issued for this verified operation".into());
+        }
+        let op_key = rec
+            .reward_op_key
+            .unwrap_or_else(|| format!("{part_key}:{operation_id}"));
+        let (applied, total) = port.mutate_operational(move |ops| {
+            if ops.applied_reward_ops.contains(&op_key) {
+                return Ok((false, ops.cumulative_verified_reward));
+            }
+            ops.applied_reward_ops.insert(op_key);
+            ops.cumulative_verified_reward += reward_delta;
+            Ok((true, ops.cumulative_verified_reward))
+        })?;
+        self.device_owner
+            .acknowledge_reward(&part_key, operation_id)?;
+        Ok((applied, total))
     }
 
     /// 3. `BG:ServingTaskScheduler`

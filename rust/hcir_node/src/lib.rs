@@ -19,6 +19,7 @@ pub mod server;
 pub mod sqlite_reader;
 pub mod state_persist;
 pub mod w02_handlers;
+pub mod w04_presence;
 
 pub use auth::{
     require_permission, route_permission, AuthClaims, AuthError, AuthService, OidcClaims,

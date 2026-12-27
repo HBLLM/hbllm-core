@@ -286,11 +286,20 @@ fn w01_mcp_and_http_isolate_same_principal_persist_restart_and_enforce_revocatio
             addr,
             &tok_t1_w1,
             "multimodal.learn_visual",
-            serde_json::json!({"label": "cup", "features": [1.0, 0.0]}),
+            serde_json::json!({
+                "label": "cup",
+                "width": 2,
+                "height": 2,
+                "rgba": [255, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255]
+            }),
             None,
         );
         assert_eq!(ok_learn["status"], "accepted", "{ok_learn}");
         assert_eq!(ok_learn["effects_committed"], 1);
+        assert_eq!(
+            ok_learn["payload"]["routed_through"],
+            "MultimodalCycleLearner"
+        );
 
         // 7. Agents & modality buffers isolated across workspaces sharing principal "alice".
         let (ac, ar) = http_json(

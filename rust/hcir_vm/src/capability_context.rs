@@ -385,6 +385,32 @@ pub trait ScopedCapabilityPort {
         capability: &str,
         args: &serde_json::Value,
     ) -> Result<(CognitiveStatus, u64, serde_json::Value), (CognitiveStatus, String)>;
+
+    /// Shared bounded speech WAV output provider (`W04`).
+    /// Defaults to fail-closed `UnavailableProvider` (never returns fake metadata).
+    fn synthesize_speech(
+        &mut self,
+        _args: &serde_json::Value,
+    ) -> Result<(CognitiveStatus, u64, serde_json::Value), (CognitiveStatus, String)> {
+        Err((
+            CognitiveStatus::UnavailableProvider,
+            "speech WAV synthesizer unavailable on this port".to_string(),
+        ))
+    }
+
+    /// Governed motor dispatch routed through `DeviceDispatchOwner` (`W04`).
+    /// Defaults to fail-closed `UnavailableProvider` (never fakes physical actuation).
+    fn dispatch_motor(
+        &mut self,
+        _capability: &str,
+        _op: &str,
+        _args: &serde_json::Value,
+    ) -> Result<(CognitiveStatus, u64, serde_json::Value), (CognitiveStatus, String)> {
+        Err((
+            CognitiveStatus::UnavailableProvider,
+            "device dispatch owner unavailable on this port".to_string(),
+        ))
+    }
 }
 
 /// Explicit single-workspace in-memory simulator for unit tests and contract harnesses.
