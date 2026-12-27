@@ -1992,16 +1992,29 @@ pub fn dispatch_catalog_http_real_with_content_type(
                 &serde_json::json!({"contradictions": pairs, "count": pairs.len()}),
             )
         }
-        ("POST", "sleep_consolidate") => match state.sleep_consolidate(grant) {
-            Ok(runs) => {
-                HttpReply::json(200, "OK", &serde_json::json!({"consolidation_runs": runs}))
+        ("POST", "sleep_consolidate") => {
+            match state.sleep_consolidate_detailed(grant, None, 2, 2) {
+                Ok(summary) => {
+                    let runs = open_port(state, grant)
+                        .and_then(|p| p.read_operational())
+                        .map(|o| o.consolidation_runs)
+                        .unwrap_or(0);
+                    HttpReply::json(
+                        200,
+                        "OK",
+                        &serde_json::json!({
+                            "consolidation_runs": runs,
+                            "summary": summary,
+                        }),
+                    )
+                }
+                Err(e) => HttpReply::json(
+                    500,
+                    "Internal Server Error",
+                    &serde_json::json!({"error": e}),
+                ),
             }
-            Err(e) => HttpReply::json(
-                500,
-                "Internal Server Error",
-                &serde_json::json!({"error": e}),
-            ),
-        },
+        }
 
         // ── Personalization & Task Proposals ────────────────────────────────
         ("GET", "/personalization/profile") => {

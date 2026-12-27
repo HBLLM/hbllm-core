@@ -106,6 +106,22 @@ pub struct WorkspaceOperationalState {
     pub applied_reward_ops: BTreeSet<String>,
     #[serde(default)]
     pub cumulative_verified_reward: f64,
+    #[serde(default)]
+    pub last_consolidation: Option<ConsolidationSummary>,
+    #[serde(default)]
+    pub completed_consolidation_runs: BTreeSet<String>,
+}
+
+/// Durable summary of a real `ExecutiveRuntime` + `induce_repeated_skills` consolidation run (`W05`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ConsolidationSummary {
+    pub run_id: String,
+    pub input_trace_count: usize,
+    pub rejected_trace_count: usize,
+    pub induced_skill_count: usize,
+    pub induced_skill_ids: Vec<String>,
+    pub tx_digest: String,
+    pub state: String,
 }
 
 /// Non-optional final-publication authority verifier invoked inside the M1 transaction lock
@@ -595,6 +611,33 @@ impl ScopedWorkspacePort {
             job.status = "cancelled".to_string();
             Ok(job.clone())
         })
+    }
+
+    /// Durably record an `instruction_trace` node for `ExecutiveRuntime` sleep consolidation (`W05`).
+    pub fn record_instruction_trace(
+        &mut self,
+        trace_id: &str,
+        stream_json: &str,
+    ) -> Result<(), String> {
+        crate::auth::require_permission(&self.grant, crate::auth::OperationPermission::GraphWrite)?;
+        let grant = self.grant.clone();
+        let verifier = self.auth_verifier.clone();
+        let nid = format!("trace:{trace_id}");
+        let raw = stream_json.to_string();
+        self.rt
+            .transact_graph_and_extension(WORKSPACE_STATE_EXT_KEY, move |graph, _prev_ext| {
+                verifier(&grant, crate::auth::OperationPermission::GraphWrite)?;
+                let node = hbllm_hcir_cognition::hbllm_hcir_graph::FastNode {
+                    id: nid,
+                    node_type: "instruction_trace".to_string(),
+                    lifecycle: "ACTIVE".to_string(),
+                    properties: std::collections::HashMap::from([("stream_json".to_string(), raw)]),
+                    created_at: 1.0,
+                };
+                *graph = graph.with_node_added(node);
+                Ok((None, ()))
+            })
+            .map_err(|e| format!("{e:?}"))
     }
 
     pub fn submit_training_receipt(

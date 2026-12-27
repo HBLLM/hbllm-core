@@ -411,6 +411,30 @@ pub trait ScopedCapabilityPort {
             "device dispatch owner unavailable on this port".to_string(),
         ))
     }
+
+    /// Workspace-grounded world prediction (`W05`). Fails closed when no model exists.
+    fn world_predict(
+        &self,
+        _capability: &str,
+        _args: &serde_json::Value,
+    ) -> Result<(CognitiveStatus, u64, serde_json::Value), (CognitiveStatus, String)> {
+        Err((
+            CognitiveStatus::UnavailableProvider,
+            "workspace world model unavailable on this port".to_string(),
+        ))
+    }
+
+    /// Real DAG planner & validator backed by `hbllm_hcir_cognition::planning` (`W05`).
+    fn plan_capability(
+        &self,
+        _capability: &str,
+        _args: &serde_json::Value,
+    ) -> Result<(CognitiveStatus, u64, serde_json::Value), (CognitiveStatus, String)> {
+        Err((
+            CognitiveStatus::UnavailableProvider,
+            "symbolic planner backend unavailable on this port".to_string(),
+        ))
+    }
 }
 
 /// Explicit single-workspace in-memory simulator for unit tests and contract harnesses.

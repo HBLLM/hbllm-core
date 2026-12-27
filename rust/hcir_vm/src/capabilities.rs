@@ -586,6 +586,15 @@ fn execute_native_handler(
             serde_json::json!({"proposal": true, "committed": false}),
         )),
         "planning.validate" => {
+            if let Some(p) = port {
+                return p.plan_capability(name, args);
+            }
+            if args.get("steps").is_some() {
+                return Err((
+                    CognitiveStatus::UnavailableProvider,
+                    "DAG planner backend requires a scoped workspace port".to_string(),
+                ));
+            }
             let cost = args.get("cost").and_then(|v| v.as_u64()).unwrap_or(0);
             let limit = args
                 .get("budget_limit")
@@ -613,6 +622,9 @@ fn execute_native_handler(
                     CognitiveStatus::UnavailableProvider,
                     "solver unavailable; zero fabricated candidates (CU-007)".to_string(),
                 ));
+            }
+            if let Some(p) = port {
+                return p.plan_capability(name, args);
             }
             Ok((
                 CognitiveStatus::ProposalOnly,
@@ -645,10 +657,12 @@ fn execute_native_handler(
                     "world kernel absent; failing closed (CU-008)".to_string(),
                 ));
             }
-            Ok((
-                CognitiveStatus::Ok,
-                0,
-                serde_json::json!({"capability": name, "status": "ok"}),
+            if let Some(p) = port {
+                return p.world_predict(name, args);
+            }
+            Err((
+                CognitiveStatus::UnavailableProvider,
+                "world prediction requires a workspace-backed model (fail closed, W05)".to_string(),
             ))
         }
         _ => execute_non_math_handler(name, class, principal, args, port, ws),

@@ -1314,27 +1314,383 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
         capability: &str,
         args: &serde_json::Value,
     ) -> Result<(CognitiveStatus, u64, serde_json::Value), (CognitiveStatus, String)> {
-        let raw = serde_json::to_vec(args).unwrap_or_default();
-        let digest = blake3::hash(&raw).to_hex().to_string();
+        let Some(source_id) = args
+            .get("source_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return Err((
+                CognitiveStatus::InvalidInput,
+                "twin sync requires non-empty source_id".into(),
+            ));
+        };
+        let Some(version) = args
+            .get("version")
+            .and_then(|v| v.as_u64())
+            .filter(|&v| v >= 1)
+        else {
+            return Err((
+                CognitiveStatus::InvalidInput,
+                "twin sync requires monotonic integer version >= 1".into(),
+            ));
+        };
+        let Some(state_val) = args.get("state").filter(|v| v.is_object()) else {
+            return Err((
+                CognitiveStatus::InvalidInput,
+                "twin sync requires state JSON object".into(),
+            ));
+        };
+        let digest = hbllm_hcir_vm::capability_payload_digest(capability, state_val);
+
         if self.simulation {
             return Ok((
                 CognitiveStatus::Accepted,
                 0,
-                serde_json::json!({"capability": capability, "synced": false, "simulated": true, "twin_digest": digest}),
+                serde_json::json!({
+                    "capability": capability,
+                    "source_id": source_id,
+                    "version": version,
+                    "synced": false,
+                    "simulated": true,
+                    "state_digest": digest,
+                }),
             ));
         }
-        let k = capability.to_string();
-        let val = args.clone();
-        self.port
+        let sid = source_id.to_string();
+        let state_clone = state_val.clone();
+        let digest_clone = digest.clone();
+        let now_ms = self.now_ms;
+        let outcome = self
+            .port
             .mutate_operational(move |ops| {
-                ops.twin_state.insert(k, val);
-                Ok(())
+                if let Some(prev) = ops.twin_state.get(&sid) {
+                    let prev_ver = prev.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let prev_dig = prev
+                        .get("state_digest")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if version < prev_ver {
+                        return Ok(Err((
+                            CognitiveStatus::StaleRevision,
+                            format!("stale twin version {version} < {prev_ver}"),
+                        )));
+                    }
+                    if version == prev_ver {
+                        if prev_dig != digest_clone {
+                            return Ok(Err((
+                                CognitiveStatus::Conflict,
+                                format!("twin version {version} digest conflict"),
+                            )));
+                        }
+                        return Ok(Ok((true, prev_ver)));
+                    }
+                    ops.twin_state.insert(
+                        sid,
+                        serde_json::json!({
+                            "version": version,
+                            "state": state_clone,
+                            "state_digest": digest_clone,
+                            "updated_at_ms": now_ms,
+                        }),
+                    );
+                    Ok(Ok((false, prev_ver)))
+                } else {
+                    ops.twin_state.insert(
+                        sid,
+                        serde_json::json!({
+                            "version": version,
+                            "state": state_clone,
+                            "state_digest": digest_clone,
+                            "updated_at_ms": now_ms,
+                        }),
+                    );
+                    Ok(Ok((false, 0u64)))
+                }
             })
             .map_err(|e| (CognitiveStatus::Failed, e))?;
+        let (replayed, prev_ver) = outcome?;
         Ok((
             CognitiveStatus::Accepted,
-            1,
-            serde_json::json!({"capability": capability, "synced": true, "twin_digest": digest}),
+            u64::from(!replayed),
+            serde_json::json!({
+                "capability": capability,
+                "source_id": source_id,
+                "version": version,
+                "previous_version": prev_ver,
+                "synced": true,
+                "replayed": replayed,
+                "state_digest": digest,
+            }),
+        ))
+    }
+
+    fn world_predict(
+        &self,
+        _capability: &str,
+        args: &serde_json::Value,
+    ) -> Result<(CognitiveStatus, u64, serde_json::Value), (CognitiveStatus, String)> {
+        let mut alias_vals = BTreeMap::new();
+        for k in [
+            "action_intent",
+            "action",
+            "hypothesis",
+            "scenario",
+            "intent",
+        ] {
+            if let Some(s) = args
+                .get(k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                alias_vals.insert(k, s);
+            }
+        }
+        let distinct: BTreeSet<&str> = alias_vals.values().copied().collect();
+        if distinct.len() > 1 {
+            return Err((
+                CognitiveStatus::InvalidInput,
+                format!("conflicting action aliases: {alias_vals:?}"),
+            ));
+        }
+        let action_intent = distinct
+            .into_iter()
+            .next()
+            .or_else(|| args.get("target").and_then(|v| v.as_str()).map(str::trim))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                (
+                    CognitiveStatus::InvalidInput,
+                    "action_intent is required".into(),
+                )
+            })?;
+
+        let tokens: Vec<String> = action_intent
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| s.len() >= 2)
+            .map(str::to_string)
+            .collect();
+        let engine = self
+            .port
+            .reasoning_engine()
+            .map_err(|e| (CognitiveStatus::Failed, e))?;
+        let mut matched_claims = Vec::new();
+        let mut best_claim: Option<(&hbllm_hcir_cognition::ClaimEntry, usize)> = None;
+        for clm in engine.claims().values() {
+            let hay = format!("{} {} {}", clm.subject, clm.predicate, clm.object).to_lowercase();
+            let hits = tokens.iter().filter(|t| hay.contains(t.as_str())).count();
+            if hits > 0 {
+                matched_claims.push(clm.claim_id.clone());
+                if best_claim.is_none_or(|(_, bh)| hits > bh) {
+                    best_claim = Some((clm, hits));
+                }
+            }
+        }
+        let Some((clm, _)) = best_claim else {
+            return Err((
+                CognitiveStatus::UnavailableProvider,
+                format!("no supporting workspace world model for action_intent {action_intent:?}"),
+            ));
+        };
+        let rev = self.port.current_revision().unwrap_or(0);
+        let pred_id = format!(
+            "pred_{}",
+            &blake3::hash(format!("{action_intent}:{rev}:{}", clm.claim_id).as_bytes()).to_hex()
+                [..12]
+        );
+        Ok((
+            CognitiveStatus::Ok,
+            0,
+            serde_json::json!({
+                "prediction_id": pred_id,
+                "action_intent": action_intent,
+                "predicted_outcome": format!(
+                    "{} {} {}{}",
+                    clm.subject,
+                    if clm.negated { "not " } else { "" },
+                    clm.predicate,
+                    format!(" {}", clm.object)
+                ),
+                "confidence": clm.epistemic_confidence,
+                "confidence_kind": "model_prediction",
+                "epistemic_kind": "predicted",
+                "supporting_model_revision": rev,
+                "supporting_claim_ids": matched_claims,
+            }),
+        ))
+    }
+
+    fn plan_capability(
+        &self,
+        capability: &str,
+        args: &serde_json::Value,
+    ) -> Result<(CognitiveStatus, u64, serde_json::Value), (CognitiveStatus, String)> {
+        let budget_limit = args
+            .get("budget_limit")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(100);
+        let mut satisfied: BTreeSet<String> = args
+            .get("satisfied_facts")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Ok(re) = self.port.reasoning_engine() {
+            for c in re.claims().values().filter(|c| !c.negated) {
+                satisfied.insert(format!("{}:{}", c.subject, c.object));
+                satisfied.insert(c.subject.clone());
+            }
+        }
+
+        if let Some(steps_val) = args.get("steps") {
+            let steps: Vec<hbllm_hcir_cognition::PlanStep> =
+                serde_json::from_value(steps_val.clone()).map_err(|e| {
+                    (
+                        CognitiveStatus::InvalidInput,
+                        format!("invalid plan steps: {e}"),
+                    )
+                })?;
+            return match hbllm_hcir_cognition::validate_and_order_plan(
+                &steps,
+                &satisfied,
+                budget_limit,
+            ) {
+                Ok((order, total_cost)) => Ok((
+                    CognitiveStatus::ProposalOnly,
+                    0,
+                    serde_json::json!({
+                        "valid": true,
+                        "order": order,
+                        "total_cost": total_cost,
+                        "step_count": order.len(),
+                        "candidates": order,
+                    }),
+                )),
+                Err(hbllm_hcir_cognition::PlanError::BudgetExceeded { total, limit }) => Err((
+                    CognitiveStatus::BudgetExhausted,
+                    format!("plan cost {total} exceeds budget {limit}"),
+                )),
+                Err(hbllm_hcir_cognition::PlanError::CycleDetected) => Err((
+                    CognitiveStatus::InvalidInput,
+                    "cyclic plan dependency graph detected".into(),
+                )),
+                Err(e) => Err((
+                    CognitiveStatus::InvalidInput,
+                    format!("infeasible plan: {e:?}"),
+                )),
+            };
+        }
+
+        if capability == "planning.generate_candidates" {
+            let mut steps = Vec::new();
+            if let Some(cands) = args.get("candidate_actions").and_then(|v| v.as_array()) {
+                for (i, c) in cands.iter().enumerate() {
+                    let id = c
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("cand_{i}"));
+                    let cap = c
+                        .get("capability")
+                        .or_else(|| c.get("action_type"))
+                        .or_else(|| c.get("intent"))
+                        .and_then(|v| v.as_str())
+                        .or_else(|| c.as_str())
+                        .unwrap_or("observe")
+                        .to_string();
+                    let depends_on = c
+                        .get("depends_on")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let preconditions = c
+                        .get("preconditions")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let cost = c.get("cost").and_then(|v| v.as_u64()).unwrap_or(1);
+                    steps.push(hbllm_hcir_cognition::PlanStep {
+                        id,
+                        capability: cap,
+                        depends_on,
+                        preconditions,
+                        cost,
+                    });
+                }
+            }
+            if steps.is_empty() {
+                if args.get("allow_default_schemas").and_then(|v| v.as_bool()) == Some(true) {
+                    for (i, act) in ["OBSERVE", "QUERY", "EXECUTE"].iter().enumerate() {
+                        steps.push(hbllm_hcir_cognition::PlanStep {
+                            id: format!("def_{i}"),
+                            capability: (*act).to_string(),
+                            depends_on: Vec::new(),
+                            preconditions: Vec::new(),
+                            cost: 1,
+                        });
+                    }
+                } else {
+                    return Ok((
+                        CognitiveStatus::ProposalOnly,
+                        0,
+                        serde_json::json!({
+                            "candidates": [],
+                            "reason": "no_feasible_candidates",
+                        }),
+                    ));
+                }
+            }
+            let (order, total_cost) =
+                hbllm_hcir_cognition::validate_and_order_plan(&steps, &satisfied, budget_limit)
+                    .map_err(|e| match e {
+                        hbllm_hcir_cognition::PlanError::BudgetExceeded { total, limit } => (
+                            CognitiveStatus::BudgetExhausted,
+                            format!("plan cost {total} exceeds budget {limit}"),
+                        ),
+                        hbllm_hcir_cognition::PlanError::CycleDetected => (
+                            CognitiveStatus::InvalidInput,
+                            "cyclic plan dependency graph detected".into(),
+                        ),
+                        other => (
+                            CognitiveStatus::InvalidInput,
+                            format!("infeasible plan: {other:?}"),
+                        ),
+                    })?;
+            return Ok((
+                CognitiveStatus::ProposalOnly,
+                0,
+                serde_json::json!({
+                    "candidates": order,
+                    "candidates_generated": order.len(),
+                    "total_cost": total_cost,
+                    "valid": true,
+                }),
+            ));
+        }
+
+        let cost = args.get("cost").and_then(|v| v.as_u64()).unwrap_or(0);
+        if cost > budget_limit {
+            return Err((
+                CognitiveStatus::BudgetExhausted,
+                format!("plan cost {cost} exceeds budget {budget_limit}"),
+            ));
+        }
+        Ok((
+            CognitiveStatus::ProposalOnly,
+            0,
+            serde_json::json!({"valid": true, "cost": cost}),
         ))
     }
 }

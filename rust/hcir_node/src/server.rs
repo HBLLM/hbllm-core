@@ -1409,12 +1409,114 @@ impl NodeServerState {
     }
 
     /// 7. `RT:ExecutiveRuntime.sleep_consolidate`
+    ///
+    /// Drives the real durable [`hbllm_hcir_vm::ExecutiveRuntime`] batch lifecycle
+    /// (`begin_run -> record_batch -> finalize_run`) plus [`hbllm_hcir_cognition::induce_repeated_skills`]
+    /// over verified `instruction_trace` graph nodes (`W05`). Idempotent across retries
+    /// & restarts: unchanged workspace state never double-increments `consolidation_runs`.
     pub fn sleep_consolidate(&self, grant: &VerifiedGrant) -> Result<u64, String> {
+        let summary = self.sleep_consolidate_detailed(grant, None, 2, 2)?;
+        let port = self.open_workspace_for_grant(grant)?;
+        let runs = port.read_operational()?.consolidation_runs;
+        let _ = summary;
+        Ok(runs)
+    }
+
+    /// Detailed sleep consolidation returning input/output/rejected trace counts and
+    /// induced candidate skill IDs (`W05`).
+    pub fn sleep_consolidate_detailed(
+        &self,
+        grant: &VerifiedGrant,
+        explicit_run_id: Option<&str>,
+        min_support: usize,
+        window_len: usize,
+    ) -> Result<crate::state_persist::ConsolidationSummary, String> {
         let mut port = self.open_workspace_for_grant(grant)?;
-        port.mutate_operational(|ops| {
-            ops.consolidation_runs = ops.consolidation_runs.saturating_add(1);
-            Ok(ops.consolidation_runs)
-        })
+        let snap = port.read_view().snapshot().map_err(|e| format!("{e:?}"))?;
+        let mut valid_traces: Vec<hbllm_hcir_codec::InstructionStream> = Vec::new();
+        let mut rejected_traces = 0usize;
+        for node in snap.nodes.values() {
+            if node.lifecycle == "ACTIVE" && node.node_type == "instruction_trace" {
+                if let Some(raw) = node.properties.get("stream_json") {
+                    match serde_json::from_str::<hbllm_hcir_codec::InstructionStream>(raw) {
+                        Ok(stream) => {
+                            if hbllm_hcir_codec::verify_stream(
+                                &stream,
+                                hbllm_hcir_codec::StreamLimits::default(),
+                            )
+                            .is_ok()
+                            {
+                                valid_traces.push(stream);
+                            } else {
+                                rejected_traces += 1;
+                            }
+                        }
+                        Err(_) => rejected_traces += 1,
+                    }
+                } else {
+                    rejected_traces += 1;
+                }
+            }
+        }
+        valid_traces.sort_by(|a, b| a.id.cmp(&b.id));
+        let trace_digest = {
+            let mut h = blake3::Hasher::new();
+            for t in &valid_traces {
+                h.update(t.id.as_bytes());
+                h.update(&[0u8]);
+                if let Ok(d) = t.semantic_digest() {
+                    h.update(d.as_bytes());
+                }
+            }
+            h.finalize().to_hex().to_string()
+        };
+        let run_id = explicit_run_id
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("sleep_{}", &trace_digest[..16]));
+        let induced =
+            hbllm_hcir_cognition::induce_repeated_skills(&valid_traces, min_support, window_len);
+        let induced_ids: Vec<String> = induced.iter().map(|s| s.skill_id.clone()).collect();
+
+        let part_hash = blake3::hash(port.workspace().partition().canonical_id().as_bytes())
+            .to_hex()
+            .to_string();
+        let exec_path = self
+            .data_dir
+            .join(format!("executive_{}.json", &part_hash[..24]));
+        let mut exec = hbllm_hcir_vm::ExecutiveRuntime::open_or_create(&exec_path)?;
+        let tx_digest =
+            blake3::hash(format!("{run_id}:{trace_digest}:{}", induced_ids.join(",")).as_bytes())
+                .to_hex()
+                .to_string();
+        exec.begin_run(&run_id, 1)?;
+        exec.record_batch(
+            &run_id,
+            hbllm_hcir_vm::ConsolidationBatch {
+                batch_seq: 1,
+                tx_digest: tx_digest.clone(),
+            },
+        )?;
+        let durable_digests = BTreeSet::from([tx_digest.clone()]);
+        let final_state = exec.finalize_run(&run_id, &durable_digests)?;
+
+        let summary = crate::state_persist::ConsolidationSummary {
+            run_id: run_id.clone(),
+            input_trace_count: valid_traces.len(),
+            rejected_trace_count: rejected_traces,
+            induced_skill_count: induced_ids.len(),
+            induced_skill_ids: induced_ids,
+            tx_digest,
+            state: format!("{final_state:?}"),
+        };
+        let summary_c = summary.clone();
+        port.mutate_operational(move |ops| {
+            if ops.completed_consolidation_runs.insert(run_id) {
+                ops.consolidation_runs = ops.consolidation_runs.saturating_add(1);
+            }
+            ops.last_consolidation = Some(summary_c);
+            Ok(())
+        })?;
+        Ok(summary)
     }
 
     /// 8. `RT:DialogueService.process`
