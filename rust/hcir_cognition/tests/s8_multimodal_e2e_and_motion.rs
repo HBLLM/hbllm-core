@@ -42,7 +42,7 @@ fn open_rt(dir: &Path, tenant: &str, ws: &str) -> WorkspaceRuntime {
         tenant,
         ws,
         "alice",
-        &dir.join(format!("{tenant}_{ws}.snap")),
+        dir.join(format!("{tenant}_{ws}.snap")),
         vec![],
         &BTreeSet::new(),
     )
@@ -326,7 +326,7 @@ fn s8_ffmpeg_vfr_native_pts_and_prefix_forecast_baselines() {
     // Prefix-only forecast vs last-position and constant-velocity baselines!
     // Constant-velocity truth: x(t) = 10 + 0.02 * t_ms, y = 5.
     let truth: Vec<(i64, f64, f64)> = vec![(1000, 30.0, 5.0), (1500, 40.0, 5.0), (2000, 50.0, 5.0)];
-    let prefix = vec![(0i64, 10.0, 5.0), (500i64, 20.0, 5.0)];
+    let prefix = [(0i64, 10.0, 5.0), (500i64, 20.0, 5.0)];
     let last_pos_pred: Vec<(i64, f64, f64)> = truth
         .iter()
         .map(|(t, _, _)| (*t, prefix.last().unwrap().1, prefix.last().unwrap().2))

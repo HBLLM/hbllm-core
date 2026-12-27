@@ -666,10 +666,7 @@ fn run() -> Result<String, String> {
                 300_000,
             )?;
             let mut port2 = state2.open_workspace_for_grant(&rw_grant2)?;
-            let snap_before_replay = port2
-                .read_view()
-                .snapshot()
-                .map_err(|e| format!("{e:?}"))?;
+            let snap_before_replay = port2.read_view().snapshot().map_err(|e| format!("{e:?}"))?;
             let nodes_before_replay = snap_before_replay.nodes.len() as i64;
             let edges_before_replay = snap_before_replay.edges.len() as i64;
             let rev_before_replay = port2.current_revision().map_err(|e| format!("{e:?}"))?;
@@ -743,10 +740,7 @@ fn run() -> Result<String, String> {
             } else {
                 cid_to_alias.get(&replayed_cid).cloned()
             };
-            let snap_after_replay = port2
-                .read_view()
-                .snapshot()
-                .map_err(|e| format!("{e:?}"))?;
+            let snap_after_replay = port2.read_view().snapshot().map_err(|e| format!("{e:?}"))?;
             let nodes_after_replay = snap_after_replay.nodes.len() as i64;
             let edges_after_replay = snap_after_replay.edges.len() as i64;
             let rev_after_replay = port2.current_revision().map_err(|e| format!("{e:?}"))?;

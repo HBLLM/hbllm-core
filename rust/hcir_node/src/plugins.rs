@@ -335,6 +335,12 @@ pub struct PluginHost {
     needs_reconcile: bool,
 }
 
+type LoadedPluginState = (
+    BTreeMap<String, PackageStore>,
+    BTreeMap<(String, String), InstalledPluginRecord>,
+    BTreeMap<String, u64>,
+);
+
 impl PluginHost {
     pub fn new(host_abi: SemVer) -> Self {
         let dispositions = adapter_disposition_manifest()
@@ -357,14 +363,7 @@ impl PluginHost {
         path: &PathBuf,
         host_abi: SemVer,
         limits: &QuarantineLimits,
-    ) -> Result<
-        (
-            BTreeMap<String, PackageStore>,
-            BTreeMap<(String, String), InstalledPluginRecord>,
-            BTreeMap<String, u64>,
-        ),
-        String,
-    > {
+    ) -> Result<LoadedPluginState, String> {
         let mut stores: BTreeMap<String, PackageStore> = BTreeMap::new();
         let mut installed_records = BTreeMap::new();
         let mut next_install_seq: BTreeMap<String, u64> = BTreeMap::new();

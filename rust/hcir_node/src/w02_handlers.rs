@@ -1359,7 +1359,7 @@ pub fn reconcile_collection_uploads(
             || prep.span_digest.is_empty()
         {
             let pk = pending_key.clone();
-            let _ = port.mutate_operational_or_noop(move |ops| {
+            port.mutate_operational_or_noop(move |ops| {
                 let Some(cur) = ops.pending_collection_uploads.get_mut(&pk) else {
                     return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(()));
                 };
