@@ -37,8 +37,9 @@ pub use hcir_handlers::{
     InterventionRecord,
 };
 pub use large_io::{
-    scoped_doc_key, AtomicDocumentStore, MigrationOwnershipMap, PinnedRead, PublishFaultPoint,
-    ScopedDocumentPort, ScopedDocumentReader, SpanSearchHit, StagedDocument, UpgradeReport,
+    compute_canonical_span_digest, scoped_doc_key, AtomicDocumentStore, MigrationOwnershipMap,
+    PinnedRead, PublishFaultPoint, ScopedDocumentPort, ScopedDocumentReader, SpanSearchHit,
+    StagedDocument, UpgradeReport,
 };
 pub use migration::{
     classify_sql_table, DataMigrationEngine, LegacySourceRecord, MigratedRecord, MigrationReport,
@@ -61,6 +62,8 @@ pub use sqlite_reader::{
     SqliteValue,
 };
 pub use state_persist::{
-    partition_snapshot_path, AdminDirectory, ConsolidationSummary, PendingCollectionUpload,
+    canonical_upload_digest, partition_snapshot_path, AdminDirectory, CollectionMembershipEntry,
+    CollectionPinPolicy, CollectionUploadPhase, ConsolidationSummary, PendingCollectionUpload,
     ScopedWorkspacePort, WorkspaceOperationalState, WORKSPACE_STATE_EXT_KEY,
 };
+pub use w02_handlers::{CollectionRecoveryReport, CollectionUploadStop};

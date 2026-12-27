@@ -11,7 +11,57 @@ use crate::auth::{require_permission, OperationPermission, VerifiedGrant};
 use crate::doc_extract::{extract_document_bytes, parse_multipart};
 use crate::hcir_handlers::{base64_decode, HttpReply};
 use crate::server::NodeServerState;
-use crate::state_persist::{ScopedWorkspacePort, WORKSPACE_STATE_EXT_KEY};
+use crate::state_persist::{
+    canonical_upload_digest, CollectionMembershipEntry, CollectionPinPolicy, CollectionUploadPhase,
+    ScopedWorkspacePort, WorkspaceOperationalState, WORKSPACE_STATE_EXT_KEY,
+};
+
+/// Deterministic stop points for crash-boundary testing of collection uploads (`S2`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CollectionUploadStop {
+    BeforePrepare,
+    AfterPrepare,
+    AfterContentWrite,
+    AfterPublish,
+    AfterMembershipCommit,
+    BeforeAck,
+}
+
+/// Structured result of idempotent collection upload reconciliation (`S2`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CollectionRecoveryReport {
+    pub recovered: usize,
+    pub unresolved: usize,
+    pub skipped_stale: usize,
+    pub conflicts: Vec<String>,
+}
+
+/// Resolve committed collection members from the authoritative `collection_memberships`
+/// manifest, falling back to legacy `ops.collections` only when no versioned entry exists.
+/// Returns `(doc_id, pinned_generation, expected_content_digest)`.
+pub fn resolved_collection_members(
+    ops: &WorkspaceOperationalState,
+    cid: &str,
+) -> Vec<(String, Option<u64>, Option<String>)> {
+    if ops.deleted_collections.contains(cid) {
+        return Vec::new();
+    }
+    let mut out: BTreeMap<String, (Option<u64>, Option<String>)> = BTreeMap::new();
+    if let Some(legacy_set) = ops.collections.get(cid) {
+        for d in legacy_set {
+            out.insert(d.clone(), (None, None));
+        }
+    }
+    if let Some(entries) = ops.collection_memberships.get(cid) {
+        for (d, e) in entries {
+            out.insert(
+                d.clone(),
+                (Some(e.pinned_generation), Some(e.content_digest.clone())),
+            );
+        }
+    }
+    out.into_iter().map(|(d, (g, dig))| (d, g, dig)).collect()
+}
 
 fn is_memory_node(id: &str, node: &FastNode) -> bool {
     id.starts_with("cap_mem:")
@@ -573,9 +623,7 @@ pub fn handle_collection_conflicts(
     cid: &str,
     qparams: &BTreeMap<String, String>,
 ) -> HttpReply {
-    if grant.scopes().contains("kb.write") || grant.scopes().contains("state.write") {
-        let _ = recover_pending_collection_uploads(state, grant);
-    }
+    // S2: GET handlers are strictly read-only and never swallow recovery errors.
     let port = match open_port(state, grant) {
         Ok(p) => p,
         Err(r) => return r,
@@ -590,13 +638,29 @@ pub fn handle_collection_conflicts(
             )
         }
     };
-    let member_docs: BTreeSet<String> = ops.collections.get(cid).cloned().unwrap_or_default();
+    let pending_upload_count = ops
+        .pending_collection_uploads
+        .values()
+        .filter(|p| p.collection_id == cid)
+        .count();
+    let members = resolved_collection_members(&ops, cid);
     let view = port.read_view();
     let docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
     let reader = docs_guard.read_scoped(&view);
-    let active_docs: BTreeSet<String> = member_docs
+    let active_docs: BTreeSet<String> = members
         .into_iter()
-        .filter(|d| !reader.is_forgotten(d))
+        .filter(|(d, pinned_gen, expected_dig)| {
+            if reader.is_forgotten(d) {
+                return false;
+            }
+            match (pinned_gen, expected_dig) {
+                (Some(g), Some(dig)) => reader
+                    .read_pinned(d, *g)
+                    .is_some_and(|p| p.generation == *g && p.digest == *dig),
+                _ => reader.pin_active(d).is_some(),
+            }
+        })
+        .map(|(d, _, _)| d)
         .collect();
     drop(docs_guard);
 
@@ -649,6 +713,7 @@ pub fn handle_collection_conflicts(
             "conflicts": conflicts,
             "count": conflicts.len(),
             "workspace_revision": workspace_rev,
+            "pending_upload_count": pending_upload_count,
         }),
     )
 }
@@ -662,6 +727,27 @@ pub fn handle_collection_document_upload(
     content_type_header: Option<&str>,
     raw_body: &[u8],
     parsed_json: Option<&serde_json::Value>,
+) -> HttpReply {
+    handle_collection_document_upload_with_stop(
+        state,
+        grant,
+        cid,
+        content_type_header,
+        raw_body,
+        parsed_json,
+        None,
+    )
+}
+
+/// Collection upload implementation with an optional deterministic crash-boundary stop (`S2`).
+pub fn handle_collection_document_upload_with_stop(
+    state: &NodeServerState,
+    grant: &VerifiedGrant,
+    cid: &str,
+    content_type_header: Option<&str>,
+    raw_body: &[u8],
+    parsed_json: Option<&serde_json::Value>,
+    stop_at: Option<CollectionUploadStop>,
 ) -> HttpReply {
     let extracted_opt = if let Some(ct) = content_type_header {
         if ct.to_ascii_lowercase().starts_with("multipart/form-data") {
@@ -810,72 +896,425 @@ pub fn handle_collection_document_upload(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let span_digest = {
-        let mut h = blake3::Hasher::new();
-        for s in &spans {
-            h.update(s.as_bytes());
-            h.update(&[0u8]);
+    if stop_at == Some(CollectionUploadStop::BeforePrepare) {
+        return HttpReply::json(
+            503,
+            "Service Unavailable",
+            &serde_json::json!({"error": "interrupted_before_prepare"}),
+        );
+    }
+
+    let policy = match parsed_json
+        .and_then(|v| v.get("replace_policy"))
+        .and_then(|v| v.as_str())
+    {
+        Some("follow_approved_replacement") => CollectionPinPolicy::FollowApprovedReplacement,
+        Some("pin_generation") | None => CollectionPinPolicy::PinGeneration,
+        Some(other) => {
+            return HttpReply::json(
+                400,
+                "Bad Request",
+                &serde_json::json!({"error": format!("unsupported replace_policy {other:?}")}),
+            );
         }
-        h.finalize().to_hex().to_string()
     };
-    // P0.2 Step 1: durable prepare record binding owner + collection before file publication.
+    let explicit_expected_gen = parsed_json
+        .and_then(|v| v.get("expected_generation"))
+        .and_then(|v| v.as_u64());
+    let explicit_key = parsed_json
+        .and_then(|v| v.get("idempotency_key").or_else(|| v.get("upload_id")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let ops_snap = match port.read_operational() {
+        Ok(o) => o,
+        Err(e) => {
+            return HttpReply::json(
+                500,
+                "Internal Server Error",
+                &serde_json::json!({"error": e}),
+            )
+        }
+    };
+    if ops_snap.deleted_collections.contains(cid) {
+        return HttpReply::json(
+            409,
+            "Conflict",
+            &serde_json::json!({"error": format!("collection {cid:?} has been deleted")}),
+        );
+    }
+
+    // Reject ambiguous cross-collection overwrites unless policy explicitly allows replacement.
+    for (other_cid, entries) in &ops_snap.collection_memberships {
+        if other_cid == cid {
+            continue;
+        }
+        if let Some(existing) = entries.get(&doc_id) {
+            if existing.policy == CollectionPinPolicy::PinGeneration
+                || policy != CollectionPinPolicy::FollowApprovedReplacement
+            {
+                return HttpReply::json(
+                    409,
+                    "Conflict",
+                    &serde_json::json!({
+                        "error": format!(
+                            "cross_collection_overwrite_rejected: doc {doc_id:?} belongs to collection {other_cid:?} at generation {} (policy {:?})",
+                            existing.pinned_generation, existing.policy
+                        )
+                    }),
+                );
+            }
+        }
+    }
+    for (other_cid, legacy_set) in &ops_snap.collections {
+        if other_cid == cid {
+            continue;
+        }
+        if legacy_set.contains(&doc_id)
+            && !ops_snap
+                .collection_memberships
+                .get(other_cid)
+                .is_some_and(|m| m.contains_key(&doc_id))
+            && policy != CollectionPinPolicy::FollowApprovedReplacement
+        {
+            return HttpReply::json(
+                409,
+                "Conflict",
+                &serde_json::json!({
+                    "error": format!(
+                        "ambiguous_cross_collection_overwrite: doc {doc_id:?} belongs to legacy collection {other_cid:?}"
+                    )
+                }),
+            );
+        }
+    }
+
+    let part_key = port.workspace().partition().canonical_id();
+    let meta_canonical = serde_json::to_string(&meta_json).unwrap_or_else(|_| "{}".into());
+    let (active_gen, expected_doc_digest_for_gen) = {
+        let view = port.read_view();
+        let docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
+        let reader = docs_guard.read_scoped(&view);
+        if reader.is_forgotten(&doc_id) {
+            return HttpReply::json(
+                409,
+                "Conflict",
+                &serde_json::json!({"error": format!("document {doc_id:?} is forgotten (tombstone active)")}),
+            );
+        }
+        let ag = reader.active_generation(&doc_id);
+        let exp_pred = if let Some(req_exp) = explicit_expected_gen {
+            if ag != Some(req_exp) && !(req_exp == 0 && ag.is_none()) {
+                return HttpReply::json(
+                    409,
+                    "Conflict",
+                    &serde_json::json!({"error": format!("expected_generation mismatch: expected {req_exp}, active {ag:?}")}),
+                );
+            }
+            if req_exp == 0 {
+                None
+            } else {
+                Some(req_exp)
+            }
+        } else {
+            ag
+        };
+        let intended = exp_pred.unwrap_or(0).saturating_add(1);
+        let cdig = reader.expected_doc_digest(&doc_id, intended, &spans, &[]);
+        (exp_pred, (intended, cdig))
+    };
+    let (intended_generation, content_digest) = expected_doc_digest_for_gen;
+    let span_digest = canonical_upload_digest(
+        &doc_id,
+        cid,
+        intended_generation,
+        &spans,
+        &[],
+        policy,
+        &meta_canonical,
+    );
+    let upload_id = if let Some(k) = explicit_key {
+        let h = blake3::hash(format!("{part_key}|{cid}|{doc_id}|{k}").as_bytes()).to_hex();
+        format!("upl_{}", &h[..24])
+    } else {
+        let h = blake3::hash(
+            format!("{part_key}|{cid}|{doc_id}|{intended_generation}|{span_digest}").as_bytes(),
+        )
+        .to_hex();
+        format!("upl_{}", &h[..24])
+    };
+
+    // Exact retry check against committed membership BEFORE mutating anything!
+    if let Some(committed) = ops_snap
+        .collection_memberships
+        .get(cid)
+        .and_then(|m| m.get(&doc_id))
+    {
+        if committed.upload_id == upload_id {
+            let mut body_check_dig = span_digest.clone();
+            if explicit_key.is_some() {
+                body_check_dig = canonical_upload_digest(
+                    &doc_id,
+                    cid,
+                    committed.pinned_generation,
+                    &spans,
+                    &[],
+                    policy,
+                    &meta_canonical,
+                );
+            }
+            if committed.canonical_digest != body_check_dig {
+                return HttpReply::json(
+                    409,
+                    "Conflict",
+                    &serde_json::json!({"error": "upload_id reused with different payload"}),
+                );
+            }
+            return HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({
+                    "collection_id": cid,
+                    "doc_id": doc_id,
+                    "upload_id": upload_id,
+                    "generation": committed.pinned_generation,
+                    "replayed": true,
+                    "extraction": meta_json,
+                }),
+            );
+        }
+    }
+
+    // Step 1: CAS-reserve scoped immutable upload_id before document publication.
     let prep = crate::state_persist::PendingCollectionUpload {
+        upload_id: upload_id.clone(),
         doc_id: doc_id.clone(),
         collection_id: cid.to_string(),
-        span_digest,
+        expected_predecessor_gen: active_gen,
+        intended_generation,
+        span_digest: span_digest.clone(),
+        content_digest: content_digest.clone(),
+        phase: CollectionUploadPhase::Prepared,
+        policy,
+        last_error: None,
         prepared_at_ms: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64),
     };
-    let prep_doc = doc_id.clone();
-    if let Err(e) = port.mutate_operational(move |ops| {
-        ops.pending_collection_uploads.insert(prep_doc, prep);
-        Ok(())
-    }) {
+    let uid_c = upload_id.clone();
+    let cid_chk = cid.to_string();
+    let doc_chk = doc_id.clone();
+    let dig_chk = span_digest.clone();
+    let prep_res = port.mutate_operational_or_noop(move |ops| {
+        if let Some(existing) = ops.pending_collection_uploads.get(&uid_c) {
+            if existing.span_digest != dig_chk
+                || existing.collection_id != cid_chk
+                || existing.doc_id != doc_chk
+            {
+                return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Err(
+                    "upload_id conflict with existing pending upload".to_string(),
+                )));
+            }
+            return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Ok(())));
+        }
+        if let Some(conflicting) = ops.pending_collection_uploads.values().find(|p| {
+            p.collection_id == cid_chk
+                && p.doc_id == doc_chk
+                && matches!(
+                    p.phase,
+                    CollectionUploadPhase::Prepared | CollectionUploadPhase::ContentPublished
+                )
+        }) {
+            return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Err(
+                format!(
+                    "pending upload conflict: {} already active for ({cid_chk}, {doc_chk})",
+                    conflicting.upload_id
+                ),
+            )));
+        }
+        ops.pending_collection_uploads.insert(uid_c, prep);
+        Ok(hbllm_hcir_kernel::TxOutcome::Commit(Ok(())))
+    });
+    match prep_res {
+        Ok(Ok(())) => {}
+        Ok(Err(msg)) => {
+            return HttpReply::json(409, "Conflict", &serde_json::json!({"error": msg}));
+        }
+        Err(e) => {
+            return HttpReply::json(
+                500,
+                "Internal Server Error",
+                &serde_json::json!({"error": e}),
+            );
+        }
+    }
+    if stop_at == Some(CollectionUploadStop::AfterPrepare) {
         return HttpReply::json(
-            500,
-            "Internal Server Error",
-            &serde_json::json!({"error": e}),
+            503,
+            "Service Unavailable",
+            &serde_json::json!({"error": "interrupted_after_prepare", "upload_id": upload_id}),
         );
     }
 
-    // P0.2 Step 2: publish document spans. On failure, clear prepare record so no ghost entry persists.
-    let gen = {
+    // Step 2: publish document spans at intended_generation (or verify exact existing receipt).
+    let already_published = {
+        let view = port.read_view();
+        let docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
+        let reader = docs_guard.read_scoped(&view);
+        reader
+            .read_pinned(&doc_id, intended_generation)
+            .is_some_and(|p| p.generation == intended_generation && p.digest == content_digest)
+    };
+    let gen = if already_published {
+        intended_generation
+    } else {
         let mut docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
         let mut scoped = docs_guard.scoped(port.workspace());
-        match scoped.publish(&doc_id, None, spans, vec![], None) {
+        match scoped.publish(&doc_id, active_gen, spans, vec![], None) {
             Ok(g) => g,
             Err(e) => {
-                let clear_doc = doc_id.clone();
+                let maybe_written = scoped
+                    .read_pinned(&doc_id, intended_generation)
+                    .is_some_and(|p| {
+                        p.generation == intended_generation && p.digest == content_digest
+                    });
+                drop(docs_guard);
+                if maybe_written {
+                    let uid_u = upload_id.clone();
+                    let dig_u = span_digest.clone();
+                    let err_s = e.clone();
+                    let _ = port.mutate_operational(move |ops| {
+                        if let Some(cur) = ops.pending_collection_uploads.get_mut(&uid_u) {
+                            if cur.upload_id == uid_u && cur.span_digest == dig_u {
+                                cur.phase = CollectionUploadPhase::ContentPublished;
+                                cur.last_error = Some(err_s);
+                            }
+                        }
+                        Ok(())
+                    });
+                    return HttpReply::json(
+                        503,
+                        "Service Unavailable",
+                        &serde_json::json!({"error": format!("publish uncertain; pending preserved: {e}"), "upload_id": upload_id}),
+                    );
+                }
+                let uid_rm = upload_id.clone();
+                let dig_rm = span_digest.clone();
                 let _ = port.mutate_operational(move |ops| {
-                    ops.pending_collection_uploads.remove(&clear_doc);
+                    if ops
+                        .pending_collection_uploads
+                        .get(&uid_rm)
+                        .is_some_and(|cur| cur.upload_id == uid_rm && cur.span_digest == dig_rm)
+                    {
+                        ops.pending_collection_uploads.remove(&uid_rm);
+                    }
                     Ok(())
                 });
                 return HttpReply::json(409, "Conflict", &serde_json::json!({"error": e}));
             }
         }
     };
+    if gen != intended_generation {
+        let uid_cf = upload_id.clone();
+        let dig_cf = span_digest.clone();
+        let msg = format!("published generation {gen} != intended {intended_generation}");
+        let msg_c = msg.clone();
+        let _ = port.mutate_operational(move |ops| {
+            if let Some(cur) = ops.pending_collection_uploads.get_mut(&uid_cf) {
+                if cur.upload_id == uid_cf && cur.span_digest == dig_cf {
+                    cur.phase = CollectionUploadPhase::ConflictUnresolved;
+                    cur.last_error = Some(msg_c);
+                }
+            }
+            Ok(())
+        });
+        return HttpReply::json(409, "Conflict", &serde_json::json!({"error": msg}));
+    }
+    if stop_at == Some(CollectionUploadStop::AfterContentWrite) {
+        return HttpReply::json(
+            503,
+            "Service Unavailable",
+            &serde_json::json!({"error": "interrupted_after_content_write", "upload_id": upload_id, "generation": gen}),
+        );
+    }
 
-    // P0.2 Step 3: atomically attach collection membership & clear prepare record.
-    // If membership commit fails (e.g. revoked grant / disk error), withdraw the unpublished
-    // generation best-effort so no orphaned document becomes visible outside the collection.
+    // Mark durable ContentPublished phase before final membership swap.
+    {
+        let uid_p = upload_id.clone();
+        let dig_p = span_digest.clone();
+        if let Err(e) = port.mutate_operational(move |ops| {
+            if let Some(cur) = ops.pending_collection_uploads.get_mut(&uid_p) {
+                if cur.upload_id == uid_p && cur.span_digest == dig_p {
+                    cur.phase = CollectionUploadPhase::ContentPublished;
+                }
+            }
+            Ok(())
+        }) {
+            return HttpReply::json(
+                500,
+                "Internal Server Error",
+                &serde_json::json!({"error": e, "upload_id": upload_id}),
+            );
+        }
+    }
+    if stop_at == Some(CollectionUploadStop::AfterPublish) {
+        return HttpReply::json(
+            503,
+            "Service Unavailable",
+            &serde_json::json!({"error": "interrupted_after_publish", "upload_id": upload_id, "generation": gen}),
+        );
+    }
+
+    // Step 3: atomically commit generation-pinned membership & clear ONLY the matching upload_id.
+    // On failure, NEVER forget/tombstone doc_id (that would destroy an older committed generation!).
     let cid_s = cid.to_string();
     let doc_id_s = doc_id.clone();
+    let uid_fin = upload_id.clone();
+    let dig_fin = span_digest.clone();
+    let cdig_fin = content_digest.clone();
     if let Err(e) = port.mutate_operational(move |ops| {
-        ops.collections
-            .entry(cid_s)
+        if ops.deleted_collections.contains(&cid_s) {
+            return Err(format!("collection {cid_s:?} was deleted before commit"));
+        }
+        ops.collection_memberships
+            .entry(cid_s.clone())
             .or_default()
-            .insert(doc_id_s.clone());
-        ops.pending_collection_uploads.remove(&doc_id_s);
+            .insert(
+                doc_id_s.clone(),
+                CollectionMembershipEntry {
+                    doc_id: doc_id_s.clone(),
+                    pinned_generation: gen,
+                    upload_id: uid_fin.clone(),
+                    canonical_digest: dig_fin.clone(),
+                    content_digest: cdig_fin,
+                    policy,
+                },
+            );
+        ops.collections.entry(cid_s).or_default().insert(doc_id_s);
+        if ops
+            .pending_collection_uploads
+            .get(&uid_fin)
+            .is_some_and(|cur| cur.upload_id == uid_fin && cur.span_digest == dig_fin)
+        {
+            ops.pending_collection_uploads.remove(&uid_fin);
+        }
         Ok(())
     }) {
-        let mut docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
-        let mut scoped = docs_guard.scoped(port.workspace());
-        let _ = scoped.forget(&doc_id);
         return HttpReply::json(
             500,
             "Internal Server Error",
-            &serde_json::json!({"error": e}),
+            &serde_json::json!({"error": e, "upload_id": upload_id}),
+        );
+    }
+    if matches!(
+        stop_at,
+        Some(CollectionUploadStop::AfterMembershipCommit | CollectionUploadStop::BeforeAck)
+    ) {
+        return HttpReply::json(
+            503,
+            "Service Unavailable",
+            &serde_json::json!({"error": "interrupted_after_membership_commit", "upload_id": upload_id, "generation": gen}),
         );
     }
     HttpReply::json(
@@ -884,46 +1323,215 @@ pub fn handle_collection_document_upload(
         &serde_json::json!({
             "collection_id": cid,
             "doc_id": doc_id,
+            "upload_id": upload_id,
             "generation": gen,
+            "policy": policy,
             "extraction": meta_json,
         }),
     )
 }
 
-/// Recover interrupted collection uploads (`P0.2`) using durable `pending_collection_uploads`
-/// records: attaches documents proven active in `AtomicDocumentStore` and drops stale prepares
-/// whose document publication never completed.
+/// Exact generation- & digest-verified collection upload reconciliation (`S2`).
+///
+/// Guarantees:
+/// - Never guesses target versions from `pin_active(&doc_id)`.
+/// - Leaves legacy prepares lacking `upload_id`/`intended_generation`/`content_digest`
+///   untouched as `UnresolvedLegacy`.
+/// - Compares persisted `AtomicDocumentStore::read_pinned(doc_id, intended_generation)`
+///   against the prepare's exact `content_digest` and verifies collection survival.
+/// - Performs CAS removal keyed strictly by `(pending_key, upload_id, span_digest)` so a
+///   stale worker can never erase a newer prepare.
+pub fn reconcile_collection_uploads(
+    state: &NodeServerState,
+    grant: &VerifiedGrant,
+) -> Result<CollectionRecoveryReport, String> {
+    let mut port = state.open_workspace_for_grant(grant)?;
+    let ops_snap = port.read_operational()?;
+    if ops_snap.pending_collection_uploads.is_empty() {
+        return Ok(CollectionRecoveryReport::default());
+    }
+    let mut report = CollectionRecoveryReport::default();
+    for (pending_key, prep) in ops_snap.pending_collection_uploads {
+        // Legacy or incomplete prepare record: preserve as unresolved, never guess!
+        if prep.upload_id.is_empty()
+            || prep.intended_generation == 0
+            || prep.content_digest.is_empty()
+            || prep.span_digest.is_empty()
+        {
+            let pk = pending_key.clone();
+            let _ = port.mutate_operational_or_noop(move |ops| {
+                let Some(cur) = ops.pending_collection_uploads.get_mut(&pk) else {
+                    return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(()));
+                };
+                if cur.phase == CollectionUploadPhase::UnresolvedLegacy {
+                    return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(()));
+                }
+                if cur.upload_id.is_empty() && cur.span_digest == prep.span_digest {
+                    cur.phase = CollectionUploadPhase::UnresolvedLegacy;
+                    cur.last_error = Some(
+                        "legacy prepare lacks upload_id/intended_generation/content_digest".into(),
+                    );
+                    return Ok(hbllm_hcir_kernel::TxOutcome::Commit(()));
+                }
+                Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(()))
+            })?;
+            report.unresolved += 1;
+            report
+                .conflicts
+                .push(format!("{pending_key}: unresolved_legacy_prepare"));
+            continue;
+        }
+
+        let (receipt_matches, active_gen, is_forgotten) = {
+            let docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
+            let rv = port.read_view();
+            let scoped = docs_guard.read_scoped(&rv);
+            let forgotten = scoped.is_forgotten(&prep.doc_id);
+            let active = scoped.active_generation(&prep.doc_id);
+            let matched = !forgotten
+                && scoped
+                    .read_pinned(&prep.doc_id, prep.intended_generation)
+                    .is_some_and(|p| {
+                        p.generation == prep.intended_generation && p.digest == prep.content_digest
+                    });
+            (matched, active, forgotten)
+        };
+
+        let pk = pending_key.clone();
+        let prep_c = prep.clone();
+        let outcome = port.mutate_operational_or_noop(move |ops| {
+            // CAS guard: ensure stale recovery worker never touches a newer prepare!
+            let Some(cur) = ops.pending_collection_uploads.get(&pk).cloned() else {
+                return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit("stale"));
+            };
+            if cur.upload_id != prep_c.upload_id || cur.span_digest != prep_c.span_digest {
+                return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit("stale"));
+            }
+            if is_forgotten || ops.deleted_collections.contains(&prep_c.collection_id) {
+                if cur.phase == CollectionUploadPhase::ConflictUnresolved {
+                    return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(
+                        "unresolved",
+                    ));
+                }
+                if let Some(m) = ops.pending_collection_uploads.get_mut(&pk) {
+                    m.phase = CollectionUploadPhase::ConflictUnresolved;
+                    m.last_error = Some(if is_forgotten {
+                        "target document is forgotten".into()
+                    } else {
+                        "target collection was deleted".into()
+                    });
+                }
+                return Ok(hbllm_hcir_kernel::TxOutcome::Commit("conflict"));
+            }
+            if let Some(existing) = ops
+                .collection_memberships
+                .get(&prep_c.collection_id)
+                .and_then(|m| m.get(&prep_c.doc_id))
+            {
+                if existing.upload_id == prep_c.upload_id
+                    && existing.pinned_generation == prep_c.intended_generation
+                    && existing.content_digest == prep_c.content_digest
+                {
+                    ops.pending_collection_uploads.remove(&pk);
+                    return Ok(hbllm_hcir_kernel::TxOutcome::Commit("already_committed"));
+                }
+                if existing.pinned_generation >= prep_c.intended_generation {
+                    if cur.phase == CollectionUploadPhase::ConflictUnresolved {
+                        return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(
+                            "unresolved",
+                        ));
+                    }
+                    if let Some(m) = ops.pending_collection_uploads.get_mut(&pk) {
+                        m.phase = CollectionUploadPhase::ConflictUnresolved;
+                        m.last_error = Some(format!(
+                            "collection already committed generation {} >= intended {}",
+                            existing.pinned_generation, prep_c.intended_generation
+                        ));
+                    }
+                    return Ok(hbllm_hcir_kernel::TxOutcome::Commit("conflict"));
+                }
+            }
+            if receipt_matches {
+                // Reject cross-collection overwrite of a pinned doc during recovery too.
+                let cross_pinned = ops.collection_memberships.iter().any(|(ocid, entries)| {
+                    ocid != &prep_c.collection_id
+                        && entries.get(&prep_c.doc_id).is_some_and(|e| {
+                            e.policy == CollectionPinPolicy::PinGeneration
+                                || prep_c.policy != CollectionPinPolicy::FollowApprovedReplacement
+                        })
+                });
+                if cross_pinned {
+                    if let Some(m) = ops.pending_collection_uploads.get_mut(&pk) {
+                        m.phase = CollectionUploadPhase::ConflictUnresolved;
+                        m.last_error =
+                            Some("cross-collection pin conflict during recovery".into());
+                    }
+                    return Ok(hbllm_hcir_kernel::TxOutcome::Commit("conflict"));
+                }
+                ops.collection_memberships
+                    .entry(prep_c.collection_id.clone())
+                    .or_default()
+                    .insert(
+                        prep_c.doc_id.clone(),
+                        CollectionMembershipEntry {
+                            doc_id: prep_c.doc_id.clone(),
+                            pinned_generation: prep_c.intended_generation,
+                            upload_id: prep_c.upload_id.clone(),
+                            canonical_digest: prep_c.span_digest.clone(),
+                            content_digest: prep_c.content_digest.clone(),
+                            policy: prep_c.policy,
+                        },
+                    );
+                ops.collections
+                    .entry(prep_c.collection_id)
+                    .or_default()
+                    .insert(prep_c.doc_id);
+                ops.pending_collection_uploads.remove(&pk);
+                return Ok(hbllm_hcir_kernel::TxOutcome::Commit("recovered"));
+            }
+            if active_gen.is_some_and(|ag| ag >= prep_c.intended_generation) {
+                if cur.phase == CollectionUploadPhase::ConflictUnresolved {
+                    return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(
+                        "unresolved",
+                    ));
+                }
+                if let Some(m) = ops.pending_collection_uploads.get_mut(&pk) {
+                    m.phase = CollectionUploadPhase::ConflictUnresolved;
+                    m.last_error = Some(format!(
+                        "active generation {active_gen:?} occupies/passes intended {} with different digest",
+                        prep_c.intended_generation
+                    ));
+                }
+                return Ok(hbllm_hcir_kernel::TxOutcome::Commit("conflict"));
+            }
+            // Content for intended_generation was never published: keep unresolved, never attach older gen!
+            Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(
+                "unresolved",
+            ))
+        })?;
+        match outcome {
+            "recovered" => report.recovered += 1,
+            "already_committed" => {}
+            "stale" => report.skipped_stale += 1,
+            "conflict" => {
+                report.unresolved += 1;
+                report
+                    .conflicts
+                    .push(format!("{}: recovery_conflict", prep.upload_id));
+            }
+            _ => report.unresolved += 1,
+        }
+    }
+    Ok(report)
+}
+
+/// Recover interrupted collection uploads (`P0.2`/`S2`), returning the count of newly attached
+/// verified generations while preserving unresolved/legacy/conflicting prepares intact.
 pub fn recover_pending_collection_uploads(
     state: &NodeServerState,
     grant: &VerifiedGrant,
 ) -> Result<usize, String> {
-    let mut port = state.open_workspace_for_grant(grant)?;
-    let pending = port.read_operational()?.pending_collection_uploads;
-    if pending.is_empty() {
-        return Ok(0);
-    }
-    let mut recovered = 0usize;
-    for (doc_id, prep) in pending {
-        let is_active = {
-            let docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
-            let rv = port.read_view();
-            let scoped = docs_guard.read_scoped(&rv);
-            scoped.pin_active(&doc_id).is_some()
-        };
-        let cid = prep.collection_id;
-        let d = doc_id.clone();
-        port.mutate_operational(move |ops| {
-            if is_active {
-                ops.collections.entry(cid).or_default().insert(d.clone());
-            }
-            ops.pending_collection_uploads.remove(&d);
-            Ok(())
-        })?;
-        if is_active {
-            recovered += 1;
-        }
-    }
-    Ok(recovered)
+    Ok(reconcile_collection_uploads(state, grant)?.recovered)
 }
 
 /// Knowledge browser adapters (`entities`, `stats`, `neighbors`).

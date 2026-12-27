@@ -261,6 +261,22 @@ pub fn scoped_doc_key(tenant_id: &str, doc_id: &str) -> String {
     format!("{}:{}:{}", tenant_id.len(), tenant_id, doc_id)
 }
 
+/// Length-prefixed canonical BLAKE3 digest over ordered document spans and claims (`S2`).
+pub fn compute_canonical_span_digest(spans: &[String], claims: &[String]) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(&(spans.len() as u64).to_le_bytes());
+    for s in spans {
+        h.update(&(s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    }
+    h.update(&(claims.len() as u64).to_le_bytes());
+    for c in claims {
+        h.update(&(c.len() as u64).to_le_bytes());
+        h.update(c.as_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}
+
 /// Read-only scoped document view bound to a kernel [`ReadView`]'s FULL canonical
 /// [`Partition`] (`tenant_id + workspace_id + principal_id`; `B4`).
 /// Zero `tenant_id` args; distinct workspaces and principals never share private documents.
@@ -272,6 +288,24 @@ pub struct ScopedDocumentReader<'a> {
 impl<'a> ScopedDocumentReader<'a> {
     pub fn pin_active(&self, doc_id: &str) -> Option<PinnedRead> {
         self.store.pin_active(doc_id, &self.scope_id)
+    }
+
+    pub fn active_generation(&self, doc_id: &str) -> Option<u64> {
+        let skey = scoped_doc_key(&self.scope_id, doc_id);
+        if !self.store.manifest.erasure_fence.allow_restore(&skey) {
+            return None;
+        }
+        self.store.manifest.active_generations.get(&skey).copied()
+    }
+
+    pub fn expected_doc_digest(
+        &self,
+        doc_id: &str,
+        generation: u64,
+        spans: &[String],
+        claims: &[String],
+    ) -> String {
+        compute_doc_digest(doc_id, &self.scope_id, generation, spans, claims)
     }
 
     pub fn read_pinned(&self, doc_id: &str, generation: u64) -> Option<PinnedRead> {
@@ -342,6 +376,24 @@ impl<'a> ScopedDocumentPort<'a> {
 
     pub fn pin_active(&self, doc_id: &str) -> Option<PinnedRead> {
         self.store.pin_active(doc_id, &self.scope_id)
+    }
+
+    pub fn active_generation(&self, doc_id: &str) -> Option<u64> {
+        let skey = scoped_doc_key(&self.scope_id, doc_id);
+        if !self.store.manifest.erasure_fence.allow_restore(&skey) {
+            return None;
+        }
+        self.store.manifest.active_generations.get(&skey).copied()
+    }
+
+    pub fn expected_doc_digest(
+        &self,
+        doc_id: &str,
+        generation: u64,
+        spans: &[String],
+        claims: &[String],
+    ) -> String {
+        compute_doc_digest(doc_id, &self.scope_id, generation, spans, claims)
     }
 
     pub fn read_pinned(&self, doc_id: &str, generation: u64) -> Option<PinnedRead> {

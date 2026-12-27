@@ -1088,15 +1088,38 @@ pub fn dispatch_catalog_http_real_with_content_type(
                     )
                 }
             };
-            let doc_ids: Vec<String> = ops
-                .collections
-                .get(cid)
-                .map(|s| s.iter().cloned().collect())
-                .unwrap_or_default();
+            let members = crate::w02_handlers::resolved_collection_members(&ops, cid);
+            let view = port.read_view();
+            let docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
+            let reader = docs_guard.read_scoped(&view);
+            let mut doc_ids = Vec::new();
+            let mut memberships = Vec::new();
+            for (d, pinned_gen, expected_dig) in members {
+                if reader.is_forgotten(&d) {
+                    continue;
+                }
+                let verified_gen = match (pinned_gen, expected_dig) {
+                    (Some(g), Some(dig)) => reader
+                        .read_pinned(&d, g)
+                        .filter(|p| p.generation == g && p.digest == dig)
+                        .map(|p| p.generation),
+                    _ => reader.pin_active(&d).map(|p| p.generation),
+                };
+                if let Some(g) = verified_gen {
+                    doc_ids.push(d.clone());
+                    memberships.push(serde_json::json!({"doc_id": d, "generation": g}));
+                }
+            }
+            drop(docs_guard);
             HttpReply::json(
                 200,
                 "OK",
-                &serde_json::json!({"collection_id": cid, "documents": doc_ids, "count": doc_ids.len()}),
+                &serde_json::json!({
+                    "collection_id": cid,
+                    "documents": doc_ids,
+                    "memberships": memberships,
+                    "count": doc_ids.len(),
+                }),
             )
         }
         ("POST", "/collections/{collection_id}/query") => {
@@ -1124,25 +1147,94 @@ pub fn dispatch_catalog_http_real_with_content_type(
                     )
                 }
             };
-            let doc_ids: Vec<String> = ops
-                .collections
-                .get(cid)
-                .map(|s| s.iter().cloned().collect())
-                .unwrap_or_default();
+            let members = crate::w02_handlers::resolved_collection_members(&ops, cid);
             let q = extract_str(&payload, &["query", "q", "text"]).unwrap_or("");
             let top_k = payload
                 .get("top_k")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(5)
                 .min(100) as usize;
-            let hits = if doc_ids.is_empty() {
+            let hits = if members.is_empty() || q.trim().is_empty() || top_k == 0 {
                 Vec::new()
             } else {
                 let view = port.read_view();
                 let docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
-                docs_guard
-                    .read_scoped(&view)
-                    .query_spans(q, top_k, Some(doc_ids))
+                let reader = docs_guard.read_scoped(&view);
+                let mut indexed_docs = Vec::new();
+                let mut pinned_fallback = Vec::new();
+                let mut expected_gens: BTreeMap<String, (u64, String)> = BTreeMap::new();
+                for (d, pinned_gen, expected_dig) in members {
+                    if reader.is_forgotten(&d) {
+                        continue;
+                    }
+                    match (pinned_gen, expected_dig) {
+                        (Some(g), Some(dig)) => {
+                            let Some(pinned) = reader
+                                .read_pinned(&d, g)
+                                .filter(|p| p.generation == g && p.digest == dig)
+                            else {
+                                continue;
+                            };
+                            expected_gens.insert(d.clone(), (g, dig));
+                            if reader.active_generation(&d) == Some(g) {
+                                indexed_docs.push(d);
+                            } else {
+                                pinned_fallback.push(pinned);
+                            }
+                        }
+                        _ => indexed_docs.push(d),
+                    }
+                }
+                let mut collected = if indexed_docs.is_empty() {
+                    Vec::new()
+                } else {
+                    reader
+                        .query_spans(q, top_k, Some(indexed_docs))
+                        .into_iter()
+                        .filter(|h| {
+                            expected_gens
+                                .get(&h.doc_id)
+                                .is_none_or(|(eg, _)| h.generation == *eg)
+                        })
+                        .collect::<Vec<_>>()
+                };
+                // Exact pinned-generation fallback when a direct publish advanced active_gen
+                // beyond a collection's pinned generation (never leaks newer gen!).
+                let q_tokens: std::collections::BTreeSet<String> = q
+                    .to_lowercase()
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                for pinned in pinned_fallback {
+                    for (ord, span) in pinned.spans.iter().enumerate() {
+                        let sl = span.to_lowercase();
+                        let matched = q_tokens.iter().filter(|t| sl.contains(t.as_str())).count();
+                        if matched > 0 {
+                            let score = matched as f64 / q_tokens.len().max(1) as f64;
+                            collected.push(crate::large_io::SpanSearchHit {
+                                doc_id: pinned.doc_id.clone(),
+                                span_id: format!(
+                                    "{}#g{}#s{}",
+                                    pinned.doc_id, pinned.generation, ord
+                                ),
+                                ordinal: ord,
+                                score,
+                                text: span.clone(),
+                                generation: pinned.generation,
+                            });
+                        }
+                    }
+                }
+                collected.sort_by(|a, b| {
+                    b.score
+                        .partial_cmp(&a.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.doc_id.cmp(&b.doc_id))
+                        .then_with(|| a.ordinal.cmp(&b.ordinal))
+                });
+                collected.truncate(top_k);
+                collected
             };
             HttpReply::json(
                 200,

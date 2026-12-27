@@ -135,15 +135,111 @@ pub struct WorkspaceOperationalState {
     #[serde(default)]
     pub pending_collection_uploads: BTreeMap<String, PendingCollectionUpload>,
     #[serde(default)]
+    pub collection_memberships: BTreeMap<String, BTreeMap<String, CollectionMembershipEntry>>,
+    #[serde(default)]
+    pub deleted_collections: BTreeSet<String>,
+    #[serde(default)]
     pub session_history: BTreeMap<String, Vec<serde_json::Value>>,
 }
 
-/// Durable prepare record linking a staged document upload to its target collection (`P0.2`).
+/// Collection generation pinning policy (`S2`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectionPinPolicy {
+    /// Pin the collection membership to its committed immutable generation (default).
+    #[default]
+    PinGeneration,
+    /// Allow explicitly approved replacements to advance the collection membership pointer.
+    FollowApprovedReplacement,
+}
+
+/// Lifecycle phase of a durable collection upload prepare record (`S2`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectionUploadPhase {
+    #[default]
+    Prepared,
+    ContentPublished,
+    UnresolvedLegacy,
+    ConflictUnresolved,
+    Committed,
+}
+
+/// Committed collection membership binding one collection slot to an exact immutable
+/// document generation and content digest (`S2`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CollectionMembershipEntry {
+    pub doc_id: String,
+    pub pinned_generation: u64,
+    pub upload_id: String,
+    pub canonical_digest: String,
+    pub content_digest: String,
+    #[serde(default)]
+    pub policy: CollectionPinPolicy,
+}
+
+/// Length-prefixed canonical BLAKE3 digest for collection uploads binding identity,
+/// target generation, policy, spans, claims, and normalized metadata (`S2`).
+pub fn canonical_upload_digest(
+    doc_id: &str,
+    collection_id: &str,
+    intended_generation: u64,
+    spans: &[String],
+    claims: &[String],
+    policy: CollectionPinPolicy,
+    meta_canonical: &str,
+) -> String {
+    let mut h = blake3::Hasher::new();
+    let tag = b"hbllm.col_upload.v2";
+    h.update(&(tag.len() as u64).to_le_bytes());
+    h.update(tag);
+    for field in [
+        collection_id,
+        doc_id,
+        match policy {
+            CollectionPinPolicy::PinGeneration => "pin_generation",
+            CollectionPinPolicy::FollowApprovedReplacement => "follow_approved_replacement",
+        },
+        meta_canonical,
+    ] {
+        h.update(&(field.len() as u64).to_le_bytes());
+        h.update(field.as_bytes());
+    }
+    h.update(&intended_generation.to_le_bytes());
+    h.update(&(spans.len() as u64).to_le_bytes());
+    for s in spans {
+        h.update(&(s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    }
+    h.update(&(claims.len() as u64).to_le_bytes());
+    for c in claims {
+        h.update(&(c.len() as u64).to_le_bytes());
+        h.update(c.as_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}
+
+/// Durable prepare record linking a staged document upload to its target collection,
+/// intended immutable generation, expected predecessor, and exact content digest (`P0.2`/`S2`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PendingCollectionUpload {
+    #[serde(default)]
+    pub upload_id: String,
     pub doc_id: String,
     pub collection_id: String,
+    #[serde(default)]
+    pub expected_predecessor_gen: Option<u64>,
+    #[serde(default)]
+    pub intended_generation: u64,
     pub span_digest: String,
+    #[serde(default)]
+    pub content_digest: String,
+    #[serde(default)]
+    pub phase: CollectionUploadPhase,
+    #[serde(default)]
+    pub policy: CollectionPinPolicy,
+    #[serde(default)]
+    pub last_error: Option<String>,
     pub prepared_at_ms: u64,
 }
 

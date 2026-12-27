@@ -20,8 +20,8 @@ use hbllm_hcir_codec::{Instruction, InstructionStream, Opcode};
 use hbllm_hcir_vm::{BranchMode, CognitiveMode, CognitiveStatus};
 use hbllm_node::w02_handlers::recover_pending_collection_uploads;
 use hbllm_node::{
-    AtomicDocumentStore, AuthClaims, AuthService, NodeServerState, PendingCollectionUpload,
-    SessionKey,
+    canonical_upload_digest, AtomicDocumentStore, AuthClaims, AuthService, CollectionPinPolicy,
+    CollectionUploadPhase, NodeServerState, PendingCollectionUpload, SessionKey,
 };
 
 fn now_ms() -> u64 {
@@ -95,30 +95,68 @@ fn p0_2_atomic_learning_collection_recovery_and_consolidation_ordering() {
     {
         let mut port = state.open_workspace_for_grant(&grant).unwrap();
         // Publish doc_published without finalizing membership (simulates crash between Step 2 & 3).
-        {
+        let pub_spans = vec!["hello".to_string()];
+        let (pub_gen, pub_cdig) = {
             let mut dg = state.docs.lock().unwrap();
             let mut scoped = dg.scoped(port.workspace());
-            scoped
-                .publish("doc_published", None, vec!["hello".into()], vec![], None)
+            let g = scoped
+                .publish("doc_published", None, pub_spans.clone(), vec![], None)
                 .unwrap();
-        }
+            let d = scoped
+                .expected_doc_digest("doc_published", g, &pub_spans, &[])
+                .to_string();
+            (g, d)
+        };
+        let pub_sdig = canonical_upload_digest(
+            "doc_published",
+            "col_a",
+            pub_gen,
+            &pub_spans,
+            &[],
+            CollectionPinPolicy::PinGeneration,
+            "{}",
+        );
+        let miss_sdig = canonical_upload_digest(
+            "doc_missing",
+            "col_a",
+            1,
+            &["never_written".to_string()],
+            &[],
+            CollectionPinPolicy::PinGeneration,
+            "{}",
+        );
         port.mutate_operational(|ops| {
             ops.pending_collection_uploads.insert(
-                "doc_published".into(),
+                "upl_pub_1".into(),
                 PendingCollectionUpload {
+                    upload_id: "upl_pub_1".into(),
                     doc_id: "doc_published".into(),
                     collection_id: "col_a".into(),
-                    span_digest: "d1".into(),
+                    expected_predecessor_gen: None,
+                    intended_generation: pub_gen,
+                    span_digest: pub_sdig,
+                    content_digest: pub_cdig,
+                    phase: CollectionUploadPhase::ContentPublished,
+                    policy: CollectionPinPolicy::PinGeneration,
+                    last_error: None,
                     prepared_at_ms: now_ms(),
                 },
             );
             // Prepare doc_missing without publishing (simulates crash between Step 1 & 2).
+            // S2: unresolved prepares are preserved rather than silently guessed or dropped.
             ops.pending_collection_uploads.insert(
-                "doc_missing".into(),
+                "upl_miss_1".into(),
                 PendingCollectionUpload {
+                    upload_id: "upl_miss_1".into(),
                     doc_id: "doc_missing".into(),
                     collection_id: "col_a".into(),
-                    span_digest: "d2".into(),
+                    expected_predecessor_gen: None,
+                    intended_generation: 1,
+                    span_digest: miss_sdig,
+                    content_digest: "missing_content_digest".into(),
+                    phase: CollectionUploadPhase::Prepared,
+                    policy: CollectionPinPolicy::PinGeneration,
+                    last_error: None,
                     prepared_at_ms: now_ms(),
                 },
             );
@@ -133,10 +171,17 @@ fn p0_2_atomic_learning_collection_recovery_and_consolidation_ordering() {
         .unwrap()
         .read_operational()
         .unwrap();
-    assert!(ops_col.pending_collection_uploads.is_empty());
+    assert!(!ops_col.pending_collection_uploads.contains_key("upl_pub_1"));
+    assert!(ops_col
+        .pending_collection_uploads
+        .contains_key("upl_miss_1"));
     let members = ops_col.collections.get("col_a").unwrap();
     assert!(members.contains("doc_published"));
     assert!(!members.contains("doc_missing"));
+    assert_eq!(
+        ops_col.collection_memberships["col_a"]["doc_published"].pinned_generation,
+        1
+    );
 
     // 3. Sleep consolidation writes PROVISIONAL candidate skill nodes + rejection_reasons,
     //    detects parameter conflict on reused run_id, and recovers pending ExecutiveRuntime finalize.
