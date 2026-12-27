@@ -342,11 +342,15 @@ fn w06_w09_chat_offline_web_sse_aliases_and_plugins() {
         assert_eq!(c_still_ok, 200);
 
         // Non-admin Tenant A CANNOT revoke a device not present in Tenant A's workspace.
-        let dev_gen_before = state.device_owner.grant_device("dev-b-only", "t_b::w_b", "bob");
+        let dev_gen_before = state
+            .device_owner
+            .grant_device("dev-b-only", "t_b::w_b", "bob");
         let (c_dev_deny, _, b_dev_deny) =
             http_call(addr, "DELETE", "/v1/devices/dev-b-only", Some(&tok_a), "");
         assert_eq!(c_dev_deny, 404, "{b_dev_deny}");
-        let dev_gen_after = state.device_owner.grant_device("dev-b-only", "t_b::w_b", "bob");
+        let dev_gen_after = state
+            .device_owner
+            .grant_device("dev-b-only", "t_b::w_b", "bob");
         assert_eq!(
             dev_gen_after,
             dev_gen_before + 1,

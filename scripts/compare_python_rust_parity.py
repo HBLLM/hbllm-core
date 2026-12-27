@@ -543,14 +543,24 @@ def validate_result_schema(
             abstained = rd.get("abstained")
             cand = rd.get("candidate_count")
             lcount = rd.get("learning_count")
-            if "concept_alias" in rd and alias is not None and not (isinstance(alias, str) and alias):
-                errs.append(f"schema[{label}]: replay_decision.concept_alias must be None or non-empty str")
+            if (
+                "concept_alias" in rd
+                and alias is not None
+                and not (isinstance(alias, str) and alias)
+            ):
+                errs.append(
+                    f"schema[{label}]: replay_decision.concept_alias must be None or non-empty str"
+                )
             if "abstained" in rd and not _is_exact_bool(abstained):
                 errs.append(f"schema[{label}]: replay_decision.abstained must be bool")
             if "candidate_count" in rd and not _is_nonneg_int(cand):
-                errs.append(f"schema[{label}]: replay_decision.candidate_count must be nonnegative int")
+                errs.append(
+                    f"schema[{label}]: replay_decision.candidate_count must be nonnegative int"
+                )
             if "learning_count" in rd and not _is_nonneg_int(lcount):
-                errs.append(f"schema[{label}]: replay_decision.learning_count must be nonnegative int")
+                errs.append(
+                    f"schema[{label}]: replay_decision.learning_count must be nonnegative int"
+                )
             if _is_exact_bool(abstained) and _is_nonneg_int(cand):
                 if abstained is False and (not isinstance(alias, str) or not alias or cand < 1):
                     errs.append(
