@@ -23,11 +23,19 @@ try:
         NativeGraph as _PyNativeGraph,  # type: ignore[import-not-found,no-redef]
     )
     from hbllm_hcir_graph import (
+        betweenness_centrality as _native_betweenness_centrality,  # type: ignore[import-not-found,no-redef]
+    )
+    from hbllm_hcir_graph import (
         blake3_hash as _native_blake3_hash,  # type: ignore[import-not-found,no-redef]
+    )
+    from hbllm_hcir_graph import (
+        compute_transitive_reduction_pairs as _native_transitive_reduction_pairs,  # type: ignore[import-not-found,no-redef]
     )
 except ImportError:
     _PyNativeGraph = None  # type: ignore[assignment]
+    _native_betweenness_centrality = None  # type: ignore[assignment]
     _native_blake3_hash = None  # type: ignore[assignment]
+    _native_transitive_reduction_pairs = None  # type: ignore[assignment]
 
 
 class NativeGraphAdapter:
@@ -433,7 +441,15 @@ class NativeGraphAdapter:
                         if pair not in edge_map and eid:
                             edge_map[pair] = eid
 
-        surviving = compute_transitive_reduction_pairs(all_node_ids, edge_pairs)
+        if _native_transitive_reduction_pairs is not None:
+            surviving = {
+                (u, v)
+                for u, v in _native_transitive_reduction_pairs(
+                    sorted(all_node_ids), edge_pairs, False
+                )
+            }
+        else:
+            surviving = compute_transitive_reduction_pairs(all_node_ids, edge_pairs)
         keep_eids = {edge_map[pair] for pair in surviving if pair in edge_map}
         for reid in all_edge_ids - keep_eids:
             reduced.remove_edge(reid)
@@ -1557,24 +1573,31 @@ class NativeGraphAdapter:
         if n <= 2:
             return cb
 
-        adj: dict[str, list[str]] = defaultdict(list)
+        edge_pairs: list[tuple[str, str]] = []
         if self._native is not None:
             for nid in all_nodes:
                 for edge in self._native.edges_from(nid):
                     for target in edge.get("targets", []):
                         if target in all_nodes and target != nid:
-                            adj[nid].append(target)
-                            if not directed:
-                                adj[target].append(nid)
+                            edge_pairs.append((nid, target))
         else:
             for edge in self._py_edges.values():
                 for s in edge.get("sources", []):
                     if s in all_nodes:
                         for t in edge.get("targets", []):
                             if t in all_nodes and s != t:
-                                adj[s].append(t)
-                                if not directed:
-                                    adj[t].append(s)
+                                edge_pairs.append((s, t))
+
+        if _native_betweenness_centrality is not None:
+            return dict(
+                _native_betweenness_centrality(sorted(all_nodes), edge_pairs, normalized, directed)
+            )
+
+        adj: dict[str, list[str]] = defaultdict(list)
+        for s, t in edge_pairs:
+            adj[s].append(t)
+            if not directed:
+                adj[t].append(s)
 
         for s in all_nodes:
             stack: list[str] = []

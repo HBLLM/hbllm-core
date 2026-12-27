@@ -21,6 +21,11 @@ def test_native_graph_module_abi() -> None:
         "fast_collision_cone_sweep",
         "fold_events_json_to_snapshot",
         "fold_events_json_to_checkpoint",
+        "betweenness_centrality",
+        "closeness_centrality",
+        "kruskal_mst_indices",
+        "compute_transitive_reduction_pairs",
+        "compute_transitive_closure_pairs",
     ):
         assert hasattr(hbllm_hcir_graph, sym), f"Missing required Rust symbol: {sym}"
 

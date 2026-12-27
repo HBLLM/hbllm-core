@@ -6,12 +6,45 @@ from collections import deque
 from collections.abc import Iterable
 from typing import Any
 
+try:
+    from hbllm_hcir_graph import (
+        compute_transitive_closure_pairs as _native_tc_pairs,  # type: ignore[import-not-found,no-redef]
+    )
+    from hbllm_hcir_graph import (
+        compute_transitive_reduction_pairs as _native_tr_pairs,  # type: ignore[import-not-found,no-redef]
+    )
+    from hbllm_hcir_graph import (
+        kruskal_mst_indices as _native_kruskal_mst_indices,  # type: ignore[import-not-found,no-redef]
+    )
+except ImportError:
+    _native_tc_pairs = None  # type: ignore[assignment]
+    _native_tr_pairs = None  # type: ignore[assignment]
+    _native_kruskal_mst_indices = None  # type: ignore[assignment]
+
 
 def minimum_spanning_tree(graph: Any, weight_attr: str = "weight") -> tuple[list[Any], float]:
     """Compute Minimum Spanning Tree using Kruskal's algorithm."""
     all_edges = (
         list(graph.all_edges()) if hasattr(graph, "all_edges") else list(graph.edges.values())
     )
+    if _native_kruskal_mst_indices is not None:
+        valid_edges: list[Any] = []
+        edge_tuples: list[tuple[str, str, float]] = []
+        for e in all_edges:
+            sources = e.sources if hasattr(e, "sources") else e.get("sources", [])
+            targets = e.targets if hasattr(e, "targets") else e.get("targets", [])
+            if sources and targets:
+                w = float(
+                    getattr(
+                        e,
+                        weight_attr,
+                        e.get(weight_attr, 1.0) if isinstance(e, dict) else 1.0,
+                    )
+                )
+                valid_edges.append(e)
+                edge_tuples.append((str(sources[0]), str(targets[0]), w))
+        chosen_idx, total_w = _native_kruskal_mst_indices(edge_tuples)
+        return [valid_edges[i] for i in chosen_idx], float(total_w)
 
     # Sort edges by weight
     sorted_edges = sorted(
@@ -75,9 +108,13 @@ def compute_transitive_reduction_pairs(
     and retains a minimal existing-edge strongly connected backbone within each cyclic
     SCC (or raises ValueError if ``strict_dag=True``). Self-loops are excluded.
     """
-    node_set = set(nodes)
+    node_list = list(nodes)
+    edge_list = list(edges)
+    if _native_tr_pairs is not None:
+        return {(u, v) for u, v in _native_tr_pairs(node_list, edge_list, strict_dag)}
+    node_set = set(node_list)
     clean_edges: set[tuple[str, str]] = set()
-    for u, v in edges:
+    for u, v in edge_list:
         node_set.add(u)
         node_set.add(v)
         if u == v:
@@ -271,6 +308,19 @@ def transitive_closure(graph: Any) -> set[tuple[str, str]]:
         all_nodes = list(graph.all_node_ids())
     else:
         all_nodes = list(graph.nodes.keys())
+
+    if _native_tc_pairs is not None:
+        all_edges = (
+            list(graph.all_edges()) if hasattr(graph, "all_edges") else list(graph.edges.values())
+        )
+        edge_pairs: list[tuple[str, str]] = []
+        for e in all_edges:
+            sources = e.sources if hasattr(e, "sources") else e.get("sources", [])
+            targets = e.targets if hasattr(e, "targets") else e.get("targets", [])
+            for u in sources:
+                for v in targets:
+                    edge_pairs.append((str(u), str(v)))
+        return {(u, v) for u, v in _native_tc_pairs(all_nodes, edge_pairs)}
 
     adj: dict[str, set[str]] = {n: set() for n in all_nodes}
     all_edges = (

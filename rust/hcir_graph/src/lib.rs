@@ -14,7 +14,9 @@ pub mod hash;
 pub mod python;
 
 pub use algorithms::{
-    blake3_hash, fast_collision_cone_sweep, fast_geodesic_astar, topological_connected_components,
+    betweenness_centrality, blake3_hash, closeness_centrality, compute_transitive_closure_pairs,
+    compute_transitive_reduction_pairs, fast_collision_cone_sweep, fast_geodesic_astar,
+    kruskal_mst_indices, topological_connected_components,
 };
 pub use graph::{FastEdge, FastNode, GraphState, StateDelta};
 pub use hash::{compute_canonical_hash, CANONICAL_HASH_VERSION};

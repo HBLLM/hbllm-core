@@ -279,6 +279,148 @@ def _count_dispositions(rows: list[dict[str, str]]) -> dict[str, int]:
     return counts
 
 
+def build_row_level_backlog(
+    *,
+    tables: dict[str, list[dict[str, str]]],
+    progress_dir: pathlib.Path = PROGRESS,
+    discovery_total: int = 0,
+) -> tuple[dict[str, object], list[dict[str, str]]]:
+    """Build an accurate row-level migration backlog without bulk-closing any unresolved row."""
+    items: list[dict[str, str]] = []
+    by_category: dict[str, int] = {}
+    by_table: dict[str, int] = {}
+    by_subsystem: dict[str, int] = {}
+
+    def _add(
+        table: str,
+        row_id: str,
+        category: str,
+        status: str,
+        subsystem: str,
+        detail: str,
+    ) -> None:
+        items.append(
+            {
+                "table": table,
+                "row_id": row_id,
+                "category": category,
+                "status": status,
+                "subsystem": subsystem,
+                "detail": detail,
+            }
+        )
+        by_category[category] = by_category.get(category, 0) + 1
+        by_table[table] = by_table.get(table, 0) + 1
+        by_subsystem[subsystem] = by_subsystem.get(subsystem, 0) + 1
+
+    for row in tables.get("entrypoint_closure_211.tsv", []):
+        approval = row.get("owner_approval", "")
+        disp = row.get("current_disposition", "")
+        if disp == "RETIRED_NON_CORE_410" and approval != "SIGNED_APPROVED":
+            _add(
+                "entrypoint_closure_211.tsv",
+                row.get("entrypoint_id", ""),
+                "owner_approval_required",
+                approval or "UNSIGNED",
+                "serving/entrypoints",
+                row.get("path_or_symbol", ""),
+            )
+        elif approval == "ALIAS_CONTRACT_VERIFY":
+            _add(
+                "entrypoint_closure_211.tsv",
+                row.get("entrypoint_id", ""),
+                "alias_contract_verify",
+                approval,
+                "serving/entrypoints",
+                row.get("detail", ""),
+            )
+
+    for row in tables.get("capability_closure_84.tsv", []):
+        dp = row.get("deep_parity", "")
+        if dp and dp != "VERIFIED":
+            cat = (
+                "fail_closed_unsupported" if dp == "FAIL_CLOSED_NO_PYTHON" else "deep_parity_audit"
+            )
+            _add(
+                "capability_closure_84.tsv",
+                row.get("capability_name", ""),
+                cat,
+                dp,
+                "hbllm/hcir/capabilities",
+                row.get("handler_source", ""),
+            )
+
+    for row in tables.get("finding_register_current_99.tsv", []):
+        disp = row.get("current_rust_disposition", "")
+        if "OPEN" in disp or "BLOCKED" in disp or "PARTIAL" in disp:
+            cat = "env_blocked" if "BLOCKED" in disp else "deep_parity_audit"
+            _add(
+                "finding_register_current_99.tsv",
+                row.get("finding_id", ""),
+                cat,
+                disp,
+                f"findings/{row.get('family', 'unknown')}",
+                row.get("evidence_test", ""),
+            )
+
+    for row in tables.get("inventory_current_2028.tsv", []):
+        disp = row.get("current_disposition", "")
+        if "OPEN" in disp or "BLOCKED" in disp:
+            p = row.get("path", "")
+            parts = p.split("/")
+            sub = "/".join(parts[:3]) if len(parts) >= 3 else parts[0]
+            cat = (
+                "needs_classification"
+                if disp == "OPEN_NEEDS_CLASSIFICATION"
+                else "python_to_rust_port"
+            )
+            _add(
+                "inventory_current_2028.tsv",
+                p,
+                cat,
+                disp,
+                sub,
+                row.get("owner_group", ""),
+            )
+
+    for row in tables.get("test_port_current_3600.tsv", []):
+        disp = row.get("current_disposition", "")
+        if "OPEN" in disp or "BLOCKED" in disp:
+            p = row.get("path", "")
+            parts = p.split("/")
+            sub = "/".join(parts[:3]) if len(parts) >= 3 else parts[0]
+            _add(
+                "test_port_current_3600.tsv",
+                f"{p}:{row.get('line', '')}:{row.get('test', '')}",
+                "test_port",
+                disp,
+                sub,
+                row.get("baseline_native_test", ""),
+            )
+
+    arch_p = progress_dir / "architecture.tsv"
+    if arch_p.is_file():
+        for prow in _load_tsv(arch_p):
+            if prow.get("native_owner", "").strip().upper() == "OPEN":
+                _add(
+                    "architecture.tsv",
+                    prow.get("id", ""),
+                    "open_architecture_gate",
+                    "OPEN",
+                    "architecture",
+                    prow.get("requirement", ""),
+                )
+
+    summary: dict[str, object] = {
+        "total_backlog_rows": len(items),
+        "by_category": dict(sorted(by_category.items())),
+        "by_table": dict(sorted(by_table.items())),
+        "top_subsystems": dict(sorted(by_subsystem.items(), key=lambda kv: (-kv[1], kv[0]))[:20]),
+        "discovery_51680_open_m6_review": discovery_total,
+    }
+    return summary, items
+
+
 def _cmd_line(cmd: list[str]) -> str:
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, cwd=str(ROOT), timeout=15)
@@ -416,6 +558,34 @@ def generate_candidate_reports(
         "stale_breakdown": row_rec["stale_breakdown"],
     }
 
+    # Accurate row-level migration backlog (zero bulk approvals, zero dropped unresolved rows).
+    backlog_summary, backlog_items = build_row_level_backlog(
+        tables=tables,
+        progress_dir=PROGRESS,
+        discovery_total=disc_total,
+    )
+    (out_dir / "row_level_backlog.json").write_text(
+        json.dumps(
+            {
+                "generator_version": GENERATOR_VERSION,
+                "head_before_reports": head_sha,
+                **backlog_summary,
+                "items": backlog_items,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with (out_dir / "row_level_backlog.tsv").open("w", newline="", encoding="utf-8") as bfh:
+        bw = csv.DictWriter(
+            bfh,
+            fieldnames=["table", "row_id", "category", "status", "subsystem", "detail"],
+            delimiter="\t",
+        )
+        bw.writeheader()
+        bw.writerows(backlog_items)
+
     summary: dict[str, object] = {
         "generator_version": GENERATOR_VERSION,
         "head_before_reports": head_sha,
@@ -433,6 +603,7 @@ def generate_candidate_reports(
         "inventory_2028": _count_dispositions(tables["inventory_current_2028.tsv"]),
         "test_port_3600": tp_disps,
         "reconciliation": reconciliation,
+        "backlog_summary": backlog_summary,
         "discovery_51680_total": disc_total,
         "discovery_by_source": disc_by_src,
         "audit_digests": audit_digests,

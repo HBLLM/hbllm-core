@@ -383,6 +383,51 @@ def test_parse_cargo_log_ordering_doctests_and_nested_runners(tmp_path: pathlib.
     assert diag["truncated"] is False, diag
     assert outcomes["parent_a::parent_1"] == "ok"
 
+    # Interleaved output: long-running notice, compiler warning stderr, nested child between parent lines, and concatenation.
+    interleaved = tmp_path / "interleaved.log"
+    interleaved.write_text(
+        "Running tests/par_a.rs (target/debug/deps/par_a-11112222)\n"
+        "running 3 tests\n"
+        "test par_1 ... ok\n"
+        "test par_2 has been running for over 60 seconds\n"
+        "warning: unused variable in helper test\n"
+        "running 1 test\n"
+        "test child_mid ... ok\n"
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.01s\n"
+        "test par_2 ... ok\n"
+        "test par_3 ... ok\n"
+        "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 61.00s\n"
+        "Running tests/par_a.rs (target/debug/deps/par_a-33334444)\n"
+        "running 1 test\n"
+        "test par_fp_only ... ok\n"
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n",
+        encoding="utf-8",
+    )
+    i_out, i_diag = parse_cargo_log(interleaved)
+    assert i_diag["ordering_error"] is False, i_diag
+    assert i_diag["count_mismatch"] is False, i_diag
+    assert i_diag["truncated"] is False, i_diag
+    assert i_diag["passed_total"] == 5
+    assert i_out["par_a::par_2"] == "ok"
+    assert i_out["par_a::par_fp_only"] == "ok"
+
+
+def test_row_level_backlog_generation_preserves_every_unresolved_row(
+    tmp_path: pathlib.Path,
+) -> None:
+    out_dir = tmp_path / "backlog_gen"
+    summary = generate_candidate_reports(out_dir=out_dir)
+    backlog_json = out_dir / "row_level_backlog.json"
+    backlog_tsv = out_dir / "row_level_backlog.tsv"
+    assert backlog_json.is_file()
+    assert backlog_tsv.is_file()
+    bl = json.loads(backlog_json.read_text(encoding="utf-8"))
+    assert bl["total_backlog_rows"] == len(bl["items"])
+    assert bl["by_category"]["owner_approval_required"] == 103
+    assert bl["by_category"]["open_architecture_gate"] == 1
+    assert bl["by_category"]["test_port"] == 3355
+    assert summary["backlog_summary"]["total_backlog_rows"] == bl["total_backlog_rows"]
+
 
 def test_comparator_main_propagates_unverified_native_replay_to_exit_code(
     tmp_path: pathlib.Path,

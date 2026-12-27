@@ -28,6 +28,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -59,6 +61,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -84,6 +88,8 @@ jobs:
     needs: [lint]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -106,6 +112,8 @@ jobs:
     needs: [lint, rust]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -166,6 +174,9 @@ jobs:
           git cat-file -e "$REF_BASE^{commit}" || git fetch --depth=1 origin "$REF_BASE"
           git cat-file -e "$REF_BASE:hbllm/__init__.py"
 
+      - name: Build standalone Rust node before comparator unit tests
+        run: cargo build --locked -p hbllm_node --no-default-features
+
       - name: Run unit and hermetic plugin tests
         run: |
           echo "External-simulator plugin modules excluded (no optional external binary/physics engine in CI):"
@@ -188,7 +199,6 @@ jobs:
       - name: Run mandatory Python-vs-Rust shared-fixture parity gate
         run: |
           set -euo pipefail
-          cargo build --locked -p hbllm_node --no-default-features
           set +e
           cargo test --locked -p hbllm_node --no-default-features --test replay_and_sleep_consolidation --color never 2>&1 | tee /tmp/s3_outcomes.log
           S3_RC=${PIPESTATUS[0]}
@@ -245,6 +255,8 @@ jobs:
       HBLLM_BUS_BACKEND: redis
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -280,6 +292,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -505,6 +519,8 @@ jobs:
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5

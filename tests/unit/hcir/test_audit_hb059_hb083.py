@@ -3059,10 +3059,18 @@ async def test_hb071_closure_kernel_ledger_mandatory_scope_effect_and_two_phase_
 
     # Once lease expires, restarted discovery reclaims exclusively and stale owner's commit/release is fenced out
     dedup_expired_db = tmp_path / "opt_expired.db"
-    expired_store = _SQLiteOptionReceiptDedup(dedup_expired_db, default_lease_ttl_s=0.03)
-    crashed_tok = expired_store.reserve_fenced(rkey, "crashed-worker", lease_ttl_s=0.02)
+    expired_store = _SQLiteOptionReceiptDedup(dedup_expired_db, default_lease_ttl_s=10.0)
+    fixed_ts = time.time() - 60.0
+    crashed_tok = expired_store.reserve_fenced(
+        rkey, "crashed-worker", lease_ttl_s=10.0, now=fixed_ts
+    )
     assert crashed_tok is not None
-    time.sleep(0.05)
+    # Active unexpired lease at fixed_ts + 5s rejects competing steal deterministically
+    assert (
+        expired_store.reserve_fenced(rkey, "early-stealer", lease_ttl_s=10.0, now=fixed_ts + 5.0)
+        is None
+    )
+    assert expired_store.is_active_owner(rkey, "crashed-worker", fence_token=crashed_tok) is False
 
     learner2 = LibraryLearner()
     eng_recovered = SymbolicOptionDiscovery(
@@ -3099,6 +3107,8 @@ async def test_hb071_closure_kernel_ledger_mandatory_scope_effect_and_two_phase_
     # Two independent discovery objects racing via barrier apply learning strictly once
     barrier_db = tmp_path / "opt_barrier.db"
     shared_learner = LibraryLearner()
+    entered_record = threading.Event()
+    release_record = threading.Event()
 
     class _BarrierLearner(LibraryLearner):
         def __init__(self) -> None:
@@ -3107,15 +3117,16 @@ async def test_hb071_closure_kernel_ledger_mandatory_scope_effect_and_two_phase_
 
         def record_stream(self, *args: Any, **kwargs: Any) -> Any:
             self.calls += 1
-            time.sleep(0.03)
+            entered_record.set()
+            release_record.wait(timeout=5.0)
             return super().record_stream(*args, **kwargs)
 
     barrier_learner = _BarrierLearner()
     eng_a = SymbolicOptionDiscovery(
-        dedup_db_path=barrier_db, receipt_lookup=services.receipt_lookup, reservation_ttl_s=5.0
+        dedup_db_path=barrier_db, receipt_lookup=services.receipt_lookup, reservation_ttl_s=30.0
     )
     eng_b = SymbolicOptionDiscovery(
-        dedup_db_path=barrier_db, receipt_lookup=services.receipt_lookup, reservation_ttl_s=5.0
+        dedup_db_path=barrier_db, receipt_lookup=services.receipt_lookup, reservation_ttl_s=30.0
     )
     start_barrier = threading.Barrier(2)
 
@@ -3131,6 +3142,8 @@ async def test_hb071_closure_kernel_ledger_mandatory_scope_effect_and_two_phase_
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         futs = [pool.submit(_race, eng_a), pool.submit(_race, eng_b)]
+        assert entered_record.wait(timeout=5.0)
+        release_record.set()
         for f in futs:
             f.result(timeout=5.0)
     assert barrier_learner.calls == 1
@@ -3263,8 +3276,9 @@ async def test_hb071_durable_acknowledgement_outbox_recovery_and_stale_fence(
     assert exec_res2.success is True
     expected_out2 = rcpt2.outputs["return_value"]
     rkey2 = f"{rcpt2.execution_id}:{rcpt2.compute_certificate_hash()}"
-    store = _SQLiteOptionReceiptDedup(crash_db, default_lease_ttl_s=0.02)
-    tok = store.reserve_fenced(rkey2, "crashed-worker", lease_ttl_s=0.02)
+    store = _SQLiteOptionReceiptDedup(crash_db, default_lease_ttl_s=10.0)
+    fixed_ts = time.time() - 60.0
+    tok = store.reserve_fenced(rkey2, "crashed-worker", lease_ttl_s=10.0, now=fixed_ts)
     assert tok is not None
     node2 = opt.to_skill_node(
         verified_receipt=rcpt2,
@@ -3284,8 +3298,12 @@ async def test_hb071_durable_acknowledgement_outbox_recovery_and_stale_fence(
         domain="option_discovery",
         owner_id="crashed-worker",
         fence_token=tok,
+        now=fixed_ts,
     )
-    time.sleep(0.05)
+    assert (
+        store.reserve_fenced(rkey2, "early-stealer", lease_ttl_s=10.0, now=fixed_ts + 5.0) is None
+    )
+    assert store.is_active_owner(rkey2, "crashed-worker", fence_token=tok) is False
 
     recovered_eng = SymbolicOptionDiscovery(
         dedup_db_path=crash_db, receipt_lookup=services.receipt_lookup
@@ -3410,10 +3428,15 @@ async def test_hb071_canonical_persistent_boot_volatile_rejection_and_replay(
         assert good_out.durable_persisted is True
 
         # Stage another verified option into outbox simulating crash BEFORE commit, then reboot cleanly
+        import time as _t
+
         res2, rcpt2 = await interp.execute_with_receipt(opt_stream, scope_key="tenant_boot:world_1")
         assert res2.success is True
         rkey2 = f"{rcpt2.execution_id}:{rcpt2.compute_certificate_hash()}"
-        tok2 = opt_eng._dedup_store.reserve_fenced(rkey2, "crashed-proc", lease_ttl_s=0.1)
+        fixed_ts = _t.time() - 60.0
+        tok2 = opt_eng._dedup_store.reserve_fenced(
+            rkey2, "crashed-proc", lease_ttl_s=10.0, now=fixed_ts
+        )
         assert tok2 is not None
         assert opt_eng._dedup_store.stage_outbox(
             rkey2,
@@ -3425,10 +3448,17 @@ async def test_hb071_canonical_persistent_boot_volatile_rejection_and_replay(
             domain="option_discovery",
             owner_id="crashed-proc",
             fence_token=tok2,
+            now=fixed_ts,
         )
-        import time as _t
-
-        _t.sleep(0.15)
+        assert (
+            opt_eng._dedup_store.reserve_fenced(
+                rkey2, "early-stealer", lease_ttl_s=10.0, now=fixed_ts + 5.0
+            )
+            is None
+        )
+        assert (
+            opt_eng._dedup_store.is_active_owner(rkey2, "crashed-proc", fence_token=tok2) is False
+        )
     finally:
         sys1.close()
 
@@ -3515,8 +3545,11 @@ async def test_hb071_already_running_worker_recovery_fence_and_tenant_path_colli
         rkey = f"{rcpt.execution_id}:{rcpt.compute_certificate_hash()}"
 
         # Worker A reserves with fence 1, stages outbox, persists inbox on A, then crashes BEFORE commit!
+        import time as _t
+
         assert eng_a._dedup_store is not None
-        f1 = eng_a._dedup_store.reserve_fenced(rkey, "worker-a", lease_ttl_s=0.25)
+        fixed_ts = _t.time() - 60.0
+        f1 = eng_a._dedup_store.reserve_fenced(rkey, "worker-a", lease_ttl_s=10.0, now=fixed_ts)
         assert f1 == 1
         assert eng_a._dedup_store.stage_outbox(
             rkey,
@@ -3528,6 +3561,7 @@ async def test_hb071_already_running_worker_recovery_fence_and_tenant_path_colli
             domain="option_discovery",
             owner_id="worker-a",
             fence_token=f1,
+            now=fixed_ts,
         )
         out_a = learner_a.record_stream(
             opt_stream,
@@ -3537,10 +3571,13 @@ async def test_hb071_already_running_worker_recovery_fence_and_tenant_path_colli
             fence_token=f1,
         )
         assert out_a.accepted is True and out_a.durable_persisted is True
-
-        import time as _t
-
-        _t.sleep(0.35)
+        assert (
+            eng_a._dedup_store.reserve_fenced(
+                rkey, "early-stealer", lease_ttl_s=10.0, now=fixed_ts + 5.0
+            )
+            is None
+        )
+        assert eng_a._dedup_store.is_active_owner(rkey, "worker-a", fence_token=f1) is False
 
         # Already-running worker B recovers with fence 2 WITHOUT re-instantiating B!
         eng_b = SymbolicOptionDiscovery(
@@ -3669,10 +3706,13 @@ def test_hb071_real_multiprocess_worker_crash_recovery(tmp_path: Path) -> None:
     import textwrap
 
     mem_dir = tmp_path / "mp_hb071_mem"
+    staged_marker = tmp_path / "w1_staged.marker"
     script_w1 = textwrap.dedent(
         f"""
         import asyncio
         import os
+        import pathlib
+        import time
         from hbllm.hcir.bytecode import InstructionStream
         from hbllm.hcir.graph import GoalNode
         from hbllm.hcir.interpreter import HCIRInterpreter, SyscallAllowlist
@@ -3700,7 +3740,10 @@ def test_hb071_real_multiprocess_worker_crash_recovery(tmp_path: Path) -> None:
         res, rcpt = asyncio.run(interp.execute_with_receipt(stream, scope_key="tenant_mp/71:w_mp71"))
         assert res.success is True
         rkey = f"{{rcpt.execution_id}}:{{rcpt.compute_certificate_hash()}}"
-        tok = wk.option_discovery._dedup_store.reserve_fenced(rkey, "worker-1", lease_ttl_s=0.1)
+        fixed_ts = time.time() - 60.0
+        tok = wk.option_discovery._dedup_store.reserve_fenced(
+            rkey, "worker-1", lease_ttl_s=10.0, now=fixed_ts
+        )
         assert tok is not None
         assert wk.option_discovery._dedup_store.stage_outbox(
             rkey,
@@ -3712,7 +3755,16 @@ def test_hb071_real_multiprocess_worker_crash_recovery(tmp_path: Path) -> None:
             domain="option_discovery",
             owner_id="worker-1",
             fence_token=tok,
+            now=fixed_ts,
         )
+        # Live lease cannot be stolen before crash boundary
+        assert (
+            wk.option_discovery._dedup_store.reserve_fenced(
+                rkey, "early-stealer", lease_ttl_s=10.0, now=fixed_ts + 5.0
+            )
+            is None
+        )
+        pathlib.Path({str(staged_marker)!r}).write_text(f"{{rkey}}|{{tok}}", encoding="utf-8")
         os._exit(41)
         """
     )
@@ -3720,14 +3772,13 @@ def test_hb071_real_multiprocess_worker_crash_recovery(tmp_path: Path) -> None:
         [sys.executable, "-c", script_w1], capture_output=True, text=True, timeout=30
     )
     assert p1.returncode == 41, p1.stderr
+    assert staged_marker.is_file()
 
-    # Worker 2 starts in an independent OS process with expired lease and recovers cleanly
+    # Worker 2 starts in an independent OS process after deterministic lease expiry and recovers cleanly
     script_w2 = textwrap.dedent(
         f"""
-        import time
         from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
 
-        time.sleep(0.15)
         sys2 = build_cognitive_system(
             CognitiveSystemConfig(
                 world_id="w_mp71",
@@ -3835,8 +3886,11 @@ async def test_hb071_legacy_tenant_ledger_migration_quarantine_and_boot_guard(
         s_stg = InstructionStream.model_validate(opt_stg.to_skill_node().bytecode_stream)
         _, rcpt_stg = await interp.execute_with_receipt(s_stg, scope_key=f"{tenant_id}:w_r1")
         rkey_stg = f"{rcpt_stg.execution_id}:{rcpt_stg.compute_certificate_hash()}"
+        import time as _t
+
+        fixed_ts = _t.time() - 60.0
         tok_stg = wk.option_discovery._dedup_store.reserve_fenced(
-            rkey_stg, "legacy-proc", lease_ttl_s=0.05
+            rkey_stg, "legacy-proc", lease_ttl_s=10.0, now=fixed_ts
         )
         assert tok_stg is not None
         assert wk.option_discovery._dedup_store.stage_outbox(
@@ -3849,6 +3903,13 @@ async def test_hb071_legacy_tenant_ledger_migration_quarantine_and_boot_guard(
             domain="option_discovery",
             owner_id="legacy-proc",
             fence_token=tok_stg,
+            now=fixed_ts,
+        )
+        assert (
+            wk.option_discovery._dedup_store.reserve_fenced(
+                rkey_stg, "early-stealer", lease_ttl_s=10.0, now=fixed_ts + 5.0
+            )
+            is None
         )
     finally:
         sys_seed.close()
@@ -3857,10 +3918,6 @@ async def test_hb071_legacy_tenant_ledger_migration_quarantine_and_boot_guard(
     legacy_dir.mkdir(parents=True, exist_ok=True)
     for fn in ("option_dedup.db", "library_learner_inbox.db"):
         shutil.copy2(new_seed_dir / fn, legacy_dir / fn)
-
-    import time as _t
-
-    _t.sleep(0.08)
 
     # 2. Boot MUST fail closed before migration instead of silently opening empty ledgers
     with pytest.raises(RuntimeError, match="Unmigrated legacy tenant learning directory"):

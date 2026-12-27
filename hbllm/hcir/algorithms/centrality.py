@@ -8,6 +8,13 @@ from typing import Any
 from hbllm.hcir.algorithms.paths import dijkstra
 from hbllm.hcir.algorithms.protocol import native_of
 
+try:
+    from hbllm_hcir_graph import (
+        closeness_centrality as _native_closeness_centrality,  # type: ignore[import-not-found,no-redef]
+    )
+except ImportError:
+    _native_closeness_centrality = None  # type: ignore[assignment]
+
 
 def betweenness_centrality(
     graph: Any, normalized: bool = True, directed: bool = False
@@ -88,6 +95,31 @@ def betweenness_centrality(
 
 def closeness_centrality(graph: Any, node_id: str, weight_attr: str = "weight") -> float:
     """Compute closeness centrality for a target node."""
+    if _native_closeness_centrality is not None:
+        if hasattr(graph, "all_nodes"):
+            all_nodes = [n.id if hasattr(n, "id") else str(n) for n in graph.all_nodes()]
+        elif hasattr(graph, "all_node_ids"):
+            all_nodes = list(graph.all_node_ids())
+        else:
+            all_nodes = list(graph.nodes.keys())
+        all_edges = (
+            list(graph.all_edges()) if hasattr(graph, "all_edges") else list(graph.edges.values())
+        )
+        weighted_edges: list[tuple[str, str, float]] = []
+        for edge in all_edges:
+            sources = edge.sources if hasattr(edge, "sources") else edge.get("sources", [])
+            targets = edge.targets if hasattr(edge, "targets") else edge.get("targets", [])
+            w = float(
+                getattr(
+                    edge,
+                    weight_attr,
+                    edge.get(weight_attr, 1.0) if isinstance(edge, dict) else 1.0,
+                )
+            )
+            for s in sources:
+                for t in targets:
+                    weighted_edges.append((str(s), str(t), w))
+        return float(_native_closeness_centrality(all_nodes, weighted_edges, node_id))
     dist, _ = dijkstra(graph, node_id, weight_attr=weight_attr)
     finite_dists = [d for v, d in dist.items() if v != node_id and d < float("inf")]
     if not finite_dists:

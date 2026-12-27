@@ -5,7 +5,7 @@
 use parking_lot::RwLock;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::algorithms;
 use crate::fold_events;
@@ -334,6 +334,63 @@ fn fold_events_json_to_checkpoint(
     .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
 }
 
+#[pyfunction]
+#[pyo3(signature = (nodes, edges, normalized=true, directed=false))]
+pub fn betweenness_centrality(
+    py: Python<'_>,
+    nodes: Vec<String>,
+    edges: Vec<(String, String)>,
+    normalized: bool,
+    directed: bool,
+) -> BTreeMap<String, f64> {
+    py.allow_threads(move || {
+        algorithms::betweenness_centrality(&nodes, &edges, normalized, directed)
+    })
+}
+
+#[pyfunction]
+pub fn closeness_centrality(
+    py: Python<'_>,
+    nodes: Vec<String>,
+    weighted_edges: Vec<(String, String, f64)>,
+    source: String,
+) -> PyResult<f64> {
+    py.allow_threads(move || algorithms::closeness_centrality(&nodes, &weighted_edges, &source))
+        .map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
+#[pyfunction]
+pub fn kruskal_mst_indices(
+    py: Python<'_>,
+    edges: Vec<(String, String, f64)>,
+) -> PyResult<(Vec<usize>, f64)> {
+    py.allow_threads(move || algorithms::kruskal_mst_indices(&edges))
+        .map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (nodes, edges, strict_dag=false))]
+pub fn compute_transitive_reduction_pairs(
+    py: Python<'_>,
+    nodes: Vec<String>,
+    edges: Vec<(String, String)>,
+    strict_dag: bool,
+) -> PyResult<Vec<(String, String)>> {
+    py.allow_threads(move || {
+        algorithms::compute_transitive_reduction_pairs(&nodes, &edges, strict_dag)
+    })
+    .map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
+#[pyfunction]
+pub fn compute_transitive_closure_pairs(
+    py: Python<'_>,
+    nodes: Vec<String>,
+    edges: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    py.allow_threads(move || algorithms::compute_transitive_closure_pairs(&nodes, &edges))
+}
+
 #[pymodule]
 fn hbllm_hcir_graph(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyNativeGraph>()?;
@@ -343,5 +400,10 @@ fn hbllm_hcir_graph(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fast_geodesic_astar, m)?)?;
     m.add_function(wrap_pyfunction!(fold_events_json_to_snapshot, m)?)?;
     m.add_function(wrap_pyfunction!(fold_events_json_to_checkpoint, m)?)?;
+    m.add_function(wrap_pyfunction!(betweenness_centrality, m)?)?;
+    m.add_function(wrap_pyfunction!(closeness_centrality, m)?)?;
+    m.add_function(wrap_pyfunction!(kruskal_mst_indices, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_transitive_reduction_pairs, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_transitive_closure_pairs, m)?)?;
     Ok(())
 }
