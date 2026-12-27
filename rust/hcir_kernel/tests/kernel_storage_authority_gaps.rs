@@ -15,10 +15,11 @@ use std::process::Command;
 use hbllm_hcir_graph::FastNode;
 use hbllm_hcir_kernel::{
     verify_legacy_tenant_matches, DelegatedScope, DelegationAuthority, DeploymentProfile,
-    DurableEventJournal, EvidenceId, Host, IdentityAuthority, IdentitySelector, KernelError,
-    LegacyAliasMap, NativeOntologyStore, NativeSpanStore, Partition, PrincipalMembership,
-    ReplayEvent, ReplayOutcome, ReplayPackage, SplitMergeKind, SupportSnapshot, SymbolId,
-    SymbolLifecycle, SymbolRecord, TierKind, TieredWorkspaceStore,
+    DocumentManifest, DurableEventJournal, EvidenceId, Host, IdentityAuthority, IdentitySelector,
+    KernelError, LegacyAliasMap, NativeOntologyStore, NativeSpanStore, Partition,
+    PrincipalMembership, RedirectResolution, ReplayEvent, ReplayOutcome, ReplayPackage,
+    SplitMergeKind, SupportSnapshot, SymbolId, SymbolLifecycle, SymbolRecord, TierKind,
+    TieredWorkspaceStore, VerbatimSpan,
 };
 
 fn fresh_dir(name: &str) -> PathBuf {
@@ -962,6 +963,257 @@ fn appendix_b1_b5_durable_tiers_span_retirement_journal_lock_nonces_and_replay_d
         ]),
         ReplayOutcome::Unavailable { .. }
     ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a03_a04_a05_span_store_restore_validation_and_multi_handle_locking() {
+    let dir = fresh_dir("a03_a05_spans");
+    let path = dir.join("spans.json");
+    let p = Partition::from_legacy_delimited("t1::w1::alice").unwrap();
+
+    let mut a = NativeSpanStore::open(&path).unwrap();
+    let mut b = NativeSpanStore::open(&path).unwrap();
+
+    // A05: Independent handles writing distinct docs preserve both acknowledged writes.
+    let m1 = a
+        .put_document(&p, "doc-d", 1, &[("s1".into(), 0, 5, "alpha".into())])
+        .unwrap();
+    let _m_e = b
+        .put_document(&p, "doc-e", 1, &[("e1".into(), 0, 4, "beta".into())])
+        .unwrap();
+    let r = NativeSpanStore::open(&path).unwrap();
+    assert_eq!(r.search_spans(&p, "alpha").len(), 1);
+    assert_eq!(r.search_spans(&p, "beta").len(), 1);
+
+    // Advance doc-d to revision 2 with new span s2 (s1 retired).
+    let m2 = a
+        .put_document(&p, "doc-d", 2, &[("s2".into(), 0, 5, "gamma".into())])
+        .unwrap();
+    let valid_s2 = a.search_spans(&p, "gamma");
+    assert_eq!(valid_s2.len(), 1);
+
+    // A03: Restore rev 1 over rev 2 -> StaleRevision; identical rev 2 -> Ok no-op; divergent rev 2 -> Conflict.
+    let old_span = VerbatimSpan {
+        span_id: "s1".into(),
+        doc_id: "doc-d".into(),
+        owner_partition: p.clone(),
+        byte_start: 0,
+        byte_end: 5,
+        text: "alpha".into(),
+        span_digest: blake3::hash(b"alpha").to_hex().to_string(),
+    };
+    assert_eq!(
+        a.restore_manifest_checked(&p, m1, vec![old_span.clone()])
+            .err(),
+        Some(KernelError::StaleRevision)
+    );
+    assert!(a
+        .restore_manifest_checked(&p, m2.clone(), valid_s2.clone())
+        .is_ok());
+    let mut bad_text = valid_s2[0].clone();
+    bad_text.text = "tampr".into();
+    assert_eq!(
+        a.restore_manifest_checked(&p, m2.clone(), vec![bad_text.clone()])
+            .err(),
+        Some(KernelError::Conflict)
+    );
+    // Recomputed text with same rev 2 but different digest -> Conflict.
+    bad_text.span_digest = blake3::hash(b"tampr").to_hex().to_string();
+    assert_eq!(
+        a.restore_manifest_checked(&p, m2, vec![bad_text]).err(),
+        Some(KernelError::Conflict)
+    );
+
+    // A04: Restore rev 3 with missing span, extra span, reversed range, duplicate ID, wrong order, wrong digest -> rejected cleanly.
+    let s3a = VerbatimSpan {
+        span_id: "x1".into(),
+        doc_id: "doc-d".into(),
+        owner_partition: p.clone(),
+        byte_start: 0,
+        byte_end: 3,
+        text: "one".into(),
+        span_digest: blake3::hash(b"one").to_hex().to_string(),
+    };
+    let s3b = VerbatimSpan {
+        span_id: "x2".into(),
+        doc_id: "doc-d".into(),
+        owner_partition: p.clone(),
+        byte_start: 3,
+        byte_end: 6,
+        text: "two".into(),
+        span_digest: blake3::hash(b"two").to_hex().to_string(),
+    };
+    let mut h = blake3::Hasher::new();
+    for sp in [&s3a, &s3b] {
+        h.update(&(sp.span_id.len() as u64).to_le_bytes());
+        h.update(sp.span_id.as_bytes());
+        h.update(&(sp.byte_start as u64).to_le_bytes());
+        h.update(&(sp.byte_end as u64).to_le_bytes());
+        h.update(sp.span_digest.as_bytes());
+    }
+    let m3 = DocumentManifest {
+        doc_id: "doc-d".into(),
+        owner_partition: p.clone(),
+        revision: 3,
+        content_digest: h.finalize().to_hex().to_string(),
+        span_ids: vec!["x1".into(), "x2".into()],
+        tombstoned: false,
+    };
+    // Missing second span
+    assert!(a
+        .restore_manifest_checked(&p, m3.clone(), vec![s3a.clone()])
+        .is_err());
+    // Extra span
+    assert!(a
+        .restore_manifest_checked(
+            &p,
+            m3.clone(),
+            vec![s3a.clone(), s3b.clone(), old_span.clone()]
+        )
+        .is_err());
+    // Duplicate span ID
+    assert!(a
+        .restore_manifest_checked(&p, m3.clone(), vec![s3a.clone(), s3a.clone()])
+        .is_err());
+    // Reversed byte range
+    let mut rev_range = s3a.clone();
+    rev_range.byte_start = 9;
+    rev_range.byte_end = 2;
+    assert!(a
+        .restore_manifest_checked(&p, m3.clone(), vec![rev_range, s3b.clone()])
+        .is_err());
+    // Reordered manifest.span_ids with old digest -> Conflict
+    let mut m3_reord = m3.clone();
+    m3_reord.span_ids = vec!["x2".into(), "x1".into()];
+    assert!(a
+        .restore_manifest_checked(&p, m3_reord, vec![s3a.clone(), s3b.clone()])
+        .is_err());
+    // Valid rev 3 restore replaces rev 2 atomically and retires gamma.
+    assert!(a.restore_manifest_checked(&p, m3, vec![s3a, s3b]).is_ok());
+    let r2 = NativeSpanStore::open(&path).unwrap();
+    assert_eq!(r2.search_spans(&p, "gamma").len(), 0);
+    assert_eq!(r2.search_spans(&p, "one").len(), 1);
+    assert_eq!(r2.search_spans(&p, "two").len(), 1);
+
+    // A05: Handle A erases doc-d; stale handle B updates only doc-e -> doc-d MUST stay erased!
+    a.tombstone_document(&p, "doc-d", 4).unwrap();
+    b.put_document(&p, "doc-e", 2, &[("e2".into(), 0, 5, "delta".into())])
+        .unwrap();
+    let r3 = NativeSpanStore::open(&path).unwrap();
+    assert_eq!(r3.search_spans(&p, "one").len(), 0);
+    assert!(r3.get_manifest(&p, "doc-d").unwrap().tombstoned);
+    assert_eq!(r3.search_spans(&p, "delta").len(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a05_a06_a07_ontology_cycles_duplicates_lifecycle_and_multi_handle() {
+    let dir = fresh_dir("a06_a07_ont");
+    let path = dir.join("ont.json");
+    let p = Partition::from_legacy_delimited("t1::w1::alice").unwrap();
+    let mk_sym = |id: SymbolId, kind: &str| SymbolRecord {
+        id,
+        namespace: "core".into(),
+        kind: kind.into(),
+        revision: 1,
+        lifecycle: SymbolLifecycle::Active,
+        redirects: Vec::new(),
+        support: SupportSnapshot::default(),
+    };
+
+    let mut a = NativeOntologyStore::open(&path).unwrap();
+    let mut b = NativeOntologyStore::open(&path).unwrap();
+    a.upsert_symbol(&p, mk_sym(sym(1), "concept")).unwrap();
+    b.upsert_symbol(&p, mk_sym(sym(2), "concept")).unwrap();
+    a.upsert_symbol(&p, mk_sym(sym(3), "concept")).unwrap();
+
+    // A05: both independent handle writes survived.
+    let r = NativeOntologyStore::open(&path).unwrap();
+    assert!(r.get_symbol(&p, sym(1)).is_some());
+    assert!(r.get_symbol(&p, sym(2)).is_some());
+    assert!(r.get_symbol(&p, sym(3)).is_some());
+
+    // A06: 2-hop and 3-hop cycle prevention + duplicate merge rejection.
+    let ev12 = a.merge_symbols(&p, vec![sym(1)], sym(2), ev(12)).unwrap();
+    assert_eq!(
+        a.merge_symbols(&p, vec![sym(1)], sym(2), ev(13)).err(),
+        Some(KernelError::Conflict)
+    );
+    assert_eq!(
+        a.merge_symbols(&p, vec![sym(2)], sym(1), ev(21)).err(),
+        Some(KernelError::Conflict)
+    );
+    a.merge_symbols(&p, vec![sym(2)], sym(3), ev(23)).unwrap();
+    assert_eq!(
+        a.merge_symbols(&p, vec![sym(3)], sym(1), ev(31)).err(),
+        Some(KernelError::Conflict)
+    );
+    assert_eq!(
+        a.resolve_redirect_detailed(&p, sym(1)),
+        RedirectResolution::Resolved(sym(3))
+    );
+    assert_eq!(
+        a.resolve_redirect_detailed(&p, sym(99)),
+        RedirectResolution::Missing
+    );
+    let _ = ev12;
+
+    // A07: Incompatible reused successor rejected; split -> merge -> reverse restores Split lifecycle!
+    a.upsert_symbol(&p, mk_sym(sym(10), "concept")).unwrap();
+    a.upsert_symbol(&p, mk_sym(sym(11), "other_kind")).unwrap();
+    assert_eq!(
+        a.split_symbol(
+            &p,
+            sym(10),
+            vec![(sym(11), "concept".into()), (sym(12), "concept".into())],
+            ev(40),
+        )
+        .err(),
+        Some(KernelError::Conflict)
+    );
+    assert_eq!(
+        a.get_symbol(&p, sym(10)).unwrap().lifecycle,
+        SymbolLifecycle::Active
+    );
+
+    let sp = a
+        .split_symbol(
+            &p,
+            sym(10),
+            vec![(sym(20), "concept".into()), (sym(21), "concept".into())],
+            ev(41),
+        )
+        .unwrap();
+    assert!(matches!(
+        a.resolve_redirect_detailed(&p, sym(10)),
+        RedirectResolution::Ambiguous(_)
+    ));
+    a.upsert_symbol(&p, mk_sym(sym(30), "concept")).unwrap();
+    let mg = a.merge_symbols(&p, vec![sym(10)], sym(30), ev(42)).unwrap();
+    assert_eq!(
+        a.get_symbol(&p, sym(10)).unwrap().lifecycle,
+        SymbolLifecycle::Merged
+    );
+    a.reverse_event(&p, &mg.event_id, ev(43)).unwrap();
+    // Reversing the merge MUST restore Split lifecycle (not leave Merged!).
+    assert_eq!(
+        a.get_symbol(&p, sym(10)).unwrap().lifecycle,
+        SymbolLifecycle::Split
+    );
+    // Repeated reversal rejected!
+    assert_eq!(
+        a.reverse_event(&p, &mg.event_id, ev(44)).err(),
+        Some(KernelError::Conflict)
+    );
+    a.reverse_event(&p, &sp.event_id, ev(45)).unwrap();
+    let r2 = NativeOntologyStore::open(&path).unwrap();
+    assert_eq!(
+        r2.get_symbol(&p, sym(10)).unwrap().lifecycle,
+        SymbolLifecycle::Active
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1457,6 +1457,38 @@ def run_self_test() -> int:
     return 0 if ok else 1
 
 
+def compute_parity_verdict(
+    *,
+    native_smoke_ok: bool,
+    py_free_ok: bool,
+    neg_ok: bool,
+    native_replay_status: str,
+    oracle_ok: bool,
+    require_oracle: bool,
+    parity_diffs: list[str],
+) -> tuple[bool, str, int]:
+    """Compute a single authoritative `(verdict_ok, parity_status, exit_code)` tuple (`A01`).
+
+    Guarantees report JSON, stdout, and process exit code never contradict each other:
+    - If the oracle ran and reported diffs (or controls failed), verdict is FAIL & exit 1 even
+      when `--require-oracle` is omitted.
+    - Optional absent oracle is allowed only under explicit `SMOKE_ONLY_ORACLE_ABSENT` status
+      (leaving parity unverified); required absent oracle fails with exit 3.
+    - Failed/unverified native replay always fails verdict & exits 1 (or 3 if required oracle absent).
+    """
+    replay_ok = native_replay_status == "VERIFIED_NATIVE_S3_EXECUTED"
+    if oracle_ok:
+        parity_status = "PASS" if (not parity_diffs and neg_ok) else "FAIL"
+    else:
+        parity_status = "BLOCKED_NO_ORACLE" if require_oracle else "SMOKE_ONLY_ORACLE_ABSENT"
+
+    if not oracle_ok and require_oracle:
+        return False, parity_status, 3
+    parity_ok = (parity_status == "PASS") if oracle_ok else True
+    verdict_ok = bool(native_smoke_ok and py_free_ok and neg_ok and replay_ok and parity_ok)
+    return verdict_ok, parity_status, (0 if verdict_ok else 1)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Independent Python-vs-Rust parity comparator")
     parser.add_argument("--binary", help="Explicit path to hbllm-node binary")
@@ -1601,6 +1633,18 @@ def main() -> int:
         and native_vec.get("replay_idempotent") is True
         and native_vec.get("positive_control_mutated") is True
     )
+    verdict_ok, parity_status, exit_code = compute_parity_verdict(
+        native_smoke_ok=native_smoke_ok,
+        py_free_ok=py_free_ok,
+        neg_ok=neg_ok,
+        native_replay_status=native_replay_status,
+        oracle_ok=oracle_ok,
+        require_oracle=bool(args.require_oracle),
+        parity_diffs=parity_diffs,
+    )
+    query_perm_parity: bool | str = (
+        (parity_status == "PASS") if oracle_ok else "unverified_smoke_only"
+    )
     report: dict[str, Any] = {
         "schema_version": "hbllm.parity_report.v3",
         "comparator_version": COMPARATOR_VERSION,
@@ -1646,7 +1690,7 @@ def main() -> int:
             "evidence_classes": {
                 "schema_parity": schema_valid,
                 "semantic_digest_parity": digest_equal,
-                "query_and_permission_parity": parity_status == "PASS",
+                "query_and_permission_parity": query_perm_parity,
                 "replay_contract_parity": "unsupported",
                 "native_replay_verification": native_replay_status,
             },
@@ -1662,22 +1706,14 @@ def main() -> int:
             "diffs": parity_diffs,
             "oracle_error": None if oracle_ok else oracle_vec.get("error"),
         },
-        "ok": native_smoke_ok
-        and py_free_ok
-        and neg_ok
-        and (native_replay_status == "VERIFIED_NATIVE_S3_EXECUTED")
-        and (parity_status == "PASS" or not args.require_oracle),
+        "ok": verdict_ok,
     }
     rendered = json.dumps(report, indent=2)
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(rendered + "\n", encoding="utf-8")
     print(rendered)
-    if not oracle_ok and args.require_oracle:
-        return 3
-    if parity_diffs or not neg_ok or native_replay_status != "VERIFIED_NATIVE_S3_EXECUTED":
-        return 1
-    return 0 if (native_smoke_ok and py_free_ok) else 1
+    return exit_code
 
 
 if __name__ == "__main__":

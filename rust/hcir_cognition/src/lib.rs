@@ -94,6 +94,7 @@ pub use planning::{
     EvaluatedPlan, InterruptionPolicy, OutputCompiler, PlanError, PlanStep, SubgoalDecomposer,
     SubgoalSpec,
 };
+pub use video_decoder::decode_video_streaming_for_stream;
 pub use video_motion::{
     cancel_stream_job, decode_video_streaming, demux_video_with_ffmpeg, erase_stream_evidence,
     get_stream_state, list_active_motion_events, list_active_motion_patterns,

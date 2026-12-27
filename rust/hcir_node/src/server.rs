@@ -157,7 +157,7 @@ pub fn route_catalog() -> Vec<RouteDescriptor> {
         RouteDescriptor {
             method: "GET",
             path: "/v1/models",
-            auth_required: false,
+            auth_required: true,
             admin_only: false,
             transport: "http",
             description: "Advertised pure-HCIR model ID",
@@ -2120,12 +2120,22 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 "adapters": adapter_disposition_manifest(),
             }),
         ),
-        ("GET", "/v1/models") => write_json(
-            &mut stream,
-            200,
-            "OK",
-            &serde_json::json!({"data": [{"id": "hbllm-hcir-pure-rust", "object": "model"}]}),
-        ),
+        ("GET", "/v1/models") => {
+            if let Err((code, msg)) = verify_auth(false) {
+                return write_json(
+                    &mut stream,
+                    code,
+                    "AUTH_ERROR",
+                    &serde_json::json!({"error": msg}),
+                );
+            }
+            write_json(
+                &mut stream,
+                200,
+                "OK",
+                &serde_json::json!({"data": [{"id": "hbllm-hcir-pure-rust", "object": "model"}]}),
+            )
+        }
         ("GET", "/v1/experiments") => write_json(
             &mut stream,
             200,

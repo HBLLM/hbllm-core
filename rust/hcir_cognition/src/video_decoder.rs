@@ -458,9 +458,26 @@ pub fn decode_video_vfr_native_stream(
 }
 
 /// Bounded streaming FFmpeg decoder enforcing deadline across probe, spawn, read, stderr, and exit.
+/// Defaults to video stream ordinal `0`; use [`decode_video_streaming_for_stream`] for explicit track selection.
 pub fn decode_video_streaming(
     video_path: &Path,
     ffmpeg_bin: Option<&str>,
+    opts: &StreamingDecodeOptions,
+    cancelled: &AtomicBool,
+) -> Result<(VideoClipPacket, ResourceUsage), VideoError> {
+    decode_video_streaming_for_stream(video_path, ffmpeg_bin, 0, opts, cancelled)
+}
+
+/// Bounded streaming FFmpeg decoder selecting one explicit video stream `stream_index`
+/// consistently across both `ffprobe` and `ffmpeg` (`A10`–`A12`).
+///
+/// When `ffprobe` yields valid ordered source timestamps within the bounded source probe
+/// window, selects exact monotonic source frames via `-vf select='eq(n,...)' -fps_mode passthrough`
+/// so emitted pixels, rational source `pts` ticks, and source `key_frame` flags agree 1:1.
+pub fn decode_video_streaming_for_stream(
+    video_path: &Path,
+    ffmpeg_bin: Option<&str>,
+    stream_index: usize,
     opts: &StreamingDecodeOptions,
     cancelled: &AtomicBool,
 ) -> Result<(VideoClipPacket, ResourceUsage), VideoError> {
@@ -530,22 +547,117 @@ pub fn decode_video_streaming(
     }
 
     let eff_fps = opts.fps.clamp(0.5, 60.0);
-    let mut child = Command::new(bin)
-        .args([
-            "-v",
-            "error",
-            "-i",
-            &video_path.to_string_lossy(),
-            "-vf",
-            &format!("fps={eff_fps},scale={}:{}", opts.width, opts.height),
-            "-frames:v",
-            &opts.max_frames.to_string(),
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "-",
-        ])
+    let probe_bin = sibling_ffprobe_bin(ffmpeg_bin);
+    // Decouple bounded source probe budget from output frame count (`A10`) and pass the exact
+    // same `stream_index` to both `ffprobe` and `ffmpeg` (`A11`).
+    let max_source_probe = opts.max_frames.saturating_mul(64).clamp(64, 4096);
+    let source_timing = probe_source_timing_slots(
+        video_path,
+        &probe_bin,
+        stream_index,
+        max_source_probe,
+        deadline,
+        cancelled,
+    )
+    .ok();
+
+    let mut exact_selected: Vec<(usize, i64, Option<bool>)> = Vec::new();
+    let mut src_tb_num = 1u32;
+    let mut src_tb_den = 1000u32;
+    let mut all_source_pts: Vec<Option<i64>> = Vec::new();
+    let mut all_source_kfs: Vec<Option<bool>> = Vec::new();
+    if let Some((n, d, slots)) = source_timing {
+        src_tb_num = n;
+        src_tb_den = d;
+        all_source_pts = slots.iter().map(|s| s.0).collect();
+        all_source_kfs = slots.iter().map(|s| s.1).collect();
+        let indexed_valid: Vec<(usize, i64, Option<bool>)> = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &(pts, kf))| pts.map(|p| (i, p, kf)))
+            .collect();
+        if !indexed_valid.is_empty() && opts.max_frames <= 256 {
+            let first_tick = indexed_valid[0].1;
+            let last_tick = indexed_valid[indexed_valid.len() - 1].1;
+            let mut cursor = 0usize;
+            for out_idx in 0..opts.max_frames {
+                let target_ms = (out_idx as f64 / eff_fps) * 1000.0;
+                let target_tick =
+                    (first_tick as f64) + (target_ms * (d as f64)) / (1000.0 * (n as f64));
+                if out_idx > 0 && target_tick > (last_tick as f64) + 1e-6 {
+                    break;
+                }
+                while cursor + 1 < indexed_valid.len()
+                    && (indexed_valid[cursor].1 as f64) < target_tick
+                {
+                    cursor += 1;
+                }
+                let pick = if cursor > 0
+                    && ((indexed_valid[cursor - 1].1 as f64) - target_tick).abs()
+                        <= ((indexed_valid[cursor].1 as f64) - target_tick).abs()
+                {
+                    indexed_valid[cursor - 1]
+                } else {
+                    indexed_valid[cursor]
+                };
+                exact_selected.push(pick);
+            }
+        }
+    }
+
+    let map_spec = format!("0:v:{stream_index}");
+    let vf_spec = if !exact_selected.is_empty() {
+        let mut exprs: Vec<String> = Vec::with_capacity(exact_selected.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for &(src_idx, _, _) in &exact_selected {
+            if seen.insert(src_idx) {
+                exprs.push(format!("eq(n\\,{src_idx})"));
+            }
+        }
+        format!(
+            "select='{}',scale={}:{}",
+            exprs.join("+"),
+            opts.width,
+            opts.height
+        )
+    } else {
+        format!("fps={eff_fps},scale={}:{}", opts.width, opts.height)
+    };
+    let use_exact_select = !exact_selected.is_empty();
+    let unique_selected: Vec<(usize, i64, Option<bool>)> = if use_exact_select {
+        let mut seen = std::collections::BTreeSet::new();
+        exact_selected
+            .iter()
+            .copied()
+            .filter(|&(si, _, _)| seen.insert(si))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut cmd = Command::new(bin);
+    cmd.args([
+        "-v",
+        "error",
+        "-i",
+        &video_path.to_string_lossy(),
+        "-map",
+        &map_spec,
+        "-vf",
+        &vf_spec,
+    ]);
+    if use_exact_select {
+        cmd.args(["-fps_mode", "passthrough"]);
+    }
+    cmd.args([
+        "-frames:v",
+        &opts.max_frames.to_string(),
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-",
+    ]);
+    let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -650,13 +762,31 @@ pub fn decode_video_streaming(
                 }
                 retained_bytes = retained_bytes.saturating_add(buf.len());
                 let idx = frames.len();
-                let pts_ms = opts
-                    .pts_offset_ms
-                    .saturating_add(((idx as f64 / eff_fps) * 1000.0).round() as i64);
+                let (pts_ms, src_kf) = if use_exact_select {
+                    if let Some(&(_, tick, kf)) = unique_selected.get(idx) {
+                        let ms = ((tick as f64) * 1000.0 * (src_tb_num as f64)
+                            / (src_tb_den as f64))
+                            .round() as i64;
+                        (opts.pts_offset_ms.saturating_add(ms), kf.unwrap_or(false))
+                    } else {
+                        (
+                            opts.pts_offset_ms
+                                .saturating_add(((idx as f64 / eff_fps) * 1000.0).round() as i64),
+                            false,
+                        )
+                    }
+                } else {
+                    // A12: never fabricate keyframe=true from output index zero when source flag is unknown.
+                    (
+                        opts.pts_offset_ms
+                            .saturating_add(((idx as f64 / eff_fps) * 1000.0).round() as i64),
+                        false,
+                    )
+                };
                 frames.push(VideoFramePixel {
                     pts_ms,
                     frame_seq: idx as u64,
-                    keyframe: idx == 0,
+                    keyframe: src_kf,
                     discontinuity: false,
                     width: opts.width,
                     height: opts.height,
@@ -707,43 +837,18 @@ pub fn decode_video_streaming(
             "decoded video produced zero frames; stderr={stderr_text:?}"
         )));
     }
-    let probe_bin = sibling_ffprobe_bin(ffmpeg_bin);
-    let source_timing = probe_source_timing_slots(
-        video_path,
-        &probe_bin,
-        0,
-        opts.max_frames,
-        deadline,
-        cancelled,
-    )
-    .ok();
-    let (src_tb_num, src_tb_den, resample_map, source_pts_ticks, keyframe_flags) =
-        match source_timing {
-            Some((n, d, slots)) => {
-                let valid_pts: Vec<i64> = slots.iter().filter_map(|s| s.0).collect();
-                let map: Vec<(u64, i64)> = if valid_pts.is_empty() {
-                    Vec::new()
-                } else {
-                    frames
-                        .iter()
-                        .enumerate()
-                        .map(|(i, f)| {
-                            let target_tick = ((f.pts_ms - opts.pts_offset_ms) as f64 * (d as f64))
-                                / (1000.0 * (n as f64));
-                            let mapped = *valid_pts
-                                .iter()
-                                .min_by_key(|p| ((**p as f64) - target_tick).abs() as i64)
-                                .unwrap_or(&valid_pts[i.min(valid_pts.len() - 1)]);
-                            (f.frame_seq, mapped)
-                        })
-                        .collect()
-                };
-                let ticks: Vec<Option<i64>> = slots.iter().map(|s| s.0).collect();
-                let kfs: Vec<Option<bool>> = slots.iter().map(|s| s.1).collect();
-                (n, d, map, ticks, kfs)
-            }
-            None => (1, 1000, Vec::new(), Vec::new(), Vec::new()),
-        };
+    let resample_map: Vec<(u64, i64)> = if use_exact_select {
+        frames
+            .iter()
+            .filter_map(|f| {
+                unique_selected
+                    .get(f.frame_seq as usize)
+                    .map(|&(_, tick, _)| (f.frame_seq, tick))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let usage = ResourceUsage {
         peak_buffer_bytes: frame_bytes.saturating_add(retained_bytes),
         scratch_buffer_bytes: frame_bytes,
@@ -756,8 +861,8 @@ pub fn decode_video_streaming(
         source_time_base_den: src_tb_den,
         resampling_applied: true,
         resample_map,
-        source_pts_ticks,
-        keyframe_flags,
+        source_pts_ticks: all_source_pts,
+        keyframe_flags: all_source_kfs,
     };
     Ok((
         VideoClipPacket {

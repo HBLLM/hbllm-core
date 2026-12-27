@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use hbllm_hcir_cognition::video_decoder::{
-    decode_video_vfr_native, decode_video_vfr_native_stream,
+    decode_video_streaming_for_stream, decode_video_vfr_native, decode_video_vfr_native_stream,
 };
 use hbllm_hcir_cognition::video_motion::{
     get_stream_state, predict_track_suffix, StreamingDecodeOptions, TrackSample2D, VideoClipPacket,
@@ -794,6 +794,140 @@ fn s8_ten_times_replay_window_concurrent_long_stream() {
             hbllm_hcir_cognition::video_motion::VideoError::Conflict(_)
         ),
         "changed-payload retry in window must reject with Conflict: {conflict_err:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a10_a11_a12_resampled_decode_exact_pts_stream_and_keyframes() {
+    let require = std::env::var("HBLLM_REQUIRE_FFMPEG_DECODER").as_deref() == Ok("1");
+    let ffmpeg_ok = Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let ffprobe_ok = Command::new("ffprobe")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ffmpeg_ok || !ffprobe_ok {
+        assert!(
+            !require,
+            "HBLLM_REQUIRE_FFMPEG_DECODER=1 but ffmpeg/ffprobe missing"
+        );
+        return;
+    }
+
+    let dir = temp_dir("a10_a12");
+    // A10 & A12: 60 fps FFV1 clip where red channel literally encodes source frame index 0..60.
+    let raw_path = dir.join("frames.rgba");
+    let mut raw = Vec::with_capacity(60 * 16 * 16 * 4);
+    for i in 0..60u8 {
+        for _ in 0..(16 * 16) {
+            raw.extend_from_slice(&[i, 0, 0, 255]);
+        }
+    }
+    std::fs::write(&raw_path, &raw).unwrap();
+    let clip_path = dir.join("downsample.mkv");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            "16x16",
+            "-r",
+            "60",
+            "-i",
+            &raw_path.to_string_lossy(),
+            "-c:v",
+            "ffv1",
+            "-g",
+            "12",
+            &clip_path.to_string_lossy(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let opts = StreamingDecodeOptions {
+        fps: 5.0,
+        max_frames: 5,
+        width: 16,
+        height: 16,
+        max_decoded_bytes: 16 * 16 * 4 * 16,
+        timeout_ms: 15_000,
+        pts_offset_ms: 0,
+        stream_id: "ds-0".into(),
+        source_clock: "media_pts".into(),
+    };
+    let cancel = AtomicBool::new(false);
+    let (pkt, usage) =
+        decode_video_streaming_for_stream(&clip_path, None, 0, &opts, &cancel).unwrap();
+    assert_eq!(pkt.frames.len(), 5);
+    assert_eq!(usage.resample_map.len(), 5);
+    // Verify EVERY pixel-identified frame index matches its exact probed source PTS tick & keyframe flag!
+    for (frame, &(seq, tick)) in pkt.frames.iter().zip(usage.resample_map.iter()) {
+        assert_eq!(frame.frame_seq, seq);
+        let src_idx = frame.rgba[0] as usize;
+        assert_eq!(
+            usage.source_pts_ticks[src_idx],
+            Some(tick),
+            "output frame {seq} (pixel={src_idx}) mapped to wrong source tick {tick}"
+        );
+        assert_eq!(
+            Some(frame.keyframe),
+            usage.keyframe_flags[src_idx],
+            "output frame {seq} (pixel={src_idx}) keyframe mismatch"
+        );
+    }
+
+    // A11: Two-track MKV where stream 1 (blue) is marked default and stream 0 (red) is non-default.
+    let two_path = dir.join("two_tracks.mkv");
+    let st2 = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:size=16x16:rate=5:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=blue:size=16x16:rate=5:duration=1",
+            "-map",
+            "0:v",
+            "-map",
+            "1:v",
+            "-c:v",
+            "ffv1",
+            "-disposition:v:0",
+            "0",
+            "-disposition:v:1",
+            "default",
+            &two_path.to_string_lossy(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st2.success());
+
+    let (pkt0, _) = decode_video_streaming_for_stream(&two_path, None, 0, &opts, &cancel).unwrap();
+    let (pkt1, _) = decode_video_streaming_for_stream(&two_path, None, 1, &opts, &cancel).unwrap();
+    assert!(
+        pkt0.frames[0].rgba[0] > 200 && pkt0.frames[0].rgba[2] < 50,
+        "stream 0 must be red, got {:?}",
+        &pkt0.frames[0].rgba[..4]
+    );
+    assert!(
+        pkt1.frames[0].rgba[2] > 200 && pkt1.frames[0].rgba[0] < 50,
+        "stream 1 must be blue, got {:?}",
+        &pkt1.frames[0].rgba[..4]
     );
 
     let _ = std::fs::remove_dir_all(&dir);

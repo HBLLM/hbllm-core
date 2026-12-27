@@ -449,10 +449,13 @@ pub fn betweenness_centrality(
 ///
 /// Rejects negative or non-finite edge weights cleanly. Returns `0.0` if `source`
 /// is missing or cannot reach any other node.
+/// When `wasserman_faust` is `true`, multiplies raw closeness `k / sum_d` by the
+/// reachability factor `k / (n - 1)` (matching `NativeGraphAdapter.closeness_centrality`).
 pub fn closeness_centrality(
     nodes: &[String],
     weighted_edges: &[(String, String, f64)],
     source: &str,
+    wasserman_faust: bool,
 ) -> Result<f64, String> {
     let mut node_set: BTreeSet<&str> = nodes.iter().map(String::as_str).collect();
     for (u, v, w) in weighted_edges {
@@ -462,7 +465,8 @@ pub fn closeness_centrality(
         node_set.insert(u.as_str());
         node_set.insert(v.as_str());
     }
-    if !node_set.contains(source) {
+    let total_nodes = node_set.len();
+    if total_nodes <= 1 || !node_set.contains(source) {
         return Ok(0.0);
     }
     let mut adj: HashMap<&str, Vec<(&str, f64)>> = HashMap::new();
@@ -501,10 +505,18 @@ pub fn closeness_centrality(
             sum_d += d;
         }
     }
-    if count == 0 || sum_d == 0.0 {
+    if count == 0 {
         return Ok(0.0);
     }
-    Ok((count as f64) / sum_d)
+    if sum_d <= 0.0 {
+        return Ok(if wasserman_faust { 1.0 } else { 0.0 });
+    }
+    let raw = (count as f64) / sum_d;
+    if wasserman_faust {
+        Ok(((count as f64) / ((total_nodes - 1) as f64)) * raw)
+    } else {
+        Ok(raw)
+    }
 }
 
 /// Computes a minimum spanning tree / forest via Kruskal's algorithm (stable tie ordering).
@@ -876,17 +888,28 @@ mod geodesic_tests {
             ("a".to_string(), "b".to_string(), 2.0),
             ("b".to_string(), "c".to_string(), 3.0),
         ];
-        let c = super::closeness_centrality(&nodes, &edges, "a").unwrap();
+        let c = super::closeness_centrality(&nodes, &edges, "a", false).unwrap();
         // reachable: b(2), c(5) -> 2 / 7
         assert!((c - (2.0 / 7.0)).abs() < 1e-12);
         assert_eq!(
-            super::closeness_centrality(&nodes, &edges, "c").unwrap(),
+            super::closeness_centrality(&nodes, &edges, "c", false).unwrap(),
             0.0
+        );
+        // P1-17: A->B (cost 1) + isolated C: raw=1.0 vs Wasserman-Faust=0.5
+        let wf_edges = vec![("a".to_string(), "b".to_string(), 1.0)];
+        assert!(
+            (super::closeness_centrality(&nodes, &wf_edges, "a", false).unwrap() - 1.0).abs()
+                < 1e-12
+        );
+        assert!(
+            (super::closeness_centrality(&nodes, &wf_edges, "a", true).unwrap() - 0.5).abs()
+                < 1e-12
         );
         assert!(super::closeness_centrality(
             &nodes,
             &[("a".to_string(), "b".to_string(), -1.0)],
-            "a"
+            "a",
+            false,
         )
         .is_err());
     }

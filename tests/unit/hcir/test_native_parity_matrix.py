@@ -169,3 +169,39 @@ def test_native_algorithm_parity() -> None:
     # max flow, cut-edge set, and source-side partition are canonical;
     # the T set differs only by isolated-node convention.
     assert nm[0] == pm[0] and sorted(nm[1]) == sorted(pm[1]) and nm[2] == pm[2]
+
+
+def test_p1_17_closeness_centrality_raw_vs_wasserman_faust_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-17: explicit normalization distinction on A->B (cost 1) + isolated C."""
+    from hbllm.hcir import native_adapter as na
+    from hbllm.hcir.algorithms import centrality as cent
+    from hbllm.hcir.graph import CognitiveGraph, GoalNode, HCIREdge, HCIREdgeType
+
+    rs_g = CognitiveGraph(enable_native_substrate=True)
+    py_g = CognitiveGraph(enable_native_substrate=False)
+    for g in (rs_g, py_g):
+        for nid in ("A", "B", "C"):
+            g.add_node(GoalNode(id=nid))
+        g.add_edge(
+            HCIREdge(
+                id="ab",
+                edge_type=HCIREdgeType.CAUSES,
+                sources=["A"],
+                targets=["B"],
+                weight=1.0,
+            )
+        )
+
+    assert rs_g.native_adapter is not None
+    # Native Wasserman-Faust (0.5) vs raw closeness (1.0)
+    assert rs_g.native_adapter.closeness_centrality("A") == pytest.approx(0.5, abs=1e-12)
+    assert cent.closeness_centrality(rs_g, "A") == pytest.approx(1.0, abs=1e-12)
+    assert cent.closeness_centrality(py_g, "A") == pytest.approx(1.0, abs=1e-12)
+
+    # Compare against pure-Python oracle with native functions explicitly disabled!
+    monkeypatch.setattr(na, "_native_closeness_centrality", None)
+    monkeypatch.setattr(cent, "_native_closeness_centrality", None)
+    assert rs_g.native_adapter.closeness_centrality("A") == pytest.approx(0.5, abs=1e-12)
+    assert cent.closeness_centrality(py_g, "A") == pytest.approx(1.0, abs=1e-12)

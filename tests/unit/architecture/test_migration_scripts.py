@@ -10,6 +10,7 @@ import sys
 
 from scripts.compare_python_rust_parity import (
     REQUIRED_S3_REPLAY_TESTS,
+    compute_parity_verdict,
     evaluate_native_replay_status,
 )
 from scripts.generate_migration_current import (
@@ -427,6 +428,36 @@ def test_row_level_backlog_generation_preserves_every_unresolved_row(
     assert bl["by_category"]["open_architecture_gate"] == 1
     assert bl["by_category"]["test_port"] == 3355
     assert summary["backlog_summary"]["total_backlog_rows"] == bl["total_backlog_rows"]
+
+
+def test_compute_parity_verdict_optional_required_oracle_matrix() -> None:
+    """A01: report verdict, status, and exit code agree across all 12 combinations."""
+    cases = [
+        # (require_oracle, oracle_ok, diffs, replay_status, expect_ok, expect_status, expect_rc)
+        (False, False, [], "VERIFIED_NATIVE_S3_EXECUTED", True, "SMOKE_ONLY_ORACLE_ABSENT", 0),
+        (False, False, [], "UNVERIFIED_MISSING_S3_EVIDENCE", False, "SMOKE_ONLY_ORACLE_ABSENT", 1),
+        (False, True, [], "VERIFIED_NATIVE_S3_EXECUTED", True, "PASS", 0),
+        (False, True, [], "UNVERIFIED_MISSING_S3_EVIDENCE", False, "PASS", 1),
+        (False, True, ["diff"], "VERIFIED_NATIVE_S3_EXECUTED", False, "FAIL", 1),
+        (False, True, ["diff"], "UNVERIFIED_MISSING_S3_EVIDENCE", False, "FAIL", 1),
+        (True, False, [], "VERIFIED_NATIVE_S3_EXECUTED", False, "BLOCKED_NO_ORACLE", 3),
+        (True, False, [], "UNVERIFIED_MISSING_S3_EVIDENCE", False, "BLOCKED_NO_ORACLE", 3),
+        (True, True, [], "VERIFIED_NATIVE_S3_EXECUTED", True, "PASS", 0),
+        (True, True, [], "UNVERIFIED_MISSING_S3_EVIDENCE", False, "PASS", 1),
+        (True, True, ["diff"], "VERIFIED_NATIVE_S3_EXECUTED", False, "FAIL", 1),
+        (True, True, ["diff"], "UNVERIFIED_MISSING_S3_EVIDENCE", False, "FAIL", 1),
+    ]
+    for req, o_ok, diffs, rep_st, exp_ok, exp_st, exp_rc in cases:
+        got_ok, got_st, got_rc = compute_parity_verdict(
+            native_smoke_ok=True,
+            py_free_ok=True,
+            neg_ok=True,
+            native_replay_status=rep_st,
+            oracle_ok=o_ok,
+            require_oracle=req,
+            parity_diffs=diffs,
+        )
+        assert (got_ok, got_st, got_rc) == (exp_ok, exp_st, exp_rc)
 
 
 def test_comparator_main_propagates_unverified_native_replay_to_exit_code(

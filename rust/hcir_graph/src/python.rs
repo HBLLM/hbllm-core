@@ -349,14 +349,18 @@ pub fn betweenness_centrality(
 }
 
 #[pyfunction]
+#[pyo3(signature = (nodes, weighted_edges, source, wasserman_faust=false))]
 pub fn closeness_centrality(
     py: Python<'_>,
     nodes: Vec<String>,
     weighted_edges: Vec<(String, String, f64)>,
     source: String,
+    wasserman_faust: bool,
 ) -> PyResult<f64> {
-    py.allow_threads(move || algorithms::closeness_centrality(&nodes, &weighted_edges, &source))
-        .map_err(pyo3::exceptions::PyValueError::new_err)
+    py.allow_threads(move || {
+        algorithms::closeness_centrality(&nodes, &weighted_edges, &source, wasserman_faust)
+    })
+    .map_err(pyo3::exceptions::PyValueError::new_err)
 }
 
 #[pyfunction]

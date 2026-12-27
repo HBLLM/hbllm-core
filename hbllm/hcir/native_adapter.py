@@ -29,12 +29,16 @@ try:
         blake3_hash as _native_blake3_hash,  # type: ignore[import-not-found,no-redef]
     )
     from hbllm_hcir_graph import (
+        closeness_centrality as _native_closeness_centrality,  # type: ignore[import-not-found,no-redef]
+    )
+    from hbllm_hcir_graph import (
         compute_transitive_reduction_pairs as _native_transitive_reduction_pairs,  # type: ignore[import-not-found,no-redef]
     )
 except ImportError:
     _PyNativeGraph = None  # type: ignore[assignment]
     _native_betweenness_centrality = None  # type: ignore[assignment]
     _native_blake3_hash = None  # type: ignore[assignment]
+    _native_closeness_centrality = None  # type: ignore[assignment]
     _native_transitive_reduction_pairs = None  # type: ignore[assignment]
 
 
@@ -628,11 +632,23 @@ class NativeGraphAdapter:
         return max(finite_dists) if finite_dists else 0.0
 
     def closeness_centrality(self, node_id: str, weight_attribute: str = "weight") -> float:
-        """Compute normalized closeness centrality for a node."""
+        """Compute Wasserman-Faust normalized closeness centrality for a node."""
         all_node_ids = list(self.all_node_ids())
         n = len(all_node_ids)
         if n <= 1 or node_id not in all_node_ids:
             return 0.0
+        if _native_closeness_centrality is not None:
+            weighted_edges: list[tuple[str, str, float]] = []
+            for nid in all_node_ids:
+                for edge in self.edges_from(nid):
+                    props = edge.get("properties") or {}
+                    w = float(props.get(weight_attribute, edge.get("weight", 1.0)))
+                    for tgt in edge.get("targets", []):
+                        if tgt in all_node_ids:
+                            weighted_edges.append((nid, tgt, w))
+            return float(
+                _native_closeness_centrality(sorted(all_node_ids), weighted_edges, node_id, True)
+            )
 
         dist, _ = self.all_pairs_shortest_paths(weight_attribute=weight_attribute)
         reachable_dists = [

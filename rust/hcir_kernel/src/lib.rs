@@ -60,6 +60,7 @@ pub use store::{
 pub use tiers::{
     BrainView, DocumentManifest, DurableEventJournal, JournalEntry, MetadataView,
     NativeOntologyStore, NativeSpanStore, PersistentGraph, PreferenceEntry, RedirectEntry,
-    ScopedPreferenceStore, SplitMergeEvent, SplitMergeKind, SymbolLifecycle, SymbolRecord,
-    TierKind, TieredWorkspaceStore, VerbatimSpan, WorkingView, RESERVED_PREFERENCE_METADATA_KEYS,
+    RedirectResolution, ScopedPreferenceStore, SplitMergeEvent, SplitMergeKind, SymbolLifecycle,
+    SymbolRecord, TierKind, TieredWorkspaceStore, VerbatimSpan, WorkingView,
+    RESERVED_PREFERENCE_METADATA_KEYS,
 };

@@ -119,7 +119,7 @@ def closeness_centrality(graph: Any, node_id: str, weight_attr: str = "weight") 
             for s in sources:
                 for t in targets:
                     weighted_edges.append((str(s), str(t), w))
-        return float(_native_closeness_centrality(all_nodes, weighted_edges, node_id))
+        return float(_native_closeness_centrality(all_nodes, weighted_edges, node_id, False))
     dist, _ = dijkstra(graph, node_id, weight_attr=weight_attr)
     finite_dists = [d for v, d in dist.items() if v != node_id and d < float("inf")]
     if not finite_dists:

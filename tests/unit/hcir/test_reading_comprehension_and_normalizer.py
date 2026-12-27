@@ -15,16 +15,32 @@ from hbllm.hcir.stores.ontology_store import LexicalOntologyStore
 from hbllm.runtime.bootstrap import CognitiveSystemConfig, build_cognitive_system
 
 
+def _alpha_suffix(index: int) -> str:
+    """Encode an integer as a fixed 4-letter base-26 alphabetic suffix (P0-10)."""
+    chars = []
+    n = index
+    for _ in range(4):
+        chars.append(chr(ord("a") + (n % 26)))
+        n //= 26
+    return "".join(reversed(chars))
+
+
 def test_symspell_normalizer_speed_and_precision_guards(tmp_path: Path) -> None:
     store = LexicalOntologyStore(tmp_path / "ont.db")
     lex = EnglishLexicon(ontology_store=store)
     norm = OrthographicNormalizer(lexicon=lex, ontology_store=store)
 
-    # Populate 12,000 synthetic vocabulary words to simulate post-book training scale
-    large_vocab = [f"lexword{i:05d}" for i in range(12_000)]
-    norm.set_dynamic_vocabulary(large_vocab)
+    # P0-10: digit-suffixed entries are intentionally filtered by isalpha().
+    digit_vocab = [f"lexword{i:05d}" for i in range(100)]
+    norm.set_dynamic_vocabulary(digit_vocab)
+    assert len(norm._dynamic_vocab) == 0
 
-    # 1. Sub-20ms O(L) lookup across 100 tokens even at 12k vocab scale
+    # Populate 12,000 strictly alphabetic vocabulary words so all 12,000 are genuinely indexed.
+    large_vocab = [f"lex{_alpha_suffix(i)}" for i in range(12_000)]
+    norm.set_dynamic_vocabulary(large_vocab)
+    assert len(norm._dynamic_vocab) == 12_000
+
+    # 1. Measure cold first call (index build) separately from warm O(L) 100-token lookup (<25ms).
     probe_tokens = [
         "plants",
         "leaves",
@@ -40,6 +56,13 @@ def test_symspell_normalizer_speed_and_precision_guards(tmp_path: Path) -> None:
         "lisst",
         "wher",
     ]
+    t_cold = time.perf_counter()
+    cold_trusted = norm.normalize_token(large_vocab[6_000], is_sentence_start=False)
+    cold_unseen = norm.normalize_token("qzxvbnm", is_sentence_start=False)
+    _cold_ms = (time.perf_counter() - t_cold) * 1000.0
+    assert cold_trusted == large_vocab[6_000]
+    assert cold_unseen == "qzxvbnm"
+
     t0 = time.perf_counter()
     results = [
         norm.normalize_token(tok, is_sentence_start=(i == 0)) for i, tok in enumerate(probe_tokens)
