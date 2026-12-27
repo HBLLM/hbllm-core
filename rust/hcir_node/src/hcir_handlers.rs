@@ -657,47 +657,52 @@ pub fn dispatch_catalog_http_real_with_content_type(
                         }
                         let mut session_turns = 0usize;
                         let mut history_persisted = false;
-                        if let Ok(mut port) = open_port(state, grant) {
-                            let idem = req.idempotency_key.clone();
-                            let user_txt = req.text_query.clone();
-                            let asst_txt = answer_text.clone();
-                            let plan_c = response_plan_json.clone();
-                            let rev_after = receipt.turn.revision_after;
-                            let sid = session_id.to_string();
-                            match port.mutate_operational(|ops| {
-                                let hist = ops.session_history.entry(sid.clone()).or_default();
-                                if !hist.iter().any(|e| {
-                                    e.get("idempotency_key").and_then(|v| v.as_str())
-                                        == Some(idem.as_str())
-                                }) {
-                                    hist.push(serde_json::json!({
-                                        "idempotency_key": idem,
-                                        "user": user_txt,
-                                        "assistant": asst_txt,
-                                        "response_plan": plan_c,
-                                        "revision_after": rev_after,
-                                        "context_resolved": context_resolved,
-                                    }));
-                                    if hist.len() > 32 {
-                                        let drop_n = hist.len() - 32;
-                                        hist.drain(0..drop_n);
+                        let can_persist_history =
+                            require_permission(grant, crate::auth::OperationPermission::GraphWrite)
+                                .is_ok();
+                        if can_persist_history {
+                            if let Ok(mut port) = open_port(state, grant) {
+                                let idem = req.idempotency_key.clone();
+                                let user_txt = req.text_query.clone();
+                                let asst_txt = answer_text.clone();
+                                let plan_c = response_plan_json.clone();
+                                let rev_after = receipt.turn.revision_after;
+                                let sid = session_id.to_string();
+                                match port.mutate_operational(|ops| {
+                                    let hist = ops.session_history.entry(sid.clone()).or_default();
+                                    if !hist.iter().any(|e| {
+                                        e.get("idempotency_key").and_then(|v| v.as_str())
+                                            == Some(idem.as_str())
+                                    }) {
+                                        hist.push(serde_json::json!({
+                                            "idempotency_key": idem,
+                                            "user": user_txt,
+                                            "assistant": asst_txt,
+                                            "response_plan": plan_c,
+                                            "revision_after": rev_after,
+                                            "context_resolved": context_resolved,
+                                        }));
+                                        if hist.len() > 32 {
+                                            let drop_n = hist.len() - 32;
+                                            hist.drain(0..drop_n);
+                                        }
                                     }
-                                }
-                                Ok(hist.len())
-                            }) {
-                                Ok(n) => {
-                                    session_turns = n;
-                                    history_persisted = true;
-                                }
-                                Err(e) => {
-                                    return HttpReply::json(
-                                        500,
-                                        "Internal Server Error",
-                                        &serde_json::json!({
-                                            "error": format!("session history persist failed: {e}"),
-                                            "history_persisted": false,
-                                        }),
-                                    );
+                                    Ok(hist.len())
+                                }) {
+                                    Ok(n) => {
+                                        session_turns = n;
+                                        history_persisted = true;
+                                    }
+                                    Err(e) => {
+                                        return HttpReply::json(
+                                            500,
+                                            "Internal Server Error",
+                                            &serde_json::json!({
+                                                "error": format!("session history persist failed: {e}"),
+                                                "history_persisted": false,
+                                            }),
+                                        );
+                                    }
                                 }
                             }
                         }
