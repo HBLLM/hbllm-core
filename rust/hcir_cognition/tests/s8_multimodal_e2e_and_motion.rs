@@ -14,8 +14,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use hbllm_hcir_cognition::video_decoder::decode_video_vfr_native;
 use hbllm_hcir_cognition::video_motion::{
-    get_stream_state, StreamingDecodeOptions, VideoClipPacket, VideoFramePixel, VideoStreamConfig,
-    VideoStreamSession, MAX_RETAINED_STREAM_SEQ,
+    get_stream_state, predict_track_suffix, StreamingDecodeOptions, TrackSample2D, VideoClipPacket,
+    VideoFramePixel, VideoStreamConfig, VideoStreamSession, MAX_RETAINED_STREAM_SEQ,
 };
 use hbllm_hcir_cognition::video_pattern::evaluate_prefix_forecast;
 use hbllm_hcir_cognition::{
@@ -265,12 +265,49 @@ fn s8_end_to_end_developmental_learning_naming_correction_and_isolation() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn mk_sample(seq: u64, pts_ms: i64, cx: f64, cy: f64, interpolated: bool) -> TrackSample2D {
+    TrackSample2D {
+        pts_ms,
+        frame_seq: seq,
+        cx,
+        cy,
+        radius_px: 3.0,
+        mean_rgb: [220.0, 20.0, 20.0],
+        uncertainty_px: 0.5,
+        interpolated,
+        cut_epoch: 0,
+        frame_digest: format!("dig-{seq}"),
+    }
+}
+
+fn ade_fde(pred: &[(i64, f64, f64)], truth: &[(i64, f64, f64)]) -> (f64, f64) {
+    let mut sum = 0.0;
+    let mut fde = 0.0;
+    for (p, t) in pred.iter().zip(truth.iter()) {
+        let d = ((p.1 - t.1).powi(2) + (p.2 - t.2).powi(2)).sqrt();
+        sum += d;
+        fde = d;
+    }
+    (sum / (pred.len().max(1) as f64), fde)
+}
+
 #[test]
-fn s8_ffmpeg_vfr_native_pts_and_prefix_forecast_baselines() {
+fn s8_decoder_vfr_native_pts_requires_ffmpeg_ffprobe() {
+    let require_decoder = std::env::var("HBLLM_REQUIRE_FFMPEG_DECODER").as_deref() == Ok("1");
+    let has_ffmpeg = Command::new("ffmpeg").arg("-version").output().is_ok();
+    let has_ffprobe = Command::new("ffprobe").arg("-version").output().is_ok();
+    if !has_ffmpeg || !has_ffprobe {
+        assert!(
+            !require_decoder,
+            "HBLLM_REQUIRE_FFMPEG_DECODER=1 but ffmpeg={has_ffmpeg} ffprobe={has_ffprobe}"
+        );
+        eprintln!("SKIPPED_OPTIONAL_NO_FFMPEG_OR_FFPROBE: excluded from release proof");
+        return;
+    }
     let dir = temp_dir("vfr_pts");
-    let mp4 = dir.join("vfr_test.mp4");
-    // Synthesize a small variable-frame-rate clip via ffmpeg (non-uniform frame timestamps).
-    let gen = Command::new("ffmpeg")
+    let mp4 = dir.join("vfr_test.mkv");
+    // Synthesize a genuine uneven-interval variable-frame-rate clip: 0, 100ms, 300ms, 800ms.
+    let st = Command::new("ffmpeg")
         .args([
             "-y",
             "-v",
@@ -278,89 +315,198 @@ fn s8_ffmpeg_vfr_native_pts_and_prefix_forecast_baselines() {
             "-f",
             "lavfi",
             "-i",
-            "color=c=red:s=16x16:d=0.6:r=10",
+            "color=c=red:s=16x16:d=1.0:r=10",
             "-vf",
             "setpts=if(eq(N\\,0)\\,0\\,if(eq(N\\,1)\\,0.1/TB\\,if(eq(N\\,2)\\,0.35/TB\\,0.8/TB)))",
-            "-vsync",
-            "0",
+            "-fps_mode",
+            "passthrough",
             "-frames:v",
             "4",
             "-c:v",
             "libx264",
+            "-bf",
+            "0",
             "-pix_fmt",
             "yuv420p",
             &mp4.to_string_lossy(),
         ])
-        .status();
-    if let Ok(st) = gen {
-        if st.success() && mp4.exists() {
-            let cancel = AtomicBool::new(false);
-            let (pkt, usage) = decode_video_vfr_native(
-                &mp4,
-                None,
-                None,
-                &StreamingDecodeOptions {
-                    fps: 10.0,
-                    max_frames: 16,
-                    width: 16,
-                    height: 16,
-                    max_decoded_bytes: 1024 * 1024,
-                    timeout_ms: 10_000,
-                    pts_offset_ms: 0,
-                    stream_id: "vfr-1".into(),
-                    source_clock: "media".into(),
-                },
-                &cancel,
-            )
-            .unwrap();
-            assert!(!usage.resampling_applied);
-            assert!(pkt.time_base_num > 0 && pkt.time_base_den > 0);
-            assert_eq!(usage.resample_map.len(), pkt.frames.len());
-            assert!(pkt.frames.len() >= 2);
-            for w in pkt.frames.windows(2) {
-                assert!(w[1].pts_ms >= w[0].pts_ms, "PTS must be monotonic");
-            }
-        }
-    }
-
-    // Prefix-only forecast vs last-position and constant-velocity baselines!
-    // Constant-velocity truth: x(t) = 10 + 0.02 * t_ms, y = 5.
-    let truth: Vec<(i64, f64, f64)> = vec![(1000, 30.0, 5.0), (1500, 40.0, 5.0), (2000, 50.0, 5.0)];
-    let prefix = [(0i64, 10.0, 5.0), (500i64, 20.0, 5.0)];
-    let last_pos_pred: Vec<(i64, f64, f64)> = truth
-        .iter()
-        .map(|(t, _, _)| (*t, prefix.last().unwrap().1, prefix.last().unwrap().2))
-        .collect();
-    let vx = (prefix[1].1 - prefix[0].1) / ((prefix[1].0 - prefix[0].0) as f64);
-    let vy = (prefix[1].2 - prefix[0].2) / ((prefix[1].0 - prefix[0].0) as f64);
-    let cv_pred: Vec<(i64, f64, f64)> = truth
-        .iter()
-        .map(|(t, _, _)| {
-            let dt = (*t - prefix[1].0) as f64;
-            (t.to_owned(), prefix[1].1 + vx * dt, prefix[1].2 + vy * dt)
-        })
-        .collect();
-    let eval_last =
-        evaluate_prefix_forecast(&last_pos_pred, &truth, 0.0, 0.0, 0.5, false, 10.0, 1.0).unwrap();
-    let eval_cv =
-        evaluate_prefix_forecast(&cv_pred, &truth, 0.0, 0.0, 0.5, false, 10.0, 1.0).unwrap();
+        .status()
+        .expect("ffmpeg must start");
     assert!(
-        eval_cv.pos_error_px < eval_last.pos_error_px,
-        "constant-velocity baseline ({}) must beat last-position ({}) on linear motion",
-        eval_cv.pos_error_px,
-        eval_last.pos_error_px
+        st.success() && mp4.exists(),
+        "ffmpeg clip generation failed: {st}"
     );
-    // Altering hidden suffix truth changes error ONLY, never the prefix-derived cv_pred!
-    let cv_pred_recomputed: Vec<(i64, f64, f64)> = vec![1000, 1500, 2000]
-        .into_iter()
-        .map(|t| {
-            let dt = (t - prefix[1].0) as f64;
-            (t, prefix[1].1 + vx * dt, prefix[1].2 + vy * dt)
-        })
-        .collect();
-    assert_eq!(cv_pred, cv_pred_recomputed);
 
+    // Independent ffprobe decoded-frame ground-truth timing (presentation order).
+    let probe_out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=time_base:frame=pts",
+            "-of",
+            "json",
+            &mp4.to_string_lossy(),
+        ])
+        .output()
+        .expect("ffprobe must start");
+    assert!(probe_out.status.success(), "ffprobe failed");
+    let probe_json: serde_json::Value = serde_json::from_slice(&probe_out.stdout).unwrap();
+    let tb_str = probe_json["streams"][0]["time_base"].as_str().unwrap();
+    let (tb_n, tb_d) = tb_str.split_once('/').unwrap();
+    let tick_ms = (tb_n.parse::<f64>().unwrap() * 1000.0) / tb_d.parse::<f64>().unwrap();
+    let ref_pts_ms: Vec<i64> = probe_json["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["pts"].as_i64().unwrap() as f64 * tick_ms).round() as i64)
+        .collect();
+    assert_eq!(
+        ref_pts_ms.len(),
+        4,
+        "expected 4 decoded VFR frames: {ref_pts_ms:?}"
+    );
+
+    let cancel = AtomicBool::new(false);
+    let base_opts = StreamingDecodeOptions {
+        fps: 10.0,
+        max_frames: 16,
+        width: 16,
+        height: 16,
+        max_decoded_bytes: 1024 * 1024,
+        timeout_ms: 10_000,
+        pts_offset_ms: 0,
+        stream_id: "vfr-1".into(),
+        source_clock: "media".into(),
+    };
+    let (pkt, usage) = decode_video_vfr_native(&mp4, None, None, &base_opts, &cancel).unwrap();
+    assert!(!usage.resampling_applied);
+    assert_eq!(pkt.frames.len(), ref_pts_ms.len());
+    assert_eq!(usage.resample_map.len(), pkt.frames.len());
+    let tol_ms = tick_ms.ceil().max(1.0) as i64;
+    for (f, &exp_ms) in pkt.frames.iter().zip(ref_pts_ms.iter()) {
+        assert!(
+            (f.pts_ms - exp_ms).abs() <= tol_ms,
+            "decoded pts {} deviated from ffprobe {} beyond 1 tick ({tol_ms}ms)",
+            f.pts_ms,
+            exp_ms
+        );
+    }
+    let gaps: Vec<i64> = pkt
+        .frames
+        .windows(2)
+        .map(|w| w[1].pts_ms - w[0].pts_ms)
+        .collect();
+    let min_gap = *gaps.iter().min().unwrap();
+    let max_gap = *gaps.iter().max().unwrap();
+    assert!(
+        max_gap - min_gap >= 100,
+        "VFR intervals must be genuinely uneven (constant-rate replacement must fail): gaps={gaps:?}"
+    );
+
+    // Offset check (+500ms) and truncation check (max_frames=2).
+    let (pkt_off, _) = decode_video_vfr_native(
+        &mp4,
+        None,
+        None,
+        &StreamingDecodeOptions {
+            pts_offset_ms: 500,
+            ..base_opts.clone()
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(pkt_off.frames[0].pts_ms, pkt.frames[0].pts_ms + 500);
+    let (pkt_trunc, _) = decode_video_vfr_native(
+        &mp4,
+        None,
+        None,
+        &StreamingDecodeOptions {
+            max_frames: 2,
+            ..base_opts
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(pkt_trunc.frames.len(), 2);
+
+    println!(
+        "s8_decoder_vfr: evidence_class=decoded_video_evidence frames={} gaps_ms={:?} tick_ms={:.3}",
+        pkt.frames.len(),
+        gaps,
+        tick_ms
+    );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn s8_production_prefix_predictor_vs_baselines_turning_and_occlusion() {
+    // Call the REAL production Rust `predict_track_suffix` twice on identical prefix +
+    // completely different withheld suffixes -> outputs MUST be bit-for-bit identical!
+    let prefix = vec![
+        mk_sample(0, 0, 10.0, 5.0, false),
+        mk_sample(1, 250, 15.0, 5.0, false),
+        mk_sample(2, 500, 20.0, 5.0, false),
+        mk_sample(3, 750, 25.0, 5.0, false),
+    ];
+    let future_pts = [1000i64, 1250, 1500];
+    let truth_linear = vec![(1000, 30.0, 5.0), (1250, 35.0, 5.0), (1500, 40.0, 5.0)];
+    let truth_turn = vec![(1000, 30.0, 8.0), (1250, 32.0, 15.0), (1500, 30.0, 25.0)];
+
+    let mut combined_a = prefix.clone();
+    combined_a.extend(
+        truth_linear
+            .iter()
+            .enumerate()
+            .map(|(i, &(t, x, y))| mk_sample(4 + i as u64, t, x, y, false)),
+    );
+    let mut combined_b = prefix.clone();
+    combined_b.extend(
+        truth_turn
+            .iter()
+            .enumerate()
+            .map(|(i, &(t, x, y))| mk_sample(4 + i as u64, t, x, y, false)),
+    );
+    let pred_a = predict_track_suffix(&combined_a, prefix.len(), &future_pts, 0.5, 0.5).unwrap();
+    let pred_b = predict_track_suffix(&combined_b, prefix.len(), &future_pts, 0.5, 0.5).unwrap();
+    assert_eq!(
+        pred_a, pred_b,
+        "production predict_track_suffix MUST be invariant to withheld suffix"
+    );
+
+    let last_pos: Vec<(i64, f64, f64)> = future_pts.iter().map(|&t| (t, 25.0, 5.0)).collect();
+    let cv_base: Vec<(i64, f64, f64)> = future_pts
+        .iter()
+        .map(|&t| (t, 25.0 + 0.02 * ((t - 750) as f64), 5.0))
+        .collect();
+    let (prod_lin_ade, prod_lin_fde) = ade_fde(&pred_a, &truth_linear);
+    let (last_lin_ade, last_lin_fde) = ade_fde(&last_pos, &truth_linear);
+    let (cv_lin_ade, _) = ade_fde(&cv_base, &truth_linear);
+    let (prod_turn_ade, prod_turn_fde) = ade_fde(&pred_b, &truth_turn);
+    let eval_prod =
+        evaluate_prefix_forecast(&pred_a, &truth_linear, 0.0, 0.0, 0.5, false, 10.0, 1.0).unwrap();
+    assert!(
+        prod_lin_ade < last_lin_ade,
+        "production predictor ADE ({prod_lin_ade}) must beat last-position ({last_lin_ade}) on linear motion"
+    );
+    assert!(eval_prod.pos_error_px.is_finite());
+
+    // Occluded prefix (only 1 measured + 2 interpolated samples) -> predictor MUST abstain (Err)!
+    let occluded = vec![
+        mk_sample(0, 0, 10.0, 5.0, false),
+        mk_sample(1, 250, 15.0, 5.0, true),
+        mk_sample(2, 500, 20.0, 5.0, true),
+    ];
+    let occ_res = predict_track_suffix(&occluded, occluded.len(), &future_pts, 0.5, 0.5);
+    assert!(
+        occ_res.is_err(),
+        "occluded prefix with <2 measured samples must abstain: {occ_res:?}"
+    );
+    println!(
+        "s8_prefix_eval: evidence_class=synthetic_track_evaluation horizon_ms=750 coverage=3/3 abstentions_occluded=1 lin_ade_prod={prod_lin_ade:.3} lin_fde_prod={prod_lin_fde:.3} lin_ade_last={last_lin_ade:.3} lin_fde_last={last_lin_fde:.3} lin_ade_cv={cv_lin_ade:.3} turn_ade_prod={prod_turn_ade:.3} turn_fde_prod={prod_turn_fde:.3}"
+    );
 }
 
 #[test]
@@ -436,19 +582,22 @@ fn s8_ten_times_replay_window_concurrent_long_stream() {
     let st_b = h_b.join().unwrap();
     let elapsed_ms = t0.elapsed().as_millis();
     let fps = (total + MAX_RETAINED_STREAM_SEQ + 1024) as f64 / (elapsed_ms.max(1) as f64 / 1000.0);
+    let state_bytes_a = serde_json::to_vec(&st_a).unwrap().len();
     println!(
-        "s8_10x_stream: total_frames={} elapsed_ms={} throughput_fps={:.1} retained_a={} floor_a={:?}",
+        "s8_10x_stream: total_frames={} elapsed_ms={} throughput_fps={:.1} retained_a={} state_bytes_a={} floor_a={:?}",
         total + MAX_RETAINED_STREAM_SEQ + 1024,
         elapsed_ms,
         fps,
         st_a.seq_to_digest.len(),
+        state_bytes_a,
         st_a.replay_floor_seq
     );
     assert!(st_a.seq_to_digest.len() <= MAX_RETAINED_STREAM_SEQ);
     assert!(st_b.seq_to_digest.len() <= MAX_RETAINED_STREAM_SEQ);
     assert!(st_a.replay_floor_seq.is_some());
 
-    // Reopen stream A and verify evicted sequence returns replay_too_old!
+    // Reopen stream A and verify evicted sequence returns replay_too_old AND changed-payload
+    // retry of an in-window sequence rejects cleanly!
     let mut rt_a2 = open_rt(&dir, "t_s8", "w_a");
     let sess_r = VideoStreamSession::new(VideoStreamConfig {
         max_buffered_frames: 1024,
@@ -469,6 +618,27 @@ fn s8_ten_times_replay_window_concurrent_long_stream() {
         )
         .unwrap_err();
     assert!(format!("{err:?}").contains("replay_too_old"), "{err:?}");
+    let mut bad_frame = frame(floor);
+    bad_frame.rgba.fill(123);
+    let conflict_err = sess_r
+        .ingest_clip(
+            &mut rt_a2,
+            &VideoClipPacket {
+                stream_id: "long-a".into(),
+                frames: vec![bad_frame],
+                max_frames: 1024,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            conflict_err,
+            hbllm_hcir_cognition::video_motion::VideoError::Conflict(_)
+        ),
+        "changed-payload retry in window must reject with Conflict: {conflict_err:?}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

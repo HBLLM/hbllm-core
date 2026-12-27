@@ -89,7 +89,7 @@ fn probe_source_timing(
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=time_base:packet=pts",
+            "stream=time_base:frame=pts",
             "-of",
             "json",
             &video_path.to_string_lossy(),
@@ -137,15 +137,14 @@ fn probe_source_timing(
     })?;
     let (tb_num, tb_den) = parse_rational_time_base(tb_str)
         .ok_or_else(|| VideoError::InvalidFrame(format!("invalid ffprobe time_base {tb_str:?}")))?;
-    let mut pts_list: Vec<i64> = val["packets"]
+    let mut pts_list: Vec<i64> = val["frames"]
         .as_array()
         .map(|arr| {
             arr.iter()
-                .filter_map(|p| p.get("pts").and_then(|x| x.as_i64()))
+                .filter_map(|f| f.get("pts").and_then(|x| x.as_i64()))
                 .collect()
         })
         .unwrap_or_default();
-    pts_list.sort_unstable();
     pts_list.truncate(max_frames);
     Ok((tb_num, tb_den, pts_list))
 }
