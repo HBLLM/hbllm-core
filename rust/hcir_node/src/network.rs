@@ -121,6 +121,7 @@ impl FederationNode {
             (SignalingState::Idle, SignalingState::OfferSent)
                 | (SignalingState::OfferSent, SignalingState::AnswerReceived)
                 | (SignalingState::AnswerReceived, SignalingState::Connected)
+                | (SignalingState::Closed, SignalingState::OfferSent)
                 | (_, SignalingState::Closed)
         );
         if !allowed {
@@ -128,5 +129,46 @@ impl FederationNode {
         }
         self.signaling.insert(session_id.to_string(), next);
         Ok(next)
+    }
+
+    pub fn signaling_state(&self, session_id: &str) -> SignalingState {
+        self.signaling
+            .get(session_id)
+            .copied()
+            .unwrap_or(SignalingState::Idle)
+    }
+
+    /// Controlled loopback offer/answer + bounded payload transfer (`W03`).
+    /// Never pretends an external ICE/TURN peer transport is connected.
+    pub fn negotiate_loopback(
+        &mut self,
+        session_id: &str,
+        offer_sdp: &str,
+        answer_sdp: &str,
+        payload: &[u8],
+    ) -> Result<serde_json::Value, String> {
+        if session_id.trim().is_empty()
+            || offer_sdp.trim().is_empty()
+            || answer_sdp.trim().is_empty()
+        {
+            return Err("session_id, offer_sdp, and answer_sdp required".into());
+        }
+        if payload.len() > 64 * 1024 {
+            self.dropped_overflow_count = self.dropped_overflow_count.saturating_add(1);
+            return Err("loopback transfer exceeds 64 KiB backpressure limit".into());
+        }
+        self.signaling_transition(session_id, SignalingState::OfferSent)?;
+        self.signaling_transition(session_id, SignalingState::AnswerReceived)?;
+        self.signaling_transition(session_id, SignalingState::Connected)?;
+        let digest = blake3::hash(payload).to_hex().to_string();
+        Ok(serde_json::json!({
+            "session_id": session_id,
+            "state": "connected",
+            "transport_mode": "loopback_controlled",
+            "offer_digest": blake3::hash(offer_sdp.as_bytes()).to_hex().to_string(),
+            "answer_digest": blake3::hash(answer_sdp.as_bytes()).to_hex().to_string(),
+            "bytes_transferred": payload.len(),
+            "payload_digest": digest,
+        }))
     }
 }

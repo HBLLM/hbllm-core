@@ -374,7 +374,7 @@ fn concurrent_http_410_retirements_real_handlers_ws_transport_and_mobile_bridge(
     assert_eq!(cjson["durable"], true);
     assert!(cjson["hcir_receipt"]["turn"]["receipt_digest"].is_string());
 
-    // MCP tools/list exposes all 83 active capabilities & tools/call executes math.eval.
+    // MCP tools/list exposes all 83 active capabilities + 8 canonical hbllm_* tools (91 total).
     let (mlc, mlbody) = http_req_body(
         addr,
         "POST",
@@ -384,7 +384,9 @@ fn concurrent_http_410_retirements_real_handlers_ws_transport_and_mobile_bridge(
     );
     assert_eq!(mlc, 200);
     let mljson: serde_json::Value = serde_json::from_str(&mlbody).unwrap();
-    assert_eq!(mljson["result"]["count"], 83);
+    assert_eq!(mljson["result"]["capability_count"], 83);
+    assert_eq!(mljson["result"]["hbllm_tool_count"], 8);
+    assert_eq!(mljson["result"]["count"], 91);
     let (mcc, mcbody) = http_req_body(
         addr,
         "POST",
@@ -420,21 +422,33 @@ fn concurrent_http_410_retirements_real_handlers_ws_transport_and_mobile_bridge(
         "headers: {headers}"
     );
     assert!(headers.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+    // W03 typed WS protocol: non-JSON rejected (no fake echo), ping -> pong, turn -> partial then final!
     ws.write_all(&encode_masked_client_text_frame("ping-chat"))
         .unwrap();
     ws.flush().unwrap();
-    let echoed_json: serde_json::Value =
+    let bad_json: serde_json::Value =
         serde_json::from_str(&read_server_text_frame(&mut reader)).unwrap();
-    assert_eq!(echoed_json["echo"], "ping-chat");
-    assert_eq!(echoed_json["tenant_id"], "tA");
+    assert_eq!(bad_json["type"], "error");
+    assert_eq!(bad_json["code"], "invalid_json");
+
+    ws.write_all(&encode_masked_client_text_frame(r#"{"op":"ping"}"#))
+        .unwrap();
+    ws.flush().unwrap();
+    let pong_json: serde_json::Value =
+        serde_json::from_str(&read_server_text_frame(&mut reader)).unwrap();
+    assert_eq!(pong_json["op"], "pong");
 
     let ws_turn = r#"{"op":"turn","idempotency_key":"ws-t1","text":"hi ws"}"#;
     ws.write_all(&encode_masked_client_text_frame(ws_turn))
         .unwrap();
     ws.flush().unwrap();
+    let ws_turn_partial: serde_json::Value =
+        serde_json::from_str(&read_server_text_frame(&mut reader)).unwrap();
+    assert_eq!(ws_turn_partial["type"], "partial");
     let ws_turn_resp: serde_json::Value =
         serde_json::from_str(&read_server_text_frame(&mut reader)).unwrap();
     assert_eq!(ws_turn_resp["op"], "turn");
+    assert_eq!(ws_turn_resp["type"], "final");
     assert!(ws_turn_resp["receipt"]["turn"]["receipt_digest"].is_string());
     let _ = ws.write_all(&[0x88, 0x80, 0, 0, 0, 0]);
     drop(ws);

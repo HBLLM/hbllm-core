@@ -49,6 +49,24 @@ pub fn partition_snapshot_path(data_dir: &Path, partition: &Partition) -> PathBu
     data_dir.join(format!("ws_{}.snap", &digest[..32]))
 }
 
+/// Durable scoped agent delegation job persisted inside `WorkspaceOperationalState` (`W03`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentDelegationJob {
+    pub job_id: String,
+    pub agent_id: String,
+    pub task: String,
+    pub status: String,
+    pub narrowed_scopes: Vec<String>,
+    pub deadline_ms: u64,
+    pub step_budget: u64,
+    pub idempotency_key: Option<String>,
+    pub payload_digest: String,
+    pub receipt_digest: String,
+    pub worker_claim_token: Option<String>,
+    pub result: Option<serde_json::Value>,
+    pub created_at_ms: u64,
+}
+
 /// Non-cognitive partition index persisted to `<data_dir>/admin_directory.json`
 /// solely for admin enumeration (`GET /v1/admin/tenants`, `/v1/admin/interventions`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -72,6 +90,8 @@ pub struct WorkspaceOperationalState {
     pub receipt_inbox: DurableReceiptInbox,
     #[serde(default)]
     pub agents: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub agent_jobs: BTreeMap<String, AgentDelegationJob>,
     #[serde(default)]
     pub modality_buffers: BTreeMap<String, Vec<serde_json::Value>>,
     #[serde(default)]
@@ -503,6 +523,72 @@ impl ScopedWorkspacePort {
 
     pub fn get_emotion(&self) -> Result<Option<EmotionEntry>, String> {
         Ok(self.read_operational()?.emotion)
+    }
+
+    /// Claim an accepted agent delegation job with a worker claim token (`W03`).
+    pub fn claim_agent_job(
+        &mut self,
+        job_id: &str,
+        worker_claim_token: &str,
+        now_ms: u64,
+    ) -> Result<AgentDelegationJob, String> {
+        let jid = job_id.to_string();
+        let tok = worker_claim_token.to_string();
+        self.mutate_operational(move |ops| {
+            let job = ops
+                .agent_jobs
+                .get_mut(&jid)
+                .ok_or_else(|| format!("unknown job_id {jid:?}"))?;
+            if now_ms > job.deadline_ms {
+                job.status = "timed_out".to_string();
+                return Err("job deadline exceeded".to_string());
+            }
+            if job.status != "accepted" {
+                return Err(format!("job in state {:?} cannot be claimed", job.status));
+            }
+            job.status = "claimed".to_string();
+            job.worker_claim_token = Some(tok);
+            Ok(job.clone())
+        })
+    }
+
+    /// Complete a claimed agent delegation job with verified output (`W03`).
+    pub fn complete_agent_job(
+        &mut self,
+        job_id: &str,
+        worker_claim_token: &str,
+        output: serde_json::Value,
+    ) -> Result<AgentDelegationJob, String> {
+        let jid = job_id.to_string();
+        let tok = worker_claim_token.to_string();
+        self.mutate_operational(move |ops| {
+            let job = ops
+                .agent_jobs
+                .get_mut(&jid)
+                .ok_or_else(|| format!("unknown job_id {jid:?}"))?;
+            if job.status != "claimed" || job.worker_claim_token.as_deref() != Some(tok.as_str()) {
+                return Err("invalid claim token or job state".to_string());
+            }
+            job.status = "completed".to_string();
+            job.result = Some(output);
+            Ok(job.clone())
+        })
+    }
+
+    /// Cancel a pending or claimed agent delegation job (`W03`).
+    pub fn cancel_agent_job(&mut self, job_id: &str) -> Result<AgentDelegationJob, String> {
+        let jid = job_id.to_string();
+        self.mutate_operational(move |ops| {
+            let job = ops
+                .agent_jobs
+                .get_mut(&jid)
+                .ok_or_else(|| format!("unknown job_id {jid:?}"))?;
+            if job.status == "completed" {
+                return Err("completed job cannot be cancelled".to_string());
+            }
+            job.status = "cancelled".to_string();
+            Ok(job.clone())
+        })
     }
 
     pub fn submit_training_receipt(

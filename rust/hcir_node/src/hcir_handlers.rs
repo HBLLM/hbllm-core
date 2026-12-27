@@ -1254,18 +1254,64 @@ pub fn dispatch_catalog_http_real_with_content_type(
         }
         ("POST", "/v1/synapse/webrtc/offer") => {
             let sid = extract_str(&payload, &["session_id"]).unwrap_or("default-rtc");
-            match state
-                .federation
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .signaling_transition(sid, crate::network::SignalingState::OfferSent)
-            {
-                Ok(st) => HttpReply::json(
-                    200,
-                    "OK",
-                    &serde_json::json!({"session_id": sid, "state": st}),
+            let op = extract_str(&payload, &["op"]).unwrap_or("offer");
+            let mut fed = state.federation.lock().unwrap_or_else(|e| e.into_inner());
+            match op {
+                "answer" => match fed
+                    .signaling_transition(sid, crate::network::SignalingState::AnswerReceived)
+                {
+                    Ok(st) => HttpReply::json(
+                        200,
+                        "OK",
+                        &serde_json::json!({"session_id": sid, "state": st, "transport_mode": "loopback_controlled"}),
+                    ),
+                    Err(e) => HttpReply::json(409, "Conflict", &serde_json::json!({"error": e})),
+                },
+                "connect" => match fed
+                    .signaling_transition(sid, crate::network::SignalingState::Connected)
+                {
+                    Ok(st) => HttpReply::json(
+                        200,
+                        "OK",
+                        &serde_json::json!({"session_id": sid, "state": st, "transport_mode": "loopback_controlled"}),
+                    ),
+                    Err(e) => HttpReply::json(409, "Conflict", &serde_json::json!({"error": e})),
+                },
+                "close" => match fed
+                    .signaling_transition(sid, crate::network::SignalingState::Closed)
+                {
+                    Ok(st) => HttpReply::json(
+                        200,
+                        "OK",
+                        &serde_json::json!({"session_id": sid, "state": st}),
+                    ),
+                    Err(e) => HttpReply::json(409, "Conflict", &serde_json::json!({"error": e})),
+                },
+                "loopback_transfer" => {
+                    let offer = extract_str(&payload, &["offer_sdp", "sdp"]).unwrap_or("");
+                    let answer = extract_str(&payload, &["answer_sdp"]).unwrap_or("");
+                    let data = extract_str(&payload, &["payload"]).unwrap_or("");
+                    match fed.negotiate_loopback(sid, offer, answer, data.as_bytes()) {
+                        Ok(res) => HttpReply::json(200, "OK", &res),
+                        Err(e) => {
+                            HttpReply::json(400, "Bad Request", &serde_json::json!({"error": e}))
+                        }
+                    }
+                }
+                "external" => HttpReply::json(
+                    501,
+                    "Not Implemented",
+                    &serde_json::json!({"error": "external ICE/TURN WebRTC provider unavailable", "status": "unavailable_provider"}),
                 ),
-                Err(e) => HttpReply::json(409, "Conflict", &serde_json::json!({"error": e})),
+                _ => match fed.signaling_transition(sid, crate::network::SignalingState::OfferSent)
+                {
+                    Ok(st) => HttpReply::json(
+                        200,
+                        "OK",
+                        &serde_json::json!({"session_id": sid, "state": st, "transport_mode": "loopback_controlled"}),
+                    ),
+                    Err(e) => HttpReply::json(409, "Conflict", &serde_json::json!({"error": e})),
+                },
             }
         }
         ("DELETE", "/v1/devices/{device_id}") => {

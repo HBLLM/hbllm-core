@@ -1850,77 +1850,9 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     )
                 }
             };
-            let id = req.get("id").cloned().unwrap_or(serde_json::json!(null));
-            let rpc_method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
-            let result = match rpc_method {
-                "initialize" => serde_json::json!({
-                    "protocolVersion": "2024-11-05",
-                    "serverInfo": {"name": "hbllm-node", "version": "0.1.0"},
-                    "capabilities": {"tools": {}},
-                }),
-                "tools/list" => {
-                    let tools: Vec<serde_json::Value> = state
-                        .capabilities
-                        .names()
-                        .into_iter()
-                        .filter(|n| *n != "code.python_ast")
-                        .map(|n| serde_json::json!({"name": n, "description": "Pure-Rust HCIR capability"}))
-                        .collect();
-                    serde_json::json!({"tools": tools, "count": tools.len()})
-                }
-                "tools/call" => {
-                    let params = req.get("params").cloned().unwrap_or_default();
-                    let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                    if name.is_empty() || name == "hcir_health" {
-                        serde_json::json!({"status": "ok", "runtime": "pure-rust"})
-                    } else {
-                        let args = params
-                            .get("arguments")
-                            .cloned()
-                            .unwrap_or_else(|| serde_json::json!({}));
-                        let manifest_mode = state
-                            .capabilities
-                            .preferred_mode(name)
-                            .unwrap_or(CognitiveMode::ReadOnly);
-                        // Derive mode from manifest & authenticated intent; allow callers only
-                        // to select an explicit narrower/equal mode (never silently escalate).
-                        let mode = match params.get("mode").and_then(|v| v.as_str()) {
-                            Some("read_only") => CognitiveMode::ReadOnly,
-                            Some("propose") => CognitiveMode::Propose,
-                            Some("execute") => {
-                                if matches!(manifest_mode, CognitiveMode::Execute) {
-                                    CognitiveMode::Execute
-                                } else {
-                                    manifest_mode
-                                }
-                            }
-                            Some("learn") => {
-                                if matches!(manifest_mode, CognitiveMode::Learn) {
-                                    CognitiveMode::Learn
-                                } else {
-                                    manifest_mode
-                                }
-                            }
-                            _ => manifest_mode,
-                        };
-                        let branch = match params.get("branch").and_then(|v| v.as_str()) {
-                            Some("simulation") => BranchMode::Simulation,
-                            Some("replay") => BranchMode::Replay,
-                            Some("training") => BranchMode::Training,
-                            _ => BranchMode::Live,
-                        };
-                        let out = state.execute_capability(&claims, name, branch, mode, &args);
-                        serde_json::to_value(out).unwrap_or_default()
-                    }
-                }
-                _ => serde_json::json!({"error": "unknown method"}),
-            };
-            write_json(
-                &mut stream,
-                200,
-                "OK",
-                &serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}),
-            )
+            let (http_code, rpc_resp) =
+                crate::mcp_handler::handle_mcp_request(state, &claims, &req, now_ms());
+            write_json(&mut stream, http_code, "OK", &rpc_resp)
         }
         ("POST", "/v1/documents") => {
             let claims = match verify_auth(false) {
@@ -4257,6 +4189,9 @@ fn handle_ws_session(
     grant: &VerifiedGrant,
 ) -> Result<(), String> {
     let key = grant.key();
+    let conn_id = state.next_seq();
+    let mut frame_seq: u64 = 0;
+    let mut cancelled_ids: BTreeSet<String> = BTreeSet::new();
     loop {
         let mut hdr = [0u8; 2];
         if reader.read_exact(&mut hdr).is_err() {
@@ -4264,7 +4199,7 @@ fn handle_ws_session(
         }
         if state.verify_grant_live(grant, now_ms()).is_err() {
             let err_frame = ws_encode_text_frame(
-                &serde_json::json!({"path": path, "error": "grant revoked or expired", "transport": "ws"})
+                &serde_json::json!({"path": path, "type": "error", "code": "unauthorized", "error": "grant revoked or expired", "transport": "ws"})
                     .to_string(),
             );
             let _ = stream.write_all(&err_frame);
@@ -4275,6 +4210,16 @@ fn handle_ws_session(
         let opcode = hdr[0] & 0x0F;
         if opcode == 0x08 {
             let _ = stream.write_all(&[0x88, 0x00]);
+            let _ = stream.flush();
+            break;
+        }
+        frame_seq = frame_seq.saturating_add(1);
+        if frame_seq > 1024 {
+            let bp = ws_encode_text_frame(
+                &serde_json::json!({"path": path, "type": "error", "code": "backpressure", "error": "session frame limit exceeded"})
+                    .to_string(),
+            );
+            let _ = stream.write_all(&bp);
             let _ = stream.flush();
             break;
         }
@@ -4294,6 +4239,12 @@ fn handle_ws_session(
             }
         };
         if ext_len > 1024 * 1024 {
+            let bp = ws_encode_text_frame(
+                &serde_json::json!({"path": path, "type": "error", "code": "payload_too_large", "max_bytes": 1024 * 1024})
+                    .to_string(),
+            );
+            let _ = stream.write_all(&bp);
+            let _ = stream.flush();
             break;
         }
         let mut full = Vec::with_capacity(2 + 8 + 4 + ext_len);
@@ -4309,19 +4260,96 @@ fn handle_ws_session(
             reader.read_exact(&mut rest).map_err(|e| e.to_string())?;
         }
         full.extend_from_slice(&rest);
+        // RFC 6455 Ping -> Pong
+        if opcode == 0x09 {
+            let _ = stream.write_all(&[0x8A, 0x00]);
+            let _ = stream.flush();
+            continue;
+        }
+        // RFC 6455 Binary frame -> explicit ack with BLAKE3 digest (audio/sensor stream)
+        if opcode == 0x02 {
+            let payload_off = full.len() - ext_len;
+            let raw_bytes = if masked {
+                let mask_start = payload_off - 4;
+                let mask = &full[mask_start..payload_off];
+                full[payload_off..]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| b ^ mask[i % 4])
+                    .collect::<Vec<u8>>()
+            } else {
+                full[payload_off..].to_vec()
+            };
+            let digest = blake3::hash(&raw_bytes).to_hex().to_string();
+            let ack = ws_encode_text_frame(
+                &serde_json::json!({
+                    "path": path,
+                    "type": "binary_ack",
+                    "seq": frame_seq,
+                    "bytes": raw_bytes.len(),
+                    "blake3": digest,
+                    "transport": "ws",
+                })
+                .to_string(),
+            );
+            stream.write_all(&ack).map_err(|e| e.to_string())?;
+            stream.flush().map_err(|e| e.to_string())?;
+            continue;
+        }
         if let Ok(text) = ws_decode_text_frame(&full) {
-            let reply = if let Ok(cmd) = serde_json::from_str::<serde_json::Value>(&text) {
-                match cmd.get("op").and_then(|v| v.as_str()) {
-                    Some("turn") => {
+            if let Ok(cmd) = serde_json::from_str::<serde_json::Value>(&text) {
+                let op = cmd
+                    .get("op")
+                    .or_else(|| cmd.get("type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match op {
+                    "turn" => {
+                        let q = cmd.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                        // Unique per-frame request identity when caller omits idempotency_key (`W03`).
                         let ikey = cmd
                             .get("idempotency_key")
                             .and_then(|v| v.as_str())
-                            .unwrap_or("ws-turn");
-                        let q = cmd.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                        match state.dialogue_process(grant, ikey, q) {
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                let h = blake3::hash(
+                                    format!("{conn_id}:{frame_seq}:{}:{q}", now_ms()).as_bytes(),
+                                )
+                                .to_hex();
+                                format!("ws:{conn_id}:{frame_seq}:{}", &h[..8])
+                            });
+                        if cancelled_ids.contains(&ikey) {
+                            let cframe = ws_encode_text_frame(
+                                &serde_json::json!({"path": path, "type": "cancelled", "request_id": ikey, "transport": "ws"})
+                                    .to_string(),
+                            );
+                            stream.write_all(&cframe).map_err(|e| e.to_string())?;
+                            stream.flush().map_err(|e| e.to_string())?;
+                            continue;
+                        }
+                        let partial = ws_encode_text_frame(
+                            &serde_json::json!({
+                                "path": path,
+                                "op": "turn",
+                                "type": "partial",
+                                "seq": frame_seq,
+                                "request_id": ikey,
+                                "status": "processing",
+                                "transport": "ws",
+                            })
+                            .to_string(),
+                        );
+                        stream.write_all(&partial).map_err(|e| e.to_string())?;
+                        stream.flush().map_err(|e| e.to_string())?;
+
+                        let final_json = match state.dialogue_process(grant, &ikey, q) {
                             Ok(rcpt) => serde_json::json!({
                                 "path": path,
                                 "op": "turn",
+                                "type": "final",
+                                "seq": frame_seq,
+                                "request_id": ikey,
                                 "tenant_id": key.tenant_id,
                                 "workspace_id": key.workspace_id,
                                 "receipt": rcpt,
@@ -4330,33 +4358,69 @@ fn handle_ws_session(
                             Err(e) => serde_json::json!({
                                 "path": path,
                                 "op": "turn",
+                                "type": "error",
+                                "request_id": ikey,
                                 "error": e,
                                 "transport": "ws",
                             }),
-                        }
+                        };
+                        let frame = ws_encode_text_frame(&final_json.to_string());
+                        stream.write_all(&frame).map_err(|e| e.to_string())?;
+                        stream.flush().map_err(|e| e.to_string())?;
                     }
-                    _ => serde_json::json!({
-                        "path": path,
-                        "op": "pong",
-                        "tenant_id": key.tenant_id,
-                        "workspace_id": key.workspace_id,
-                        "echo": text,
-                        "transport": "ws",
-                    }),
+                    "cancel" => {
+                        let rid = cmd
+                            .get("request_id")
+                            .or_else(|| cmd.get("idempotency_key"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if !rid.is_empty() && cancelled_ids.len() < 256 {
+                            cancelled_ids.insert(rid.clone());
+                        }
+                        let frame = ws_encode_text_frame(
+                            &serde_json::json!({"path": path, "type": "cancelled", "request_id": rid, "transport": "ws"})
+                                .to_string(),
+                        );
+                        stream.write_all(&frame).map_err(|e| e.to_string())?;
+                        stream.flush().map_err(|e| e.to_string())?;
+                    }
+                    "ping" => {
+                        let frame = ws_encode_text_frame(
+                            &serde_json::json!({"path": path, "op": "pong", "type": "pong", "seq": frame_seq, "transport": "ws"})
+                                .to_string(),
+                        );
+                        stream.write_all(&frame).map_err(|e| e.to_string())?;
+                        stream.flush().map_err(|e| e.to_string())?;
+                    }
+                    other => {
+                        let frame = ws_encode_text_frame(
+                            &serde_json::json!({
+                                "path": path,
+                                "type": "error",
+                                "code": "unsupported_op",
+                                "op": other,
+                                "transport": "ws",
+                            })
+                            .to_string(),
+                        );
+                        stream.write_all(&frame).map_err(|e| e.to_string())?;
+                        stream.flush().map_err(|e| e.to_string())?;
+                    }
                 }
             } else {
-                serde_json::json!({
-                    "path": path,
-                    "tenant_id": key.tenant_id,
-                    "workspace_id": key.workspace_id,
-                    "echo": text,
-                    "transport": "ws",
-                })
+                let frame = ws_encode_text_frame(
+                    &serde_json::json!({
+                        "path": path,
+                        "type": "error",
+                        "code": "invalid_json",
+                        "transport": "ws",
+                    })
+                    .to_string(),
+                );
+                stream.write_all(&frame).map_err(|e| e.to_string())?;
+                stream.flush().map_err(|e| e.to_string())?;
             }
-            .to_string();
-            let frame = ws_encode_text_frame(&reply);
-            stream.write_all(&frame).map_err(|e| e.to_string())?;
-            stream.flush().map_err(|e| e.to_string())?;
         } else {
             break;
         }
