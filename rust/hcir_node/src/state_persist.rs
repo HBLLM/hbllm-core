@@ -110,6 +110,8 @@ pub struct WorkspaceOperationalState {
     pub last_consolidation: Option<ConsolidationSummary>,
     #[serde(default)]
     pub completed_consolidation_runs: BTreeSet<String>,
+    #[serde(default)]
+    pub session_history: BTreeMap<String, Vec<serde_json::Value>>,
 }
 
 /// Durable summary of a real `ExecutiveRuntime` + `induce_repeated_skills` consolidation run (`W05`).

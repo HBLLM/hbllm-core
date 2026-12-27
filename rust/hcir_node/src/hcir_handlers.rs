@@ -150,22 +150,52 @@ pub fn extract_chat_request(
     if let Ok(full) = serde_json::from_value::<IntegratedRequest>(payload.clone()) {
         return full;
     }
+    let session_id = extract_str(payload, &["session_id"]).unwrap_or("default");
+    let messages_val = payload.get("messages").and_then(|v| v.as_array());
     let text = extract_str(payload, &["text_query", "text", "message", "prompt"])
         .map(str::to_string)
         .or_else(|| {
-            payload
-                .get("messages")
-                .and_then(|m| m.as_array())
+            messages_val
                 .and_then(|arr| arr.last())
                 .and_then(|last| last.get("content"))
                 .and_then(|c| c.as_str())
                 .map(str::to_string)
         })
         .unwrap_or_default();
+    // W06: bind derived idempotency identity to session_id + full ordered message
+    // transcript (role, content, turn order), never just the last message text!
+    let context_digest = if let Some(msgs) = messages_val {
+        let mut h = blake3::Hasher::new();
+        h.update(session_id.as_bytes());
+        h.update(&[0u8]);
+        for (idx, m) in msgs.iter().enumerate() {
+            h.update(idx.to_string().as_bytes());
+            h.update(b":");
+            h.update(
+                m.get("role")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .as_bytes(),
+            );
+            h.update(b":");
+            h.update(
+                m.get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .as_bytes(),
+            );
+            h.update(&[0u8]);
+        }
+        h.finalize().to_hex().to_string()
+    } else {
+        blake3::hash(format!("{session_id}:{text}").as_bytes())
+            .to_hex()
+            .to_string()
+    };
     let key = extract_str(payload, &["idempotency_key", "request_id"])
         .map(str::to_string)
         .unwrap_or_else(|| {
-            let h = blake3::hash(format!("{fallback_prefix}:{text}").as_bytes()).to_hex();
+            let h = blake3::hash(format!("{fallback_prefix}:{context_digest}").as_bytes()).to_hex();
             format!("{fallback_prefix}:{}", &h[..16])
         });
     IntegratedRequest {
@@ -330,6 +360,17 @@ pub fn dispatch_catalog_http_real_with_content_type(
         }
         ("POST", "/api/knowledge-graph/neighbors") => {
             return crate::w02_handlers::handle_kg_neighbors(state, grant, &payload);
+        }
+        // W08: destructive weight reset MUST fail closed with 403 instead of aliasing to GET status!
+        ("POST", "/studio/learning/reset_weights") => {
+            return HttpReply::json(
+                403,
+                "Forbidden",
+                &serde_json::json!({
+                    "error": "weight_reset_disabled",
+                    "detail": "Synaptic weight reset is disabled by default; requires explicit opt-in and admin authority."
+                }),
+            );
         }
         _ => {}
     }
@@ -505,6 +546,54 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                     serde_json::to_value(&plan).unwrap_or(serde_json::Value::Null);
                             }
                         }
+                        let session_id =
+                            extract_str(&payload, &["session_id"]).unwrap_or("default");
+                        let mut session_turns = 0usize;
+                        if let Ok(mut port) = open_port(state, grant) {
+                            let idem = req.idempotency_key.clone();
+                            let user_txt = req.text_query.clone();
+                            let asst_txt = answer_text.clone();
+                            let rev_after = receipt.turn.revision_after;
+                            let sid = session_id.to_string();
+                            let already_recorded = port
+                                .read_operational()
+                                .ok()
+                                .and_then(|ops| {
+                                    ops.session_history.get(&sid).map(|h| {
+                                        (
+                                            h.iter().any(|e| {
+                                                e.get("idempotency_key").and_then(|v| v.as_str())
+                                                    == Some(idem.as_str())
+                                            }),
+                                            h.len(),
+                                        )
+                                    })
+                                })
+                                .unwrap_or((false, 0));
+                            if already_recorded.0 {
+                                session_turns = already_recorded.1;
+                            } else if let Ok(n) = port.mutate_operational(|ops| {
+                                let hist = ops.session_history.entry(sid.clone()).or_default();
+                                if !hist.iter().any(|e| {
+                                    e.get("idempotency_key").and_then(|v| v.as_str())
+                                        == Some(idem.as_str())
+                                }) {
+                                    hist.push(serde_json::json!({
+                                        "idempotency_key": idem,
+                                        "user": user_txt,
+                                        "assistant": asst_txt,
+                                        "revision_after": rev_after,
+                                    }));
+                                    if hist.len() > 32 {
+                                        let drop_n = hist.len() - 32;
+                                        hist.drain(0..drop_n);
+                                    }
+                                }
+                                Ok(hist.len())
+                            }) {
+                                session_turns = n;
+                            }
+                        }
                         HttpReply::json(
                             200,
                             "OK",
@@ -512,6 +601,9 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                 "id": format!("chatcmpl-{}", &receipt.turn.receipt_digest[..12.min(receipt.turn.receipt_digest.len())]),
                                 "object": "chat.completion",
                                 "model": "hbllm-hcir-pure-rust",
+                                "session_id": session_id,
+                                "session_turns": session_turns,
+                                "idempotency_key": req.idempotency_key,
                                 "choices": [{
                                     "index": 0,
                                     "message": {"role": "assistant", "content": answer_text},
@@ -541,9 +633,18 @@ pub fn dispatch_catalog_http_real_with_content_type(
             let req = extract_chat_request(&payload, "stream");
             match state.process_dialogue(grant, &req) {
                 Ok(receipt) => {
+                    if let Err(e) = state.verify_grant_live(grant, now_ms) {
+                        return HttpReply::json(
+                            401,
+                            "Unauthorized",
+                            &serde_json::json!({"error": format!("grant revoked before stream delivery: {e:?}")}),
+                        );
+                    }
                     let ev = format!(
-                        "data: {}\n\n",
-                        serde_json::to_string(&receipt).unwrap_or_default()
+                        "id: 1\nevent: started\ndata: {}\n\nid: 2\nevent: partial\ndata: {}\n\nid: 3\nevent: receipt\ndata: {}\n\nid: 4\nevent: done\ndata: {{\"complete\":true}}\n\n",
+                        serde_json::json!({"idempotency_key": req.idempotency_key}),
+                        serde_json::json!({"status": "processed", "revision_after": receipt.turn.revision_after}),
+                        serde_json::to_string(&receipt).unwrap_or_default(),
                     );
                     HttpReply::text(200, "OK", "text/event-stream", ev)
                 }
@@ -982,9 +1083,14 @@ pub fn dispatch_catalog_http_real_with_content_type(
         ("GET", "/executions/{execution_id}") => {
             let eid = path_params
                 .get("execution_id")
+                .or_else(|| path_params.get("trace_id"))
                 .map(String::as_str)
                 .unwrap_or("");
-            let rec = state.device_owner.record(eid);
+            let rec = if eid.is_empty() {
+                None
+            } else {
+                state.device_owner.record(eid)
+            };
             HttpReply::json(
                 200,
                 "OK",
@@ -1443,9 +1549,35 @@ pub fn dispatch_catalog_http_real_with_content_type(
         ),
 
         // ── Interventions (`ADR 009`) ───────────────────────────────────────
-        ("GET", "/interventions")
-        | ("GET", "/interventions/delegations")
-        | ("GET", "/interventions/stream") => {
+        ("GET", "/interventions/delegations") => {
+            let port = match open_port(state, grant) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let ops = match port.read_operational() {
+                Ok(o) => o,
+                Err(e) => {
+                    return HttpReply::json(
+                        500,
+                        "Internal Server Error",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
+            };
+            let delegations: Vec<_> = ops.agent_jobs.values().cloned().collect();
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({"delegations": delegations, "count": delegations.len()}),
+            )
+        }
+        ("GET", "/interventions") | ("GET", "/interventions/stream") => {
             let port = match open_port(state, grant) {
                 Ok(p) => p,
                 Err(e) => {
@@ -1468,11 +1600,20 @@ pub fn dispatch_catalog_http_real_with_content_type(
             };
             let items: Vec<InterventionRecord> = ops.interventions.values().cloned().collect();
             if canonical_path == "/interventions/stream" {
-                let ev = format!(
-                    "data: {}\n\n",
-                    serde_json::to_string(&items).unwrap_or_default()
-                );
-                HttpReply::text(200, "OK", "text/event-stream", ev)
+                let mut stream_body = String::new();
+                for (idx, item) in items.iter().enumerate() {
+                    stream_body.push_str(&format!(
+                        "id: {}\nevent: intervention\ndata: {}\n\n",
+                        idx + 1,
+                        serde_json::to_string(item).unwrap_or_default()
+                    ));
+                }
+                stream_body.push_str(&format!(
+                    "id: {}\nevent: done\ndata: {{\"count\":{}}}\n\n",
+                    items.len() + 1,
+                    items.len()
+                ));
+                HttpReply::text(200, "OK", "text/event-stream", stream_body)
             } else {
                 HttpReply::json(
                     200,
@@ -2063,14 +2204,32 @@ pub fn dispatch_catalog_http_real_with_content_type(
             HttpReply::json(code, "OK", &serde_json::to_value(out).unwrap_or_default())
         }
 
-        // ── Plugins (`.hbpkg` quarantine) ───────────────────────────────────
-        ("GET", "/v1/plugins") => HttpReply::json(
-            200,
-            "OK",
-            &serde_json::json!({"adapters": adapter_disposition_manifest()}),
-        ),
+        // ── Plugins (`.hbpkg` quarantine + real owner-bound uninstall; W09) ─
+        ("GET", "/v1/plugins") => {
+            let installed = state
+                .plugins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .list_installed_for_namespace(&key.tenant_id);
+            HttpReply::json(
+                200,
+                "OK",
+                &serde_json::json!({
+                    "adapters": adapter_disposition_manifest(),
+                    "plugin_groups": crate::plugins::all_41_plugin_groups(),
+                    "installed": installed,
+                }),
+            )
+        }
         ("POST", "/api/plugins/install") => {
-            let ns = extract_str(&payload, &["namespace"]).unwrap_or(&key.tenant_id);
+            let requested_ns = extract_str(&payload, &["namespace"]).unwrap_or(&key.tenant_id);
+            if requested_ns != key.tenant_id && !grant.is_admin() {
+                return HttpReply::json(
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": "cross-tenant plugin install denied"}),
+                );
+            }
             let bundle_val = payload
                 .get("bundle")
                 .cloned()
@@ -2089,21 +2248,75 @@ pub fn dispatch_catalog_http_real_with_content_type(
                 .plugins
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .install_bundle(&bundle, ns)
+                .install_bundle(&bundle, requested_ns)
             {
                 Ok(import_id) => HttpReply::json(
                     200,
                     "OK",
-                    &serde_json::json!({"installed": true, "import_id": import_id}),
+                    &serde_json::json!({
+                        "installed": true,
+                        "name": bundle.manifest.name,
+                        "namespace": requested_ns,
+                        "import_id": import_id,
+                    }),
                 ),
                 Err(e) => HttpReply::json(403, "Forbidden", &serde_json::json!({"error": e})),
             }
         }
-        ("DELETE", "/api/plugins/uninstall") => HttpReply::json(
-            200,
-            "OK",
-            &serde_json::json!({"uninstalled": true, "note": "use PluginHost undo manifest for rollback"}),
-        ),
+        ("DELETE", "/api/plugins/uninstall") => {
+            let Some(name) = extract_str(&payload, &["name", "package_name"])
+                .or_else(|| qparams.get("name").map(String::as_str))
+            else {
+                return HttpReply::json(
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({"error": "plugin name required"}),
+                );
+            };
+            let requested_ns = extract_str(&payload, &["namespace"])
+                .or_else(|| qparams.get("namespace").map(String::as_str))
+                .unwrap_or(&key.tenant_id);
+            if requested_ns != key.tenant_id && !grant.is_admin() {
+                return HttpReply::json(
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": "cross-tenant plugin uninstall denied"}),
+                );
+            }
+            let expected_import = extract_str(&payload, &["import_id"])
+                .or_else(|| qparams.get("import_id").map(String::as_str));
+            match state
+                .plugins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .uninstall_by_owner(name, requested_ns, expected_import)
+            {
+                Ok(removed) => HttpReply::json(
+                    200,
+                    "OK",
+                    &serde_json::json!({
+                        "uninstalled": true,
+                        "name": removed.package_name,
+                        "namespace": removed.namespace,
+                        "import_id": removed.import_id,
+                    }),
+                ),
+                Err(crate::plugins::PluginUninstallError::NotFound(m)) => {
+                    HttpReply::json(404, "Not Found", &serde_json::json!({"error": m}))
+                }
+                Err(crate::plugins::PluginUninstallError::CrossOwner(m)) => {
+                    HttpReply::json(403, "Forbidden", &serde_json::json!({"error": m}))
+                }
+                Err(crate::plugins::PluginUninstallError::StaleImport(m)) => {
+                    HttpReply::json(409, "Conflict", &serde_json::json!({"error": m}))
+                }
+                Err(crate::plugins::PluginUninstallError::Internal(m)) => HttpReply::json(
+                    500,
+                    "Internal Server Error",
+                    &serde_json::json!({"error": m}),
+                ),
+            }
+        }
 
         // ── MCP Tools Alias (`/v1/agents/tools` -> `/mcp`) ──────────────────
         (_, "/mcp") => {

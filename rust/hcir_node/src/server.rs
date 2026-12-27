@@ -802,6 +802,14 @@ impl NodeServerState {
         }
         let ledger_path = data_dir.join("effects.ledger.json");
         let device_owner = Arc::new(DeviceDispatchOwner::open(&ledger_path)?);
+        let plugins_host = PluginHost::open_or_create(
+            data_dir.join("plugins_state.json"),
+            SemVer {
+                major: 1,
+                minor: 0,
+                patch: 0,
+            },
+        )?;
         Ok(Self {
             auth: Arc::new(Mutex::new(auth)),
             docs: Mutex::new(docs),
@@ -813,11 +821,7 @@ impl NodeServerState {
             capabilities: Arc::new(NativeCapabilityRegistry::with_all_84()),
             event_bus: Mutex::new(EventBus::new(64)),
             federation: Mutex::new(FederationNode::new("node-local", 64)),
-            plugins: Mutex::new(PluginHost::new(SemVer {
-                major: 1,
-                minor: 0,
-                patch: 0,
-            })),
+            plugins: Mutex::new(plugins_host),
             admin_directory: Mutex::new(admin_dir),
             device_owner,
             device_transport: Mutex::new(None),
@@ -4117,19 +4121,31 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
             )
         }
         ("GET", "/v1/plugins") => {
-            if let Err((code, msg)) = verify_auth(false) {
-                return write_json(
-                    &mut stream,
-                    code,
-                    "Error",
-                    &serde_json::json!({"error": msg}),
-                );
-            }
+            let grant = match verify_auth(false) {
+                Ok(g) => g,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let installed = state
+                .plugins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .list_installed_for_namespace(&grant.key().tenant_id);
             write_json(
                 &mut stream,
                 200,
                 "OK",
-                &serde_json::json!({"adapters": adapter_disposition_manifest()}),
+                &serde_json::json!({
+                    "adapters": adapter_disposition_manifest(),
+                    "plugin_groups": crate::plugins::all_41_plugin_groups(),
+                    "installed": installed,
+                }),
             )
         }
         ("GET", "/v1/admin/tenants") => {

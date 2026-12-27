@@ -1168,6 +1168,8 @@ fn handle_web_offline(name: &str, args: &serde_json::Value) -> HandlerResult {
         0,
         serde_json::json!({
             "capability": name,
+            "mode": "offline_corpus_only",
+            "live_fetch_performed": false,
             "items": corpus,
             "epistemic_support": "retrieved_only",
             "external_socket_used": false,

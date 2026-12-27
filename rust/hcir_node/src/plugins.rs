@@ -2,9 +2,10 @@
 //! and machine-readable adapter disposition manifest (zero Python subprocesses).
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use hbllm_hcir_codec::{HBPkgBundle, PackageStore, QuarantineLimits, SemVer};
+use hbllm_hcir_codec::{HBPkgBundle, PackageStore, QuarantineLimits, SemVer, UndoManifest};
 use hbllm_hcir_vm::{DeviceDispatchOwner, EffectIntent, EffectRecord, TransportOutcome};
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 pub enum AdapterDisposition {
     NativeRust,
     ExternalOptional,
+    BenchmarkFixture,
     Retired,
 }
 
@@ -24,7 +26,7 @@ pub struct AdapterEntry {
     pub notes: String,
 }
 
-/// Machine-readable disposition manifest covering all plugin/adapter families.
+/// Machine-readable disposition manifest covering core adapter families.
 pub fn adapter_disposition_manifest() -> Vec<AdapterEntry> {
     vec![
         AdapterEntry {
@@ -60,12 +62,265 @@ pub fn adapter_disposition_manifest() -> Vec<AdapterEntry> {
     ]
 }
 
-/// Pure-Rust plugin host enforcing `.hbpkg` quarantine and zero Python execution.
+/// Complete honest disposition inventory for all 41 plugin groups in `plugin_groups.tsv` (`W09`).
+pub fn all_41_plugin_groups() -> Vec<AdapterEntry> {
+    use AdapterDisposition::*;
+    let rows: &[(&str, AdapterDisposition, &str)] = &[
+        (
+            "adapter/__init__.py",
+            Retired,
+            "Legacy Python package marker",
+        ),
+        (
+            "adapter/ai2thor_adapter",
+            BenchmarkFixture,
+            "External benchmark simulator only",
+        ),
+        (
+            "adapter/alfworld_adapter",
+            BenchmarkFixture,
+            "External benchmark simulator only",
+        ),
+        (
+            "adapter/arc_agi_adapter",
+            BenchmarkFixture,
+            "External ARC-AGI harness only",
+        ),
+        (
+            "adapter/babyai_adapter",
+            BenchmarkFixture,
+            "External BabyAI harness only",
+        ),
+        (
+            "adapter/chess_adapter",
+            BenchmarkFixture,
+            "External game harness only",
+        ),
+        (
+            "adapter/compiler-verification",
+            ExternalOptional,
+            "Optional dev tool plugin",
+        ),
+        (
+            "adapter/crafter_adapter",
+            BenchmarkFixture,
+            "External benchmark simulator only",
+        ),
+        (
+            "adapter/developmental_adapter",
+            BenchmarkFixture,
+            "External developmental curriculum harness",
+        ),
+        (
+            "adapter/digital_agent_adapter",
+            ExternalOptional,
+            "Optional external sandboxed connector",
+        ),
+        (
+            "adapter/flight_3d_adapter",
+            BenchmarkFixture,
+            "External 3D simulator harness",
+        ),
+        (
+            "adapter/git-workflow",
+            ExternalOptional,
+            "Optional dev tool plugin; core has read-only git.status",
+        ),
+        (
+            "adapter/hbllm_doc_ingestor",
+            NativeRust,
+            "Core covered by doc_extract.rs; OOXML/EPUB codec pending",
+        ),
+        (
+            "adapter/hbllm_emotion",
+            NativeRust,
+            "Scoped emotion state in WorkspaceOperationalState",
+        ),
+        (
+            "adapter/hbllm_evidence_aec",
+            ExternalOptional,
+            "Domain evidence pack plugin",
+        ),
+        (
+            "adapter/hbllm_evidence_sw",
+            ExternalOptional,
+            "Domain evidence pack plugin",
+        ),
+        (
+            "adapter/hbllm_governance_packs",
+            ExternalOptional,
+            "Domain governance policy pack plugin",
+        ),
+        (
+            "adapter/hbllm_hf_trainer",
+            ExternalOptional,
+            "Offline Python ML trainer outside runtime",
+        ),
+        (
+            "adapter/hbllm_home_assistant",
+            ExternalOptional,
+            "External IoT connector via DeviceDispatchOwner",
+        ),
+        (
+            "adapter/hbllm_local_audio",
+            NativeRust,
+            "Pure-Rust cochlear/WAV in hbllm_perception_rs",
+        ),
+        (
+            "adapter/hbllm_role_trainer",
+            ExternalOptional,
+            "Offline role curriculum plugin",
+        ),
+        (
+            "adapter/hbllm_swarm",
+            ExternalOptional,
+            "Multi-agent orchestration outside core runtime",
+        ),
+        (
+            "adapter/hbllm_telegram",
+            ExternalOptional,
+            "External messaging connector outside core",
+        ),
+        (
+            "adapter/hbllm_temporal",
+            NativeRust,
+            "Temporal intervals/patterns in video_pattern.rs",
+        ),
+        (
+            "adapter/hbllm_terminal",
+            ExternalOptional,
+            "External sandboxed terminal connector",
+        ),
+        (
+            "adapter/highway_env_adapter",
+            BenchmarkFixture,
+            "External simulator harness",
+        ),
+        (
+            "adapter/llm_scaffold",
+            ExternalOptional,
+            "Optional external LLM scaffold outside core",
+        ),
+        (
+            "adapter/lsp-bridge",
+            ExternalOptional,
+            "Optional IDE dev tool plugin",
+        ),
+        (
+            "adapter/metadrive_adapter",
+            BenchmarkFixture,
+            "External simulator harness",
+        ),
+        (
+            "adapter/minedojo_adapter",
+            BenchmarkFixture,
+            "External simulator harness",
+        ),
+        (
+            "adapter/mujoco_adapter",
+            BenchmarkFixture,
+            "External robotics simulator harness",
+        ),
+        (
+            "adapter/multiagent_pomdp_adapter",
+            BenchmarkFixture,
+            "External multi-agent harness",
+        ),
+        (
+            "adapter/nethack_adapter",
+            BenchmarkFixture,
+            "External game harness",
+        ),
+        (
+            "adapter/overcooked_adapter",
+            BenchmarkFixture,
+            "External multi-agent game harness",
+        ),
+        (
+            "adapter/resource_scheduler_adapter",
+            NativeRust,
+            "Pure-Rust Scheduler in hcir_vm",
+        ),
+        (
+            "adapter/safety_gym_adapter",
+            BenchmarkFixture,
+            "External safety benchmark harness",
+        ),
+        (
+            "adapter/semantic_adapter",
+            ExternalOptional,
+            "Optional semantic connector plugin",
+        ),
+        (
+            "adapter/sokoban_adapter",
+            BenchmarkFixture,
+            "External puzzle harness",
+        ),
+        (
+            "adapter/stochastic_adapter",
+            BenchmarkFixture,
+            "External stochastic simulator harness",
+        ),
+        (
+            "adapter/tamp_robotics_adapter",
+            BenchmarkFixture,
+            "External robotics planning harness",
+        ),
+        (
+            "adapter/weather-plugin",
+            ExternalOptional,
+            "Optional external API plugin",
+        ),
+    ];
+    rows.iter()
+        .map(|(name, disposition, notes)| AdapterEntry {
+            name: (*name).to_string(),
+            disposition: *disposition,
+            python_required: false,
+            notes: (*notes).to_string(),
+        })
+        .collect()
+}
+
+/// Persisted owner-bound `.hbpkg` installation record + undo manifest (`W09`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InstalledPluginRecord {
+    pub package_name: String,
+    pub namespace: String,
+    pub import_id: String,
+    pub version: String,
+    pub bundle_digest: String,
+    pub bundle: HBPkgBundle,
+    pub undo: UndoManifest,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InstalledPluginSummary {
+    pub package_name: String,
+    pub namespace: String,
+    pub import_id: String,
+    pub version: String,
+    pub bundle_digest: String,
+}
+
+/// Error variants for owner-bound plugin uninstall (`W09`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PluginUninstallError {
+    NotFound(String),
+    CrossOwner(String),
+    StaleImport(String),
+    Internal(String),
+}
+
+/// Pure-Rust plugin host enforcing `.hbpkg` quarantine, persistent owner-bound
+/// undo manifests, and zero Python execution.
 pub struct PluginHost {
-    store: PackageStore,
+    stores: BTreeMap<String, PackageStore>,
     host_abi: SemVer,
     limits: QuarantineLimits,
     dispositions: BTreeMap<String, AdapterDisposition>,
+    persist_path: Option<PathBuf>,
+    installed_records: BTreeMap<(String, String), InstalledPluginRecord>,
 }
 
 impl PluginHost {
@@ -75,11 +330,59 @@ impl PluginHost {
             .map(|a| (a.name, a.disposition))
             .collect();
         Self {
-            store: PackageStore::new(),
+            stores: BTreeMap::new(),
             host_abi,
             limits: QuarantineLimits::default(),
             dispositions,
+            persist_path: None,
+            installed_records: BTreeMap::new(),
         }
+    }
+
+    /// Open a persistent plugin host backed by `path` (replaying active installations
+    /// into namespace-isolated `PackageStore`s so uninstall/undo survives restarts cleanly; `W09`).
+    pub fn open_or_create(path: impl Into<PathBuf>, host_abi: SemVer) -> Result<Self, String> {
+        let path = path.into();
+        let mut host = Self::new(host_abi);
+        if path.exists() {
+            let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            let records: Vec<InstalledPluginRecord> =
+                serde_json::from_str(&raw).map_err(|e| format!("corrupt plugins_state: {e}"))?;
+            for rec in records {
+                let mut replayed = rec.clone();
+                let store = host.stores.entry(rec.namespace.clone()).or_default();
+                let undo = store
+                    .commit_import(
+                        &rec.bundle,
+                        &rec.namespace,
+                        host.host_abi,
+                        &[],
+                        &host.limits,
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "failed to replay plugin {:?} in namespace {:?}: {e}",
+                            rec.package_name, rec.namespace
+                        )
+                    })?;
+                replayed.undo = undo;
+                replayed.import_id = replayed.undo.import_id.clone();
+                host.installed_records.insert(
+                    (replayed.namespace.clone(), replayed.package_name.clone()),
+                    replayed,
+                );
+            }
+        }
+        host.persist_path = Some(path);
+        Ok(host)
+    }
+
+    fn persist(&self) -> Result<(), String> {
+        let Some(ref path) = self.persist_path else {
+            return Ok(());
+        };
+        let list: Vec<&InstalledPluginRecord> = self.installed_records.values().collect();
+        crate::state_persist::write_json_atomic(path, &list)
     }
 
     pub fn install_bundle(
@@ -91,14 +394,106 @@ impl PluginHost {
             return Err(format!("plugin {:?} is retired", bundle.manifest.name));
         }
         let undo = self
-            .store
+            .stores
+            .entry(namespace.to_string())
+            .or_default()
             .commit_import(bundle, namespace, self.host_abi, &[], &self.limits)
             .map_err(|e| e.to_string())?;
-        Ok(undo.import_id)
+        let digest = blake3::hash(&serde_json::to_vec(bundle).unwrap_or_default())
+            .to_hex()
+            .to_string();
+        let ver = bundle.manifest.version.clone();
+        let import_id = undo.import_id.clone();
+        let rec = InstalledPluginRecord {
+            package_name: bundle.manifest.name.clone(),
+            namespace: namespace.to_string(),
+            import_id: import_id.clone(),
+            version: ver,
+            bundle_digest: digest,
+            bundle: bundle.clone(),
+            undo,
+        };
+        self.installed_records
+            .insert((namespace.to_string(), bundle.manifest.name.clone()), rec);
+        self.persist()?;
+        Ok(import_id)
+    }
+
+    /// Owner-bound uninstall calling `PackageStore::undo_import` atomically (`W09`).
+    /// Rejects missing packages, cross-owner namespaces, and stale `import_id`s.
+    pub fn uninstall_by_owner(
+        &mut self,
+        package_name: &str,
+        namespace: &str,
+        expected_import_id: Option<&str>,
+    ) -> Result<InstalledPluginSummary, PluginUninstallError> {
+        let key = (namespace.to_string(), package_name.to_string());
+        let Some(rec) = self.installed_records.get(&key).cloned() else {
+            if self
+                .installed_records
+                .keys()
+                .any(|(ns, pkg)| pkg == package_name && ns != namespace)
+            {
+                return Err(PluginUninstallError::CrossOwner(format!(
+                    "plugin {package_name:?} is owned by another namespace"
+                )));
+            }
+            return Err(PluginUninstallError::NotFound(format!(
+                "plugin {package_name:?} is not installed in namespace {namespace:?}"
+            )));
+        };
+        if let Some(exp) = expected_import_id {
+            if rec.import_id != exp {
+                return Err(PluginUninstallError::StaleImport(format!(
+                    "stale import_id {exp:?}; active is {:?}",
+                    rec.import_id
+                )));
+            }
+        }
+        // Namespace-isolated PackageStore guarantees one tenant's uninstall never touches another's.
+        if let Some(store) = self.stores.get_mut(namespace) {
+            store
+                .undo_import(&rec.undo)
+                .map_err(|e| PluginUninstallError::Internal(e.to_string()))?;
+        } else {
+            return Err(PluginUninstallError::Internal(format!(
+                "missing package store for namespace {namespace:?}"
+            )));
+        }
+        self.installed_records.remove(&key);
+        self.persist().map_err(PluginUninstallError::Internal)?;
+        Ok(InstalledPluginSummary {
+            package_name: rec.package_name,
+            namespace: rec.namespace,
+            import_id: rec.import_id,
+            version: rec.version,
+            bundle_digest: rec.bundle_digest,
+        })
+    }
+
+    pub fn list_installed_for_namespace(&self, namespace: &str) -> Vec<InstalledPluginSummary> {
+        self.installed_records
+            .values()
+            .filter(|r| r.namespace == namespace)
+            .map(|r| InstalledPluginSummary {
+                package_name: r.package_name.clone(),
+                namespace: r.namespace.clone(),
+                import_id: r.import_id.clone(),
+                version: r.version.clone(),
+                bundle_digest: r.bundle_digest.clone(),
+            })
+            .collect()
     }
 
     pub fn is_installed(&self, package_name: &str) -> bool {
-        self.store.installed_packages().contains_key(package_name)
+        self.stores
+            .values()
+            .any(|s| s.installed_packages().contains_key(package_name))
+    }
+
+    pub fn is_installed_in_namespace(&self, package_name: &str, namespace: &str) -> bool {
+        self.installed_records
+            .contains_key(&(namespace.to_string(), package_name.to_string()))
     }
 }
 
