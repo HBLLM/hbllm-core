@@ -59,6 +59,7 @@ REQUIRED_TOP_KEYS = (
     "replay_idempotent",
     "replay_node_delta",
     "replay_graph_digest_unchanged",
+    "replay_decision",
 )
 REQUIRED_BOOL_KEYS = (
     "valid_stream_accepted",
@@ -261,21 +262,70 @@ async def guarded_mutate(eng, principal, scope, graph_obj, node_id, marker):
     ))
     return True
 
-# Real replay operation after restart (V27): compare original decision vs replayed decision.
+# Real replay operation after restart (V27 / P0.6): re-evaluate the replay event
+# against the reopened graph's actual REFERENCES edges & concept learning_count
+# rather than reading static cached marker fields.
 ev_id = fix["replay_event"]["event_id"]
+ev_surf = fix["replay_event"].get("surface", "")
+ev_ctx = fix["replay_event"].get("context_key")
 seen_node = g.get_node(f"seen:{ev_id}")
 before_replay_nodes = len(g.nodes)
 before_replay_digest = graph_semantic_digest(g)
-replay_decision = None
-if seen_node is not None:
-    replay_decision = {
-        "concept_alias": seen_node.properties.get("concept_alias"),
-        "abstained": bool(seen_node.properties.get("abstained", False)),
-        "candidate_count": int(seen_node.properties.get("candidate_count", 0)),
-        "learning_count": int(seen_node.properties.get("learning_count", 0)),
-    }
+
+def resolve_surface(graph_obj, surf, ctx):
+    aliases = set()
+    matched_cids = set()
+    for edge in graph_obj.edges.values():
+        if edge.edge_type != HCIREdgeType.REFERENCES:
+            continue
+        if edge.properties.get("validity_state") != "ACTIVE":
+            continue
+        if not edge.sources or not edge.targets:
+            continue
+        cid, fid = edge.sources[0], edge.targets[0]
+        fnode = graph_obj.get_node(fid)
+        cnode = graph_obj.get_node(cid)
+        if fnode is None or cnode is None:
+            continue
+        if fnode.properties.get("surface") != surf:
+            continue
+        if ctx is not None and edge.properties.get("context_key") != ctx:
+            continue
+        a = str(cnode.properties.get("alias", ""))
+        if a:
+            aliases.add(a)
+            matched_cids.add(cid)
+    return sorted(aliases), sorted(matched_cids)
+
 replayed = seen_node is not None
 replayed_cid = str(seen_node.properties.get("concept_id", "")) if seen_node else ""
+replay_aliases, replay_cids = resolve_surface(g, ev_surf, ev_ctx)
+concept_node = g.get_node(replayed_cid) if replayed_cid else None
+actual_learning_count = int(concept_node.properties.get("learning_count", 0)) if concept_node is not None else 0
+if replayed and concept_node is not None:
+    if len(replay_aliases) == 1:
+        replay_decision = {
+            "concept_alias": replay_aliases[0],
+            "abstained": False,
+            "candidate_count": 1,
+            "learning_count": actual_learning_count,
+        }
+    elif len(replay_aliases) > 1 and ev_ctx is None:
+        replay_decision = {
+            "concept_alias": None,
+            "abstained": True,
+            "candidate_count": len(replay_aliases),
+            "learning_count": actual_learning_count,
+        }
+    else:
+        replay_decision = {
+            "concept_alias": None,
+            "abstained": True,
+            "candidate_count": 0,
+            "learning_count": actual_learning_count,
+        }
+else:
+    replay_decision = None
 after_replay_nodes = len(g.nodes)
 after_replay_digest = graph_semantic_digest(g)
 
@@ -480,6 +530,36 @@ def validate_result_schema(
             for pk, pv in po.items():
                 if pv not in ("ok", "forbidden"):
                     errs.append(f"schema[{label}]: invalid permission outcome {pk!r}={pv!r}")
+    if "replay_decision" in obj:
+        rd = obj["replay_decision"]
+        if not isinstance(rd, dict) or not rd:
+            errs.append(f"schema[{label}]: replay_decision must be non-empty dict")
+        else:
+            req_rd = ("concept_alias", "abstained", "candidate_count", "learning_count")
+            for rk in req_rd:
+                if rk not in rd:
+                    errs.append(f"schema[{label}]: replay_decision missing key {rk!r}")
+            alias = rd.get("concept_alias")
+            abstained = rd.get("abstained")
+            cand = rd.get("candidate_count")
+            lcount = rd.get("learning_count")
+            if "concept_alias" in rd and alias is not None and not (isinstance(alias, str) and alias):
+                errs.append(f"schema[{label}]: replay_decision.concept_alias must be None or non-empty str")
+            if "abstained" in rd and not _is_exact_bool(abstained):
+                errs.append(f"schema[{label}]: replay_decision.abstained must be bool")
+            if "candidate_count" in rd and not _is_nonneg_int(cand):
+                errs.append(f"schema[{label}]: replay_decision.candidate_count must be nonnegative int")
+            if "learning_count" in rd and not _is_nonneg_int(lcount):
+                errs.append(f"schema[{label}]: replay_decision.learning_count must be nonnegative int")
+            if _is_exact_bool(abstained) and _is_nonneg_int(cand):
+                if abstained is False and (not isinstance(alias, str) or not alias or cand < 1):
+                    errs.append(
+                        f"schema[{label}]: replay_decision abstained=False requires concept_alias and candidate_count>=1"
+                    )
+                if abstained is True and alias is not None:
+                    errs.append(
+                        f"schema[{label}]: replay_decision abstained=True requires concept_alias=None"
+                    )
     return errs
 
 
@@ -600,6 +680,12 @@ def execute_negative_controls() -> tuple[bool, list[str], list[str]]:
         "replay_idempotent": True,
         "replay_node_delta": 0,
         "replay_graph_digest_unchanged": True,
+        "replay_decision": {
+            "concept_alias": "concept_alpha",
+            "abstained": False,
+            "candidate_count": 1,
+            "learning_count": 1,
+        },
     }
     caught: list[str] = []
     missed: list[str] = []
@@ -641,9 +727,44 @@ def execute_negative_controls() -> tuple[bool, list[str], list[str]]:
     # P0.8: replay_decision mismatch & matching-but-wrong contract failures!
     rd_left = copy.deepcopy(base)
     rd_right = copy.deepcopy(base)
-    rd_left["replay_decision"] = {"learning_count": 1}
-    rd_right["replay_decision"] = {"learning_count": 20}
+    rd_left["replay_decision"]["learning_count"] = 1
+    rd_right["replay_decision"]["learning_count"] = 20
     check("replay_decision_mismatch_rejected", bool(compare_behavioral(rd_left, rd_right)))
+
+    # P0.6: four mandatory malformed/missing replay_decision cases (even when identical!).
+    rd_missing = copy.deepcopy(base)
+    del rd_missing["replay_decision"]
+    check("replay_decision_missing_rejected", bool(compare_behavioral(rd_missing, rd_missing)))
+
+    for bad_name, bad_rd in (
+        ("replay_decision_none_rejected", None),
+        ("replay_decision_neg_learning_rejected", {"learning_count": -1}),
+        (
+            "replay_decision_neg_and_str_bool_rejected",
+            {"learning_count": -1, "abstained": "false"},
+        ),
+        (
+            "replay_decision_not_abstained_zero_cand_rejected",
+            {
+                "concept_alias": "concept_alpha",
+                "abstained": False,
+                "candidate_count": 0,
+                "learning_count": 1,
+            },
+        ),
+        (
+            "replay_decision_abstained_with_alias_rejected",
+            {
+                "concept_alias": "concept_alpha",
+                "abstained": True,
+                "candidate_count": 1,
+                "learning_count": 1,
+            },
+        ),
+    ):
+        case = copy.deepcopy(base)
+        case["replay_decision"] = bad_rd
+        check(bad_name, bool(compare_behavioral(case, case)))
 
     for mkey, mval in (
         ("replay_node_delta", 1),

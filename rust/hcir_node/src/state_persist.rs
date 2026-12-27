@@ -101,6 +101,16 @@ pub struct WorkspaceOperationalState {
     #[serde(default)]
     pub capability_idem: BTreeMap<String, hbllm_hcir_vm::CapabilityIdemRecord>,
     #[serde(default)]
+    pub capability_idem_seq: u64,
+    #[serde(default)]
+    pub capability_idem_floor_seq: u64,
+    #[serde(default)]
+    pub capability_idem_window_ms: u64,
+    #[serde(default)]
+    pub evicted_idem_digests: BTreeSet<String>,
+    #[serde(default)]
+    pub replay_window_requires_reconciliation: bool,
+    #[serde(default)]
     pub device_presence: BTreeMap<String, crate::w04_presence::DevicePresenceRecord>,
     #[serde(default)]
     pub applied_reward_ops: BTreeSet<String>,
@@ -222,6 +232,44 @@ impl ScopedWorkspacePort {
         };
         serde_json::from_str(raw)
             .map_err(|e| format!("corrupt workspace operational state extension: {e}"))
+    }
+
+    /// Atomically mutate per-partition operational state, or return
+    /// [`hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit`] on exact idempotent replay / no-op
+    /// without bumping `tx_revision` or writing disk (`P0.1`).
+    pub fn mutate_operational_or_noop<F, R>(&mut self, f: F) -> Result<R, String>
+    where
+        F: FnOnce(
+            &mut WorkspaceOperationalState,
+        ) -> Result<hbllm_hcir_kernel::TxOutcome<R>, String>,
+    {
+        crate::auth::require_permission(&self.grant, crate::auth::OperationPermission::GraphWrite)?;
+        let grant = self.grant.clone();
+        let verifier = self.auth_verifier.clone();
+        self.rt
+            .transact_graph_and_extension_or_noop(
+                WORKSPACE_STATE_EXT_KEY,
+                |_rev, _graph, prev_ext| {
+                    verifier(&grant, crate::auth::OperationPermission::GraphWrite)?;
+                    let mut ops: WorkspaceOperationalState = match prev_ext {
+                        Some(raw) => serde_json::from_str(raw).map_err(|e| {
+                            KernelError::Codec(format!("corrupt operational state: {e}"))
+                        })?,
+                        None => WorkspaceOperationalState::default(),
+                    };
+                    match f(&mut ops).map_err(KernelError::Codec)? {
+                        hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(out) => Ok(
+                            hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit((None, out)),
+                        ),
+                        hbllm_hcir_kernel::TxOutcome::Commit(out) => {
+                            let encoded = serde_json::to_string(&ops)
+                                .map_err(|e| KernelError::Codec(e.to_string()))?;
+                            Ok(hbllm_hcir_kernel::TxOutcome::Commit((Some(encoded), out)))
+                        }
+                    }
+                },
+            )
+            .map_err(|e| format!("{e:?}"))
     }
 
     /// Atomically mutate per-partition operational state via M1 write-ahead commit.

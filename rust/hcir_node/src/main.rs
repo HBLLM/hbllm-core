@@ -700,11 +700,50 @@ fn run() -> Result<String, String> {
                 },
                 &mm_cfg,
             )?;
-            let (replayed_cid, replayed, replay_cand_count) = (
+            let (replayed_cid, replayed, replay_ambiguous, replay_competing_len) = (
                 replay_out.concept_id,
                 replay_out.replayed,
-                replay_out.competing_hypotheses.len().max(1),
+                replay_out.ambiguous,
+                replay_out.competing_hypotheses.len(),
             );
+            let rv_replay = port2.read_view();
+            let replay_pred = MultimodalCycleLearner::query_text_only(
+                &rv_replay,
+                "replay-decision",
+                f00["surface"].as_str().unwrap_or(""),
+                f00.get("context_key").and_then(|x| x.as_str()),
+            )?;
+            let replay_abstained = replay_ambiguous || replay_pred.abstained;
+            let replay_cand_count = if replay_competing_len > 0 {
+                replay_competing_len
+            } else if replay_pred.concept_id.is_some() {
+                1 + replay_pred.ambiguous_candidates.len()
+            } else {
+                replay_pred.ambiguous_candidates.len()
+            };
+            let replay_learning_count = port2
+                .runtime()
+                .optional_extensions()
+                .ok()
+                .and_then(|exts| exts.get("hcir.mm.seen_events.v1").cloned())
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .and_then(|v| v.get("events").and_then(|e| e.as_object()).cloned())
+                .map(|events| {
+                    events
+                        .values()
+                        .filter(|entry| {
+                            entry.get("op_kind").and_then(|x| x.as_str()) == Some("observe_batch")
+                                && entry.get("result_concept_id").and_then(|x| x.as_str())
+                                    == Some(replayed_cid.as_str())
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            let replay_alias = if replay_abstained {
+                None
+            } else {
+                cid_to_alias.get(&replayed_cid).cloned()
+            };
             let nodes_after_replay = port2
                 .read_view()
                 .node_count()
@@ -882,10 +921,10 @@ fn run() -> Result<String, String> {
                 "replay_node_delta": nodes_after_replay.saturating_sub(nodes_before_replay),
                 "replay_graph_digest_unchanged": digest_after_replay == digest_before_replay,
                 "replay_decision": {
-                    "concept_alias": cid_to_alias.get(&replayed_cid).cloned(),
-                    "abstained": false,
+                    "concept_alias": replay_alias,
+                    "abstained": replay_abstained,
                     "candidate_count": replay_cand_count,
-                    "learning_count": 1,
+                    "learning_count": replay_learning_count,
                 },
             }))
             .map_err(|e| e.to_string())

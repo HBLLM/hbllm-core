@@ -118,17 +118,37 @@ impl<'a> NodeScopedCapabilityPort<'a> {
         }
     }
 
+    fn idem_key_digest(idem_key: &str, scope_key: &str) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(scope_key.as_bytes());
+        h.update(&[0u8]);
+        h.update(idem_key.as_bytes());
+        h.finalize().to_hex()[..16].to_string()
+    }
+
     fn check_idem(
         ops: &WorkspaceOperationalState,
         idem_key: Option<&str>,
+        scope_key: &str,
         payload_digest: &str,
+        now_ms: u64,
     ) -> Result<Option<serde_json::Value>, KernelError> {
         let Some(k) = idem_key else {
             return Ok(None);
         };
         if let Some(prev) = ops.capability_idem.get(k) {
-            if prev.payload_digest != payload_digest {
+            if prev.payload_digest != payload_digest
+                || (!prev.scope_key.is_empty() && prev.scope_key != scope_key)
+            {
                 return Err(KernelError::IdempotencyMismatch);
+            }
+            let window = if ops.capability_idem_window_ms > 0 {
+                ops.capability_idem_window_ms
+            } else {
+                hbllm_hcir_vm::capability_context::DEFAULT_CAP_IDEM_WINDOW_MS
+            };
+            if prev.recorded_at_ms > 0 && now_ms.saturating_sub(prev.recorded_at_ms) > window {
+                return Err(KernelError::Conflict);
             }
             let mut val = prev.result.clone();
             if let Some(obj) = val.as_object_mut() {
@@ -136,28 +156,54 @@ impl<'a> NodeScopedCapabilityPort<'a> {
             }
             return Ok(Some(val));
         }
+        let d = Self::idem_key_digest(k, scope_key);
+        if ops.replay_window_requires_reconciliation || ops.evicted_idem_digests.contains(&d) {
+            return Err(KernelError::Conflict);
+        }
         Ok(None)
     }
 
     fn record_idem(
         ops: &mut WorkspaceOperationalState,
         idem_key: Option<&str>,
+        scope_key: &str,
         payload_digest: &str,
         revision_after: u64,
+        now_ms: u64,
         result: &serde_json::Value,
     ) {
         if let Some(k) = idem_key {
             if ops.capability_idem.len() >= MAX_CAP_IDEM_ENTRIES {
-                if let Some(oldest) = ops.capability_idem.keys().next().cloned() {
-                    ops.capability_idem.remove(&oldest);
+                // True oldest-first FIFO eviction by recorded_seq (never lexicographic key order!).
+                if let Some((evict_k, evict_seq, evict_scope)) = ops
+                    .capability_idem
+                    .iter()
+                    .min_by_key(|(ek, rec)| (rec.recorded_seq, *ek))
+                    .map(|(ek, rec)| (ek.clone(), rec.recorded_seq, rec.scope_key.clone()))
+                {
+                    ops.capability_idem.remove(&evict_k);
+                    ops.capability_idem_floor_seq = ops.capability_idem_floor_seq.max(evict_seq);
+                    if ops.evicted_idem_digests.len()
+                        >= hbllm_hcir_vm::capability_context::MAX_EVICTED_IDEM_DIGESTS
+                    {
+                        ops.replay_window_requires_reconciliation = true;
+                    } else {
+                        ops.evicted_idem_digests
+                            .insert(Self::idem_key_digest(&evict_k, &evict_scope));
+                    }
                 }
             }
+            ops.capability_idem_seq = ops.capability_idem_seq.saturating_add(1);
+            let seq = ops.capability_idem_seq;
             ops.capability_idem.insert(
                 k.to_string(),
                 CapabilityIdemRecord {
                     payload_digest: payload_digest.to_string(),
                     revision_after,
                     result: result.clone(),
+                    recorded_seq: seq,
+                    recorded_at_ms: now_ms,
+                    scope_key: scope_key.to_string(),
                 },
             );
         }
@@ -260,18 +306,30 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
         let idem_owned = idem_key.map(str::to_string);
         let now_ms = self.now_ms;
 
+        let scope_key = format!(
+            "{}::{}::memory.store",
+            grant.key().tenant_id,
+            grant.key().workspace_id
+        );
         let (replayed, payload) = self
             .port
             .runtime_mut()
-            .transact_graph_and_extension_with_rev(
+            .transact_graph_and_extension_or_noop(
                 WORKSPACE_STATE_EXT_KEY,
                 move |base_rev, graph, prev_ext| {
                     verifier(&grant, OperationPermission::GraphWrite)?;
                     let mut ops = Self::decode_ops(prev_ext)?;
-                    if let Some(prev_res) =
-                        Self::check_idem(&ops, idem_owned.as_deref(), &digest_str)?
-                    {
-                        return Ok((None, (true, prev_res)));
+                    if let Some(prev_res) = Self::check_idem(
+                        &ops,
+                        idem_owned.as_deref(),
+                        &scope_key,
+                        &digest_str,
+                        now_ms,
+                    )? {
+                        return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit((
+                            None,
+                            (true, prev_res),
+                        )));
                     }
                     let mut props = HashMap::new();
                     props.insert("label".to_string(), label_str);
@@ -299,13 +357,18 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
                     Self::record_idem(
                         &mut ops,
                         idem_owned.as_deref(),
+                        &scope_key,
                         &digest_str,
                         rev_after,
+                        now_ms,
                         &out,
                     );
                     let encoded = serde_json::to_string(&ops)
                         .map_err(|e| KernelError::Codec(e.to_string()))?;
-                    Ok((Some(encoded), (false, out)))
+                    Ok(hbllm_hcir_kernel::TxOutcome::Commit((
+                        Some(encoded),
+                        (false, out),
+                    )))
                 },
             )
             .map_err(Self::map_kernel_err)?;
@@ -373,18 +436,31 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
         let digest_str = payload_digest.to_string();
         let idem_owned = idem_key.map(str::to_string);
 
+        let now_ms = self.now_ms;
+        let scope_key = format!(
+            "{}::{}::memory.forget",
+            grant.key().tenant_id,
+            grant.key().workspace_id
+        );
         let (effects, payload) = self
             .port
             .runtime_mut()
-            .transact_graph_and_extension_with_rev(
+            .transact_graph_and_extension_or_noop(
                 WORKSPACE_STATE_EXT_KEY,
                 move |base_rev, graph, prev_ext| {
                     verifier(&grant, OperationPermission::GraphWrite)?;
                     let mut ops = Self::decode_ops(prev_ext)?;
-                    if let Some(prev_res) =
-                        Self::check_idem(&ops, idem_owned.as_deref(), &digest_str)?
-                    {
-                        return Ok((None, (0u64, prev_res)));
+                    if let Some(prev_res) = Self::check_idem(
+                        &ops,
+                        idem_owned.as_deref(),
+                        &scope_key,
+                        &digest_str,
+                        now_ms,
+                    )? {
+                        return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit((
+                            None,
+                            (0u64, prev_res),
+                        )));
                     }
                     let mut removed = false;
                     if let Some(existing) = graph.nodes.get(&node_id).cloned() {
@@ -412,15 +488,23 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
                         Self::record_idem(
                             &mut ops,
                             idem_owned.as_deref(),
+                            &scope_key,
                             &digest_str,
                             rev_after,
+                            now_ms,
                             &out,
                         );
                         let encoded = serde_json::to_string(&ops)
                             .map_err(|e| KernelError::Codec(e.to_string()))?;
-                        Ok((Some(encoded), (u64::from(removed), out)))
+                        Ok(hbllm_hcir_kernel::TxOutcome::Commit((
+                            Some(encoded),
+                            (u64::from(removed), out),
+                        )))
                     } else {
-                        Ok((None, (0u64, out)))
+                        Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit((
+                            None,
+                            (0u64, out),
+                        )))
                     }
                 },
             )
@@ -485,18 +569,30 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
         let idem_owned = idem_key.map(str::to_string);
         let now_ms = self.now_ms;
 
+        let scope_key = format!(
+            "{}::{}::knowledge.ingest",
+            grant.key().tenant_id,
+            grant.key().workspace_id
+        );
         let (effects, payload) = self
             .port
             .runtime_mut()
-            .transact_graph_and_extension_with_rev(
+            .transact_graph_and_extension_or_noop(
                 WORKSPACE_STATE_EXT_KEY,
                 move |base_rev, graph, prev_ext| {
                     verifier(&grant, OperationPermission::GraphWrite)?;
                     let mut ops = Self::decode_ops(prev_ext)?;
-                    if let Some(prev_res) =
-                        Self::check_idem(&ops, idem_owned.as_deref(), &digest_str)?
-                    {
-                        return Ok((None, (0u64, prev_res)));
+                    if let Some(prev_res) = Self::check_idem(
+                        &ops,
+                        idem_owned.as_deref(),
+                        &scope_key,
+                        &digest_str,
+                        now_ms,
+                    )? {
+                        return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit((
+                            None,
+                            (0u64, prev_res),
+                        )));
                     }
                     let mut props = HashMap::new();
                     props.insert("owner_namespace".to_string(), "cap_kb".to_string());
@@ -529,13 +625,18 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
                     Self::record_idem(
                         &mut ops,
                         idem_owned.as_deref(),
+                        &scope_key,
                         &digest_str,
                         rev_after,
+                        now_ms,
                         &out,
                     );
                     let encoded = serde_json::to_string(&ops)
                         .map_err(|e| KernelError::Codec(e.to_string()))?;
-                    Ok((Some(encoded), ((1 + edge_count) as u64, out)))
+                    Ok(hbllm_hcir_kernel::TxOutcome::Commit((
+                        Some(encoded),
+                        ((1 + edge_count) as u64, out),
+                    )))
                 },
             )
             .map_err(Self::map_kernel_err)?;
@@ -1362,7 +1463,7 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
         let now_ms = self.now_ms;
         let outcome = self
             .port
-            .mutate_operational(move |ops| {
+            .mutate_operational_or_noop(move |ops| {
                 if let Some(prev) = ops.twin_state.get(&sid) {
                     let prev_ver = prev.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
                     let prev_dig = prev
@@ -1370,19 +1471,21 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     if version < prev_ver {
-                        return Ok(Err((
+                        return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Err((
                             CognitiveStatus::StaleRevision,
                             format!("stale twin version {version} < {prev_ver}"),
-                        )));
+                        ))));
                     }
                     if version == prev_ver {
                         if prev_dig != digest_clone {
-                            return Ok(Err((
+                            return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Err((
                                 CognitiveStatus::Conflict,
                                 format!("twin version {version} digest conflict"),
-                            )));
+                            ))));
                         }
-                        return Ok(Ok((true, prev_ver)));
+                        return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Ok((
+                            true, prev_ver,
+                        ))));
                     }
                     ops.twin_state.insert(
                         sid,
@@ -1393,7 +1496,7 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
                             "updated_at_ms": now_ms,
                         }),
                     );
-                    Ok(Ok((false, prev_ver)))
+                    Ok(hbllm_hcir_kernel::TxOutcome::Commit(Ok((false, prev_ver))))
                 } else {
                     ops.twin_state.insert(
                         sid,
@@ -1404,7 +1507,7 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
                             "updated_at_ms": now_ms,
                         }),
                     );
-                    Ok(Ok((false, 0u64)))
+                    Ok(hbllm_hcir_kernel::TxOutcome::Commit(Ok((false, 0u64))))
                 }
             })
             .map_err(|e| (CognitiveStatus::Failed, e))?;

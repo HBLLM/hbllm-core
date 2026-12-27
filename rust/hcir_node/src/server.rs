@@ -1298,13 +1298,19 @@ impl NodeServerState {
         let op_key = rec
             .reward_op_key
             .unwrap_or_else(|| format!("{part_key}:{operation_id}"));
-        let (applied, total) = port.mutate_operational(move |ops| {
+        let (applied, total) = port.mutate_operational_or_noop(move |ops| {
             if ops.applied_reward_ops.contains(&op_key) {
-                return Ok((false, ops.cumulative_verified_reward));
+                return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit((
+                    false,
+                    ops.cumulative_verified_reward,
+                )));
             }
             ops.applied_reward_ops.insert(op_key);
             ops.cumulative_verified_reward += reward_delta;
-            Ok((true, ops.cumulative_verified_reward))
+            Ok(hbllm_hcir_kernel::TxOutcome::Commit((
+                true,
+                ops.cumulative_verified_reward,
+            )))
         })?;
         self.device_owner
             .acknowledge_reward(&part_key, operation_id)?;

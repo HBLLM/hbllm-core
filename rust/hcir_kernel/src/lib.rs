@@ -53,7 +53,7 @@ pub use receipt::{
     ReceiptFusedSummary, ReceiptMeaning, ReceiptScriptTag, ReceiptToken, VmTurnReceiptPayload,
     LEGACY_TURN_V0_RECEIPT_KIND,
 };
-pub use runtime::{AbsenceVerifier, ProjectionTransformer, WorkspaceRuntime};
+pub use runtime::{AbsenceVerifier, ProjectionTransformer, TxOutcome, WorkspaceRuntime};
 pub use store::{
     acquire_file_lock, DurablePublicationStore, DurableWorkspaceStore, PreparedRecoveryChoice,
 };

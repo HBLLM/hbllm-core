@@ -30,6 +30,15 @@ use crate::publication::{
 };
 use crate::store::DurableWorkspaceStore;
 
+/// Explicit commit disposition returned by `transact_graph_and_extension*_or_noop` (`P0.1`).
+/// Exact idempotent replays return [`TxOutcome::ReturnWithoutCommit`] so staged state is
+/// discarded, `tx_revision` does not increment, and no snapshot write occurs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TxOutcome<R> {
+    Commit(R),
+    ReturnWithoutCommit(R),
+}
+
 /// Independent format-specific verifier (`M1-19-03`) registered outside the
 /// generic symbolic kernel. Reopens persisted storage at the independently
 /// configured `expected_target_id` and proves exact scoped absence across every span.
@@ -658,10 +667,9 @@ impl WorkspaceRuntime {
         self.host.durable_replay_count(&self.ws)
     }
 
-    /// Atomically mutate graph state and multiple validated optional extensions inside one
-    /// write-ahead durable M1 transaction, passing the authoritative `base_rev` resolved
-    /// under the snapshot + partition locks (enables atomic legacy-key migration).
-    pub fn transact_graph_and_extensions_with_rev<F, R>(
+    /// Explicit commit disposition returned by [`WorkspaceRuntime::transact_graph_and_extensions_or_noop`]
+    /// so exact idempotent replays discard staged state without bumping `tx_revision` or writing disk (`P0.1`).
+    pub fn transact_graph_and_extensions_or_noop<F, R>(
         &mut self,
         mutate: F,
     ) -> Result<R, KernelError>
@@ -670,7 +678,7 @@ impl WorkspaceRuntime {
             u64,
             &mut hbllm_hcir_graph::GraphState,
             &mut BTreeMap<String, String>,
-        ) -> Result<R, KernelError>,
+        ) -> Result<TxOutcome<R>, KernelError>,
     {
         self.ensure_not_fenced()?;
         let _lock = crate::store::acquire_snapshot_os_lock(&self.snapshot_path)?;
@@ -682,7 +690,10 @@ impl WorkspaceRuntime {
         let before_exts = candidate.optional_extensions.clone();
         let mut next_graph = candidate.graph.snapshot();
         let mut next_exts = before_exts.clone();
-        let out = mutate(base_rev, &mut next_graph, &mut next_exts)?;
+        let out = match mutate(base_rev, &mut next_graph, &mut next_exts)? {
+            TxOutcome::ReturnWithoutCommit(val) => return Ok(val),
+            TxOutcome::Commit(val) => val,
+        };
         for (k, v) in &next_exts {
             if before_exts.get(k) != Some(v) {
                 validate_extension_key(k)?;
@@ -701,6 +712,54 @@ impl WorkspaceRuntime {
             .ok_or(KernelError::Exhausted)?;
         self.save_and_install_candidate_locked(base_rev, candidate)?;
         Ok(out)
+    }
+
+    /// Atomically mutate graph state and a single validated optional extension, or return
+    /// [`TxOutcome::ReturnWithoutCommit`] on exact replay / no-op without bumping revision (`P0.1`).
+    pub fn transact_graph_and_extension_or_noop<F, R>(
+        &mut self,
+        extension_key: &str,
+        mutate: F,
+    ) -> Result<R, KernelError>
+    where
+        F: FnOnce(
+            u64,
+            &mut hbllm_hcir_graph::GraphState,
+            Option<&str>,
+        ) -> Result<TxOutcome<(Option<String>, R)>, KernelError>,
+    {
+        validate_extension_key(extension_key)?;
+        self.transact_graph_and_extensions_or_noop(|base_rev, next_graph, exts| {
+            let prev_ext = exts.get(extension_key).cloned();
+            match mutate(base_rev, next_graph, prev_ext.as_deref())? {
+                TxOutcome::ReturnWithoutCommit((_, out)) => Ok(TxOutcome::ReturnWithoutCommit(out)),
+                TxOutcome::Commit((next_ext, out)) => {
+                    if let Some(val) = next_ext {
+                        exts.insert(extension_key.to_string(), val);
+                    }
+                    Ok(TxOutcome::Commit(out))
+                }
+            }
+        })
+    }
+
+    /// Atomically mutate graph state and multiple validated optional extensions inside one
+    /// write-ahead durable M1 transaction, passing the authoritative `base_rev` resolved
+    /// under the snapshot + partition locks (enables atomic legacy-key migration).
+    pub fn transact_graph_and_extensions_with_rev<F, R>(
+        &mut self,
+        mutate: F,
+    ) -> Result<R, KernelError>
+    where
+        F: FnOnce(
+            u64,
+            &mut hbllm_hcir_graph::GraphState,
+            &mut BTreeMap<String, String>,
+        ) -> Result<R, KernelError>,
+    {
+        self.transact_graph_and_extensions_or_noop(|base_rev, next_graph, exts| {
+            mutate(base_rev, next_graph, exts).map(TxOutcome::Commit)
+        })
     }
 
     /// Atomically mutate graph state and a single validated optional extension inside one M1 transaction,

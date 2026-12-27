@@ -29,6 +29,8 @@ pub const CAP_KB_PREFIX: &str = "cap_kb:";
 pub const MAX_CAP_KEY_BYTES: usize = 256;
 /// Maximum retained idempotency entries per workspace capability ledger.
 pub const MAX_CAP_IDEM_ENTRIES: usize = 1024;
+pub const MAX_EVICTED_IDEM_DIGESTS: usize = 16_384;
+pub const DEFAULT_CAP_IDEM_WINDOW_MS: u64 = 86_400_000;
 
 /// Reserved prefixes owned by other kernel/cognitive subsystems.
 pub const RESERVED_CAPABILITY_PREFIXES: &[&str] = &[
@@ -65,12 +67,18 @@ pub const RESERVED_NODE_TYPES: &[&str] = &[
     "tombstone",
 ];
 
-/// Canonical idempotency record persisted atomically with capability mutations.
+/// Canonical idempotency record persisted atomically with capability mutations (`P0.1`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CapabilityIdemRecord {
     pub payload_digest: String,
     pub revision_after: u64,
     pub result: serde_json::Value,
+    #[serde(default)]
+    pub recorded_seq: u64,
+    #[serde(default)]
+    pub recorded_at_ms: u64,
+    #[serde(default)]
+    pub scope_key: String,
 }
 
 /// Trusted authority & execution-budget snapshot derived at ingress for the
@@ -540,6 +548,9 @@ impl InMemoryScopedPort {
                     payload_digest: payload_digest.to_string(),
                     revision_after: rev,
                     result: res.clone(),
+                    recorded_seq: 0,
+                    recorded_at_ms: self.authority.now_ms,
+                    scope_key: String::new(),
                 },
             );
         }

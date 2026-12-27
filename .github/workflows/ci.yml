@@ -181,8 +181,14 @@ jobs:
       - name: Run mandatory Python-vs-Rust shared-fixture parity gate
         run: |
           cargo build --locked -p hbllm_node --no-default-features
+          REF_BASE=88842481e8c49f068f66d53cd32ee47e95a947ca
+          REF_DIR="$(mktemp -d)"
+          trap 'git worktree remove --force "$REF_DIR" 2>/dev/null || rm -rf "$REF_DIR"' EXIT
+          git fetch --depth=1 origin "$REF_BASE" || true
+          git worktree add --detach "$REF_DIR" "$REF_BASE"
+          test "$(git -C "$REF_DIR" rev-parse HEAD)" = "$REF_BASE"
           python scripts/compare_python_rust_parity.py --self-test
-          python scripts/compare_python_rust_parity.py --binary target/debug/hbllm-node --expected-sha "$(git rev-parse HEAD)" --require-oracle --out /tmp/parity_report.json
+          python scripts/compare_python_rust_parity.py --binary target/debug/hbllm-node --python-root "$REF_DIR" --expected-sha "$(git rev-parse HEAD)" --require-oracle --out /tmp/parity_report.json
 
       - name: Upload parity report artifact
         if: always()
