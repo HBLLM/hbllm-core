@@ -657,9 +657,9 @@ def compare_behavioral(
                         f"obligation_failed[{label}.permission_outcomes.{pid}]: expected={exp_outcome!r} got={got_outcome!r}"
                     )
         if expected_queries is not None:
-            for qid, exp_q in expected_queries.items():
+            for qid, query_obligation in expected_queries.items():
                 got_q = obj.get("queries", {}).get(qid, {})
-                for field, exp_val in exp_q.items():
+                for field, exp_val in query_obligation.items():
                     if got_q.get(field) != exp_val:
                         diffs.append(
                             f"obligation_failed[{label}.queries.{qid}.{field}]: expected={exp_val!r} got={got_q.get(field)!r}"
@@ -688,6 +688,176 @@ def compare_behavioral(
                     f"mismatch[query.{qid}]: expected={exp_q[qid]!r} actual={act_q[qid]!r}"
                 )
     return diffs
+
+
+def validate_fixture_data(
+    fix_data: Any,
+) -> tuple[
+    set[str],
+    set[str],
+    dict[str, str],
+    dict[str, dict[str, Any]],
+    dict[str, Any],
+]:
+    """Validate shared parity fixture obligations strictly at load time (Section 4C).
+
+    Rejects missing required obligations, duplicate IDs, invalid boolean types, and empty
+    case lists while preserving legitimate `null` aliases (`expected_concept_alias: null`).
+    """
+    if not isinstance(fix_data, dict):
+        raise ValueError("fixture must be a JSON object")
+    queries = fix_data.get("queries")
+    if not isinstance(queries, list) or not queries:
+        raise ValueError("fixture.queries must be a non-empty list")
+    exp_q_ids: set[str] = set()
+    exp_queries: dict[str, dict[str, Any]] = {}
+    for idx, q in enumerate(queries):
+        if not isinstance(q, dict):
+            raise ValueError(f"fixture.queries[{idx}] must be an object")
+        qid = q.get("id")
+        if not isinstance(qid, str) or not qid.strip():
+            raise ValueError(f"fixture.queries[{idx}].id must be a non-empty string")
+        if qid in exp_q_ids:
+            raise ValueError(f"duplicate query id {qid!r} in fixture.queries")
+        exp_q_ids.add(qid)
+        for req_key in (
+            "expected_concept_alias",
+            "expected_abstained",
+            "expected_candidate_count",
+        ):
+            if req_key not in q:
+                raise ValueError(f"fixture.queries[{qid!r}] missing required {req_key!r}")
+        alias = q["expected_concept_alias"]
+        if alias is not None and (not isinstance(alias, str) or not alias.strip()):
+            raise ValueError(
+                f"fixture.queries[{qid!r}].expected_concept_alias must be null or non-empty string"
+            )
+        if not _is_exact_bool(q["expected_abstained"]):
+            raise ValueError(f"fixture.queries[{qid!r}].expected_abstained must be boolean")
+        if not _is_nonneg_int(q["expected_candidate_count"]):
+            raise ValueError(
+                f"fixture.queries[{qid!r}].expected_candidate_count must be nonnegative int"
+            )
+        exp_queries[qid] = {
+            "concept_alias": alias,
+            "abstained": q["expected_abstained"],
+            "candidate_count": q["expected_candidate_count"],
+        }
+
+    perm_cases = fix_data.get("permission_cases")
+    if not isinstance(perm_cases, list) or not perm_cases:
+        raise ValueError("fixture.permission_cases must be a non-empty list")
+    exp_p_ids: set[str] = set()
+    exp_permissions: dict[str, str] = {}
+    for idx, p in enumerate(perm_cases):
+        if not isinstance(p, dict):
+            raise ValueError(f"fixture.permission_cases[{idx}] must be an object")
+        pid = p.get("id")
+        if not isinstance(pid, str) or not pid.strip():
+            raise ValueError(f"fixture.permission_cases[{idx}].id must be a non-empty string")
+        if pid in exp_p_ids:
+            raise ValueError(f"duplicate permission case id {pid!r} in fixture.permission_cases")
+        exp_p_ids.add(pid)
+        if "expect_allow" not in p or not _is_exact_bool(p["expect_allow"]):
+            raise ValueError(f"fixture.permission_cases[{pid!r}].expect_allow must be boolean")
+        exp_permissions[pid] = "ok" if p["expect_allow"] else "forbidden"
+
+    re_obj = fix_data.get("replay_event")
+    if not isinstance(re_obj, dict):
+        raise ValueError("fixture.replay_event must be an object")
+    for req_key in (
+        "expected_concept_alias",
+        "expected_abstained",
+        "expected_candidate_count",
+        "expected_learning_count",
+    ):
+        if req_key not in re_obj:
+            raise ValueError(f"fixture.replay_event missing required {req_key!r}")
+    rd_alias = re_obj["expected_concept_alias"]
+    if rd_alias is not None and (not isinstance(rd_alias, str) or not rd_alias.strip()):
+        raise ValueError(
+            "fixture.replay_event.expected_concept_alias must be null or non-empty string"
+        )
+    if not _is_exact_bool(re_obj["expected_abstained"]):
+        raise ValueError("fixture.replay_event.expected_abstained must be boolean")
+    if not _is_nonneg_int(re_obj["expected_candidate_count"]):
+        raise ValueError("fixture.replay_event.expected_candidate_count must be nonnegative int")
+    if not _is_nonneg_int(re_obj["expected_learning_count"]):
+        raise ValueError("fixture.replay_event.expected_learning_count must be nonnegative int")
+    exp_rd: dict[str, Any] = {
+        "concept_alias": rd_alias,
+        "abstained": re_obj["expected_abstained"],
+        "candidate_count": re_obj["expected_candidate_count"],
+        "learning_count": re_obj["expected_learning_count"],
+    }
+    return exp_q_ids, exp_p_ids, exp_permissions, exp_queries, exp_rd
+
+
+REQUIRED_S3_REPLAY_TESTS: tuple[str, ...] = (
+    "s3_replay_and_consolidation::s3_multimodal_replay_physical_noop_eviction_and_access_check",
+    "s3_replay_and_consolidation::s3_consolidation_process_crash_recovery_and_provisional_execution_block",
+)
+
+
+def evaluate_native_replay_status(
+    *,
+    native_vec: dict[str, Any],
+    expected_replay_decision: dict[str, Any],
+    s3_outcomes_path: pathlib.Path | None,
+    s3_outcomes_sha: str | None,
+    candidate_sha: str,
+) -> tuple[str, dict[str, str]]:
+    """Derive native replay verification solely from same-candidate executed S3 evidence."""
+    if s3_outcomes_path is None or not s3_outcomes_path.is_file():
+        return "UNVERIFIED_MISSING_S3_EVIDENCE", {}
+    if not candidate_sha or s3_outcomes_sha != candidate_sha:
+        return "UNVERIFIED_STALE_S3_EVIDENCE", {}
+    current_target = ""
+    observed: dict[str, str] = {}
+    for line in s3_outcomes_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = line.strip()
+        if s.startswith("Running "):
+            parts = s.split(" ", 2)
+            if len(parts) >= 2:
+                tok = parts[1].strip()
+                if tok == "unittests" and len(parts) >= 3:
+                    current_target = parts[2].split(" ", 1)[0].strip()
+                else:
+                    current_target = pathlib.Path(tok).stem
+            continue
+        if not s.startswith("test ") or " ... " not in s:
+            continue
+        left, right = s[5:].split(" ... ", 1)
+        tname = left.strip()
+        status = right.strip().split()[0]
+        if current_target:
+            key = f"{current_target}::{tname}"
+            if observed.get(key) == "FAILED" or status == "FAILED":
+                observed[key] = "FAILED"
+            elif observed.get(key) == "ignored" or status == "ignored":
+                observed[key] = "ignored"
+            else:
+                observed[key] = status
+    details: dict[str, str] = {k: observed.get(k, "missing") for k in REQUIRED_S3_REPLAY_TESTS}
+    if any(v == "FAILED" for v in details.values()):
+        return "FAILED_S3_EVIDENCE", details
+    if any(v != "ok" for v in details.values()):
+        return "UNVERIFIED_MISSING_OR_IGNORED_S3_EVIDENCE", details
+    if (
+        native_vec.get("replay_idempotent") is not True
+        or native_vec.get("replay_node_delta") != 0
+        or native_vec.get("replay_graph_digest_unchanged") is not True
+        or native_vec.get("replay_edge_delta", 0) != 0
+        or native_vec.get("replay_rev_delta", 0) != 0
+    ):
+        return "FAILED_NATIVE_REPLAY_RECEIPT", details
+    got_rd = native_vec.get("replay_decision")
+    if not isinstance(got_rd, dict):
+        return "FAILED_NATIVE_REPLAY_RECEIPT", details
+    for field, exp_val in expected_replay_decision.items():
+        if got_rd.get(field) != exp_val:
+            return "FAILED_NATIVE_REPLAY_RECEIPT", details
+    return "VERIFIED_NATIVE_S3_EXECUTED", details
 
 
 def execute_negative_controls() -> tuple[bool, list[str], list[str]]:
@@ -735,7 +905,7 @@ def execute_negative_controls() -> tuple[bool, list[str], list[str]]:
         (caught if ok else missed).append(name)
 
     base_obligations_perm = {"ro_learning_write": "forbidden"}
-    base_obligations_q = {
+    base_obligations_q: dict[str, dict[str, Any]] = {
         "q1": {"concept_alias": "concept_alpha", "abstained": False, "candidate_count": 1},
         "q_neg": {"concept_alias": None, "abstained": True, "candidate_count": 0},
     }
@@ -963,6 +1133,123 @@ def execute_negative_controls() -> tuple[bool, list[str], list[str]]:
         "stale_binary_build_sha",
         bool(compare_behavioral(base, base, expected_sha="aaa", actual_build_sha="bbb")),
     )
+    # Section 4C: Fixture validation & one-side / both-sides wrong obligation controls.
+    valid_fix: dict[str, Any] = {
+        "queries": [
+            {
+                "id": "q1",
+                "expected_concept_alias": "concept_alpha",
+                "expected_abstained": False,
+                "expected_candidate_count": 1,
+            },
+            {
+                "id": "q_null",
+                "expected_concept_alias": None,
+                "expected_abstained": True,
+                "expected_candidate_count": 0,
+            },
+        ],
+        "permission_cases": [{"id": "p1", "expect_allow": False}],
+        "replay_event": {
+            "expected_concept_alias": "concept_alpha",
+            "expected_abstained": False,
+            "expected_candidate_count": 1,
+            "expected_learning_count": 1,
+        },
+    }
+    try:
+        _, _, _, pq, _ = validate_fixture_data(valid_fix)
+        check("fixture_null_alias_preserved", pq["q_null"]["concept_alias"] is None)
+    except ValueError:
+        check("fixture_null_alias_preserved", False)
+
+    for bad_fix_name, mutator in (
+        ("fixture_empty_queries_rejected", lambda f: f.__setitem__("queries", [])),
+        (
+            "fixture_missing_obligation_rejected",
+            lambda f: f["queries"][0].pop("expected_candidate_count"),
+        ),
+        (
+            "fixture_duplicate_query_id_rejected",
+            lambda f: f["queries"].append(copy.deepcopy(f["queries"][0])),
+        ),
+        (
+            "fixture_invalid_bool_type_rejected",
+            lambda f: f["permission_cases"][0].__setitem__("expect_allow", 1),
+        ),
+    ):
+        fx = copy.deepcopy(valid_fix)
+        mutator(fx)
+        rejected = False
+        try:
+            validate_fixture_data(fx)
+        except ValueError:
+            rejected = True
+        check(bad_fix_name, rejected)
+
+    one_side_bad = copy.deepcopy(base)
+    one_side_bad["permission_outcomes"]["ro_learning_write"] = "ok"
+    check(
+        "one_side_wrong_permission_rejected",
+        bool(
+            compare_behavioral(
+                base,
+                one_side_bad,
+                expected_permissions=base_obligations_perm,
+                expected_queries=base_obligations_q,
+                expected_replay_decision=base_obligations_rd,
+            )
+        ),
+    )
+    both_wrong_q = copy.deepcopy(base)
+    both_wrong_q["queries"]["q1"]["concept_alias"] = "wrong_both"
+    check(
+        "both_sides_wrong_query_obligation_rejected",
+        bool(
+            compare_behavioral(
+                both_wrong_q,
+                both_wrong_q,
+                expected_permissions=base_obligations_perm,
+                expected_queries=base_obligations_q,
+                expected_replay_decision=base_obligations_rd,
+            )
+        ),
+    )
+    # Section 4C: Native replay verification must NEVER report verified on missing/failed/ignored/stale S3!
+    missing_st, _ = evaluate_native_replay_status(
+        native_vec=base,
+        expected_replay_decision=base_obligations_rd,
+        s3_outcomes_path=None,
+        s3_outcomes_sha="abc",
+        candidate_sha="abc",
+    )
+    check("native_replay_missing_s3_not_verified", missing_st == "UNVERIFIED_MISSING_S3_EVIDENCE")
+    with tempfile.TemporaryDirectory(prefix="hbllm_s3_neg_") as td:
+        for s3_name, s3_status, s3_sha, expect_st in (
+            ("native_replay_failed_s3_not_verified", "FAILED", "abc", "FAILED_S3_EVIDENCE"),
+            (
+                "native_replay_ignored_s3_not_verified",
+                "ignored",
+                "abc",
+                "UNVERIFIED_MISSING_OR_IGNORED_S3_EVIDENCE",
+            ),
+            ("native_replay_stale_sha_not_verified", "ok", "old", "UNVERIFIED_STALE_S3_EVIDENCE"),
+            ("native_replay_ok_s3_verified", "ok", "abc", "VERIFIED_NATIVE_S3_EXECUTED"),
+        ):
+            log_p = pathlib.Path(td) / f"{s3_name}.log"
+            lines = ["Running tests/s3_replay_and_consolidation.rs (target/debug/deps/s3)\n"]
+            for req_t in REQUIRED_S3_REPLAY_TESTS:
+                leaf = req_t.split("::", 1)[1]
+                lines.append(f"test {leaf} ... {s3_status}\n")
+            log_p.write_text("".join(lines), encoding="utf-8")
+            got_st, _ = evaluate_native_replay_status(
+                native_vec=base,
+                expected_replay_decision=base_obligations_rd,
+                s3_outcomes_path=log_p,
+                s3_outcomes_sha=s3_sha,
+                candidate_sha="abc",
+            )
+            check(s3_name, got_st == expect_st)
     return len(missed) == 0, caught, missed
 
 
@@ -996,6 +1283,15 @@ def main() -> int:
         help="Isolated Python baseline worktree root used for oracle subprocesses & baseline SHA",
     )
     parser.add_argument("--require-oracle", action="store_true")
+    parser.add_argument(
+        "--s3-outcomes",
+        type=pathlib.Path,
+        help="Executed cargo test log containing S3 replay & crash-recovery outcomes",
+    )
+    parser.add_argument(
+        "--s3-outcomes-sha",
+        help="Candidate git SHA that produced --s3-outcomes",
+    )
     parser.add_argument("--out", type=pathlib.Path, help="Optional JSON output report path")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
@@ -1015,39 +1311,11 @@ def main() -> int:
         return 2
 
     fix_data = json.loads(args.fixture.read_text(encoding="utf-8"))
-    exp_q_ids = {str(q["id"]) for q in fix_data.get("queries", [])}
-    exp_p_ids = {str(p["id"]) for p in fix_data.get("permission_cases", [])}
-    exp_permissions: dict[str, str] = {
-        str(p["id"]): ("ok" if p.get("expect_allow") else "forbidden")
-        for p in fix_data.get("permission_cases", [])
-        if "expect_allow" in p
-    }
-    exp_queries: dict[str, dict[str, Any]] = {}
-    for q in fix_data.get("queries", []):
-        q_ob: dict[str, Any] = {}
-        for src_k, dst_k in (
-            ("expected_concept_alias", "concept_alias"),
-            ("expected_abstained", "abstained"),
-            ("expected_candidate_count", "candidate_count"),
-        ):
-            if src_k in q:
-                q_ob[dst_k] = q[src_k]
-        if q_ob:
-            exp_queries[str(q["id"])] = q_ob
-    exp_rd: dict[str, Any] | None = None
-    if isinstance(fix_data.get("replay_event"), dict):
-        re_obj = fix_data["replay_event"]
-        rd_ob: dict[str, Any] = {}
-        for src_k, dst_k in (
-            ("expected_concept_alias", "concept_alias"),
-            ("expected_abstained", "abstained"),
-            ("expected_candidate_count", "candidate_count"),
-            ("expected_learning_count", "learning_count"),
-        ):
-            if src_k in re_obj:
-                rd_ob[dst_k] = re_obj[src_k]
-        if rd_ob:
-            exp_rd = rd_ob
+    try:
+        exp_q_ids, exp_p_ids, exp_permissions, exp_queries, exp_rd = validate_fixture_data(fix_data)
+    except ValueError as exc:
+        print(f"invalid parity fixture {args.fixture}: {exc}", file=sys.stderr)
+        return 2
     fixture_digest = _file_sha256(args.fixture)
     binary_digest = _file_sha256(node)
     python_root = args.python_root.resolve()
@@ -1124,6 +1392,13 @@ def main() -> int:
         )
         parity_status = "PASS" if (not parity_diffs and neg_ok) else "FAIL"
 
+    native_replay_status, native_replay_details = evaluate_native_replay_status(
+        native_vec=native_vec,
+        expected_replay_decision=exp_rd,
+        s3_outcomes_path=args.s3_outcomes,
+        s3_outcomes_sha=args.s3_outcomes_sha,
+        candidate_sha=binary_build_sha,
+    )
     native_smoke_ok = (
         status_data.get("status") == "ok"
         and status_data.get("python_required") is False
@@ -1165,11 +1440,14 @@ def main() -> int:
             "oracle_commit_sha": python_baseline_sha,
             "oracle_module_digest_sha256": oracle_module_digest,
             "oracle_replay_support": "UNSUPPORTED_NO_EVENT_REPLAY_API_AT_88842481",
+            "native_replay_status": native_replay_status,
+            "native_replay_evidence": native_replay_details,
             "evidence_classes": {
                 "schema_parity": schema_valid,
                 "semantic_digest_parity": digest_equal,
                 "query_and_permission_parity": parity_status == "PASS",
-                "replay_contract_parity": "RUST_NATIVE_VERIFIED_BASELINE_API_ABSENT",
+                "replay_contract_parity": "unsupported",
+                "native_replay_verification": native_replay_status,
             },
             "oracle_opcode_count": len(oracle_vec.get("opcodes_sorted", [])) if oracle_ok else 0,
             "schema_valid": schema_valid,
