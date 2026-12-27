@@ -1271,18 +1271,18 @@ impl NodeServerState {
             .dispatch_scoped(capability_id, branch, mode, &mut cap_port, args)
     }
 
-    /// Idempotent outbox reward consumer (`W04`): reads an `Applied` verified effect
-    /// reward from `DeviceDispatchOwner`, applies `reward_delta` **exactly once** to
-    /// `WorkspaceOperationalState`, then acknowledges the outbox entry (`Acknowledged`).
-    /// Safe across repeated invocations and restarts (never double-applies delta).
+    /// Idempotent outbox reward consumer (`W04`/`P0.4`): requires `LearningWrite`, binds
+    /// `policy_version` + `evidence_digest` + amount immutably, rejects inconsistent retry
+    /// amounts/evidence, checks finite bounds, and never double-applies across restarts.
     pub fn consume_verified_reward_once(
         &self,
         grant: &VerifiedGrant,
         operation_id: &str,
         reward_delta: f64,
     ) -> Result<(bool, f64), String> {
-        if !reward_delta.is_finite() {
-            return Err("reward_delta must be finite".into());
+        require_permission(grant, OperationPermission::LearningWrite)?;
+        if !reward_delta.is_finite() || reward_delta.abs() > 10.0 {
+            return Err("reward_delta must be finite and within [-10.0, 10.0]".into());
         }
         let mut port = self.open_workspace_for_grant(grant)?;
         let part_key = port.workspace().partition().canonical_id();
@@ -1298,23 +1298,70 @@ impl NodeServerState {
         let op_key = rec
             .reward_op_key
             .unwrap_or_else(|| format!("{part_key}:{operation_id}"));
-        let (applied, total) = port.mutate_operational_or_noop(move |ops| {
-            if ops.applied_reward_ops.contains(&op_key) {
-                return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit((
+        let evidence_digest = blake3::hash(
+            format!(
+                "hbllm.reward_policy.v1|{part_key}|{operation_id}|{}",
+                rec.payload_digest
+            )
+            .as_bytes(),
+        )
+        .to_hex()
+        .to_string();
+        let res = port.mutate_operational_or_noop(move |ops| {
+            if let Some((prev_delta, prev_ev)) = ops.applied_reward_evidence.get(&op_key) {
+                if (prev_delta - reward_delta).abs() > 1e-12 || prev_ev != &evidence_digest {
+                    return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Err(
+                        "conflict: reward retry with inconsistent amount or evidence".to_string(),
+                    )));
+                }
+                return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Ok((
                     false,
                     ops.cumulative_verified_reward,
+                ))));
+            }
+            if ops.applied_reward_ops.contains(&op_key) {
+                return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Ok((
+                    false,
+                    ops.cumulative_verified_reward,
+                ))));
+            }
+            let next_total = ops.cumulative_verified_reward + reward_delta;
+            if !next_total.is_finite() {
+                return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Err(
+                    "reward aggregate overflow".to_string(),
                 )));
             }
-            ops.applied_reward_ops.insert(op_key);
-            ops.cumulative_verified_reward += reward_delta;
-            Ok(hbllm_hcir_kernel::TxOutcome::Commit((
+            ops.reward_policy_version = "hbllm.reward_policy.v1".to_string();
+            ops.applied_reward_ops.insert(op_key.clone());
+            ops.applied_reward_evidence
+                .insert(op_key, (reward_delta, evidence_digest));
+            ops.cumulative_verified_reward = next_total;
+            Ok(hbllm_hcir_kernel::TxOutcome::Commit(Ok((
                 true,
                 ops.cumulative_verified_reward,
-            )))
+            ))))
         })?;
+        let (applied, total) = res?;
         self.device_owner
             .acknowledge_reward(&part_key, operation_id)?;
         Ok((applied, total))
+    }
+
+    /// Trusted policy-derived reward consumer (`P0.4`): derives the reward amount strictly
+    /// from the verified effect outcome (`+1.0` for verified `Succeeded`, `0.0` otherwise).
+    pub fn consume_verified_reward_policy_derived(
+        &self,
+        grant: &VerifiedGrant,
+        operation_id: &str,
+    ) -> Result<(bool, f64), String> {
+        let Some(rec) = self.device_owner.record(operation_id) else {
+            return Err(format!("unknown operation_id {operation_id:?}"));
+        };
+        let derived = match rec.state {
+            hbllm_hcir_vm::EffectLifecycleState::Verified => 1.0,
+            _ => 0.0,
+        };
+        self.consume_verified_reward_once(grant, operation_id, derived)
     }
 
     /// 3. `BG:ServingTaskScheduler`

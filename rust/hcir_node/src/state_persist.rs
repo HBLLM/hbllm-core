@@ -65,6 +65,12 @@ pub struct AgentDelegationJob {
     pub worker_claim_token: Option<String>,
     pub result: Option<serde_json::Value>,
     pub created_at_ms: u64,
+    #[serde(default)]
+    pub agent_generation: u64,
+    #[serde(default)]
+    pub claimed_by_principal: Option<String>,
+    #[serde(default)]
+    pub claim_expires_at_ms: Option<u64>,
 }
 
 /// Non-cognitive partition index persisted to `<data_dir>/admin_directory.json`
@@ -114,6 +120,10 @@ pub struct WorkspaceOperationalState {
     pub device_presence: BTreeMap<String, crate::w04_presence::DevicePresenceRecord>,
     #[serde(default)]
     pub applied_reward_ops: BTreeSet<String>,
+    #[serde(default)]
+    pub applied_reward_evidence: BTreeMap<String, (f64, String)>,
+    #[serde(default)]
+    pub reward_policy_version: String,
     #[serde(default)]
     pub cumulative_verified_reward: f64,
     #[serde(default)]
@@ -616,54 +626,149 @@ impl ScopedWorkspacePort {
         Ok(self.read_operational()?.emotion)
     }
 
-    /// Claim an accepted agent delegation job with a worker claim token (`W03`).
+    /// Claim an accepted agent delegation job with a caller token (legacy shim delegating
+    /// to [`Self::claim_agent_job_checked`] using the caller grant principal).
     pub fn claim_agent_job(
         &mut self,
         job_id: &str,
         worker_claim_token: &str,
         now_ms: u64,
     ) -> Result<AgentDelegationJob, String> {
-        let jid = job_id.to_string();
-        let tok = worker_claim_token.to_string();
-        self.mutate_operational(move |ops| {
-            let job = ops
-                .agent_jobs
-                .get_mut(&jid)
-                .ok_or_else(|| format!("unknown job_id {jid:?}"))?;
-            if now_ms > job.deadline_ms {
-                job.status = "timed_out".to_string();
-                return Err("job deadline exceeded".to_string());
-            }
-            if job.status != "accepted" {
-                return Err(format!("job in state {:?} cannot be claimed", job.status));
-            }
-            job.status = "claimed".to_string();
-            job.worker_claim_token = Some(tok);
-            Ok(job.clone())
-        })
+        self.claim_agent_job_inner(job_id, Some(worker_claim_token), now_ms)
     }
 
-    /// Complete a claimed agent delegation job with verified output (`W03`).
+    /// Owner-issued worker lease claim (`P0.3`): binds lease token to `job_id`,
+    /// `agent_generation`, authenticated worker principal, and expiry; durably persists
+    /// `"timed_out"` before returning `Err` when deadline has passed!
+    pub fn claim_agent_job_with_owner_lease(
+        &mut self,
+        job_id: &str,
+        now_ms: u64,
+    ) -> Result<AgentDelegationJob, String> {
+        self.claim_agent_job_inner(job_id, None, now_ms)
+    }
+
+    fn claim_agent_job_inner(
+        &mut self,
+        job_id: &str,
+        explicit_tok: Option<&str>,
+        now_ms: u64,
+    ) -> Result<AgentDelegationJob, String> {
+        let jid = job_id.to_string();
+        let tok_opt = explicit_tok.map(str::to_string);
+        let worker_principal = self.grant.key().principal_id.clone();
+        self.mutate_operational_or_noop(move |ops| {
+            let Some(job) = ops.agent_jobs.get_mut(&jid) else {
+                return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Err(
+                    format!("unknown job_id {jid:?}"),
+                )));
+            };
+            if now_ms > job.deadline_ms {
+                if job.status != "completed" && job.status != "cancelled" {
+                    job.status = "timed_out".to_string();
+                    // Commit timed_out durably BEFORE returning Err!
+                    return Ok(hbllm_hcir_kernel::TxOutcome::Commit(Err(
+                        "job deadline exceeded".to_string(),
+                    )));
+                }
+                return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Err(
+                    format!("job in terminal state {:?}", job.status),
+                )));
+            }
+            if job.status != "accepted" {
+                return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Err(
+                    format!("job in state {:?} cannot be claimed", job.status),
+                )));
+            }
+            let claim_exp = now_ms.saturating_add(30_000).min(job.deadline_ms);
+            let lease_tok = tok_opt.unwrap_or_else(|| {
+                let h = blake3::hash(
+                    format!(
+                        "{jid}:{}:{worker_principal}:{claim_exp}",
+                        job.agent_generation
+                    )
+                    .as_bytes(),
+                )
+                .to_hex();
+                format!("lease_{}", &h[..24])
+            });
+            job.status = "claimed".to_string();
+            job.worker_claim_token = Some(lease_tok);
+            job.claimed_by_principal = Some(worker_principal);
+            job.claim_expires_at_ms = Some(claim_exp);
+            Ok(hbllm_hcir_kernel::TxOutcome::Commit(Ok(job.clone())))
+        })?
+    }
+
+    /// Complete a claimed agent delegation job (legacy shim using current wall clock).
     pub fn complete_agent_job(
         &mut self,
         job_id: &str,
         worker_claim_token: &str,
         output: serde_json::Value,
     ) -> Result<AgentDelegationJob, String> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_millis() as u64);
+        self.complete_agent_job_checked(job_id, worker_claim_token, output, now_ms)
+    }
+
+    /// Complete a claimed agent delegation job with deadline, lease expiry, agent presence,
+    /// and principal revalidation (`P0.3`). Persists `"timed_out"` durably when expired.
+    pub fn complete_agent_job_checked(
+        &mut self,
+        job_id: &str,
+        worker_claim_token: &str,
+        output: serde_json::Value,
+        now_ms: u64,
+    ) -> Result<AgentDelegationJob, String> {
         let jid = job_id.to_string();
         let tok = worker_claim_token.to_string();
-        self.mutate_operational(move |ops| {
-            let job = ops
-                .agent_jobs
-                .get_mut(&jid)
-                .ok_or_else(|| format!("unknown job_id {jid:?}"))?;
+        let worker_principal = self.grant.key().principal_id.clone();
+        self.mutate_operational_or_noop(move |ops| {
+            let Some(job) = ops.agent_jobs.get(&jid).cloned() else {
+                return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Err(
+                    format!("unknown job_id {jid:?}"),
+                )));
+            };
             if job.status != "claimed" || job.worker_claim_token.as_deref() != Some(tok.as_str()) {
-                return Err("invalid claim token or job state".to_string());
+                return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Err(
+                    "invalid claim token or job state".to_string(),
+                )));
             }
-            job.status = "completed".to_string();
-            job.result = Some(output);
-            Ok(job.clone())
-        })
+            if job
+                .claimed_by_principal
+                .as_deref()
+                .is_some_and(|p| p != worker_principal)
+            {
+                return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Err(
+                    "worker principal mismatch".to_string(),
+                )));
+            }
+            let lease_expired = job.claim_expires_at_ms.is_some_and(|exp| now_ms > exp);
+            if now_ms > job.deadline_ms || lease_expired {
+                if let Some(jmut) = ops.agent_jobs.get_mut(&jid) {
+                    jmut.status = "timed_out".to_string();
+                }
+                return Ok(hbllm_hcir_kernel::TxOutcome::Commit(Err(
+                    "job deadline or worker lease expired".to_string(),
+                )));
+            }
+            let agent_gen = ops
+                .agents
+                .get(&job.agent_id)
+                .and_then(|a| a.get("generation").and_then(|g| g.as_u64()))
+                .unwrap_or(0);
+            if job.agent_generation > 0 && agent_gen != job.agent_generation {
+                return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Err(
+                    "agent generation changed or agent removed".to_string(),
+                )));
+            }
+            let jmut = ops.agent_jobs.get_mut(&jid).unwrap();
+            jmut.status = "completed".to_string();
+            jmut.result = Some(output);
+            Ok(hbllm_hcir_kernel::TxOutcome::Commit(Ok(jmut.clone())))
+        })?
     }
 
     /// Cancel a pending or claimed agent delegation job (`W03`).

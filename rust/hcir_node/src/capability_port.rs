@@ -719,12 +719,29 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
             self.sim_agents.insert(agent_id.to_string(), rec.clone());
             return Ok((CognitiveStatus::Accepted, 0, rec));
         }
-        let rec_clone = rec.clone();
         let aid = agent_id.to_string();
-        self.port
+        let owner_c = owner.clone();
+        let role_c = role.to_string();
+        let scopes_c = scopes.to_vec();
+        let rec = self
+            .port
             .mutate_operational(move |ops| {
-                ops.agents.insert(aid, rec_clone);
-                Ok(())
+                let next_gen = ops
+                    .agents
+                    .get(&aid)
+                    .and_then(|a| a.get("generation").and_then(|g| g.as_u64()))
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let rec = serde_json::json!({
+                    "agent_id": aid,
+                    "owner": owner_c,
+                    "role": role_c,
+                    "status": "registered",
+                    "scopes": scopes_c,
+                    "generation": next_gen,
+                });
+                ops.agents.insert(aid, rec.clone());
+                Ok(rec)
             })
             .map_err(|e| (CognitiveStatus::Failed, e))?;
         Ok((CognitiveStatus::Accepted, 1, rec))
@@ -827,157 +844,168 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
             .and_then(|v| v.as_str())
             .map(str::to_string);
         let payload_digest = hbllm_hcir_vm::capability_payload_digest("agents.delegate", args);
+        let aid_owned = agent_id.to_string();
+        let task_owned = task.to_string();
+        let is_sim = self.simulation;
 
-        let ops = self
+        // P0.3: Perform registration, status, scope narrowing, deadline, budget, duplicate,
+        // and insertion checks inside ONE atomic M1 transaction (no TOCTOU race!).
+        let tx_res = self
             .port
-            .read_operational()
-            .map_err(|e| (CognitiveStatus::Failed, e))?;
-        let Some(agent_rec) = ops.agents.get(agent_id) else {
-            return Ok((
-                CognitiveStatus::InvalidInput,
-                0,
-                serde_json::json!({
-                    "delegated": false,
-                    "agent_id": agent_id,
-                    "agent_registered": false,
-                    "status": "rejected_missing_agent",
-                }),
-            ));
-        };
-        if agent_rec.get("status").and_then(|v| v.as_str()) == Some("offline") {
-            return Err((
-                CognitiveStatus::UnavailableProvider,
-                format!("agent {agent_id:?} is offline"),
-            ));
-        }
-        let agent_scopes: BTreeSet<String> = agent_rec
-            .get("scopes")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let allowed_intersection: BTreeSet<String> = if agent_scopes.is_empty() {
-            caller_scopes.clone()
-        } else {
-            caller_scopes.intersection(&agent_scopes).cloned().collect()
-        };
-        let narrowed_scopes: Vec<String> = match requested_scopes {
-            Some(reqs) => {
-                for r in &reqs {
-                    if !allowed_intersection.contains(r) {
-                        return Err((
-                            CognitiveStatus::Denied,
-                            format!("delegation scope {r:?} exceeds caller/agent grant"),
-                        ));
+            .mutate_operational_or_noop(move |ops| {
+                let Some(agent_rec) = ops.agents.get(&aid_owned) else {
+                    return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Ok((
+                        0u64,
+                        serde_json::json!({
+                            "delegated": false,
+                            "agent_id": aid_owned,
+                            "agent_registered": false,
+                            "status": "rejected_missing_agent",
+                        }),
+                    ))));
+                };
+                if agent_rec.get("status").and_then(|v| v.as_str()) == Some("offline") {
+                    return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Err((
+                        CognitiveStatus::UnavailableProvider,
+                        format!("agent {aid_owned:?} is offline"),
+                    ))));
+                }
+                let agent_gen = agent_rec
+                    .get("generation")
+                    .and_then(|g| g.as_u64())
+                    .unwrap_or(1);
+                let agent_scopes: BTreeSet<String> = agent_rec
+                    .get("scopes")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let allowed_intersection: BTreeSet<String> = if agent_scopes.is_empty() {
+                    caller_scopes.clone()
+                } else {
+                    caller_scopes.intersection(&agent_scopes).cloned().collect()
+                };
+                let narrowed_scopes: Vec<String> = match requested_scopes {
+                    Some(reqs) => {
+                        for r in &reqs {
+                            if !allowed_intersection.contains(r) {
+                                return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Err(
+                                    (
+                                        CognitiveStatus::Denied,
+                                        format!(
+                                            "delegation scope {r:?} exceeds caller/agent grant"
+                                        ),
+                                    ),
+                                )));
+                            }
+                        }
+                        reqs
+                    }
+                    None => allowed_intersection.into_iter().collect(),
+                };
+
+                if let Some(ref ik) = idem_key {
+                    if let Some(existing) = ops
+                        .agent_jobs
+                        .values()
+                        .find(|j| j.idempotency_key.as_deref() == Some(ik.as_str()))
+                    {
+                        if existing.payload_digest != payload_digest {
+                            return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Err((
+                                CognitiveStatus::Conflict,
+                                format!("delegation idempotency conflict for {ik:?}"),
+                            ))));
+                        }
+                        return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Ok((
+                            0u64,
+                            serde_json::json!({
+                                "delegated": true,
+                                "replayed": true,
+                                "job_id": existing.job_id,
+                                "agent_id": existing.agent_id,
+                                "agent_registered": true,
+                                "job_status": existing.status,
+                                "narrowed_scopes": existing.narrowed_scopes,
+                                "deadline_ms": existing.deadline_ms,
+                                "step_budget": existing.step_budget,
+                                "receipt_digest": existing.receipt_digest,
+                            }),
+                        ))));
                     }
                 }
-                reqs
-            }
-            None => allowed_intersection.into_iter().collect(),
-        };
 
-        if let Some(ref ik) = idem_key {
-            if let Some(existing) = ops
-                .agent_jobs
-                .values()
-                .find(|j| j.idempotency_key.as_deref() == Some(ik.as_str()))
-            {
-                if existing.payload_digest != payload_digest {
-                    return Err((
-                        CognitiveStatus::Conflict,
-                        format!("delegation idempotency conflict for {ik:?}"),
-                    ));
+                // Deterministic job ID bound to key/payload (never wall-clock time on idempotent ops!).
+                let id_basis = match idem_key.as_deref() {
+                    Some(ik) => format!("{aid_owned}:idem:{ik}"),
+                    None => format!("{aid_owned}:{task_owned}:{payload_digest}:{now_ms}"),
+                };
+                let job_hash = blake3::hash(id_basis.as_bytes()).to_hex();
+                let job_id = format!("job_{}", &job_hash[..16]);
+                let receipt = blake3::hash(format!("{job_id}:{payload_digest}").as_bytes())
+                    .to_hex()
+                    .to_string();
+                if is_sim {
+                    return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Ok((
+                        0u64,
+                        serde_json::json!({
+                            "delegated": false,
+                            "simulated": true,
+                            "job_id": job_id,
+                            "agent_id": aid_owned,
+                            "agent_registered": true,
+                            "job_status": "simulated",
+                            "narrowed_scopes": narrowed_scopes,
+                            "receipt_digest": receipt,
+                        }),
+                    ))));
                 }
-                return Ok((
-                    CognitiveStatus::Accepted,
-                    0,
+                let job = crate::state_persist::AgentDelegationJob {
+                    job_id: job_id.clone(),
+                    agent_id: aid_owned.clone(),
+                    task: task_owned,
+                    status: "accepted".to_string(),
+                    narrowed_scopes: narrowed_scopes.clone(),
+                    deadline_ms: req_deadline,
+                    step_budget,
+                    idempotency_key: idem_key,
+                    payload_digest,
+                    receipt_digest: receipt.clone(),
+                    worker_claim_token: None,
+                    result: None,
+                    created_at_ms: now_ms,
+                    agent_generation: agent_gen,
+                    claimed_by_principal: None,
+                    claim_expires_at_ms: None,
+                };
+                ops.agent_jobs.insert(job_id.clone(), job);
+                Ok(hbllm_hcir_kernel::TxOutcome::Commit(Ok((
+                    1u64,
                     serde_json::json!({
                         "delegated": true,
-                        "replayed": true,
-                        "job_id": existing.job_id,
-                        "agent_id": existing.agent_id,
+                        "replayed": false,
+                        "job_id": job_id,
+                        "agent_id": aid_owned,
                         "agent_registered": true,
-                        "job_status": existing.status,
-                        "narrowed_scopes": existing.narrowed_scopes,
-                        "deadline_ms": existing.deadline_ms,
-                        "step_budget": existing.step_budget,
-                        "receipt_digest": existing.receipt_digest,
+                        "job_status": "accepted",
+                        "narrowed_scopes": narrowed_scopes,
+                        "deadline_ms": req_deadline,
+                        "step_budget": step_budget,
+                        "receipt_digest": receipt,
                     }),
-                ));
-            }
-        }
-
-        let job_hash = blake3::hash(
-            format!(
-                "{agent_id}:{task}:{now_ms}:{}",
-                idem_key.as_deref().unwrap_or("")
-            )
-            .as_bytes(),
-        )
-        .to_hex();
-        let job_id = format!("job_{}", &job_hash[..16]);
-        let receipt = blake3::hash(format!("{job_id}:{payload_digest}").as_bytes())
-            .to_hex()
-            .to_string();
-        if self.simulation {
-            return Ok((
-                CognitiveStatus::Accepted,
-                0,
-                serde_json::json!({
-                    "delegated": false,
-                    "simulated": true,
-                    "job_id": job_id,
-                    "agent_id": agent_id,
-                    "agent_registered": true,
-                    "job_status": "simulated",
-                    "narrowed_scopes": narrowed_scopes,
-                    "receipt_digest": receipt,
-                }),
-            ));
-        }
-
-        let job = crate::state_persist::AgentDelegationJob {
-            job_id: job_id.clone(),
-            agent_id: agent_id.to_string(),
-            task: task.to_string(),
-            status: "accepted".to_string(),
-            narrowed_scopes: narrowed_scopes.clone(),
-            deadline_ms: req_deadline,
-            step_budget,
-            idempotency_key: idem_key,
-            payload_digest,
-            receipt_digest: receipt.clone(),
-            worker_claim_token: None,
-            result: None,
-            created_at_ms: now_ms,
-        };
-        let j_id = job_id.clone();
-        self.port
-            .mutate_operational(move |ops| {
-                ops.agent_jobs.insert(j_id, job);
-                Ok(())
+                ))))
             })
             .map_err(|e| (CognitiveStatus::Failed, e))?;
-
-        Ok((
-            CognitiveStatus::Accepted,
-            1,
-            serde_json::json!({
-                "delegated": true,
-                "replayed": false,
-                "job_id": job_id,
-                "agent_id": agent_id,
-                "agent_registered": true,
-                "job_status": "accepted",
-                "narrowed_scopes": narrowed_scopes,
-                "deadline_ms": req_deadline,
-                "step_budget": step_budget,
-                "receipt_digest": receipt,
-            }),
-        ))
+        let (effects, payload) = tx_res?;
+        let status =
+            if payload.get("status").and_then(|v| v.as_str()) == Some("rejected_missing_agent") {
+                CognitiveStatus::InvalidInput
+            } else {
+                CognitiveStatus::Accepted
+            };
+        Ok((status, effects, payload))
     }
 
     fn modality_emit_patch(
@@ -1340,11 +1368,25 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
                 "physical device transport unavailable (fail closed)".into(),
             ));
         }
-        let op_id = args
+        // P0.4: Live actions REQUIRE a stable operation_id (or idempotency_key) — never default
+        // to wall-clock time!
+        let op_id = if let Some(explicit) = args
             .get("operation_id")
+            .or_else(|| args.get("idempotency_key"))
             .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("motor:{op}:{target}:{}", self.now_ms));
+            .filter(|s| !s.trim().is_empty())
+        {
+            explicit.to_string()
+        } else if simulated {
+            format!("sim:{op}:{target}")
+        } else {
+            return Err((
+                CognitiveStatus::InvalidInput,
+                "live motor action requires stable operation_id or idempotency_key".into(),
+            ));
+        };
+        self.recheck_authority(&BTreeSet::from(["motor.actuate".to_string()]))?;
+        let had_prior = owner.record(&op_id).is_some();
         let part_key = self.port.workspace().partition().canonical_id();
         let pjson = serde_json::json!({
             "capability": capability,
@@ -1375,17 +1417,36 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
             owner.dispatch_with_postcondition(&intent, expected_post, self.now_ms, None, &|i| t(i))
         };
         match res {
-            Ok(rec) => Ok((
-                CognitiveStatus::Accepted,
-                u64::from(!simulated),
-                serde_json::json!({
-                    "capability": capability,
-                    "action": op,
-                    "target": target,
-                    "simulated": simulated,
-                    "effect_record": rec,
-                }),
-            )),
+            Ok(rec) => {
+                let is_unknown = matches!(rec.state, hbllm_hcir_vm::EffectLifecycleState::Unknown);
+                let new_send = !simulated && !had_prior && !is_unknown;
+                let delivery = if simulated {
+                    "simulated"
+                } else if is_unknown {
+                    "unknown_outcome"
+                } else if had_prior {
+                    "replayed_receipt"
+                } else {
+                    "sent"
+                };
+                Ok((
+                    if is_unknown {
+                        CognitiveStatus::UnknownOutcome
+                    } else {
+                        CognitiveStatus::Accepted
+                    },
+                    u64::from(new_send),
+                    serde_json::json!({
+                        "capability": capability,
+                        "action": op,
+                        "target": target,
+                        "simulated": simulated,
+                        "replayed": had_prior,
+                        "delivery": delivery,
+                        "effect_record": rec,
+                    }),
+                ))
+            }
             Err(e) => Err((CognitiveStatus::Conflict, e)),
         }
     }

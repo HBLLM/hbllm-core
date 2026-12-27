@@ -392,14 +392,40 @@ impl PluginHost {
         Ok(host)
     }
 
-    fn persist(&self) -> Result<(), String> {
-        let Some(ref path) = self.persist_path else {
+    fn persist_records(
+        persist_path: Option<&PathBuf>,
+        records: &BTreeMap<(String, String), InstalledPluginRecord>,
+    ) -> Result<(), String> {
+        let Some(path) = persist_path else {
             return Ok(());
         };
-        let list: Vec<&InstalledPluginRecord> = self.installed_records.values().collect();
+        let list: Vec<&InstalledPluginRecord> = records.values().collect();
         crate::state_persist::write_json_atomic(path, &list)
     }
 
+    fn rebuild_namespace_store(
+        &self,
+        namespace: &str,
+        records: &BTreeMap<(String, String), InstalledPluginRecord>,
+    ) -> Result<PackageStore, String> {
+        let mut store = PackageStore::new();
+        for rec in records.values().filter(|r| r.namespace == namespace) {
+            store
+                .commit_import(
+                    &rec.bundle,
+                    &rec.namespace,
+                    self.host_abi,
+                    &[],
+                    &self.limits,
+                )
+                .map_err(|e| format!("candidate store rebuild failed: {e}"))?;
+        }
+        Ok(store)
+    }
+
+    /// Transactional plugin install (`P0.5`): stages on a private candidate store,
+    /// persists `plugins_state.json` atomically FIRST, and swaps live state ONLY after
+    /// durable persistence succeeds!
     pub fn install_bundle(
         &mut self,
         bundle: &HBPkgBundle,
@@ -408,22 +434,21 @@ impl PluginHost {
         if self.dispositions.get(&bundle.manifest.name) == Some(&AdapterDisposition::Retired) {
             return Err(format!("plugin {:?} is retired", bundle.manifest.name));
         }
-        let undo = self
-            .stores
-            .entry(namespace.to_string())
-            .or_default()
+        let mut cand_store = self.rebuild_namespace_store(namespace, &self.installed_records)?;
+        let undo = cand_store
             .commit_import(bundle, namespace, self.host_abi, &[], &self.limits)
             .map_err(|e| e.to_string())?;
         let digest = blake3::hash(&serde_json::to_vec(bundle).unwrap_or_default())
             .to_hex()
             .to_string();
         let ver = bundle.manifest.version.clone();
-        let seq_entry = self
+        let next_seq = self
             .next_install_seq
-            .entry(namespace.to_string())
-            .or_insert(0);
-        *seq_entry += 1;
-        let import_id = format!("import-{}-{}", bundle.manifest.name, *seq_entry);
+            .get(namespace)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let import_id = format!("import-{}-{}", bundle.manifest.name, next_seq);
         let rec = InstalledPluginRecord {
             package_name: bundle.manifest.name.clone(),
             namespace: namespace.to_string(),
@@ -433,14 +458,19 @@ impl PluginHost {
             bundle: bundle.clone(),
             undo,
         };
-        self.installed_records
-            .insert((namespace.to_string(), bundle.manifest.name.clone()), rec);
-        self.persist()?;
+        let mut next_records = self.installed_records.clone();
+        next_records.insert((namespace.to_string(), bundle.manifest.name.clone()), rec);
+        Self::persist_records(self.persist_path.as_ref(), &next_records)?;
+        // Only swap visible live state after durable persistence succeeds!
+        self.stores.insert(namespace.to_string(), cand_store);
+        self.installed_records = next_records;
+        self.next_install_seq
+            .insert(namespace.to_string(), next_seq);
         Ok(import_id)
     }
 
-    /// Owner-bound uninstall calling `PackageStore::undo_import` atomically (`W09`).
-    /// Rejects missing packages, cross-owner namespaces, and stale `import_id`s.
+    /// Owner-bound atomic uninstall (`W09`/`P0.5`): persists remaining records on a private
+    /// candidate store FIRST before mutating live maps or stores.
     pub fn uninstall_by_owner(
         &mut self,
         package_name: &str,
@@ -470,18 +500,15 @@ impl PluginHost {
                 )));
             }
         }
-        // Namespace-isolated PackageStore guarantees one tenant's uninstall never touches another's.
-        if let Some(store) = self.stores.get_mut(namespace) {
-            store
-                .undo_import(&rec.undo)
-                .map_err(|e| PluginUninstallError::Internal(e.to_string()))?;
-        } else {
-            return Err(PluginUninstallError::Internal(format!(
-                "missing package store for namespace {namespace:?}"
-            )));
-        }
-        self.installed_records.remove(&key);
-        self.persist().map_err(PluginUninstallError::Internal)?;
+        let mut next_records = self.installed_records.clone();
+        next_records.remove(&key);
+        let cand_store = self
+            .rebuild_namespace_store(namespace, &next_records)
+            .map_err(PluginUninstallError::Internal)?;
+        Self::persist_records(self.persist_path.as_ref(), &next_records)
+            .map_err(PluginUninstallError::Internal)?;
+        self.stores.insert(namespace.to_string(), cand_store);
+        self.installed_records = next_records;
         Ok(InstalledPluginSummary {
             package_name: rec.package_name,
             namespace: rec.namespace,
