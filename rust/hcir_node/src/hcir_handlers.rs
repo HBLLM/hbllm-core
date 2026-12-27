@@ -2499,11 +2499,21 @@ pub fn dispatch_catalog_http_real_with_content_type(
 
         // ── Plugins (`.hbpkg` quarantine + real owner-bound uninstall; W09) ─
         ("GET", "/v1/plugins") => {
-            let installed = state
+            let installed = match state
                 .plugins
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .list_installed_for_namespace(&key.tenant_id);
+                .list_installed_for_namespace_checked(&key.tenant_id)
+            {
+                Ok(list) => list,
+                Err(pe) => {
+                    return HttpReply::json(
+                        503,
+                        "Service Unavailable",
+                        &serde_json::json!({"error": pe.to_string(), "stage": pe.stage}),
+                    )
+                }
+            };
             HttpReply::json(
                 200,
                 "OK",
@@ -2553,7 +2563,17 @@ pub fn dispatch_catalog_http_real_with_content_type(
                         "import_id": import_id,
                     }),
                 ),
-                Err(e) => HttpReply::json(403, "Forbidden", &serde_json::json!({"error": e})),
+                Err(crate::plugins::PluginHostError::Persistence(pe))
+                | Err(crate::plugins::PluginHostError::Unavailable(pe)) => HttpReply::json(
+                    503,
+                    "Service Unavailable",
+                    &serde_json::json!({"error": pe.to_string(), "stage": pe.stage}),
+                ),
+                Err(e) => HttpReply::json(
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e.to_string()}),
+                ),
             }
         }
         ("DELETE", "/api/plugins/uninstall") => {
@@ -2603,6 +2623,12 @@ pub fn dispatch_catalog_http_real_with_content_type(
                 Err(crate::plugins::PluginUninstallError::StaleImport(m)) => {
                     HttpReply::json(409, "Conflict", &serde_json::json!({"error": m}))
                 }
+                Err(crate::plugins::PluginUninstallError::Persistence(pe))
+                | Err(crate::plugins::PluginUninstallError::Unavailable(pe)) => HttpReply::json(
+                    503,
+                    "Service Unavailable",
+                    &serde_json::json!({"error": pe.to_string(), "stage": pe.stage}),
+                ),
                 Err(crate::plugins::PluginUninstallError::Internal(m)) => HttpReply::json(
                     500,
                     "Internal Server Error",

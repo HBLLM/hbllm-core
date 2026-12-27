@@ -1,4 +1,5 @@
-//! P0.3, P0.4, and P0.5 acceptance tests:
+#![cfg(feature = "failpoints")]
+//! P0.3, P0.4, and P0.5 failpoint-enabled acceptance tests (`--features failpoints`).
 //! - P0.3: Atomic delegation acceptance, deterministic idempotent job_id, owner-issued worker
 //!   lease bound to `(job, agent_generation, worker_principal, expiry)`, durable `"timed_out"`
 //!   persistence on both claim and completion expiry (never rolled back by Err!), and agent
@@ -22,7 +23,7 @@ use hbllm_hcir_vm::{
 };
 use hbllm_node::{
     AtomicDocumentStore, AuthClaims, AuthService, NodeServerState, PluginHost, PluginPersistFault,
-    SessionKey,
+    PluginPersistStage, SessionKey,
 };
 
 fn now_ms() -> u64 {
@@ -478,31 +479,60 @@ fn p0_3_4_5_delegation_leases_motor_reward_policy_and_atomic_plugins() {
     let _id1 = ph
         .install_bundle(&make_bundle("pkg_ok", "1.0.0"), "ns_a")
         .unwrap();
-    for (fault, needle) in [
-        (
-            PluginPersistFault::Write,
-            "injected_plugin_persist_write_failure",
-        ),
-        (
-            PluginPersistFault::Sync,
-            "injected_plugin_persist_sync_failure",
-        ),
-        (
-            PluginPersistFault::Rename,
-            "injected_plugin_persist_rename_failure",
-        ),
+    for fault in [
+        PluginPersistFault::Write,
+        PluginPersistFault::Sync,
+        PluginPersistFault::Rename,
     ] {
         let err = ph
             .install_bundle_with_fault_for_test(&make_bundle("pkg_bad", "1.0.0"), "ns_a", fault)
             .unwrap_err();
-        assert!(err.contains(needle), "{fault:?}: unexpected err={err}");
-        assert!(!ph.is_installed_in_namespace("pkg_bad", "ns_a"));
+        match err {
+            hbllm_node::PluginHostError::Persistence(pe) => {
+                assert_eq!(
+                    pe.stage,
+                    PluginPersistStage::BeforeRename,
+                    "{fault:?}: {pe}"
+                );
+            }
+            other => panic!("{fault:?}: unexpected err={other:?}"),
+        }
+        assert!(!ph.is_installed_in_namespace("pkg_bad", "ns_a").unwrap());
         assert!(!ph.needs_reconcile());
         let reopened = PluginHost::open_or_create(&p_path, abi).unwrap();
-        assert!(!reopened.is_installed_in_namespace("pkg_bad", "ns_a"));
-        assert!(reopened.is_installed_in_namespace("pkg_ok", "ns_a"));
+        assert!(!reopened
+            .is_installed_in_namespace("pkg_bad", "ns_a")
+            .unwrap());
+        assert!(reopened
+            .is_installed_in_namespace("pkg_ok", "ns_a")
+            .unwrap());
     }
-    // PostRenameDirSync commits disk rename while leaving live swap deferred -> reconcile syncs!
+    // PostRenameDirOpen & PostRenameDirSync commit disk rename while fencing live views until reconciled.
+    let pr_open = ph
+        .install_bundle_with_fault_for_test(
+            &make_bundle("pkg_post_open", "1.0.0"),
+            "ns_a",
+            PluginPersistFault::PostRenameDirOpen,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        pr_open,
+        hbllm_node::PluginHostError::Persistence(ref pe)
+            if pe.stage == PluginPersistStage::ReplacedUnsynced
+    ));
+    assert!(ph.needs_reconcile());
+    assert!(ph
+        .is_installed_in_namespace("pkg_post_open", "ns_a")
+        .is_err());
+    assert!(ph.list_installed_for_namespace("ns_a").is_err());
+    // Immediate checked read reconciles automatically without manual repair!
+    let listed = ph.list_installed_for_namespace_checked("ns_a").unwrap();
+    assert!(!ph.needs_reconcile());
+    assert!(listed.iter().any(|p| p.package_name == "pkg_post_open"));
+    assert!(ph
+        .is_installed_in_namespace("pkg_post_open", "ns_a")
+        .unwrap());
+
     let pr_err = ph
         .install_bundle_with_fault_for_test(
             &make_bundle("pkg_post_rename", "1.0.0"),
@@ -510,15 +540,44 @@ fn p0_3_4_5_delegation_leases_motor_reward_policy_and_atomic_plugins() {
             PluginPersistFault::PostRenameDirSync,
         )
         .unwrap_err();
-    assert!(
-        pr_err.contains("post_rename_dir_sync_failed"),
-        "unexpected err={pr_err}"
-    );
+    assert!(matches!(
+        pr_err,
+        hbllm_node::PluginHostError::Persistence(ref pe)
+            if pe.stage == PluginPersistStage::ReplacedUnsynced
+    ));
     assert!(ph.needs_reconcile());
-    assert!(!ph.is_installed_in_namespace("pkg_post_rename", "ns_a"));
+    assert!(ph
+        .is_installed_in_namespace("pkg_post_rename", "ns_a")
+        .is_err());
     ph.reconcile_from_disk().unwrap();
     assert!(!ph.needs_reconcile());
-    assert!(ph.is_installed_in_namespace("pkg_post_rename", "ns_a"));
+    assert!(ph
+        .is_installed_in_namespace("pkg_post_rename", "ns_a")
+        .unwrap());
+
+    // PostDurableBeforeSwap: durable write succeeded, live swap deferred, uninstall path too!
+    let pr_swap = ph
+        .uninstall_by_owner_with_fault_for_test(
+            "pkg_post_open",
+            "ns_a",
+            None,
+            PluginPersistFault::PostDurableBeforeSwap,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        pr_swap,
+        hbllm_node::PluginUninstallError::Persistence(ref pe)
+            if pe.stage == PluginPersistStage::DurableSwapPending
+    ));
+    assert!(ph.needs_reconcile());
+    assert!(ph
+        .is_installed_in_namespace("pkg_post_open", "ns_a")
+        .is_err());
+    assert!(ph.resolve_for_execution("pkg_post_open", "ns_a").is_err());
+    assert!(!ph.needs_reconcile());
+    assert!(!ph
+        .is_installed_in_namespace("pkg_post_open", "ns_a")
+        .unwrap());
 
     // Serialized multi-writer installs on the same file never lose sibling plugins!
     let p_race = dir.join("plugins_race.json");
@@ -537,8 +596,8 @@ fn p0_3_4_5_delegation_leases_motor_reward_policy_and_atomic_plugins() {
     pt1.join().unwrap();
     pt2.join().unwrap();
     let h_final = PluginHost::open_or_create(&p_race, abi).unwrap();
-    assert!(h_final.is_installed_in_namespace("race_a", "ns_r"));
-    assert!(h_final.is_installed_in_namespace("race_b", "ns_r"));
+    assert!(h_final.is_installed_in_namespace("race_a", "ns_r").unwrap());
+    assert!(h_final.is_installed_in_namespace("race_b", "ns_r").unwrap());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

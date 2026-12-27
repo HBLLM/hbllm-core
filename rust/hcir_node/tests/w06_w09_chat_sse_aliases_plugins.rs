@@ -477,12 +477,14 @@ fn w06_w09_chat_offline_web_sse_aliases_and_plugins() {
             .plugins
             .lock()
             .unwrap()
-            .is_installed_in_namespace("shared_pkg", "t_b"));
+            .is_installed_in_namespace("shared_pkg", "t_b")
+            .unwrap());
         assert!(!state
             .plugins
             .lock()
             .unwrap()
-            .is_installed_in_namespace("shared_pkg", "t_a"));
+            .is_installed_in_namespace("shared_pkg", "t_a")
+            .unwrap());
 
         // Install pkg_x (seq 3), pkg_y (seq 4), uninstall pkg_x so pkg_y must retain
         // its exact pre-restart import_id across replay (no seq reset drift).

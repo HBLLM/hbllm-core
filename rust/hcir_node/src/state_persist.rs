@@ -744,8 +744,8 @@ impl ScopedWorkspacePort {
         self.claim_agent_job_inner(job_id, now_ms)
     }
 
-    /// Deterministic clock-injection wrapper strictly for unit/integration tests (`S4`).
-    #[doc(hidden)]
+    /// Deterministic clock-injection wrapper compiled strictly under `--features failpoints` (`S4`).
+    #[cfg(feature = "failpoints")]
     pub fn claim_agent_job_at_ms_for_test(
         &mut self,
         job_id: &str,
@@ -853,8 +853,8 @@ impl ScopedWorkspacePort {
         self.complete_agent_job_inner(job_id, worker_claim_token, output, now_ms)
     }
 
-    /// Deterministic clock-injection wrapper strictly for unit/integration tests (`S4`).
-    #[doc(hidden)]
+    /// Deterministic clock-injection wrapper compiled strictly under `--features failpoints` (`S4`).
+    #[cfg(feature = "failpoints")]
     pub fn complete_agent_job_at_ms_for_test(
         &mut self,
         job_id: &str,

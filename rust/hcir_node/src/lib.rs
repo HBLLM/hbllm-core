@@ -47,10 +47,12 @@ pub use migration::{
     ALL_63_SQL_TABLES,
 };
 pub use network::{FederationEnvelope, FederationNode, LamportClock, SignalingState};
+#[cfg(feature = "failpoints")]
+pub use plugins::PluginPersistFault;
 pub use plugins::{
     adapter_disposition_manifest, all_41_plugin_groups, AdapterDisposition, AdapterEntry,
     DeviceWireAck, DeviceWireFrame, DriverHost, InstalledPluginRecord, InstalledPluginSummary,
-    PluginHost, PluginPersistFault, PluginUninstallError,
+    PluginHost, PluginHostError, PluginPersistError, PluginPersistStage, PluginUninstallError,
 };
 pub use server::{
     route_catalog, workspace_snapshot_path, ws_decode_text_frame, ws_encode_text_frame,

@@ -303,27 +303,98 @@ pub struct InstalledPluginSummary {
     pub bundle_digest: String,
 }
 
-/// Error variants for owner-bound plugin uninstall (`W09`).
+/// Error variants for owner-bound plugin uninstall (`W09`, `S4`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PluginUninstallError {
     NotFound(String),
     CrossOwner(String),
     StaleImport(String),
+    Persistence(PluginPersistError),
+    Unavailable(PluginPersistError),
     Internal(String),
 }
 
-/// Injected persistence fault points for testing transactional `PluginHost` durability (`S4`).
+/// Last completed persistence stage when a `PluginHost` mutation fails.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginPersistStage {
+    BeforeRename,
+    ReplacedUnsynced,
+    DurableSwapPending,
+}
+
+/// Typed persistence error carrying the last completed stage and original I/O cause.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PluginPersistError {
+    pub stage: PluginPersistStage,
+    pub cause: String,
+}
+
+impl std::fmt::Display for PluginPersistError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "plugin persist failed at {:?}: {}",
+            self.stage, self.cause
+        )
+    }
+}
+
+impl std::error::Error for PluginPersistError {}
+
+impl PluginPersistError {
+    fn from_io(stage: PluginPersistStage, err: std::io::Error) -> Self {
+        Self {
+            stage,
+            cause: err.to_string(),
+        }
+    }
+
+    pub fn requires_reconcile(&self) -> bool {
+        matches!(
+            self.stage,
+            PluginPersistStage::ReplacedUnsynced | PluginPersistStage::DurableSwapPending
+        )
+    }
+}
+
+/// Typed errors for `PluginHost` install and execution checks.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PluginHostError {
+    Retired(String),
+    Validation(String),
+    Persistence(PluginPersistError),
+    Unavailable(PluginPersistError),
+}
+
+impl std::fmt::Display for PluginHostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Retired(m) => write!(f, "retired: {m}"),
+            Self::Validation(m) => write!(f, "validation: {m}"),
+            Self::Persistence(e) => write!(f, "{e}"),
+            Self::Unavailable(e) => write!(f, "plugin host unavailable: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for PluginHostError {}
+
+/// Injected persistence fault points strictly compiled under `failpoints` (`S4`).
+#[cfg(feature = "failpoints")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PluginPersistFault {
     Write,
     Sync,
     Rename,
+    PostRenameDirOpen,
     PostRenameDirSync,
+    PostDurableBeforeSwap,
 }
 
 /// Pure-Rust plugin host enforcing `.hbpkg` quarantine, persistent owner-bound
 /// undo manifests, serialized single-writer locking, restart reconciliation,
-/// and zero Python execution.
+/// fail-closed fencing on post-rename or unreadable errors, and zero Python execution.
 pub struct PluginHost {
     stores: BTreeMap<String, PackageStore>,
     host_abi: SemVer,
@@ -333,6 +404,7 @@ pub struct PluginHost {
     installed_records: BTreeMap<(String, String), InstalledPluginRecord>,
     next_install_seq: BTreeMap<String, u64>,
     needs_reconcile: bool,
+    unavailable_reason: Option<PluginPersistError>,
 }
 
 type LoadedPluginState = (
@@ -356,6 +428,7 @@ impl PluginHost {
             installed_records: BTreeMap::new(),
             next_install_seq: BTreeMap::new(),
             needs_reconcile: false,
+            unavailable_reason: None,
         }
     }
 
@@ -419,44 +492,172 @@ impl PluginHost {
         Ok(host)
     }
 
-    /// Reconcile live in-memory stores from persisted `plugins_state.json` after a
-    /// post-rename sync or swap failure so live state never diverges from disk (`S4`).
-    pub fn reconcile_from_disk(&mut self) -> Result<(), String> {
+    /// Reconcile live in-memory stores, registry, active handlers, undo records, and
+    /// `next_install_seq` together from persisted `plugins_state.json` under writer lock.
+    /// If disk cannot be read or decoded, preserves `needs_reconcile = true` and the typed
+    /// unavailable cause so no stale handler or record can be observed.
+    pub fn reconcile_from_disk(&mut self) -> Result<(), PluginPersistError> {
         let Some(ref path) = self.persist_path else {
             self.needs_reconcile = false;
+            self.unavailable_reason = None;
             return Ok(());
         };
-        let _lock = hbllm_hcir_kernel::acquire_file_lock(path)
-            .map_err(|e| format!("lock plugins_state: {e:?}"))?;
-        let (stores, installed_records, next_install_seq) =
-            Self::load_state_from_path(path, self.host_abi, &self.limits)?;
-        self.stores = stores;
-        self.installed_records = installed_records;
-        self.next_install_seq = next_install_seq;
-        self.needs_reconcile = false;
-        Ok(())
+        let _lock = hbllm_hcir_kernel::acquire_file_lock(path).map_err(|e| {
+            let pe = PluginPersistError {
+                stage: PluginPersistStage::ReplacedUnsynced,
+                cause: format!("lock plugins_state: {e:?}"),
+            };
+            self.needs_reconcile = true;
+            self.unavailable_reason = Some(pe.clone());
+            pe
+        })?;
+        match Self::load_state_from_path(path, self.host_abi, &self.limits) {
+            Ok((stores, installed_records, next_install_seq)) => {
+                self.stores = stores;
+                self.installed_records = installed_records;
+                self.next_install_seq = next_install_seq;
+                self.needs_reconcile = false;
+                self.unavailable_reason = None;
+                Ok(())
+            }
+            Err(cause) => {
+                let pe = PluginPersistError {
+                    stage: self
+                        .unavailable_reason
+                        .as_ref()
+                        .map_or(PluginPersistStage::ReplacedUnsynced, |r| r.stage),
+                    cause,
+                };
+                self.needs_reconcile = true;
+                self.unavailable_reason = Some(pe.clone());
+                Err(pe)
+            }
+        }
+    }
+
+    pub fn reconcile_if_needed(&mut self) -> Result<(), PluginPersistError> {
+        if self.needs_reconcile {
+            self.reconcile_from_disk()
+        } else {
+            Ok(())
+        }
     }
 
     pub fn needs_reconcile(&self) -> bool {
         self.needs_reconcile
     }
 
+    pub fn unavailable_reason(&self) -> Option<&PluginPersistError> {
+        self.unavailable_reason.as_ref()
+    }
+
+    fn ensure_not_fenced(&self) -> Result<(), PluginPersistError> {
+        if self.needs_reconcile {
+            return Err(self
+                .unavailable_reason
+                .clone()
+                .unwrap_or(PluginPersistError {
+                    stage: PluginPersistStage::ReplacedUnsynced,
+                    cause: "plugin host fenced pending disk reconciliation".to_string(),
+                }));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn sync_parent_dir(
+        parent: &std::path::Path,
+        #[cfg(feature = "failpoints")] fault: Option<PluginPersistFault>,
+        #[cfg(any(test, feature = "failpoints"))] custom_open_err: Option<fn() -> std::io::Error>,
+        #[cfg(any(test, feature = "failpoints"))] custom_sync_err: Option<fn() -> std::io::Error>,
+    ) -> Result<(), PluginPersistError> {
+        let open_res = {
+            #[cfg(feature = "failpoints")]
+            if fault == Some(PluginPersistFault::PostRenameDirOpen) {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "open parent dir failed",
+                ))
+            } else {
+                #[cfg(any(test, feature = "failpoints"))]
+                if let Some(f) = custom_open_err {
+                    Err(f())
+                } else {
+                    std::fs::File::open(parent)
+                }
+                #[cfg(not(any(test, feature = "failpoints")))]
+                std::fs::File::open(parent)
+            }
+            #[cfg(not(feature = "failpoints"))]
+            {
+                #[cfg(test)]
+                if let Some(f) = custom_open_err {
+                    Err(f())
+                } else {
+                    std::fs::File::open(parent)
+                }
+                #[cfg(not(test))]
+                std::fs::File::open(parent)
+            }
+        };
+        let dir = open_res
+            .map_err(|e| PluginPersistError::from_io(PluginPersistStage::ReplacedUnsynced, e))?;
+        let sync_res = {
+            #[cfg(feature = "failpoints")]
+            if fault == Some(PluginPersistFault::PostRenameDirSync) {
+                Err(std::io::Error::other("sync parent dir failed"))
+            } else {
+                #[cfg(any(test, feature = "failpoints"))]
+                if let Some(f) = custom_sync_err {
+                    Err(f())
+                } else {
+                    dir.sync_all()
+                }
+                #[cfg(not(any(test, feature = "failpoints")))]
+                dir.sync_all()
+            }
+            #[cfg(not(feature = "failpoints"))]
+            {
+                #[cfg(test)]
+                if let Some(f) = custom_sync_err {
+                    Err(f())
+                } else {
+                    dir.sync_all()
+                }
+                #[cfg(not(test))]
+                dir.sync_all()
+            }
+        };
+        sync_res.map_err(|e| PluginPersistError::from_io(PluginPersistStage::ReplacedUnsynced, e))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn persist_records(
         persist_path: Option<&PathBuf>,
         records: &BTreeMap<(String, String), InstalledPluginRecord>,
-        fault: Option<PluginPersistFault>,
-    ) -> Result<((), bool), String> {
+        #[cfg(feature = "failpoints")] fault: Option<PluginPersistFault>,
+        #[cfg(any(test, feature = "failpoints"))] custom_open_err: Option<fn() -> std::io::Error>,
+        #[cfg(any(test, feature = "failpoints"))] custom_sync_err: Option<fn() -> std::io::Error>,
+        #[cfg(any(test, feature = "failpoints"))] after_durable_hook: Option<
+            fn() -> Result<(), std::io::Error>,
+        >,
+    ) -> Result<bool, PluginPersistError> {
         let Some(path) = persist_path else {
-            return Ok(((), false));
+            return Ok(false);
         };
         use std::io::Write;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    PluginPersistError::from_io(PluginPersistStage::BeforeRename, e)
+                })?;
             }
         }
         let list: Vec<&InstalledPluginRecord> = records.values().collect();
-        let bytes = serde_json::to_vec(&list).map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec(&list).map_err(|e| PluginPersistError {
+            stage: PluginPersistStage::BeforeRename,
+            cause: e.to_string(),
+        })?;
         let tmp = path.with_extension(format!(
             "tmp.{}.{}",
             std::process::id(),
@@ -464,44 +665,73 @@ impl PluginHost {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
+        #[cfg(feature = "failpoints")]
         if fault == Some(PluginPersistFault::Write) {
-            return Err("injected_plugin_persist_write_failure".to_string());
+            return Err(PluginPersistError::from_io(
+                PluginPersistStage::BeforeRename,
+                std::io::Error::other("write failed"),
+            ));
         }
         {
-            let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            let mut f = std::fs::File::create(&tmp)
+                .map_err(|e| PluginPersistError::from_io(PluginPersistStage::BeforeRename, e))?;
             f.write_all(&bytes).map_err(|e| {
                 let _ = std::fs::remove_file(&tmp);
-                e.to_string()
+                PluginPersistError::from_io(PluginPersistStage::BeforeRename, e)
             })?;
+            #[cfg(feature = "failpoints")]
             if fault == Some(PluginPersistFault::Sync) {
                 let _ = std::fs::remove_file(&tmp);
-                return Err("injected_plugin_persist_sync_failure".to_string());
+                return Err(PluginPersistError::from_io(
+                    PluginPersistStage::BeforeRename,
+                    std::io::Error::other("sync failed"),
+                ));
             }
             f.sync_all().map_err(|e| {
                 let _ = std::fs::remove_file(&tmp);
-                e.to_string()
+                PluginPersistError::from_io(PluginPersistStage::BeforeRename, e)
             })?;
         }
+        #[cfg(feature = "failpoints")]
         if fault == Some(PluginPersistFault::Rename) {
             let _ = std::fs::remove_file(&tmp);
-            return Err("injected_plugin_persist_rename_failure".to_string());
+            return Err(PluginPersistError::from_io(
+                PluginPersistStage::BeforeRename,
+                std::io::Error::other("rename failed"),
+            ));
         }
         std::fs::rename(&tmp, path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
-            e.to_string()
+            PluginPersistError::from_io(PluginPersistStage::BeforeRename, e)
         })?;
-        if fault == Some(PluginPersistFault::PostRenameDirSync) {
-            // Disk rename already committed — signal caller to reconcile live state from disk!
-            return Err("post_rename_dir_sync_failed: disk committed; reconcile required".into());
-        }
         #[cfg(unix)]
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                let dir = std::fs::File::open(parent).map_err(|e| e.to_string())?;
-                dir.sync_all().map_err(|e| e.to_string())?;
+                Self::sync_parent_dir(
+                    parent,
+                    #[cfg(feature = "failpoints")]
+                    fault,
+                    #[cfg(any(test, feature = "failpoints"))]
+                    custom_open_err,
+                    #[cfg(any(test, feature = "failpoints"))]
+                    custom_sync_err,
+                )?;
             }
         }
-        Ok(((), true))
+        #[cfg(feature = "failpoints")]
+        if fault == Some(PluginPersistFault::PostDurableBeforeSwap) {
+            return Err(PluginPersistError::from_io(
+                PluginPersistStage::DurableSwapPending,
+                std::io::Error::other("interrupted before live swap"),
+            ));
+        }
+        #[cfg(any(test, feature = "failpoints"))]
+        if let Some(hook) = after_durable_hook {
+            hook().map_err(|e| {
+                PluginPersistError::from_io(PluginPersistStage::DurableSwapPending, e)
+            })?;
+        }
+        Ok(true)
     }
 
     fn rebuild_namespace_store(
@@ -532,50 +762,91 @@ impl PluginHost {
         &mut self,
         bundle: &HBPkgBundle,
         namespace: &str,
-    ) -> Result<String, String> {
-        self.install_bundle_inner(bundle, namespace, None)
+    ) -> Result<String, PluginHostError> {
+        self.install_bundle_inner(
+            bundle,
+            namespace,
+            #[cfg(feature = "failpoints")]
+            None,
+            #[cfg(any(test, feature = "failpoints"))]
+            None,
+            #[cfg(any(test, feature = "failpoints"))]
+            None,
+            #[cfg(any(test, feature = "failpoints"))]
+            None,
+        )
     }
 
-    /// Test-only fault-injection wrapper verifying transactional plugin durability (`S4`).
-    #[doc(hidden)]
+    /// Fault-injection wrapper compiled strictly under `--features failpoints` (`S4`).
+    #[cfg(feature = "failpoints")]
     pub fn install_bundle_with_fault_for_test(
         &mut self,
         bundle: &HBPkgBundle,
         namespace: &str,
         fault: PluginPersistFault,
-    ) -> Result<String, String> {
-        self.install_bundle_inner(bundle, namespace, Some(fault))
+    ) -> Result<String, PluginHostError> {
+        self.install_bundle_inner(bundle, namespace, Some(fault), None, None, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn install_bundle_inner(
         &mut self,
         bundle: &HBPkgBundle,
         namespace: &str,
-        fault: Option<PluginPersistFault>,
-    ) -> Result<String, String> {
+        #[cfg(feature = "failpoints")] fault: Option<PluginPersistFault>,
+        #[cfg(any(test, feature = "failpoints"))] custom_open_err: Option<fn() -> std::io::Error>,
+        #[cfg(any(test, feature = "failpoints"))] custom_sync_err: Option<fn() -> std::io::Error>,
+        #[cfg(any(test, feature = "failpoints"))] after_durable_hook: Option<
+            fn() -> Result<(), std::io::Error>,
+        >,
+    ) -> Result<String, PluginHostError> {
         if self.dispositions.get(&bundle.manifest.name) == Some(&AdapterDisposition::Retired) {
-            return Err(format!("plugin {:?} is retired", bundle.manifest.name));
+            return Err(PluginHostError::Retired(format!(
+                "plugin {:?} is retired",
+                bundle.manifest.name
+            )));
         }
         let _lock = if let Some(ref path) = self.persist_path {
-            Some(
-                hbllm_hcir_kernel::acquire_file_lock(path)
-                    .map_err(|e| format!("lock plugins_state: {e:?}"))?,
-            )
+            Some(hbllm_hcir_kernel::acquire_file_lock(path).map_err(|e| {
+                let pe = PluginPersistError {
+                    stage: PluginPersistStage::BeforeRename,
+                    cause: format!("lock plugins_state: {e:?}"),
+                };
+                if self.needs_reconcile {
+                    PluginHostError::Unavailable(pe)
+                } else {
+                    PluginHostError::Persistence(pe)
+                }
+            })?)
         } else {
             None
         };
         if let Some(ref path) = self.persist_path {
             let (stores, installed_records, next_install_seq) =
-                Self::load_state_from_path(path, self.host_abi, &self.limits)?;
+                Self::load_state_from_path(path, self.host_abi, &self.limits).map_err(|cause| {
+                    let pe = PluginPersistError {
+                        stage: self
+                            .unavailable_reason
+                            .as_ref()
+                            .map_or(PluginPersistStage::ReplacedUnsynced, |r| r.stage),
+                        cause,
+                    };
+                    self.needs_reconcile = true;
+                    self.unavailable_reason = Some(pe.clone());
+                    PluginHostError::Unavailable(pe)
+                })?;
             self.stores = stores;
             self.installed_records = installed_records;
             self.next_install_seq = next_install_seq;
             self.needs_reconcile = false;
+            self.unavailable_reason = None;
         }
-        let mut cand_store = self.rebuild_namespace_store(namespace, &self.installed_records)?;
+        let mut cand_store = self
+            .rebuild_namespace_store(namespace, &self.installed_records)
+            .map_err(PluginHostError::Validation)?;
         let undo = cand_store
             .commit_import(bundle, namespace, self.host_abi, &[], &self.limits)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| PluginHostError::Validation(e.to_string()))?;
         let digest = blake3::hash(&serde_json::to_vec(bundle).unwrap_or_default())
             .to_hex()
             .to_string();
@@ -598,11 +869,23 @@ impl PluginHost {
         };
         let mut next_records = self.installed_records.clone();
         next_records.insert((namespace.to_string(), bundle.manifest.name.clone()), rec);
-        if let Err(e) = Self::persist_records(self.persist_path.as_ref(), &next_records, fault) {
-            if e.contains("post_rename_dir_sync_failed") {
+        if let Err(pe) = Self::persist_records(
+            self.persist_path.as_ref(),
+            &next_records,
+            #[cfg(feature = "failpoints")]
+            fault,
+            #[cfg(any(test, feature = "failpoints"))]
+            custom_open_err,
+            #[cfg(any(test, feature = "failpoints"))]
+            custom_sync_err,
+            #[cfg(any(test, feature = "failpoints"))]
+            after_durable_hook,
+        ) {
+            if pe.requires_reconcile() {
                 self.needs_reconcile = true;
+                self.unavailable_reason = Some(pe.clone());
             }
-            return Err(e);
+            return Err(PluginHostError::Persistence(pe));
         }
         // Only swap visible live state after durable persistence succeeds!
         self.stores.insert(namespace.to_string(), cand_store);
@@ -621,11 +904,23 @@ impl PluginHost {
         namespace: &str,
         expected_import_id: Option<&str>,
     ) -> Result<InstalledPluginSummary, PluginUninstallError> {
-        self.uninstall_by_owner_inner(package_name, namespace, expected_import_id, None)
+        self.uninstall_by_owner_inner(
+            package_name,
+            namespace,
+            expected_import_id,
+            #[cfg(feature = "failpoints")]
+            None,
+            #[cfg(any(test, feature = "failpoints"))]
+            None,
+            #[cfg(any(test, feature = "failpoints"))]
+            None,
+            #[cfg(any(test, feature = "failpoints"))]
+            None,
+        )
     }
 
-    /// Test-only fault-injection wrapper verifying transactional plugin uninstall (`S4`).
-    #[doc(hidden)]
+    /// Fault-injection wrapper compiled strictly under `--features failpoints` (`S4`).
+    #[cfg(feature = "failpoints")]
     pub fn uninstall_by_owner_with_fault_for_test(
         &mut self,
         package_name: &str,
@@ -633,31 +928,64 @@ impl PluginHost {
         expected_import_id: Option<&str>,
         fault: PluginPersistFault,
     ) -> Result<InstalledPluginSummary, PluginUninstallError> {
-        self.uninstall_by_owner_inner(package_name, namespace, expected_import_id, Some(fault))
+        self.uninstall_by_owner_inner(
+            package_name,
+            namespace,
+            expected_import_id,
+            Some(fault),
+            None,
+            None,
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn uninstall_by_owner_inner(
         &mut self,
         package_name: &str,
         namespace: &str,
         expected_import_id: Option<&str>,
-        fault: Option<PluginPersistFault>,
+        #[cfg(feature = "failpoints")] fault: Option<PluginPersistFault>,
+        #[cfg(any(test, feature = "failpoints"))] custom_open_err: Option<fn() -> std::io::Error>,
+        #[cfg(any(test, feature = "failpoints"))] custom_sync_err: Option<fn() -> std::io::Error>,
+        #[cfg(any(test, feature = "failpoints"))] after_durable_hook: Option<
+            fn() -> Result<(), std::io::Error>,
+        >,
     ) -> Result<InstalledPluginSummary, PluginUninstallError> {
         let _lock = if let Some(ref path) = self.persist_path {
             Some(hbllm_hcir_kernel::acquire_file_lock(path).map_err(|e| {
-                PluginUninstallError::Internal(format!("lock plugins_state: {e:?}"))
+                let pe = PluginPersistError {
+                    stage: PluginPersistStage::BeforeRename,
+                    cause: format!("lock plugins_state: {e:?}"),
+                };
+                if self.needs_reconcile {
+                    PluginUninstallError::Unavailable(pe)
+                } else {
+                    PluginUninstallError::Persistence(pe)
+                }
             })?)
         } else {
             None
         };
         if let Some(ref path) = self.persist_path {
             let (stores, installed_records, next_install_seq) =
-                Self::load_state_from_path(path, self.host_abi, &self.limits)
-                    .map_err(PluginUninstallError::Internal)?;
+                Self::load_state_from_path(path, self.host_abi, &self.limits).map_err(|cause| {
+                    let pe = PluginPersistError {
+                        stage: self
+                            .unavailable_reason
+                            .as_ref()
+                            .map_or(PluginPersistStage::ReplacedUnsynced, |r| r.stage),
+                        cause,
+                    };
+                    self.needs_reconcile = true;
+                    self.unavailable_reason = Some(pe.clone());
+                    PluginUninstallError::Unavailable(pe)
+                })?;
             self.stores = stores;
             self.installed_records = installed_records;
             self.next_install_seq = next_install_seq;
             self.needs_reconcile = false;
+            self.unavailable_reason = None;
         }
         let key = (namespace.to_string(), package_name.to_string());
         let Some(rec) = self.installed_records.get(&key).cloned() else {
@@ -687,11 +1015,23 @@ impl PluginHost {
         let cand_store = self
             .rebuild_namespace_store(namespace, &next_records)
             .map_err(PluginUninstallError::Internal)?;
-        if let Err(e) = Self::persist_records(self.persist_path.as_ref(), &next_records, fault) {
-            if e.contains("post_rename_dir_sync_failed") {
+        if let Err(pe) = Self::persist_records(
+            self.persist_path.as_ref(),
+            &next_records,
+            #[cfg(feature = "failpoints")]
+            fault,
+            #[cfg(any(test, feature = "failpoints"))]
+            custom_open_err,
+            #[cfg(any(test, feature = "failpoints"))]
+            custom_sync_err,
+            #[cfg(any(test, feature = "failpoints"))]
+            after_durable_hook,
+        ) {
+            if pe.requires_reconcile() {
                 self.needs_reconcile = true;
+                self.unavailable_reason = Some(pe.clone());
             }
-            return Err(PluginUninstallError::Internal(e));
+            return Err(PluginUninstallError::Persistence(pe));
         }
         self.stores.insert(namespace.to_string(), cand_store);
         self.installed_records = next_records;
@@ -704,8 +1044,13 @@ impl PluginHost {
         })
     }
 
-    pub fn list_installed_for_namespace(&self, namespace: &str) -> Vec<InstalledPluginSummary> {
-        self.installed_records
+    pub fn list_installed_for_namespace(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<InstalledPluginSummary>, PluginPersistError> {
+        self.ensure_not_fenced()?;
+        Ok(self
+            .installed_records
             .values()
             .filter(|r| r.namespace == namespace)
             .map(|r| InstalledPluginSummary {
@@ -715,18 +1060,106 @@ impl PluginHost {
                 version: r.version.clone(),
                 bundle_digest: r.bundle_digest.clone(),
             })
-            .collect()
+            .collect())
     }
 
-    pub fn is_installed(&self, package_name: &str) -> bool {
-        self.stores
+    /// Reconcile automatically if fenced, then list installed plugins for `namespace`.
+    pub fn list_installed_for_namespace_checked(
+        &mut self,
+        namespace: &str,
+    ) -> Result<Vec<InstalledPluginSummary>, PluginPersistError> {
+        self.reconcile_if_needed()?;
+        self.list_installed_for_namespace(namespace)
+    }
+
+    pub fn is_installed(&self, package_name: &str) -> Result<bool, PluginPersistError> {
+        self.ensure_not_fenced()?;
+        Ok(self
+            .stores
             .values()
-            .any(|s| s.installed_packages().contains_key(package_name))
+            .any(|s| s.installed_packages().contains_key(package_name)))
     }
 
-    pub fn is_installed_in_namespace(&self, package_name: &str, namespace: &str) -> bool {
-        self.installed_records
-            .contains_key(&(namespace.to_string(), package_name.to_string()))
+    pub fn is_installed_in_namespace(
+        &self,
+        package_name: &str,
+        namespace: &str,
+    ) -> Result<bool, PluginPersistError> {
+        self.ensure_not_fenced()?;
+        let in_registry = self
+            .installed_records
+            .contains_key(&(namespace.to_string(), package_name.to_string()));
+        let in_store = self
+            .stores
+            .get(namespace)
+            .is_some_and(|s| s.installed_packages().contains_key(package_name));
+        Ok(in_registry && in_store)
+    }
+
+    pub fn active_handler_summary(
+        &mut self,
+        package_name: &str,
+        namespace: &str,
+    ) -> Result<Option<InstalledPluginSummary>, PluginPersistError> {
+        self.reconcile_if_needed()?;
+        let Some(rec) = self
+            .installed_records
+            .get(&(namespace.to_string(), package_name.to_string()))
+        else {
+            return Ok(None);
+        };
+        if !self
+            .stores
+            .get(namespace)
+            .is_some_and(|s| s.installed_packages().contains_key(package_name))
+        {
+            return Err(PluginPersistError {
+                stage: PluginPersistStage::DurableSwapPending,
+                cause: format!("registry/store divergence for {package_name:?}"),
+            });
+        }
+        Ok(Some(InstalledPluginSummary {
+            package_name: rec.package_name.clone(),
+            namespace: rec.namespace.clone(),
+            import_id: rec.import_id.clone(),
+            version: rec.version.clone(),
+            bundle_digest: rec.bundle_digest.clone(),
+        }))
+    }
+
+    pub fn active_undo_manifest(
+        &self,
+        package_name: &str,
+        namespace: &str,
+    ) -> Result<Option<UndoManifest>, PluginPersistError> {
+        self.ensure_not_fenced()?;
+        Ok(self
+            .installed_records
+            .get(&(namespace.to_string(), package_name.to_string()))
+            .map(|r| r.undo.clone()))
+    }
+
+    pub fn next_install_seq(&self, namespace: &str) -> Result<u64, PluginPersistError> {
+        self.ensure_not_fenced()?;
+        Ok(self.next_install_seq.get(namespace).copied().unwrap_or(0))
+    }
+
+    /// Execute a namespace-scoped plugin handler resolution (auto-reconciling when fenced so
+    /// no stale handler can ever run after a post-rename failure).
+    pub fn resolve_for_execution(
+        &mut self,
+        package_name: &str,
+        namespace: &str,
+    ) -> Result<InstalledPluginSummary, PluginHostError> {
+        self.reconcile_if_needed()
+            .map_err(PluginHostError::Unavailable)?;
+        match self.active_handler_summary(package_name, namespace) {
+            Ok(Some(sum)) => Ok(sum),
+            Ok(None) => Err(PluginHostError::Validation(format!(
+                "plugin {package_name:?} not active in namespace {namespace:?}"
+            ))),
+            Err(pe) => Err(PluginHostError::Unavailable(pe)),
+        }
     }
 }
 
@@ -826,6 +1259,268 @@ impl DeviceWireFrame {
             return Err("device wire frame payload digest mismatch".to_string());
         }
         Ok(frame)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hbllm_hcir_codec::{HBPkgManifest, PermissionScope};
+
+    fn test_abi() -> SemVer {
+        SemVer {
+            major: 1,
+            minor: 0,
+            patch: 0,
+        }
+    }
+
+    fn test_bundle(name: &str, ver: &str) -> HBPkgBundle {
+        HBPkgBundle {
+            manifest: HBPkgManifest {
+                name: name.into(),
+                version: ver.into(),
+                min_abi_version: "1.0.0".into(),
+                description: format!("plugin {name}"),
+                capabilities: vec![],
+                permissions: vec![PermissionScope::ReadMemory],
+                dependencies: BTreeMap::new(),
+                asset_dirs: vec![],
+                optional_extensions: BTreeMap::new(),
+                required_features: vec![],
+                extra_fields: BTreeMap::new(),
+            },
+            files: BTreeMap::from([(format!("{name}.txt"), format!("{name}@{ver}"))]),
+            symbol_map: BTreeMap::new(),
+            optional_extensions: BTreeMap::new(),
+        }
+    }
+
+    fn ordinary_open_denied() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied")
+    }
+
+    fn ordinary_sync_io_err() -> std::io::Error {
+        std::io::Error::from_raw_os_error(5) // EIO — no special marker string!
+    }
+
+    fn ordinary_swap_exit() -> Result<(), std::io::Error> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "process interrupted before live swap",
+        ))
+    }
+
+    fn child_exit_after_durable() -> Result<(), std::io::Error> {
+        std::process::exit(99);
+    }
+
+    #[test]
+    fn ordinary_os_errors_post_rename_fence_reads_and_reconcile_across_restarts() {
+        let dir = std::env::temp_dir().join(format!(
+            "hbllm_plugin_oserr_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plugins_state.json");
+        let abi = test_abi();
+
+        let mut h1 = PluginHost::open_or_create(&path, abi).unwrap();
+        let id_v1 = h1
+            .install_bundle(&test_bundle("sensor_pkg", "1.0.0"), "ns_a")
+            .unwrap();
+        assert_eq!(h1.next_install_seq("ns_a").unwrap(), 1);
+        assert!(h1
+            .active_undo_manifest("sensor_pkg", "ns_a")
+            .unwrap()
+            .is_some());
+
+        // Ordinary PermissionDenied at parent dir open AFTER install rename (no special string!).
+        let err_open = h1
+            .install_bundle_inner(
+                &test_bundle("sensor_pkg_v2", "2.0.0"),
+                "ns_a",
+                #[cfg(feature = "failpoints")]
+                None,
+                Some(ordinary_open_denied),
+                None,
+                None,
+            )
+            .unwrap_err();
+        match err_open {
+            PluginHostError::Persistence(pe) => {
+                assert_eq!(pe.stage, PluginPersistStage::ReplacedUnsynced);
+                assert!(pe.cause.to_lowercase().contains("permission denied"));
+            }
+            other => panic!("expected Persistence(ReplacedUnsynced), got {other:?}"),
+        }
+        // Fenced reads refuse to serve stale pre-rename snapshot!
+        assert!(h1.needs_reconcile());
+        assert!(h1.list_installed_for_namespace("ns_a").is_err());
+        assert!(h1.is_installed("sensor_pkg").is_err());
+        assert!(h1
+            .is_installed_in_namespace("sensor_pkg_v2", "ns_a")
+            .is_err());
+        assert!(h1.active_undo_manifest("sensor_pkg", "ns_a").is_err());
+        assert!(h1.next_install_seq("ns_a").is_err());
+
+        // Second host immediately sees sensor_pkg + sensor_pkg_v2 and seq 2.
+        let h2 = PluginHost::open_or_create(&path, abi).unwrap();
+        let h2_list = h2.list_installed_for_namespace("ns_a").unwrap();
+        assert_eq!(h2_list.len(), 2);
+        assert!(h2
+            .is_installed_in_namespace("sensor_pkg_v2", "ns_a")
+            .unwrap());
+        assert_eq!(h2.next_install_seq("ns_a").unwrap(), 2);
+
+        // Immediate execution resolution auto-reconciles without manual repair!
+        let resolved = h1.resolve_for_execution("sensor_pkg_v2", "ns_a").unwrap();
+        assert_eq!(resolved.version, "2.0.0");
+        assert_ne!(resolved.import_id, id_v1);
+        assert!(!h1.needs_reconcile());
+        assert_eq!(h1.next_install_seq("ns_a").unwrap(), 2);
+        assert!(h1
+            .active_undo_manifest("sensor_pkg_v2", "ns_a")
+            .unwrap()
+            .is_some());
+
+        // Ordinary EIO at parent dir sync AFTER uninstall rename!
+        let u_err = h1
+            .uninstall_by_owner_inner(
+                "sensor_pkg_v2",
+                "ns_a",
+                Some(&resolved.import_id),
+                #[cfg(feature = "failpoints")]
+                None,
+                None,
+                Some(ordinary_sync_io_err),
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            u_err,
+            PluginUninstallError::Persistence(ref pe)
+                if pe.stage == PluginPersistStage::ReplacedUnsynced
+        ));
+        assert!(h1.needs_reconcile());
+        // Stale handler CANNOT run after post-rename uninstall failure!
+        let exec_err = h1
+            .resolve_for_execution("sensor_pkg_v2", "ns_a")
+            .unwrap_err();
+        assert!(matches!(exec_err, PluginHostError::Validation(_)));
+        assert!(!h1.needs_reconcile());
+        assert!(!h1
+            .is_installed_in_namespace("sensor_pkg_v2", "ns_a")
+            .unwrap());
+        assert!(h1
+            .active_undo_manifest("sensor_pkg_v2", "ns_a")
+            .unwrap()
+            .is_none());
+
+        // Install v3, then fail v4 at DurableSwapPending, make disk unreadable -> stays Unavailable!
+        let id_v3 = h1
+            .install_bundle(&test_bundle("sensor_pkg_v3", "3.0.0"), "ns_a")
+            .unwrap();
+        let swap_err = h1
+            .install_bundle_inner(
+                &test_bundle("sensor_pkg_v4", "4.0.0"),
+                "ns_a",
+                #[cfg(feature = "failpoints")]
+                None,
+                None,
+                None,
+                Some(ordinary_swap_exit),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            swap_err,
+            PluginHostError::Persistence(ref pe)
+                if pe.stage == PluginPersistStage::DurableSwapPending
+        ));
+        let good_bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"{corrupt").unwrap();
+        assert!(h1.reconcile_from_disk().is_err());
+        assert!(h1.needs_reconcile());
+        assert!(h1.unavailable_reason().is_some());
+        assert!(h1.list_installed_for_namespace_checked("ns_a").is_err());
+        // Restore valid disk bytes -> retry & two restarts all agree on sensor_pkg_v4!
+        std::fs::write(&path, good_bytes).unwrap();
+        assert!(h1.list_installed_for_namespace_checked("ns_a").is_ok());
+        assert!(!h1.needs_reconcile());
+        let r1 = PluginHost::open_or_create(&path, abi).unwrap();
+        let r2 = PluginHost::open_or_create(&path, abi).unwrap();
+        let s1 = r1.list_installed_for_namespace("ns_a").unwrap();
+        let s2 = r2.list_installed_for_namespace("ns_a").unwrap();
+        assert_eq!(s1, s2);
+        let v4_entry = s1
+            .iter()
+            .find(|p| p.package_name == "sensor_pkg_v4")
+            .expect("sensor_pkg_v4 must survive two restarts");
+        assert_eq!(v4_entry.version, "4.0.0");
+        assert_ne!(v4_entry.import_id, id_v3);
+        assert_eq!(
+            r1.next_install_seq("ns_a").unwrap(),
+            r2.next_install_seq("ns_a").unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_child_exit_after_durable_rename_before_live_swap_recovers_cleanly() {
+        const ENV_DIR: &str = "HBLLM_PLUGIN_CRASH_TEST_DIR";
+        if let Ok(raw_dir) = std::env::var(ENV_DIR) {
+            let path = PathBuf::from(raw_dir).join("plugins_state.json");
+            let mut h = PluginHost::open_or_create(&path, test_abi()).unwrap();
+            let _ = h.install_bundle_inner(
+                &test_bundle("crash_pkg", "1.0.0"),
+                "ns_c",
+                #[cfg(feature = "failpoints")]
+                None,
+                None,
+                None,
+                Some(child_exit_after_durable),
+            );
+            panic!("child must have exited at after_durable_hook");
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "hbllm_plugin_crash_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let status = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "plugins::tests::real_child_exit_after_durable_rename_before_live_swap_recovers_cleanly",
+            ])
+            .env(ENV_DIR, &dir)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(99), "expected child exit 99");
+        let path = dir.join("plugins_state.json");
+        let mut r1 = PluginHost::open_or_create(&path, test_abi()).unwrap();
+        assert_eq!(
+            r1.resolve_for_execution("crash_pkg", "ns_c")
+                .unwrap()
+                .version,
+            "1.0.0"
+        );
+        let r2 = PluginHost::open_or_create(&path, test_abi()).unwrap();
+        assert_eq!(
+            r1.list_installed_for_namespace("ns_c").unwrap(),
+            r2.list_installed_for_namespace("ns_c").unwrap()
+        );
+        assert_eq!(r1.next_install_seq("ns_c").unwrap(), 1);
+        assert_eq!(r2.next_install_seq("ns_c").unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

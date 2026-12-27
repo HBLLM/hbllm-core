@@ -4523,11 +4523,22 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     );
                 }
             };
-            let installed = state
+            let installed = match state
                 .plugins
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .list_installed_for_namespace(&grant.key().tenant_id);
+                .list_installed_for_namespace_checked(&grant.key().tenant_id)
+            {
+                Ok(list) => list,
+                Err(pe) => {
+                    return write_json(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        &serde_json::json!({"error": pe.to_string(), "stage": pe.stage}),
+                    );
+                }
+            };
             write_json(
                 &mut stream,
                 200,
