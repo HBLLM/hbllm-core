@@ -504,6 +504,9 @@ fn execute_native_handler(
             ))
         }
         "world.evaluate_error" | "world.evaluate_prediction_error" => {
+            if args.get("expected").is_some() || args.get("actual").is_some() {
+                return score_world_states(args);
+            }
             let pred = args.get("predicted").and_then(|v| v.as_f64());
             let obs = args.get("observed").and_then(|v| v.as_f64());
             match (pred, obs) {
@@ -1497,4 +1500,166 @@ fn math_term_unify(args: &serde_json::Value) -> AluRes {
         0,
         serde_json::json!({"unified": unified, "substitutions": if unified { serde_json::to_value(sub).unwrap_or_default() } else { serde_json::json!({}) }}),
     ))
+}
+
+// Pure read-only scoring. Persistent salience updates belong to the learning owner.
+fn score_world_states(args: &serde_json::Value) -> AluRes {
+    use serde_json::Value;
+    fn numeric(v: &Value) -> Result<Option<f64>, (CognitiveStatus, String)> {
+        match v {
+            Value::Bool(b) => Ok(Some(f64::from(u8::from(*b)))),
+            Value::Number(n) => n
+                .as_f64()
+                .filter(|x| x.is_finite() && x.abs() <= 9_007_199_254_740_991.0)
+                .map(Some)
+                .ok_or_else(|| inv("world state numeric value outside portable range")),
+            Value::String(_) | Value::Null => Ok(None),
+            _ => Err(inv("flat state fields required")),
+        }
+    }
+    if args.get("predicted").is_some() || args.get("observed").is_some() {
+        return Err(inv("ambiguous scalar and structured inputs"));
+    }
+    let expected = args
+        .get("expected")
+        .and_then(Value::as_object)
+        .ok_or_else(|| inv("expected object required"))?;
+    let actual = args
+        .get("actual")
+        .and_then(Value::as_object)
+        .ok_or_else(|| inv("actual object required"))?;
+    if expected.len() > 4096 || actual.len() > 4096 {
+        return Err((
+            CognitiveStatus::BudgetExhausted,
+            "state field limit".to_string(),
+        ));
+    }
+    let keys: BTreeSet<_> = expected.keys().chain(actual.keys()).collect();
+    let mut total = 0.0;
+    let mut count = 0_u32;
+    for k in keys {
+        let a = expected.get(k).unwrap_or(&Value::Null);
+        let b = actual.get(k).unwrap_or(&Value::Null);
+        match (numeric(a)?, numeric(b)?) {
+            (Some(x), Some(y)) => total += (x - y).abs() / x.abs().max(1.0),
+            _ if a != b => total += 1.0,
+            _ => continue,
+        }
+        count += 1;
+    }
+    // Baseline SurpriseEngine.evaluate defaults: confidence 0.90, salience 1.
+    let score = total / f64::from(count.max(1)) * 1.4;
+    Ok((
+        CognitiveStatus::Ok,
+        0,
+        serde_json::json!({
+            "surprise_score": score,
+            "is_surprising": score >= 0.15,
+            "epistemic_kind": "prediction_error"
+        }),
+    ))
+}
+
+#[cfg(test)]
+mod state_error_contract {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn public_registry_preserves_both_error_formats() {
+        let registry = NativeCapabilityRegistry::with_all_84();
+        let scopes = BTreeSet::from(["kb.read".to_string()]);
+        for name in ["world.evaluate_error", "world.evaluate_prediction_error"] {
+            let run = |v: serde_json::Value| {
+                registry.dispatch(
+                    name,
+                    BranchMode::Live,
+                    CognitiveMode::ReadOnly,
+                    Some("observer"),
+                    &scopes,
+                    &v,
+                )
+            };
+            let scalar = run(json!({"predicted":20.0,"observed":23.0}));
+            assert_eq!(scalar.payload["abs_error"], 3.0);
+            for (request, score) in [
+                (json!({"expected":{},"actual":{}}), 0.0),
+                (json!({"expected":{"x":10},"actual":{"x":11}}), 0.14),
+                (json!({"expected":{"x":10},"actual":{"x":12}}), 0.28),
+                (
+                    json!({"expected":{"x":10,"label":"a"},"actual":{"x":11,"label":"b"}}),
+                    0.77,
+                ),
+                (
+                    json!({"expected":{"x":0,"ok":true},"actual":{"x":0,"ok":false}}),
+                    0.7,
+                ),
+                (json!({"expected":{"label":"a"},"actual":{}}), 1.4),
+            ] {
+                let out = run(request);
+                assert_eq!(out.status, CognitiveStatus::Ok);
+                assert_eq!(out.effects_committed, 0);
+                assert_eq!(out.payload["epistemic_kind"], "prediction_error");
+                assert!((out.payload["surprise_score"].as_f64().unwrap() - score).abs() < 1e-12);
+                assert_eq!(out.payload["is_surprising"], score >= 0.15);
+            }
+            for request in [
+                json!({"expected":{}}),
+                json!({"expected":[],"actual":{}}),
+                json!({"expected":{"x":[]},"actual":{}}),
+                json!({"expected":{},"actual":{},"observed":2}),
+            ] {
+                assert_eq!(run(request).status, CognitiveStatus::InvalidInput);
+            }
+
+            // Boundary around 0.15: (15.5 - 14.0) / 14.0 * 1.4 == 0.15 exactly.
+            let at_boundary = run(json!({"expected":{"x":14.0},"actual":{"x":15.5}}));
+            assert_eq!(at_boundary.status, CognitiveStatus::Ok);
+            let s_eq = at_boundary.payload["surprise_score"].as_f64().unwrap();
+            assert!((s_eq - 0.15).abs() < 1e-12);
+            assert_eq!(at_boundary.payload["is_surprising"], s_eq >= 0.15);
+
+            let below = run(json!({"expected":{"x":14.0},"actual":{"x":15.499}}));
+            assert_eq!(below.payload["is_surprising"], false);
+            let above = run(json!({"expected":{"x":14.0},"actual":{"x":15.501}}));
+            assert_eq!(above.payload["is_surprising"], true);
+
+            // Mixed types & explicit null vs missing key parity.
+            let mixed = run(json!({
+                "expected":{"n":10,"b":true,"s":"ok","z":null},
+                "actual":{"n":"ten","b":1,"s":"ok"}
+            }));
+            assert_eq!(mixed.status, CognitiveStatus::Ok);
+            // n: qualitative mismatch (1.0), b: bool(1.0) vs num(1.0) (0.0), s: equal skipped, z: null == missing skipped => 1.0 / 2 * 1.4 = 0.7
+            assert!((mixed.payload["surprise_score"].as_f64().unwrap() - 0.7).abs() < 1e-12);
+            assert_eq!(mixed.payload["is_surprising"], true);
+
+            // Non-finite / out-of-portable-range rejected.
+            let huge = run(json!({"expected":{"x":9_007_199_254_740_992.0},"actual":{"x":0.0}}));
+            assert_eq!(huge.status, CognitiveStatus::InvalidInput);
+
+            // Oversized object rejected with BudgetExhausted.
+            let big: serde_json::Map<String, serde_json::Value> =
+                (0..4097).map(|i| (format!("k{i}"), json!(1))).collect();
+            let over = run(json!({"expected": big, "actual": {}}));
+            assert_eq!(over.status, CognitiveStatus::BudgetExhausted);
+            assert_eq!(over.effects_committed, 0);
+
+            // Missing required scope denied at ScopeVerifier with zero effects.
+            let denied = registry.dispatch(
+                name,
+                BranchMode::Live,
+                CognitiveMode::ReadOnly,
+                Some("observer"),
+                &BTreeSet::new(),
+                &json!({"expected":{"x":1},"actual":{"x":2}}),
+            );
+            assert_eq!(denied.status, CognitiveStatus::Denied);
+            assert_eq!(
+                denied.failed_stage,
+                Some(VerificationStageKind::ScopeVerifier)
+            );
+            assert_eq!(denied.effects_committed, 0);
+        }
+    }
 }
