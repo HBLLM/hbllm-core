@@ -8,6 +8,7 @@
 
 pub mod abi;
 pub mod capabilities;
+pub mod capability_context;
 pub mod capability_handlers;
 pub mod effects;
 pub mod executive;
@@ -23,6 +24,12 @@ pub use abi::{
 };
 pub use capabilities::{
     CapabilityOutcome, CapabilitySyscallRouter, NativeCapabilityRegistry, ALL_84_CAPABILITY_NAMES,
+};
+pub use capability_context::{
+    capability_payload_digest, estimate_requested_steps, extract_idem_key, validate_capability_key,
+    validate_capability_node_type, CapabilityAuthoritySnapshot, CapabilityIdemRecord,
+    InMemoryScopedPort, ScopedCapabilityPort, CAP_KB_PREFIX, CAP_MEM_PREFIX, MAX_CAP_IDEM_ENTRIES,
+    MAX_CAP_KEY_BYTES, RESERVED_CAPABILITY_PREFIXES, RESERVED_NODE_TYPES,
 };
 pub use effects::{
     ActionDispatchHandle, ActionValidationGateway, AfterReserveHook, DeviceDispatchOwner,

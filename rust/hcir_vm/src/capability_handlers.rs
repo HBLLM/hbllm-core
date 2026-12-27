@@ -11,27 +11,15 @@ use std::path::{Component, Path, PathBuf};
 use hbllm_hcir_codec::{verify_stream, Instruction, InstructionStream, Opcode, StreamLimits};
 use hbllm_hcir_graph::{FastEdge, FastNode};
 use hbllm_hcir_kernel::WorkspaceHandle;
-use parking_lot::Mutex;
 
 use crate::abi::{CapabilityClass, CognitiveStatus};
+use crate::capability_context::{
+    capability_payload_digest, extract_idem_key, validate_capability_key,
+    validate_capability_node_type, ScopedCapabilityPort, CAP_KB_PREFIX, CAP_MEM_PREFIX,
+};
 
 const MAX_FS_READ_BYTES: u64 = 64 * 1024;
 const MAX_FS_ENTRIES: usize = 256;
-
-/// Thread-safe principal-scoped state backing non-graph capability buffers.
-#[derive(Default)]
-pub struct CapabilityRuntimeState {
-    pub agents: Mutex<BTreeMap<(String, String), serde_json::Value>>,
-    pub modality_buffers: Mutex<BTreeMap<(String, String), Vec<serde_json::Value>>>,
-    pub memory_kv: Mutex<BTreeMap<(String, String), serde_json::Value>>,
-    pub prototypes: Mutex<BTreeMap<(String, String), serde_json::Value>>,
-}
-
-impl CapabilityRuntimeState {
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
 
 pub type HandlerResult =
     Result<(CognitiveStatus, u64, serde_json::Value), (CognitiveStatus, String)>;
@@ -44,40 +32,40 @@ fn denied(msg: impl Into<String>) -> (CognitiveStatus, String) {
     (CognitiveStatus::Denied, msg.into())
 }
 
+fn unavail(msg: impl Into<String>) -> (CognitiveStatus, String) {
+    (CognitiveStatus::UnavailableProvider, msg.into())
+}
+
 fn blake3_hex(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
-fn scope_key(principal: Option<&str>) -> String {
-    principal.unwrap_or("anonymous").to_string()
-}
-
 /// Dispatch any non-`math.*` active capability to a real deterministic pure-Rust handler.
+/// Stateful capabilities REQUIRE a live [`ScopedCapabilityPort`] (or `WorkspaceHandle`
+/// for graph-only ops); silent process-local fallback maps have been removed (`W01`).
 pub fn execute_non_math_handler(
     name: &str,
     class: CapabilityClass,
-    principal: Option<&str>,
+    _principal: Option<&str>,
     args: &serde_json::Value,
-    state: &CapabilityRuntimeState,
+    port: Option<&mut dyn ScopedCapabilityPort>,
     ws: Option<&WorkspaceHandle>,
 ) -> HandlerResult {
-    let pkey = scope_key(principal);
-
-    // ── Memory & Knowledge (real GraphState + CommitPort when ws supplied) ──
+    // ── Memory & Knowledge (typed namespaces, zero process-local fallback) ──
     match name {
-        "memory.store" => return handle_memory_store(&pkey, args, state, ws),
-        "memory.recall" => return handle_memory_recall(&pkey, args, state, ws),
-        "memory.forget" => return handle_memory_forget(&pkey, args, state, ws),
-        "knowledge.ingest" => return handle_knowledge_ingest(&pkey, args, state, ws),
+        "memory.store" => return handle_memory_store(name, args, port, ws),
+        "memory.recall" => return handle_memory_recall(args, port.as_deref(), ws),
+        "memory.forget" => return handle_memory_forget(name, args, port, ws),
+        "knowledge.ingest" => return handle_knowledge_ingest(name, args, port, ws),
         "knowledge.explain" | "knowledge.explain_how" | "knowledge.explain_why" => {
-            return handle_knowledge_explain(name, &pkey, args, state, ws);
+            return handle_knowledge_explain(name, args, port.as_deref(), ws);
         }
-        // ── Agent Lifecycle ──────────────────────────────────────────────────
-        "agents.register" => return handle_agents_register(&pkey, args, state),
-        "agents.list" => return handle_agents_list(&pkey, state),
-        "agents.status" => return handle_agents_status(&pkey, args, state),
-        "agents.delegate" => return handle_agents_delegate(&pkey, args, state),
-        "agents.remove" => return handle_agents_remove(&pkey, args, state),
+        // ── Agent Lifecycle (requires live ScopedCapabilityPort) ─────────────
+        "agents.register" => return handle_agents_register(args, port),
+        "agents.list" => return handle_agents_list(port.as_deref()),
+        "agents.status" => return handle_agents_status(args, port.as_deref()),
+        "agents.delegate" => return handle_agents_delegate(args, port),
+        "agents.remove" => return handle_agents_remove(args, port),
         // ── Planning ─────────────────────────────────────────────────────────
         "planning.expand" => return handle_planning_expand(args),
         // ── World Model & Active Inference ───────────────────────────────────
@@ -86,15 +74,17 @@ pub fn execute_non_math_handler(
         "world.select_action" => return handle_world_select_action(args),
         "world.superposition_rollout" => return handle_world_superposition_rollout(args),
         "world.assess_metacognitive_agency" => return handle_world_agency(args),
-        "world.sync_digital_twin" | "world.sync_twin" => return handle_world_sync_twin(name, args),
+        "world.sync_digital_twin" | "world.sync_twin" => {
+            return handle_world_sync_twin(name, args, port)
+        }
         "world.synthesize_skills" => return handle_world_synthesize_skills(args),
-        "world.query_state" => return handle_world_query_state(&pkey, args, state, ws),
+        "world.query_state" => return handle_world_query_state(port.as_deref(), ws),
         // ── Multimodal ───────────────────────────────────────────────────────
         "multimodal.correlate_scene" => return handle_mm_correlate_scene(args),
-        "multimodal.bind_book_knowledge" => return handle_mm_bind_book(&pkey, args, state, ws),
+        "multimodal.bind_book_knowledge" => return handle_mm_bind_book(name, args, port, ws),
         "multimodal.verify_book_beliefs" => return handle_mm_verify_book(args),
         "multimodal.learn_visual" | "multimodal.learn_speech" => {
-            return handle_mm_learn_proto(name, &pkey, args, state);
+            return handle_mm_learn_proto(name, args, port);
         }
         "multimodal.resolve_curiosity" => return handle_mm_resolve_curiosity(args),
         "multimodal.dialogue" => return handle_mm_dialogue(args),
@@ -115,7 +105,7 @@ pub fn execute_non_math_handler(
     // ── Modality Patch Buffers (12 capabilities) ────────────────────────────
     if let Some((modality, op)) = name.split_once('.') {
         if matches!(modality, "audio" | "canvas" | "motion" | "sensory") {
-            return handle_modality_op(modality, op, &pkey, args, state);
+            return handle_modality_op(modality, op, args, port);
         }
         if modality == "motor" {
             return handle_motor_action(name, op, args);
@@ -143,45 +133,42 @@ pub fn execute_non_math_handler(
 // ── Memory & Knowledge Handlers ─────────────────────────────────────────────
 
 fn handle_memory_store(
-    pkey: &str,
+    cap_name: &str,
     args: &serde_json::Value,
-    state: &CapabilityRuntimeState,
+    port: Option<&mut dyn ScopedCapabilityPort>,
     ws: Option<&WorkspaceHandle>,
 ) -> HandlerResult {
     let key = args
         .get("id")
         .or_else(|| args.get("key"))
         .and_then(|v| v.as_str())
-        .unwrap_or("default_entry");
+        .ok_or_else(|| inv("memory.store requires string id or key"))?;
+    validate_capability_key(key)?;
+    let idem_key = extract_idem_key(args)?;
+    let digest = capability_payload_digest(cap_name, args);
     let value = args
         .get("value")
         .or_else(|| args.get("content"))
         .cloned()
         .unwrap_or_else(|| serde_json::json!(""));
-    let label = args
-        .get("label")
-        .and_then(|v| v.as_str())
-        .unwrap_or(key)
-        .to_string();
+    let label = args.get("label").and_then(|v| v.as_str()).unwrap_or(key);
 
-    let mut graph_committed = false;
+    if let Some(p) = port {
+        return p.memory_store(key, &value, label, idem_key.as_deref(), &digest);
+    }
     if let Some(handle) = ws {
+        let node_id = format!("{CAP_MEM_PREFIX}{key}");
         let mut props = HashMap::new();
-        props.insert("label".to_string(), label);
-        props.insert(
-            "value".to_string(),
-            value
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| value.to_string()),
-        );
+        props.insert("label".to_string(), label.to_string());
+        props.insert("owner_namespace".to_string(), "cap_mem".to_string());
+        props.insert("value_json".to_string(), value.to_string());
+        props.insert("payload_digest".to_string(), digest);
         let node = FastNode {
-            id: key.to_string(),
-            node_type: args
-                .get("node_type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("memory")
-                .to_string(),
+            id: node_id.clone(),
+            node_type: validate_capability_node_type(
+                args.get("node_type").and_then(|v| v.as_str()),
+                "capability_memory",
+            )?,
             lifecycle: "ACTIVE".to_string(),
             properties: props,
             created_at: 1.0,
@@ -190,35 +177,37 @@ fn handle_memory_store(
             .commit_port()
             .upsert_node(node)
             .map_err(|e| (CognitiveStatus::Failed, format!("{e:?}")))?;
-        graph_committed = true;
-    } else {
-        state
-            .memory_kv
-            .lock()
-            .insert((pkey.to_string(), key.to_string()), value.clone());
+        return Ok((
+            CognitiveStatus::Accepted,
+            1,
+            serde_json::json!({"stored": true, "id": key, "node_id": node_id, "graph_committed": true}),
+        ));
     }
-    Ok((
-        CognitiveStatus::Accepted,
-        1,
-        serde_json::json!({"stored": true, "id": key, "graph_committed": graph_committed}),
+    Err(unavail(
+        "memory.store requires a scoped workspace port (process-local fallback removed)",
     ))
 }
 
 fn handle_memory_recall(
-    pkey: &str,
     args: &serde_json::Value,
-    state: &CapabilityRuntimeState,
+    port: Option<&dyn ScopedCapabilityPort>,
     ws: Option<&WorkspaceHandle>,
 ) -> HandlerResult {
     let key = args
         .get("id")
         .or_else(|| args.get("key"))
         .and_then(|v| v.as_str())
-        .unwrap_or("default_entry");
+        .ok_or_else(|| inv("memory.recall requires string id or key"))?;
+    validate_capability_key(key)?;
+    if let Some(p) = port {
+        let payload = p.memory_recall(key)?;
+        return Ok((CognitiveStatus::Ok, 0, payload));
+    }
     if let Some(handle) = ws {
+        let node_id = format!("{CAP_MEM_PREFIX}{key}");
         let node = handle
             .read_view()
-            .get_node(key)
+            .get_node(&node_id)
             .map_err(|e| (CognitiveStatus::Failed, format!("{e:?}")))?;
         let active = node.filter(|n| n.lifecycle == "ACTIVE");
         return Ok((
@@ -227,6 +216,7 @@ fn handle_memory_recall(
             serde_json::json!({
                 "found": active.is_some(),
                 "id": key,
+                "node_id": node_id,
                 "node": active.map(|n| serde_json::json!({
                     "id": n.id,
                     "node_type": n.node_type,
@@ -235,134 +225,146 @@ fn handle_memory_recall(
             }),
         ));
     }
-    let val = state
-        .memory_kv
-        .lock()
-        .get(&(pkey.to_string(), key.to_string()))
-        .cloned();
-    Ok((
-        CognitiveStatus::Ok,
-        0,
-        serde_json::json!({"found": val.is_some(), "id": key, "value": val}),
+    Err(unavail(
+        "memory.recall requires a scoped workspace port (process-local fallback removed)",
     ))
 }
 
 fn handle_memory_forget(
-    pkey: &str,
+    cap_name: &str,
     args: &serde_json::Value,
-    state: &CapabilityRuntimeState,
+    port: Option<&mut dyn ScopedCapabilityPort>,
     ws: Option<&WorkspaceHandle>,
 ) -> HandlerResult {
     let key = args
         .get("id")
         .or_else(|| args.get("key"))
         .and_then(|v| v.as_str())
-        .unwrap_or("default_entry");
-    let mut removed = false;
+        .ok_or_else(|| inv("memory.forget requires string id or key"))?;
+    validate_capability_key(key)?;
+    let idem_key = extract_idem_key(args)?;
+    let digest = capability_payload_digest(cap_name, args);
+    if let Some(p) = port {
+        return p.memory_forget(key, idem_key.as_deref(), &digest);
+    }
     if let Some(handle) = ws {
+        let node_id = format!("{CAP_MEM_PREFIX}{key}");
+        let mut removed = false;
         if let Some(mut node) = handle
             .read_view()
-            .get_node(key)
+            .get_node(&node_id)
             .map_err(|e| (CognitiveStatus::Failed, format!("{e:?}")))?
         {
-            node.lifecycle = "RETRACTED".to_string();
-            handle
-                .commit_port()
-                .upsert_node(node)
-                .map_err(|e| (CognitiveStatus::Failed, format!("{e:?}")))?;
-            removed = true;
+            if node.lifecycle == "ACTIVE" {
+                node.lifecycle = "RETRACTED".to_string();
+                handle
+                    .commit_port()
+                    .upsert_node(node)
+                    .map_err(|e| (CognitiveStatus::Failed, format!("{e:?}")))?;
+                removed = true;
+            }
         }
-    } else {
-        removed = state
-            .memory_kv
-            .lock()
-            .remove(&(pkey.to_string(), key.to_string()))
-            .is_some();
+        return Ok((
+            CognitiveStatus::Accepted,
+            u64::from(removed),
+            serde_json::json!({"forgotten": removed, "id": key, "node_id": node_id}),
+        ));
     }
-    Ok((
-        CognitiveStatus::Accepted,
-        u64::from(removed),
-        serde_json::json!({"forgotten": removed, "id": key}),
+    Err(unavail(
+        "memory.forget requires a scoped workspace port (process-local fallback removed)",
     ))
 }
 
 fn handle_knowledge_ingest(
-    pkey: &str,
+    cap_name: &str,
     args: &serde_json::Value,
-    state: &CapabilityRuntimeState,
+    port: Option<&mut dyn ScopedCapabilityPort>,
     ws: Option<&WorkspaceHandle>,
 ) -> HandlerResult {
     let id = args
         .get("id")
         .and_then(|v| v.as_str())
-        .unwrap_or("doc_default");
-    let mut node_count = 0usize;
-    let mut edge_count = 0usize;
+        .ok_or_else(|| inv("knowledge.ingest requires string id"))?;
+    validate_capability_key(id)?;
+    let safe_type = validate_capability_node_type(
+        args.get("node_type").and_then(|v| v.as_str()),
+        "capability_concept",
+    )?;
+    let idem_key = extract_idem_key(args)?;
+    let digest = capability_payload_digest(cap_name, args);
+    let text = args.get("text").and_then(|v| v.as_str());
+    let edges_vec = args
+        .get("edges")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
 
+    if let Some(p) = port {
+        return p.knowledge_ingest(
+            id,
+            &safe_type,
+            text,
+            &edges_vec,
+            idem_key.as_deref(),
+            &digest,
+        );
+    }
     if let Some(handle) = ws {
+        let node_id = format!("{CAP_KB_PREFIX}{id}");
         let mut props = HashMap::new();
-        if let Some(text) = args.get("text").and_then(|v| v.as_str()) {
-            props.insert("text".to_string(), text.to_string());
+        props.insert("owner_namespace".to_string(), "cap_kb".to_string());
+        if let Some(t) = text {
+            props.insert("text".to_string(), t.to_string());
         }
         handle
             .commit_port()
             .upsert_node(FastNode {
-                id: id.to_string(),
-                node_type: args
-                    .get("node_type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("concept")
-                    .to_string(),
+                id: node_id.clone(),
+                node_type: safe_type,
                 lifecycle: "ACTIVE".to_string(),
                 properties: props,
                 created_at: 1.0,
             })
             .map_err(|e| (CognitiveStatus::Failed, format!("{e:?}")))?;
-        node_count += 1;
-
-        if let Some(edges) = args.get("edges").and_then(|v| v.as_array()) {
-            for (idx, e) in edges.iter().enumerate() {
-                if let (Some(src), Some(tgt), Some(et)) = (
-                    e.get("source").and_then(|v| v.as_str()),
-                    e.get("target").and_then(|v| v.as_str()),
-                    e.get("edge_type").and_then(|v| v.as_str()),
-                ) {
-                    handle
-                        .commit_port()
-                        .upsert_edge(FastEdge {
-                            id: format!("{id}:e{idx}"),
-                            edge_type: et.to_string(),
-                            sources: vec![src.to_string()],
-                            targets: vec![tgt.to_string()],
-                            weight: e.get("weight").and_then(|v| v.as_f64()).unwrap_or(1.0),
-                            properties: HashMap::new(),
-                            created_at: 1.0,
-                        })
-                        .map_err(|err| (CognitiveStatus::Failed, format!("{err:?}")))?;
-                    edge_count += 1;
-                }
+        let mut edge_count = 0usize;
+        for (idx, e) in edges_vec.iter().enumerate() {
+            if let (Some(src), Some(tgt), Some(et)) = (
+                e.get("source").and_then(|v| v.as_str()),
+                e.get("target").and_then(|v| v.as_str()),
+                e.get("edge_type").and_then(|v| v.as_str()),
+            ) {
+                validate_capability_key(src)?;
+                validate_capability_key(tgt)?;
+                handle
+                    .commit_port()
+                    .upsert_edge(FastEdge {
+                        id: format!("{node_id}:e{idx}"),
+                        edge_type: et.to_string(),
+                        sources: vec![format!("{CAP_KB_PREFIX}{src}")],
+                        targets: vec![format!("{CAP_KB_PREFIX}{tgt}")],
+                        weight: e.get("weight").and_then(|v| v.as_f64()).unwrap_or(1.0),
+                        properties: HashMap::new(),
+                        created_at: 1.0,
+                    })
+                    .map_err(|err| (CognitiveStatus::Failed, format!("{err:?}")))?;
+                edge_count += 1;
             }
         }
-    } else {
-        state
-            .memory_kv
-            .lock()
-            .insert((pkey.to_string(), format!("kb:{id}")), args.clone());
-        node_count = 1;
+        return Ok((
+            CognitiveStatus::Accepted,
+            (1 + edge_count) as u64,
+            serde_json::json!({"ingested": true, "id": id, "node_id": node_id, "nodes": 1, "edges": edge_count}),
+        ));
     }
-
-    Ok((
-        CognitiveStatus::Accepted,
-        (node_count + edge_count) as u64,
-        serde_json::json!({"ingested": true, "id": id, "nodes": node_count, "edges": edge_count}),
+    Err(unavail(
+        "knowledge.ingest requires a scoped workspace port (process-local fallback removed)",
     ))
 }
 
 fn handle_knowledge_explain(
     name: &str,
-    pkey: &str,
     args: &serde_json::Value,
-    state: &CapabilityRuntimeState,
+    port: Option<&dyn ScopedCapabilityPort>,
     ws: Option<&WorkspaceHandle>,
 ) -> HandlerResult {
     let start = args
@@ -378,16 +380,35 @@ fn handle_knowledge_explain(
         .unwrap_or(4)
         .min(12) as usize;
 
+    if let Some(p) = port {
+        let out = p.knowledge_explain(name, start, end, max_depth)?;
+        return Ok((CognitiveStatus::Ok, 0, out));
+    }
     if let Some(handle) = ws {
         let snap = handle
             .read_view()
             .snapshot()
             .map_err(|e| (CognitiveStatus::Failed, format!("{e:?}")))?;
-        let path = end
-            .map(|t| snap.bfs_path(start, t, max_depth))
+        let start_id = if start.is_empty() {
+            String::new()
+        } else if snap.nodes.contains_key(start) {
+            start.to_string()
+        } else {
+            format!("{CAP_KB_PREFIX}{start}")
+        };
+        let end_id = end.map(|t| {
+            if snap.nodes.contains_key(t) {
+                t.to_string()
+            } else {
+                format!("{CAP_KB_PREFIX}{t}")
+            }
+        });
+        let path = end_id
+            .as_deref()
+            .map(|t| snap.bfs_path(&start_id, t, max_depth))
             .unwrap_or_default();
-        let (nodes, edges) = if !start.is_empty() {
-            snap.subgraph_bfs(start, max_depth.min(3))
+        let (nodes, edges) = if !start_id.is_empty() {
+            snap.subgraph_bfs(&start_id, max_depth.min(3))
         } else {
             (Vec::new(), Vec::new())
         };
@@ -403,125 +424,78 @@ fn handle_knowledge_explain(
             }),
         ));
     }
-    let stored = state
-        .memory_kv
-        .lock()
-        .get(&(pkey.to_string(), format!("kb:{start}")))
-        .cloned();
-    Ok((
-        CognitiveStatus::Ok,
-        0,
-        serde_json::json!({"capability": name, "entity": start, "found": stored.is_some(), "record": stored}),
+    Err(unavail(
+        "knowledge.explain requires a scoped workspace port",
     ))
 }
 
-// ── Agent Lifecycle Handlers ────────────────────────────────────────────────
+// ── Agent Lifecycle Handlers (require ScopedCapabilityPort) ─────────────────
 
 fn handle_agents_register(
-    pkey: &str,
     args: &serde_json::Value,
-    state: &CapabilityRuntimeState,
+    port: Option<&mut dyn ScopedCapabilityPort>,
 ) -> HandlerResult {
+    let p = port.ok_or_else(|| unavail("agents.register requires a scoped workspace port"))?;
     let agent_id = args
         .get("agent_id")
         .and_then(|v| v.as_str())
-        .unwrap_or("default_agent");
-    let rec = serde_json::json!({
-        "agent_id": agent_id,
-        "owner": pkey,
-        "role": args.get("role").and_then(|v| v.as_str()).unwrap_or("worker"),
-        "status": "registered",
-        "scopes": args.get("scopes").cloned().unwrap_or_else(|| serde_json::json!([])),
-    });
-    state
-        .agents
-        .lock()
-        .insert((pkey.to_string(), agent_id.to_string()), rec.clone());
-    Ok((CognitiveStatus::Accepted, 1, rec))
+        .ok_or_else(|| inv("agents.register requires string agent_id"))?;
+    let role = args
+        .get("role")
+        .and_then(|v| v.as_str())
+        .unwrap_or("worker");
+    let scopes: Vec<String> = args
+        .get("scopes")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    p.agents_register(agent_id, role, &scopes)
 }
 
-fn handle_agents_list(pkey: &str, state: &CapabilityRuntimeState) -> HandlerResult {
-    let list: Vec<serde_json::Value> = state
-        .agents
-        .lock()
-        .iter()
-        .filter(|((owner, _), _)| owner == pkey)
-        .map(|(_, v)| v.clone())
-        .collect();
-    Ok((
-        CognitiveStatus::Ok,
-        0,
-        serde_json::json!({"agents": list, "count": list.len()}),
-    ))
+fn handle_agents_list(port: Option<&dyn ScopedCapabilityPort>) -> HandlerResult {
+    let p = port.ok_or_else(|| unavail("agents.list requires a scoped workspace port"))?;
+    Ok((CognitiveStatus::Ok, 0, p.agents_list()?))
 }
 
 fn handle_agents_status(
-    pkey: &str,
     args: &serde_json::Value,
-    state: &CapabilityRuntimeState,
+    port: Option<&dyn ScopedCapabilityPort>,
 ) -> HandlerResult {
+    let p = port.ok_or_else(|| unavail("agents.status requires a scoped workspace port"))?;
     let agent_id = args
         .get("agent_id")
         .and_then(|v| v.as_str())
-        .unwrap_or("default_agent");
-    let found = state
-        .agents
-        .lock()
-        .get(&(pkey.to_string(), agent_id.to_string()))
-        .cloned();
-    Ok((
-        CognitiveStatus::Ok,
-        0,
-        serde_json::json!({"agent_id": agent_id, "found": found.is_some(), "agent": found}),
-    ))
+        .ok_or_else(|| inv("agents.status requires string agent_id"))?;
+    Ok((CognitiveStatus::Ok, 0, p.agents_status(agent_id)?))
 }
 
 fn handle_agents_delegate(
-    pkey: &str,
     args: &serde_json::Value,
-    state: &CapabilityRuntimeState,
+    port: Option<&mut dyn ScopedCapabilityPort>,
 ) -> HandlerResult {
+    let p = port.ok_or_else(|| unavail("agents.delegate requires a scoped workspace port"))?;
     let agent_id = args
         .get("agent_id")
         .and_then(|v| v.as_str())
-        .unwrap_or("default_agent");
+        .ok_or_else(|| inv("agents.delegate requires string agent_id"))?;
     let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("");
-    let registered = state
-        .agents
-        .lock()
-        .contains_key(&(pkey.to_string(), agent_id.to_string()));
-    let receipt = blake3_hex(format!("{pkey}:{agent_id}:{task}").as_bytes());
-    Ok((
-        CognitiveStatus::Accepted,
-        1,
-        serde_json::json!({
-            "delegated": true,
-            "agent_id": agent_id,
-            "agent_registered": registered,
-            "receipt_digest": receipt,
-        }),
-    ))
+    p.agents_delegate(agent_id, task, args)
 }
 
 fn handle_agents_remove(
-    pkey: &str,
     args: &serde_json::Value,
-    state: &CapabilityRuntimeState,
+    port: Option<&mut dyn ScopedCapabilityPort>,
 ) -> HandlerResult {
+    let p = port.ok_or_else(|| unavail("agents.remove requires a scoped workspace port"))?;
     let agent_id = args
         .get("agent_id")
         .and_then(|v| v.as_str())
-        .unwrap_or("default_agent");
-    let removed = state
-        .agents
-        .lock()
-        .remove(&(pkey.to_string(), agent_id.to_string()))
-        .is_some();
-    Ok((
-        CognitiveStatus::Accepted,
-        u64::from(removed),
-        serde_json::json!({"removed": removed, "agent_id": agent_id}),
-    ))
+        .ok_or_else(|| inv("agents.remove requires string agent_id"))?;
+    p.agents_remove(agent_id)
 }
 
 // ── Modality Patch Buffer Handlers (12 capabilities) ────────────────────────
@@ -529,63 +503,21 @@ fn handle_agents_remove(
 fn handle_modality_op(
     modality: &str,
     op: &str,
-    pkey: &str,
     args: &serde_json::Value,
-    state: &CapabilityRuntimeState,
+    port: Option<&mut dyn ScopedCapabilityPort>,
 ) -> HandlerResult {
-    let buf_key = (pkey.to_string(), modality.to_string());
-    let mut buffers = state.modality_buffers.lock();
+    let p = port.ok_or_else(|| {
+        unavail(format!(
+            "{modality}.{op} requires a scoped workspace port (process-local fallback removed)"
+        ))
+    })?;
     match op {
         "emit_patch" => {
             let patch = args.get("patch").cloned().unwrap_or_else(|| args.clone());
-            let entry = buffers.entry(buf_key).or_default();
-            if entry.len() < 1024 {
-                entry.push(patch);
-            }
-            let bytes = serde_json::to_vec(entry).unwrap_or_default();
-            Ok((
-                CognitiveStatus::Accepted,
-                1,
-                serde_json::json!({
-                    "modality": modality,
-                    "patch_count": entry.len(),
-                    "buffer_digest": blake3_hex(&bytes),
-                }),
-            ))
+            p.modality_emit_patch(modality, &patch)
         }
-        "project_graph" => {
-            let items = buffers.get(&buf_key).cloned().unwrap_or_default();
-            let nodes: Vec<serde_json::Value> = items
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    serde_json::json!({
-                        "id": format!("{modality}:patch:{i}"),
-                        "node_type": format!("{modality}_patch"),
-                        "payload": p,
-                    })
-                })
-                .collect();
-            let bytes = serde_json::to_vec(&nodes).unwrap_or_default();
-            Ok((
-                CognitiveStatus::Ok,
-                0,
-                serde_json::json!({
-                    "modality": modality,
-                    "projected_nodes": nodes,
-                    "count": nodes.len(),
-                    "digest": blake3_hex(&bytes),
-                }),
-            ))
-        }
-        "clear" => {
-            let cleared = buffers.remove(&buf_key).map_or(0, |v| v.len());
-            Ok((
-                CognitiveStatus::Accepted,
-                u64::from(cleared > 0),
-                serde_json::json!({"modality": modality, "cleared": cleared}),
-            ))
-        }
+        "project_graph" => Ok((CognitiveStatus::Ok, 0, p.modality_project(modality)?)),
+        "clear" => p.modality_clear(modality),
         _ => Err(inv(format!("unsupported modality op {modality}.{op}"))),
     }
 }
@@ -807,17 +739,13 @@ fn handle_world_agency(args: &serde_json::Value) -> HandlerResult {
     ))
 }
 
-fn handle_world_sync_twin(name: &str, args: &serde_json::Value) -> HandlerResult {
-    let raw = serde_json::to_vec(args).unwrap_or_default();
-    Ok((
-        CognitiveStatus::Accepted,
-        1,
-        serde_json::json!({
-            "capability": name,
-            "synced": true,
-            "twin_digest": blake3_hex(&raw),
-        }),
-    ))
+fn handle_world_sync_twin(
+    name: &str,
+    args: &serde_json::Value,
+    port: Option<&mut dyn ScopedCapabilityPort>,
+) -> HandlerResult {
+    let p = port.ok_or_else(|| unavail("world.sync_twin requires a scoped workspace port"))?;
+    p.twin_sync(name, args)
 }
 
 fn handle_world_synthesize_skills(args: &serde_json::Value) -> HandlerResult {
@@ -872,11 +800,12 @@ fn handle_world_synthesize_skills(args: &serde_json::Value) -> HandlerResult {
 }
 
 fn handle_world_query_state(
-    pkey: &str,
-    args: &serde_json::Value,
-    state: &CapabilityRuntimeState,
+    port: Option<&dyn ScopedCapabilityPort>,
     ws: Option<&WorkspaceHandle>,
 ) -> HandlerResult {
+    if let Some(p) = port {
+        return Ok((CognitiveStatus::Ok, 0, p.world_query_state()?));
+    }
     if let Some(handle) = ws {
         let snap = handle
             .read_view()
@@ -888,17 +817,8 @@ fn handle_world_query_state(
             serde_json::json!({"node_count": snap.node_count(), "edge_count": snap.edge_count()}),
         ));
     }
-    let count = state
-        .memory_kv
-        .lock()
-        .keys()
-        .filter(|(p, _)| p == pkey)
-        .count();
-    let _ = args;
-    Ok((
-        CognitiveStatus::Ok,
-        0,
-        serde_json::json!({"scoped_entries": count}),
+    Err(unavail(
+        "world.query_state requires a scoped workspace port",
     ))
 }
 
@@ -933,12 +853,12 @@ fn handle_mm_correlate_scene(args: &serde_json::Value) -> HandlerResult {
 }
 
 fn handle_mm_bind_book(
-    pkey: &str,
+    cap_name: &str,
     args: &serde_json::Value,
-    state: &CapabilityRuntimeState,
+    port: Option<&mut dyn ScopedCapabilityPort>,
     ws: Option<&WorkspaceHandle>,
 ) -> HandlerResult {
-    let mut res = handle_knowledge_ingest(pkey, args, state, ws)?;
+    let mut res = handle_knowledge_ingest(cap_name, args, port, ws)?;
     if let Some(obj) = res.2.as_object_mut() {
         obj.insert(
             "epistemic_support".to_string(),
@@ -980,25 +900,15 @@ fn handle_mm_verify_book(args: &serde_json::Value) -> HandlerResult {
 
 fn handle_mm_learn_proto(
     name: &str,
-    pkey: &str,
     args: &serde_json::Value,
-    state: &CapabilityRuntimeState,
+    port: Option<&mut dyn ScopedCapabilityPort>,
 ) -> HandlerResult {
+    let p = port.ok_or_else(|| unavail(format!("{name} requires a scoped workspace port")))?;
     let label = args
         .get("label")
         .and_then(|v| v.as_str())
-        .unwrap_or("proto_default");
-    let raw = serde_json::to_vec(args).unwrap_or_default();
-    let digest = blake3_hex(&raw);
-    state.prototypes.lock().insert(
-        (pkey.to_string(), format!("{name}:{label}")),
-        serde_json::json!({"digest": digest, "label": label}),
-    );
-    Ok((
-        CognitiveStatus::Accepted,
-        1,
-        serde_json::json!({"capability": name, "label": label, "prototype_digest": digest}),
-    ))
+        .ok_or_else(|| inv(format!("{name} requires string label")))?;
+    p.prototype_store(name, label, args)
 }
 
 fn handle_mm_resolve_curiosity(args: &serde_json::Value) -> HandlerResult {

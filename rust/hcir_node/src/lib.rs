@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod capability_port;
 pub mod config;
 pub mod entrypoints;
 pub mod ffi_bridge;

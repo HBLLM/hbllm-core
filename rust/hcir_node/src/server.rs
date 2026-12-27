@@ -1213,8 +1213,9 @@ impl NodeServerState {
 
     /// 2. `SVC:CognitiveSystemRegistry.execute_capability`
     ///
-    /// Derives granted scopes strictly from the live verified [`VerifiedGrant`] (zero hardcoded
-    /// scope sets; `B1`).
+    /// Derives partition scope, live authority snapshot, and granted scopes strictly
+    /// from the verified [`VerifiedGrant`] via [`crate::capability_port::NodeScopedCapabilityPort`]
+    /// (`W01`, zero hardcoded `VerificationContext` constants, zero process-local fallback maps).
     pub fn execute_capability(
         &self,
         grant: &VerifiedGrant,
@@ -1223,7 +1224,8 @@ impl NodeServerState {
         mode: CognitiveMode,
         args: &serde_json::Value,
     ) -> CapabilityOutcome {
-        if let Err(e) = self.verify_grant_live(grant, now_ms()) {
+        let now = now_ms();
+        if let Err(e) = self.verify_grant_live(grant, now) {
             return CapabilityOutcome {
                 capability_id: capability_id.to_string(),
                 status: CognitiveStatus::Denied,
@@ -1234,14 +1236,28 @@ impl NodeServerState {
                 detail: Some(format!("grant validation failed: {e:?}")),
             };
         }
-        self.capabilities.dispatch(
-            capability_id,
-            branch,
-            mode,
-            Some(&grant.key().principal_id),
-            grant.scopes(),
-            args,
-        )
+        let mut ws_port = match self.open_workspace_for_grant(grant) {
+            Ok(p) => p,
+            Err(e) => {
+                return CapabilityOutcome {
+                    capability_id: capability_id.to_string(),
+                    status: CognitiveStatus::Denied,
+                    class: None,
+                    failed_stage: Some(hbllm_hcir_vm::VerificationStageKind::ScopeVerifier),
+                    effects_committed: 0,
+                    payload: serde_json::json!({"error": e}),
+                    detail: Some(format!("workspace open failed: {e}")),
+                };
+            }
+        };
+        let mut cap_port = crate::capability_port::NodeScopedCapabilityPort::new(
+            &mut ws_port,
+            now,
+            self.policy_allows_turns,
+            branch == BranchMode::Simulation,
+        );
+        self.capabilities
+            .dispatch_scoped(capability_id, branch, mode, &mut cap_port, args)
     }
 
     /// 3. `BG:ServingTaskScheduler`
@@ -1858,19 +1874,38 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                             .get("arguments")
                             .cloned()
                             .unwrap_or_else(|| serde_json::json!({}));
-                        let mode = if name.starts_with("math.")
-                            || name.starts_with("planning.")
-                            || name.starts_with("knowledge.explain")
-                            || name == "memory.recall"
-                            || name == "agents.list"
-                            || name == "agents.status"
-                        {
-                            CognitiveMode::ReadOnly
-                        } else {
-                            CognitiveMode::Execute
+                        let manifest_mode = state
+                            .capabilities
+                            .preferred_mode(name)
+                            .unwrap_or(CognitiveMode::ReadOnly);
+                        // Derive mode from manifest & authenticated intent; allow callers only
+                        // to select an explicit narrower/equal mode (never silently escalate).
+                        let mode = match params.get("mode").and_then(|v| v.as_str()) {
+                            Some("read_only") => CognitiveMode::ReadOnly,
+                            Some("propose") => CognitiveMode::Propose,
+                            Some("execute") => {
+                                if matches!(manifest_mode, CognitiveMode::Execute) {
+                                    CognitiveMode::Execute
+                                } else {
+                                    manifest_mode
+                                }
+                            }
+                            Some("learn") => {
+                                if matches!(manifest_mode, CognitiveMode::Learn) {
+                                    CognitiveMode::Learn
+                                } else {
+                                    manifest_mode
+                                }
+                            }
+                            _ => manifest_mode,
                         };
-                        let out =
-                            state.execute_capability(&claims, name, BranchMode::Live, mode, &args);
+                        let branch = match params.get("branch").and_then(|v| v.as_str()) {
+                            Some("simulation") => BranchMode::Simulation,
+                            Some("replay") => BranchMode::Replay,
+                            Some("training") => BranchMode::Training,
+                            _ => BranchMode::Live,
+                        };
+                        let out = state.execute_capability(&claims, name, branch, mode, &args);
                         serde_json::to_value(out).unwrap_or_default()
                     }
                 }

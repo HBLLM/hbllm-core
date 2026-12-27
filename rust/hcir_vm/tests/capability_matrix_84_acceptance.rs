@@ -542,7 +542,10 @@ fn non_math_active_capabilities_sandbox_workspace_world_multimodal_agents_and_mo
         &serde_json::json!({"start": "a", "target": "b"}),
         Some(&ws),
     );
-    assert_eq!(exp.payload["path"], serde_json::json!(["a", "b"]));
+    assert_eq!(
+        exp.payload["path"],
+        serde_json::json!(["cap_kb:a", "cap_kb:b"])
+    );
     let fg = reg.dispatch_with_workspace(
         "memory.forget",
         BranchMode::Live,
@@ -584,7 +587,29 @@ fn non_math_active_capabilities_sandbox_workspace_world_multimodal_agents_and_mo
     assert_eq!(syn.payload["verified"], true);
     assert_eq!(syn.payload["auto_activated"], false);
 
-    // 4. Multimodal correlation, agents lifecycle, canvas patch/project.
+    // 4. Multimodal correlation, agents lifecycle, canvas patch/project via explicit
+    // scoped simulator port (zero hidden process-local fallback!).
+    let bare_mem = reg.dispatch(
+        "memory.store",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({"id": "m_fallback", "value": "x"}),
+    );
+    assert_eq!(bare_mem.status, CognitiveStatus::UnavailableProvider);
+    assert_eq!(bare_mem.effects_committed, 0);
+    let bare_agent = reg.dispatch(
+        "agents.register",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({"agent_id": "ag_fallback", "role": "planner"}),
+    );
+    assert_eq!(bare_agent.status, CognitiveStatus::UnavailableProvider);
+    assert_eq!(bare_agent.effects_committed, 0);
+
     let corr = reg.dispatch(
         "multimodal.correlate_scene",
         BranchMode::Live,
@@ -594,37 +619,37 @@ fn non_math_active_capabilities_sandbox_workspace_world_multimodal_agents_and_mo
         &serde_json::json!({"visual_vec": [1.0, 0.0], "audio_vec": [1.0, 0.0]}),
     );
     assert!((corr.payload["cosine_correlation"].as_f64().unwrap() - 1.0).abs() < 1e-9);
-    reg.dispatch(
+
+    let mut sim_port = hbllm_hcir_vm::InMemoryScopedPort::new(
+        hbllm_hcir_vm::CapabilityAuthoritySnapshot::stateless(Some("alice"), &scopes, 100, 10_000),
+    );
+    reg.dispatch_scoped(
         "agents.register",
         BranchMode::Live,
         CognitiveMode::Execute,
-        Some("alice"),
-        &scopes,
+        &mut sim_port,
         &serde_json::json!({"agent_id": "ag1", "role": "planner"}),
     );
-    let ags = reg.dispatch(
+    let ags = reg.dispatch_scoped(
         "agents.list",
         BranchMode::Live,
         CognitiveMode::ReadOnly,
-        Some("alice"),
-        &scopes,
+        &mut sim_port,
         &serde_json::json!({}),
     );
     assert_eq!(ags.payload["count"], 1);
-    reg.dispatch(
+    reg.dispatch_scoped(
         "canvas.emit_patch",
         BranchMode::Live,
         CognitiveMode::Execute,
-        Some("alice"),
-        &scopes,
+        &mut sim_port,
         &serde_json::json!({"patch": {"shape": "circle"}}),
     );
-    let proj = reg.dispatch(
+    let proj = reg.dispatch_scoped(
         "canvas.project_graph",
         BranchMode::Live,
         CognitiveMode::ReadOnly,
-        Some("alice"),
-        &scopes,
+        &mut sim_port,
         &serde_json::json!({}),
     );
     assert_eq!(proj.payload["count"], 1);

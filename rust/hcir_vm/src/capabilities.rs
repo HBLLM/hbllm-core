@@ -20,7 +20,10 @@ use crate::abi::{
     BranchMode, CapabilityClass, CapabilityCompiler, CapabilityManifest, CognitiveMode,
     CognitiveStatus,
 };
-use crate::capability_handlers::{execute_non_math_handler, CapabilityRuntimeState};
+use crate::capability_context::{
+    estimate_requested_steps, CapabilityAuthoritySnapshot, ScopedCapabilityPort,
+};
+use crate::capability_handlers::execute_non_math_handler;
 use crate::verification::{VerificationContext, VerificationPipeline, VerificationStageKind};
 use crate::vm::{SyscallRouter, VmError};
 
@@ -125,11 +128,14 @@ pub struct CapabilityOutcome {
 }
 
 /// Authoritative native registry holding validated manifests for all 84 capabilities.
+///
+/// Stateless with respect to tenant/workspace memory: stateful capabilities MUST be
+/// invoked via [`Self::dispatch_scoped`] with a caller-bound [`ScopedCapabilityPort`]
+/// (zero hidden process-local fallback maps).
 pub struct NativeCapabilityRegistry {
     manifests: BTreeMap<String, CapabilityManifest>,
     compiler: CapabilityCompiler,
     verifier: VerificationPipeline,
-    runtime_state: CapabilityRuntimeState,
 }
 
 impl NativeCapabilityRegistry {
@@ -142,7 +148,6 @@ impl NativeCapabilityRegistry {
             manifests,
             compiler: CapabilityCompiler::new("1"),
             verifier: VerificationPipeline::new(),
-            runtime_state: CapabilityRuntimeState::new(),
         }
     }
 
@@ -162,7 +167,20 @@ impl NativeCapabilityRegistry {
         self.manifests.keys().map(String::as_str).collect()
     }
 
-    /// Compile, 7-stage verify, and execute a capability request.
+    /// Derive the default least-privilege [`CognitiveMode`] from a capability's manifest.
+    pub fn preferred_mode(&self, capability_id: &str) -> Option<CognitiveMode> {
+        let m = self.manifests.get(capability_id)?;
+        Some(match m.class {
+            CapabilityClass::PureAlu | CapabilityClass::ScopedRead => CognitiveMode::ReadOnly,
+            CapabilityClass::Proposal => CognitiveMode::Propose,
+            CapabilityClass::StateWrite | CapabilityClass::ExternalAction => CognitiveMode::Execute,
+            CapabilityClass::LearningPromotion => CognitiveMode::Learn,
+        })
+    }
+
+    /// Compile, 7-stage verify, and execute a stateless capability request.
+    /// Stateful capabilities fail closed with `UnavailableProvider` unless invoked
+    /// via [`Self::dispatch_scoped`] with a live [`ScopedCapabilityPort`].
     /// Any denied, unavailable, or invalid call guarantees `effects_committed == 0`.
     pub fn dispatch(
         &self,
@@ -173,19 +191,41 @@ impl NativeCapabilityRegistry {
         granted_scopes: &BTreeSet<String>,
         args: &serde_json::Value,
     ) -> CapabilityOutcome {
-        self.dispatch_with_workspace(
-            capability_id,
-            branch,
-            mode,
+        let now = current_wall_ms();
+        let auth = CapabilityAuthoritySnapshot::stateless(
             principal,
             granted_scopes,
-            args,
-            None,
-        )
+            now,
+            now.saturating_add(30_000),
+        );
+        self.dispatch_internal(capability_id, branch, mode, &auth, args, None, None)
+    }
+
+    /// Compile, 7-stage verify, and execute a capability request backed by a
+    /// live caller-scoped [`ScopedCapabilityPort`] (`W01`).
+    ///
+    /// Guarantees:
+    /// - Measured `requested_bytes` & `requested_steps` passed to `ResourceVerifier`.
+    /// - Live authority snapshot (`now_ms`, `deadline_ms`, `grant_expired`, `grant_revoked`,
+    ///   `policy_allows`, `tainted_evidence_for_privileged_op`, `requires_human_intervention`).
+    /// - Fresh `recheck_authority` immediately before executing any handler.
+    /// - `BranchMode::Simulation` refuses non-simulation ports (zero accidental live writes).
+    pub fn dispatch_scoped(
+        &self,
+        capability_id: &str,
+        branch: BranchMode,
+        mode: CognitiveMode,
+        port: &mut dyn ScopedCapabilityPort,
+        args: &serde_json::Value,
+    ) -> CapabilityOutcome {
+        let auth = port.authority();
+        self.dispatch_internal(capability_id, branch, mode, &auth, args, Some(port), None)
     }
 
     /// Compile, 7-stage verify, and execute a capability request with an optional
-    /// authoritative [`hbllm_hcir_kernel::WorkspaceHandle`] for graph-backed operations.
+    /// authoritative [`hbllm_hcir_kernel::WorkspaceHandle`] for graph-only operations.
+    /// Operational non-graph state (`agents.*`, modality buffers, prototypes, twin)
+    /// requires [`Self::dispatch_scoped`] and fails closed here with `UnavailableProvider`.
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_with_workspace(
         &self,
@@ -195,6 +235,27 @@ impl NativeCapabilityRegistry {
         principal: Option<&str>,
         granted_scopes: &BTreeSet<String>,
         args: &serde_json::Value,
+        ws: Option<&hbllm_hcir_kernel::WorkspaceHandle>,
+    ) -> CapabilityOutcome {
+        let now = current_wall_ms();
+        let auth = CapabilityAuthoritySnapshot::stateless(
+            principal,
+            granted_scopes,
+            now,
+            now.saturating_add(30_000),
+        );
+        self.dispatch_internal(capability_id, branch, mode, &auth, args, None, ws)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_internal(
+        &self,
+        capability_id: &str,
+        branch: BranchMode,
+        mode: CognitiveMode,
+        auth: &CapabilityAuthoritySnapshot,
+        args: &serde_json::Value,
+        port: Option<&mut dyn ScopedCapabilityPort>,
         ws: Option<&hbllm_hcir_kernel::WorkspaceHandle>,
     ) -> CapabilityOutcome {
         let Some(manifest) = self.manifests.get(capability_id) else {
@@ -209,31 +270,37 @@ impl NativeCapabilityRegistry {
             };
         };
 
-        // 1. Run 7-stage verifier BEFORE invoking any handler.
+        let requested_bytes = serde_json::to_vec(args).map_or(usize::MAX, |b| b.len());
+        let requested_steps = estimate_requested_steps(capability_id, args);
+        let schema_valid = (args.is_object() || args.is_null())
+            && validate_capability_args_shape(capability_id, args);
+
+        // 1. Run 7-stage verifier BEFORE invoking any handler using real measured fields.
         let vctx = VerificationContext {
             branch_mode: branch,
             cognitive_mode: mode,
             capability_class: manifest.class,
-            authenticated_principal: principal.map(str::to_string),
-            granted_scopes: granted_scopes.clone(),
+            authenticated_principal: auth.principal_id.clone(),
+            granted_scopes: auth.granted_scopes.clone(),
             required_scopes: manifest.required_scopes.clone(),
-            grant_expired: false,
-            grant_revoked: false,
-            schema_valid: args.is_object() || args.is_null(),
-            schema_version_supported: true,
-            existing_normative_tier: 1,
-            proposed_normative_tier: 1,
-            attempts_verifier_modification: false,
-            requested_steps: 1,
+            grant_expired: auth.grant_expired || auth.now_ms > auth.deadline_ms,
+            grant_revoked: auth.grant_revoked,
+            schema_valid,
+            schema_version_supported: auth.schema_version_supported,
+            existing_normative_tier: auth.existing_normative_tier,
+            proposed_normative_tier: auth.proposed_normative_tier,
+            attempts_verifier_modification: auth.attempts_verifier_modification,
+            requested_steps,
             max_steps: manifest.max_steps,
-            requested_bytes: 64,
+            requested_bytes,
             max_bytes: manifest.max_output_bytes,
-            deadline_ms: 10_000,
-            now_ms: 1,
-            tainted_evidence_for_privileged_op: false,
-            violates_constitutional_rule: false,
-            policy_allows: true,
-            requires_human_intervention: false,
+            deadline_ms: auth.deadline_ms,
+            now_ms: auth.now_ms,
+            tainted_evidence_for_privileged_op: auth.tainted_evidence_for_privileged_op
+                && manifest.class.is_effectful(),
+            violates_constitutional_rule: auth.violates_constitutional_rule,
+            policy_allows: auth.policy_allows,
+            requires_human_intervention: auth.requires_human_intervention,
         };
         let verdict = self.verifier.verify(&vctx);
         if !verdict.approved {
@@ -251,7 +318,7 @@ impl NativeCapabilityRegistry {
         // 2. Compile manifest into closed native route (enforces availability & mode intersection).
         let route = match self
             .compiler
-            .compile(manifest, branch, mode, granted_scopes)
+            .compile(manifest, branch, mode, &auth.granted_scopes)
         {
             Ok(r) => r,
             Err((status, msg)) => {
@@ -267,15 +334,45 @@ impl NativeCapabilityRegistry {
             }
         };
 
-        // 3. Execute pure-Rust handler with fail-closed validation on missing/invalid inputs.
-        match execute_native_handler(
+        // 3. Enforce simulation isolation & recheck live authority immediately before dispatch.
+        if let Some(p) = port.as_deref() {
+            if branch == BranchMode::Simulation
+                && manifest.class.is_effectful()
+                && !p.is_simulation()
+            {
+                return CapabilityOutcome {
+                    capability_id: capability_id.to_string(),
+                    status: CognitiveStatus::UnsupportedMode,
+                    class: Some(route.class),
+                    failed_stage: Some(VerificationStageKind::BranchModeVerifier),
+                    effects_committed: 0,
+                    payload: serde_json::json!(null),
+                    detail: Some("simulation branch requires an isolated simulation port".into()),
+                };
+            }
+            if let Err((status, msg)) = p.recheck_authority(&route.required_scopes) {
+                return CapabilityOutcome {
+                    capability_id: capability_id.to_string(),
+                    status,
+                    class: Some(route.class),
+                    failed_stage: Some(VerificationStageKind::ScopeVerifier),
+                    effects_committed: 0,
+                    payload: serde_json::json!(null),
+                    detail: Some(msg),
+                };
+            }
+        }
+
+        // 4. Execute pure-Rust handler with fail-closed validation on missing/invalid inputs.
+        let handler_res = execute_native_handler(
             capability_id,
             route.class,
-            principal,
+            auth.principal_id.as_deref(),
             args,
-            &self.runtime_state,
+            port,
             ws,
-        ) {
+        );
+        match handler_res {
             Ok((status, effects_committed, payload)) => CapabilityOutcome {
                 capability_id: capability_id.to_string(),
                 status,
@@ -296,6 +393,26 @@ impl NativeCapabilityRegistry {
             },
         }
     }
+}
+
+fn current_wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_millis() as u64)
+}
+
+fn validate_capability_args_shape(name: &str, args: &serde_json::Value) -> bool {
+    if name == "world.evaluate_error" || name == "world.evaluate_prediction_error" {
+        return true;
+    }
+    if let Some(obj) = args.as_object() {
+        if let Some(id) = obj.get("id").or_else(|| obj.get("key")) {
+            if !id.is_string() {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn classify_capability(name: &str) -> (CapabilityClass, bool, &'static str) {
@@ -415,7 +532,7 @@ fn execute_native_handler(
     class: CapabilityClass,
     principal: Option<&str>,
     args: &serde_json::Value,
-    runtime_state: &CapabilityRuntimeState,
+    port: Option<&mut dyn ScopedCapabilityPort>,
     ws: Option<&hbllm_hcir_kernel::WorkspaceHandle>,
 ) -> Result<(CognitiveStatus, u64, serde_json::Value), (CognitiveStatus, String)> {
     match name {
@@ -534,7 +651,7 @@ fn execute_native_handler(
                 serde_json::json!({"capability": name, "status": "ok"}),
             ))
         }
-        _ => execute_non_math_handler(name, class, principal, args, runtime_state, ws),
+        _ => execute_non_math_handler(name, class, principal, args, port, ws),
     }
 }
 

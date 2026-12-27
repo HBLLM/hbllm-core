@@ -70,6 +70,16 @@ pub struct WorkspaceOperationalState {
     pub interventions: BTreeMap<String, InterventionRecord>,
     pub feedback_gate: LearningFeedbackGate,
     pub receipt_inbox: DurableReceiptInbox,
+    #[serde(default)]
+    pub agents: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub modality_buffers: BTreeMap<String, Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub prototypes: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub twin_state: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub capability_idem: BTreeMap<String, hbllm_hcir_vm::CapabilityIdemRecord>,
 }
 
 /// Non-optional final-publication authority verifier invoked inside the M1 transaction lock
@@ -143,6 +153,10 @@ impl ScopedWorkspacePort {
 
     pub(crate) fn runtime_mut(&mut self) -> &mut WorkspaceRuntime {
         &mut self.rt
+    }
+
+    pub(crate) fn auth_verifier(&self) -> CommitAuthVerifier {
+        self.auth_verifier.clone()
     }
 
     pub fn durable_replay_count(&self) -> Result<usize, KernelError> {
