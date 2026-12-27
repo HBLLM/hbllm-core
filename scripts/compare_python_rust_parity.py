@@ -794,8 +794,8 @@ def validate_fixture_data(
 
 
 REQUIRED_S3_REPLAY_TESTS: tuple[str, ...] = (
-    "s3_replay_and_consolidation::s3_multimodal_replay_physical_noop_eviction_and_access_check",
-    "s3_replay_and_consolidation::s3_consolidation_process_crash_recovery_and_provisional_execution_block",
+    "replay_and_sleep_consolidation::s3_multimodal_replay_physical_noop_eviction_and_access_check",
+    "replay_and_sleep_consolidation::s3_consolidation_process_crash_recovery_and_provisional_execution_block",
 )
 
 
@@ -1237,7 +1237,7 @@ def execute_negative_controls() -> tuple[bool, list[str], list[str]]:
             ("native_replay_ok_s3_verified", "ok", "abc", "VERIFIED_NATIVE_S3_EXECUTED"),
         ):
             log_p = pathlib.Path(td) / f"{s3_name}.log"
-            lines = ["Running tests/s3_replay_and_consolidation.rs (target/debug/deps/s3)\n"]
+            lines = ["Running tests/replay_and_sleep_consolidation.rs (target/debug/deps/s3)\n"]
             for req_t in REQUIRED_S3_REPLAY_TESTS:
                 leaf = req_t.split("::", 1)[1]
                 lines.append(f"test {leaf} ... {s3_status}\n")

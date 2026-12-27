@@ -332,34 +332,36 @@ pub fn dispatch_catalog_http_real_with_content_type(
     // ── W02 Exact-Path Overrides (prevent unsafe alias collapse) ────────────
     match (ep.method, ep.path_or_symbol) {
         ("GET", "/api/memory/stats") => {
-            return crate::w02_handlers::handle_memory_stats(state, grant)
+            return crate::collection_handlers::handle_memory_stats(state, grant)
         }
         ("POST", "/api/memory/browse") => {
             let sf = extract_str(&payload, &["session_id"]);
-            return crate::w02_handlers::handle_memory_browse(
+            return crate::collection_handlers::handle_memory_browse(
                 state, grant, sf, &qparams, &payload, 20,
             );
         }
         ("POST", "/api/memory/search") => {
-            return crate::w02_handlers::handle_memory_search(state, grant, &payload);
+            return crate::collection_handlers::handle_memory_search(state, grant, &payload);
         }
         ("POST", "/api/memory/forget") => {
-            return crate::w02_handlers::handle_memory_forget_isolated(state, grant, &payload);
+            return crate::collection_handlers::handle_memory_forget_isolated(
+                state, grant, &payload,
+            );
         }
         ("GET", "/api/memory/export") => {
             let sf = qparams.get("session_id").map(String::as_str);
-            return crate::w02_handlers::handle_memory_browse(
+            return crate::collection_handlers::handle_memory_browse(
                 state, grant, sf, &qparams, &payload, 1000,
             );
         }
         ("GET", "/api/knowledge-graph/entities") => {
-            return crate::w02_handlers::handle_kg_entities(state, grant, &qparams);
+            return crate::collection_handlers::handle_kg_entities(state, grant, &qparams);
         }
         ("GET", "/api/knowledge-graph/stats") => {
-            return crate::w02_handlers::handle_kg_stats(state, grant);
+            return crate::collection_handlers::handle_kg_stats(state, grant);
         }
         ("POST", "/api/knowledge-graph/neighbors") => {
-            return crate::w02_handlers::handle_kg_neighbors(state, grant, &payload);
+            return crate::collection_handlers::handle_kg_neighbors(state, grant, &payload);
         }
         // W08: destructive weight reset MUST fail closed with 403 instead of aliasing to GET status!
         ("POST", "/studio/learning/reset_weights") => {
@@ -1111,7 +1113,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
                 .get("collection_id")
                 .map(String::as_str)
                 .unwrap_or("default");
-            crate::w02_handlers::handle_collection_document_upload(
+            crate::collection_handlers::handle_collection_document_upload(
                 state,
                 grant,
                 cid,
@@ -1145,7 +1147,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
                     )
                 }
             };
-            let members = crate::w02_handlers::resolved_collection_members(&ops, cid);
+            let members = crate::collection_handlers::resolved_collection_members(&ops, cid);
             let view = port.read_view();
             let docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
             let reader = docs_guard.read_scoped(&view);
@@ -1204,7 +1206,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
                     )
                 }
             };
-            let members = crate::w02_handlers::resolved_collection_members(&ops, cid);
+            let members = crate::collection_handlers::resolved_collection_members(&ops, cid);
             let q = extract_str(&payload, &["query", "q", "text"]).unwrap_or("");
             let top_k = payload
                 .get("top_k")
@@ -1304,7 +1306,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
                 .get("collection_id")
                 .map(String::as_str)
                 .unwrap_or("default");
-            crate::w02_handlers::handle_collection_conflicts(state, grant, cid, &qparams)
+            crate::collection_handlers::handle_collection_conflicts(state, grant, cid, &qparams)
         }
         ("POST", "/conflicts/{conflict_id}/escalate") => {
             let cid = path_params.get("conflict_id").cloned().unwrap_or_default();
@@ -1685,23 +1687,25 @@ pub fn dispatch_catalog_http_real_with_content_type(
         }
         // ── W04 Presence Leases, Heartbeats, Selection & Single-Owner Handoff ─
         ("POST", "/v1/devices/presence/register") => {
-            crate::w04_presence::handle_presence_register(state, grant, &payload, now_ms)
+            crate::presence_registry::handle_presence_register(state, grant, &payload, now_ms)
         }
         ("POST", "/v1/devices/presence/{device_id}/heartbeat") => {
             let dev_id = path_params
                 .get("device_id")
                 .map(String::as_str)
                 .unwrap_or("");
-            crate::w04_presence::handle_presence_heartbeat(state, grant, dev_id, &payload, now_ms)
+            crate::presence_registry::handle_presence_heartbeat(
+                state, grant, dev_id, &payload, now_ms,
+            )
         }
         ("GET", "/v1/devices/presence/active") => {
-            crate::w04_presence::handle_presence_active(state, grant, now_ms)
+            crate::presence_registry::handle_presence_active(state, grant, now_ms)
         }
         ("GET", "/v1/devices/presence/best") => {
-            crate::w04_presence::handle_presence_best(state, grant, &qparams, now_ms)
+            crate::presence_registry::handle_presence_best(state, grant, &qparams, now_ms)
         }
         ("POST", "/v1/devices/presence/handoff") => {
-            crate::w04_presence::handle_presence_handoff(state, grant, &payload, now_ms)
+            crate::presence_registry::handle_presence_handoff(state, grant, &payload, now_ms)
         }
         ("DELETE", "/v1/devices/{device_id}") => {
             let dev_id = path_params
@@ -2266,7 +2270,9 @@ pub fn dispatch_catalog_http_real_with_content_type(
         }
         (_, "/memory/{session_id}") => {
             let sid = path_params.get("session_id").map(String::as_str);
-            crate::w02_handlers::handle_memory_browse(state, grant, sid, &qparams, &payload, 100)
+            crate::collection_handlers::handle_memory_browse(
+                state, grant, sid, &qparams, &payload, 100,
+            )
         }
         ("POST", "/feedback") => {
             let intent = serde_json::from_value::<PendingIntent>(
@@ -2452,7 +2458,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
 
         // ── Personalization & Task Proposals ────────────────────────────────
         ("GET", "/personalization/profile") => {
-            crate::w02_handlers::handle_profile_get(state, grant, &qparams)
+            crate::collection_handlers::handle_profile_get(state, grant, &qparams)
         }
         ("PATCH", "/personalization/profile") => {
             let pref_key = extract_str(&payload, &["key"]).unwrap_or("default");
@@ -2479,7 +2485,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
             }
         }
         ("DELETE", "/personalization/profile") => {
-            crate::w02_handlers::handle_profile_reset(state, grant, &qparams, &payload)
+            crate::collection_handlers::handle_profile_reset(state, grant, &qparams, &payload)
         }
         ("POST", "/v1/tasks/propose") => {
             let out = state.execute_capability(

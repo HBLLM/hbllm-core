@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hbllm_hcir_codec::{Instruction, InstructionStream, Opcode};
 use hbllm_hcir_vm::{BranchMode, CognitiveMode, CognitiveStatus};
-use hbllm_node::w02_handlers::recover_pending_collection_uploads;
+use hbllm_node::collection_handlers::recover_pending_collection_uploads;
 use hbllm_node::{
     canonical_upload_digest, AtomicDocumentStore, AuthClaims, AuthService, CollectionPinPolicy,
     CollectionUploadPhase, NodeServerState, PendingCollectionUpload, SessionKey,

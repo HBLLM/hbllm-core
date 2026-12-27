@@ -263,7 +263,8 @@ pub fn handle_mcp_request(
                     }
                 }
                 "hbllm_memory_query" => {
-                    let rep = crate::w02_handlers::handle_memory_search(state, claims, &args);
+                    let rep =
+                        crate::collection_handlers::handle_memory_search(state, claims, &args);
                     serde_json::from_str(&rep.body).unwrap_or(serde_json::Value::Null)
                 }
                 "hbllm_memory_store" => {
@@ -293,8 +294,11 @@ pub fn handle_mcp_request(
                     serde_json::to_value(res).unwrap_or_default()
                 }
                 "hbllm_identity_get" => {
-                    let rep =
-                        crate::w02_handlers::handle_profile_get(state, claims, &BTreeMap::new());
+                    let rep = crate::collection_handlers::handle_profile_get(
+                        state,
+                        claims,
+                        &BTreeMap::new(),
+                    );
                     serde_json::from_str(&rep.body).unwrap_or(serde_json::Value::Null)
                 }
                 "hbllm_identity_set" => {

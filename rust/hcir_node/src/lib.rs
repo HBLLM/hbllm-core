@@ -5,6 +5,7 @@
 
 pub mod auth;
 pub mod capability_port;
+pub mod collection_handlers;
 pub mod config;
 pub mod doc_extract;
 pub mod entrypoints;
@@ -15,16 +16,16 @@ pub mod mcp_handler;
 pub mod migration;
 pub mod network;
 pub mod plugins;
+pub mod presence_registry;
 pub mod server;
 pub mod sqlite_reader;
 pub mod state_persist;
-pub mod w02_handlers;
-pub mod w04_presence;
 
 pub use auth::{
     require_permission, route_permission, AuthClaims, AuthError, AuthService, OidcClaims,
     OperationPermission, SessionEntry, SessionKey, VerifiedGrant,
 };
+pub use collection_handlers::{CollectionRecoveryReport, CollectionUploadStop};
 pub use config::{parse_deployment_profile, resolve_auth_secret, NodeConfig};
 pub use entrypoints::{
     all_211_entrypoints, base64_encode, compute_ws_accept_key, entrypoint_audit_summary,
@@ -68,4 +69,3 @@ pub use state_persist::{
     CollectionPinPolicy, CollectionUploadPhase, ConsolidationSummary, PendingCollectionUpload,
     ScopedWorkspacePort, WorkspaceOperationalState, WORKSPACE_STATE_EXT_KEY,
 };
-pub use w02_handlers::{CollectionRecoveryReport, CollectionUploadStop};

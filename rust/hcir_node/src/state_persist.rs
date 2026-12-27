@@ -120,7 +120,7 @@ pub struct WorkspaceOperationalState {
     #[serde(default)]
     pub replay_window_requires_reconciliation: bool,
     #[serde(default)]
-    pub device_presence: BTreeMap<String, crate::w04_presence::DevicePresenceRecord>,
+    pub device_presence: BTreeMap<String, crate::presence_registry::DevicePresenceRecord>,
     #[serde(default)]
     pub applied_reward_ops: BTreeSet<String>,
     #[serde(default)]

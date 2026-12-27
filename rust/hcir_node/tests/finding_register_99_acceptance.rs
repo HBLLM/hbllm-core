@@ -217,7 +217,7 @@ fn agki_r19_to_r26_native_ontology_and_replay_probes() {
     assert_eq!(inbox.submit("r-0", 0, "src"), Ok(false));
 
     // R24 contradiction preservation & bounded proof via ReasoningEngine
-    // (structural analogy via hbllm_structure_matcher verified in wave4_m4_full_acceptance)
+    // (structural analogy via hbllm_structure_matcher verified in cognition_runtime_acceptance)
     let mut re = ReasoningEngine::new();
     re.add_claim(ClaimEntry {
         claim_id: "c1".into(),

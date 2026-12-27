@@ -16,7 +16,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hbllm_node::w02_handlers::{
+use hbllm_node::collection_handlers::{
     handle_collection_document_upload, handle_collection_document_upload_with_stop,
     reconcile_collection_uploads, recover_pending_collection_uploads,
 };

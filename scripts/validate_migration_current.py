@@ -56,7 +56,7 @@ def _normalize_target_identity(
     """Extract `(package, target_kind, target_name, profile)` from a Cargo `Running ...` line."""
     # Examples:
     #   Running unittests src/lib.rs (target/debug/deps/pkg_a-12ab34cd)
-    #   Running tests/s2_doc_recovery.rs (target/debug/deps/s2_doc_recovery-9f8e7d6c)
+    #   Running tests/collection_document_recovery.rs (target/debug/deps/collection_document_recovery-9f8e7d6c)
     s = header_line.strip()
     target_kind = "unknown"
     source_path = ""

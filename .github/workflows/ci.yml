@@ -181,7 +181,7 @@ jobs:
       - name: Run mandatory Python-vs-Rust shared-fixture parity gate
         run: |
           cargo build --locked -p hbllm_node --no-default-features
-          cargo test --locked -p hbllm_node --no-default-features --test s3_replay_and_consolidation --color never 2>&1 | tee /tmp/s3_outcomes.log
+          cargo test --locked -p hbllm_node --no-default-features --test replay_and_sleep_consolidation --color never 2>&1 | tee /tmp/s3_outcomes.log
           REF_BASE=88842481e8c49f068f66d53cd32ee47e95a947ca
           REF_DIR="$(mktemp -d)"
           trap 'git worktree remove --force "$REF_DIR" 2>/dev/null || rm -rf "$REF_DIR"' EXIT
@@ -319,8 +319,8 @@ jobs:
 
       - name: Run hbllm_node failpoint-gated hook tests
         run: |
-          cargo test -p hbllm_node --no-default-features --features failpoints --test p0_3_4_5_delegation_reward_plugins
-          cargo test -p hbllm_node --no-default-features --features failpoints --test r29_10_node_crash_recovery
+          cargo test -p hbllm_node --no-default-features --features failpoints --test delegation_reward_plugins_failpoints
+          cargo test -p hbllm_node --no-default-features --features failpoints --test node_crash_recovery_failpoints
 
       - name: Build standalone pure-Rust binaries
         run: |
@@ -404,7 +404,7 @@ jobs:
           WS_RC=${PIPESTATUS[0]}
           cargo test --locked -p hbllm_hcir_kernel --no-default-features --features failpoints --color never 2>&1 | tee "$OUT/kernel.log"
           KR_RC=${PIPESTATUS[0]}
-          cargo test --locked -p hbllm_node --no-default-features --features failpoints --test p0_3_4_5_delegation_reward_plugins --test r29_10_node_crash_recovery --color never 2>&1 | tee "$OUT/node.log"
+          cargo test --locked -p hbllm_node --no-default-features --features failpoints --test delegation_reward_plugins_failpoints --test node_crash_recovery_failpoints --color never 2>&1 | tee "$OUT/node.log"
           ND_RC=${PIPESTATUS[0]}
           set -e
           cat "$OUT/workspace.log" "$OUT/kernel.log" "$OUT/node.log" > "$OUT/outcomes.log"

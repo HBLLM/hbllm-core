@@ -463,7 +463,7 @@ pub fn recovery_record_path(snapshot_path: &Path) -> Result<std::path::PathBuf, 
 }
 
 /// OS-managed lock for `DurablePublicationStore` (retains legacy `.lock` path for
-/// `hcir-fixture-runner` and `g20_multiprocess`).
+/// `hcir-fixture-runner` and `multiprocess_publish`).
 pub(crate) fn acquire_os_lock(path: &Path) -> Result<File, KernelError> {
     let lock_path = path.with_extension("lock");
     if let Some(parent) = lock_path.parent() {
