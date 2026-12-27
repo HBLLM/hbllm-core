@@ -1643,6 +1643,34 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
             .get("scope")
             .and_then(|v| v.as_str())
             .unwrap_or("workspace");
+        let rev = self.port.current_revision().unwrap_or(0);
+        // Reject/abstain on explicitly unsupported horizons (negative durations, unbounded, non-finite).
+        if horizon != "unspecified"
+            && (horizon.trim().starts_with('-')
+                || horizon.eq_ignore_ascii_case("unbounded")
+                || horizon.eq_ignore_ascii_case("infinite"))
+        {
+            return Ok((
+                CognitiveStatus::Ok,
+                0,
+                serde_json::json!({
+                    "prediction_id": null,
+                    "action_intent": action_intent,
+                    "horizon": horizon,
+                    "scope": scope,
+                    "predicted_outcome": null,
+                    "epistemic_kind": "unsupported_horizon",
+                    "abstained": true,
+                    "abstention_reason": "unsupported_horizon",
+                    "causal_claim": false,
+                    "calibrated_forecast": false,
+                    "supporting_model_revision": rev,
+                    "supporting_claim_ids": [],
+                    "contradicting_claim_ids": [],
+                    "competing_hypotheses": [],
+                }),
+            ));
+        }
         let initial_state: BTreeMap<String, String> = args
             .get("initial_state")
             .and_then(|v| v.as_object())
@@ -1650,8 +1678,8 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
                 m.iter()
                     .map(|(k, v)| {
                         (
-                            k.to_lowercase(),
-                            v.to_string().trim_matches('"').to_lowercase(),
+                            k.trim().to_lowercase(),
+                            v.to_string().trim_matches('"').trim().to_lowercase(),
                         )
                     })
                     .collect()
@@ -1662,9 +1690,10 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
             .reasoning_engine()
             .map_err(|e| (CognitiveStatus::Failed, e))?;
 
-        // S6: Retrieve candidates lexically, filter by explicit initial_state prerequisites,
-        // and partition evidence strictly by canonical proposition key `(subject, predicate, object)`
-        // so unrelated negations or high-token noise claims NEVER contaminate another proposition.
+        // S6: Retrieve candidates lexically, filter `requires` prerequisites strictly using
+        // typed exact equality (unknown/empty/substring states NEVER authorize a transition;
+        // explicit `predicate: "requires"` still retrieves the requirement as a fact!), and
+        // partition evidence strictly by canonical proposition key `(subject, predicate, object)`.
         type PropKey = (String, String, String);
         let mut by_prop: BTreeMap<PropKey, (usize, usize, Vec<&hbllm_hcir_cognition::ClaimEntry>)> =
             BTreeMap::new();
@@ -1687,9 +1716,12 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
             if hits == 0 {
                 continue;
             }
-            if let Some(cond_val) = initial_state.get(&s_lo) {
-                if !cond_val.is_empty() && !o_lo.contains(cond_val.as_str()) && p_lo == "requires" {
-                    continue;
+            if p_lo == "requires" && req_pred.as_deref() != Some("requires") {
+                // Unknown, empty, or partial substring state (e.g. "active" vs "inactive")
+                // MUST NOT satisfy a typed prerequisite!
+                match initial_state.get(&s_lo) {
+                    Some(cond_val) if !cond_val.is_empty() && cond_val == &o_lo => {}
+                    _ => continue,
                 }
             }
             let exact_typed_bonus = usize::from(req_subj.is_some())
@@ -1716,10 +1748,11 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
         else {
             return Err((
                 CognitiveStatus::UnavailableProvider,
-                format!("no supporting workspace world model for action_intent {action_intent:?}"),
+                format!("zero_support: no supporting workspace world model for action_intent {action_intent:?}"),
             ));
         };
         let mut matched_claims = Vec::new();
+        let mut pos_claim_ids = Vec::new();
         let mut contradicting_claims = Vec::new();
         let mut pos_mass = 0.0_f64;
         let mut neg_mass = 0.0_f64;
@@ -1731,12 +1764,14 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
                 contradicting_claims.push(clm.claim_id.clone());
             } else {
                 pos_mass += clm.epistemic_confidence.max(0.0);
+                pos_claim_ids.push(clm.claim_id.clone());
             }
             if best_claim.is_none_or(|b| clm.epistemic_confidence > b.epistemic_confidence) {
                 best_claim = Some(clm);
             }
         }
         matched_claims.sort();
+        pos_claim_ids.sort();
         contradicting_claims.sort();
         let clm = best_claim.expect("winning partition non-empty");
         let total_mass = pos_mass + neg_mass;
@@ -1746,7 +1781,6 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
         } else {
             0.5
         };
-        let rev = self.port.current_revision().unwrap_or(0);
         let init_canonical = serde_json::to_string(&initial_state).unwrap_or_else(|_| "{}".into());
         let pred_id = {
             let mut h = blake3::Hasher::new();
@@ -1769,6 +1803,71 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
             }
             format!("pred_{}", &h.finalize().to_hex()[..12])
         };
+        let mut competing_hypotheses = Vec::new();
+        if contested {
+            competing_hypotheses.push(serde_json::json!({
+                "polarity": "positive",
+                "outcome": format!("{} {} {}", winning_prop.0, winning_prop.1, winning_prop.2),
+                "total_support": pos_mass,
+                "share": pos_prob,
+                "claim_ids": pos_claim_ids,
+            }));
+            competing_hypotheses.push(serde_json::json!({
+                "polarity": "negative",
+                "outcome": format!("{} not {} {}", winning_prop.0, winning_prop.1, winning_prop.2),
+                "total_support": neg_mass,
+                "share": 1.0 - pos_prob,
+                "claim_ids": contradicting_claims,
+            }));
+        }
+        let predicted_outcome = if contested {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::String(format!(
+                "{} {}{} {}",
+                clm.subject,
+                if clm.negated { "not " } else { "" },
+                clm.predicate,
+                clm.object
+            ))
+        };
+        let observed_at_ms = args
+            .get("observed_at_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let stale = args
+            .get("max_age_rev")
+            .and_then(|v| v.as_u64())
+            .is_some_and(|max_age| rev > max_age);
+        if stale {
+            return Ok((
+                CognitiveStatus::Ok,
+                0,
+                serde_json::json!({
+                    "prediction_id": pred_id,
+                    "action_intent": action_intent,
+                    "horizon": horizon,
+                    "scope": scope,
+                    "proposition": {
+                        "subject": winning_prop.0,
+                        "predicate": winning_prop.1,
+                        "object": winning_prop.2,
+                    },
+                    "predicted_outcome": null,
+                    "epistemic_kind": "stale_evidence",
+                    "abstained": true,
+                    "abstention_reason": "stale_evidence",
+                    "causal_claim": false,
+                    "calibrated_forecast": false,
+                    "evidence_basis": "workspace_transition_claims",
+                    "evidence_observed_at_ms": observed_at_ms,
+                    "supporting_model_revision": rev,
+                    "supporting_claim_ids": matched_claims,
+                    "contradicting_claim_ids": contradicting_claims,
+                    "competing_hypotheses": competing_hypotheses,
+                }),
+            ));
+        }
         Ok((
             CognitiveStatus::Ok,
             0,
@@ -1782,24 +1881,21 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
                     "predicate": winning_prop.1,
                     "object": winning_prop.2,
                 },
-                "predicted_outcome": format!(
-                    "{} {}{} {}",
-                    clm.subject,
-                    if clm.negated { "not " } else { "" },
-                    clm.predicate,
-                    clm.object
-                ),
+                "predicted_outcome": predicted_outcome,
                 "confidence": if contested { pos_prob.max(1.0 - pos_prob) } else { clm.epistemic_confidence },
                 "confidence_kind": if contested { "contested_support_ratio" } else { "evidence_claim_confidence" },
                 "epistemic_kind": if contested { "contested" } else { "retrieved_claim" },
                 "abstained": contested,
+                "abstention_reason": if contested { serde_json::json!("unresolved_conflict") } else { serde_json::Value::Null },
                 "causal_claim": false,
                 "calibrated_forecast": false,
                 "evidence_basis": "workspace_transition_claims",
+                "evidence_observed_at_ms": observed_at_ms,
                 "distribution": {"positive": pos_prob, "negative": 1.0 - pos_prob},
                 "supporting_model_revision": rev,
                 "supporting_claim_ids": matched_claims,
                 "contradicting_claim_ids": contradicting_claims,
+                "competing_hypotheses": competing_hypotheses,
             }),
         ))
     }

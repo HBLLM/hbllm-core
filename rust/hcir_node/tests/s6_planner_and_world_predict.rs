@@ -353,5 +353,145 @@ fn s6_planner_duplicate_id_validation_simulation_and_world_predict_partitioning(
         "changed horizon MUST yield distinct prediction_id"
     );
 
+    // 5. Typed prerequisite checks: missing, empty, partial ("active" inside "inactive"), exact, and fact query!
+    {
+        let mut port = state.open_workspace_for_grant(&grant).unwrap();
+        port.add_claim(ClaimEntry {
+            claim_id: "c_req_pump".into(),
+            subject: "pump_a".into(),
+            predicate: "requires".into(),
+            object: "inactive".into(),
+            negated: false,
+            epistemic_confidence: 0.95,
+            source_id: "spec".into(),
+        })
+        .unwrap();
+        // 1 positive at 0.90 vs 2 independent negatives at 0.60 each -> abstains with null outcome!
+        port.add_claim(ClaimEntry {
+            claim_id: "c_gate_pos".into(),
+            subject: "gate_k".into(),
+            predicate: "opens".into(),
+            object: "vault".into(),
+            negated: false,
+            epistemic_confidence: 0.90,
+            source_id: "src_1".into(),
+        })
+        .unwrap();
+        port.add_claim(ClaimEntry {
+            claim_id: "c_gate_neg1".into(),
+            subject: "gate_k".into(),
+            predicate: "opens".into(),
+            object: "vault".into(),
+            negated: true,
+            epistemic_confidence: 0.60,
+            source_id: "src_2".into(),
+        })
+        .unwrap();
+        port.add_claim(ClaimEntry {
+            claim_id: "c_gate_neg2".into(),
+            subject: "gate_k".into(),
+            predicate: "opens".into(),
+            object: "vault".into(),
+            negated: true,
+            epistemic_confidence: 0.60,
+            source_id: "src_3".into(),
+        })
+        .unwrap();
+    }
+    // Missing state, empty state, and substring "active" inside "inactive" MUST NOT satisfy!
+    for bad_init in [
+        serde_json::json!({}),
+        serde_json::json!({"pump_a": ""}),
+        serde_json::json!({"pump_a": "active"}),
+    ] {
+        let r = state.execute_capability(
+            &grant,
+            "world.predict",
+            BranchMode::Live,
+            CognitiveMode::ReadOnly,
+            &serde_json::json!({"action_intent": "pump_a", "initial_state": bad_init}),
+        );
+        assert_eq!(
+            r.status,
+            CognitiveStatus::UnavailableProvider,
+            "bad_init={bad_init} must not satisfy typed prerequisite: {r:?}"
+        );
+    }
+    // Exact typed equality satisfies prerequisite; explicit predicate="requires" retrieves fact!
+    let req_ok = state.execute_capability(
+        &grant,
+        "world.predict",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        &serde_json::json!({"action_intent": "pump_a", "initial_state": {"pump_a": "inactive"}}),
+    );
+    assert_eq!(req_ok.status, CognitiveStatus::Ok, "{req_ok:?}");
+    let req_fact = state.execute_capability(
+        &grant,
+        "world.predict",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        &serde_json::json!({"action_intent": "pump_a", "predicate": "requires"}),
+    );
+    assert_eq!(req_fact.status, CognitiveStatus::Ok, "{req_fact:?}");
+    assert_eq!(req_fact.payload["epistemic_kind"], "retrieved_claim");
+
+    // 1x 0.90 pos vs 2x 0.60 neg -> abstained=true, predicted_outcome=null, competing_hypotheses!
+    let contested = state.execute_capability(
+        &grant,
+        "world.predict",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        &serde_json::json!({"action_intent": "gate_k opens vault"}),
+    );
+    assert_eq!(contested.status, CognitiveStatus::Ok, "{contested:?}");
+    assert_eq!(contested.payload["abstained"], true);
+    assert_eq!(
+        contested.payload["abstention_reason"],
+        "unresolved_conflict"
+    );
+    assert!(
+        contested.payload["predicted_outcome"].is_null(),
+        "abstained prediction MUST NOT expose an actionable predicted_outcome: {contested:?}"
+    );
+    assert_eq!(
+        contested.payload["competing_hypotheses"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        contested.payload["distribution"]["negative"]
+            .as_f64()
+            .unwrap()
+            > contested.payload["distribution"]["positive"]
+                .as_f64()
+                .unwrap()
+    );
+
+    // Unsupported horizon and stale evidence return explicit abstention reasons with null outcome.
+    let bad_hz = state.execute_capability(
+        &grant,
+        "world.predict",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        &serde_json::json!({"action_intent": "valve_x opens bay", "horizon": "-5s"}),
+    );
+    assert_eq!(bad_hz.payload["abstained"], true);
+    assert_eq!(bad_hz.payload["abstention_reason"], "unsupported_horizon");
+    assert!(bad_hz.payload["predicted_outcome"].is_null());
+
+    let stale = state.execute_capability(
+        &grant,
+        "world.predict",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        &serde_json::json!({"action_intent": "valve_x opens bay", "max_age_rev": 0}),
+    );
+    assert_eq!(stale.payload["abstained"], true);
+    assert_eq!(stale.payload["abstention_reason"], "stale_evidence");
+    assert!(stale.payload["predicted_outcome"].is_null());
+
     let _ = std::fs::remove_dir_all(&dir);
 }
