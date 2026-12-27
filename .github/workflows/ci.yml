@@ -344,6 +344,59 @@ jobs:
           PY
           python3 scripts/validate_migration_current.py
 
+  # ── Strict Migration Release Gate (separate from fast structural CI) ──
+  strict-release-gate:
+    name: "🔒 Strict Migration Release Gate"
+    runs-on: ubuntu-latest
+    needs: [rust, test]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Download parity report artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: parity-report
+          path: /tmp/release_in
+
+      - name: Collect candidate test outcomes and evaluate strict release gate
+        env:
+          REF_BASE: 88842481e8c49f068f66d53cd32ee47e95a947ca
+        run: |
+          set -euo pipefail
+          SHA="$(git rev-parse HEAD)"
+          OUT=/tmp/release_out
+          mkdir -p "$OUT"
+          cargo test --locked --workspace --no-default-features --color never 2>&1 | tee "$OUT/workspace.log"
+          cargo test --locked -p hbllm_hcir_kernel --no-default-features --features failpoints --color never 2>&1 | tee "$OUT/kernel.log"
+          cargo test --locked -p hbllm_node --no-default-features --features failpoints --test r29_10_node_crash_recovery --color never 2>&1 | tee "$OUT/node.log"
+          cat "$OUT/workspace.log" "$OUT/kernel.log" "$OUT/node.log" > "$OUT/outcomes.log"
+          python3 scripts/validate_migration_current.py --json --strict-release \
+            --expected-sha "$SHA" \
+            --test-outcomes "$OUT/outcomes.log" \
+            --parity-report /tmp/release_in/parity_report.json > "$OUT/release.json"
+
+      - name: Upload strict release report and logs (even when blocked)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: strict-release-evidence
+          path: /tmp/release_out/
+          if-no-files-found: warn
+
+      - name: Cleanup any stray oracle worktrees
+        if: always()
+        run: git worktree prune || true
+
   # ── Documentation Build ──────────────────────────────────────────────
   docs-build:
     name: "📚 Build Docs"

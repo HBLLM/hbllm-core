@@ -109,6 +109,14 @@ pub struct ResourceUsage {
     pub decode_ms: u64,
     #[serde(default)]
     pub stderr_bytes_captured: usize,
+    #[serde(default)]
+    pub source_time_base_num: u32,
+    #[serde(default)]
+    pub source_time_base_den: u32,
+    #[serde(default)]
+    pub resampling_applied: bool,
+    #[serde(default)]
+    pub resample_map: Vec<(u64, i64)>,
 }
 
 /// Options for bounded streaming `ffmpeg` decoding (`Phase 1 #5`, `V07`).
