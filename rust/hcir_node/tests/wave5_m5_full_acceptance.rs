@@ -168,7 +168,11 @@ fn a05_a06_live_loopback_http_sse_revocation_mcp_admin_and_ws_codec() {
     );
     assert_eq!(mc, 200);
     assert!(
-        mb.contains("math.eval") && mb.contains("\"count\":83"),
+        mb.contains("math.eval")
+            && mb.contains("hbllm_chat")
+            && mb.contains("\"capability_count\":83")
+            && mb.contains("\"hbllm_tool_count\":8")
+            && mb.contains("\"count\":91"),
         "mcp tools/list: {mb}"
     );
     assert_eq!(
