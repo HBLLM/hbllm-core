@@ -580,11 +580,7 @@ fn execute_native_handler(
         "math.topology_cuts" => math_topology_cuts(args),
         "math.term_eval" => math_term_eval(args),
         "math.term_unify" => math_term_unify(args),
-        "math.discover" => Ok((
-            CognitiveStatus::ProposalOnly,
-            0,
-            serde_json::json!({"proposal": true, "committed": false}),
-        )),
+        "math.discover" => math_discover(args),
         "planning.validate" => {
             if let Some(p) = port {
                 return p.plan_capability(name, args);
@@ -1621,6 +1617,202 @@ fn unify_terms(
     false
 }
 
+/// Checkable proposal-only relation discovery (`W10`). Never commits state (`effects_committed: 0`).
+fn math_discover(args: &serde_json::Value) -> AluRes {
+    use serde_json::Value;
+    const MAX_PORTABLE: f64 = 9_007_199_254_740_991.0;
+
+    fn portable_num(v: &Value, field: &str) -> Result<f64, (CognitiveStatus, String)> {
+        v.as_f64()
+            .filter(|x| x.is_finite() && x.abs() <= MAX_PORTABLE)
+            .ok_or_else(|| inv(format!("{field} must be a finite portable number")))
+    }
+
+    let tol = match args.get("tolerance") {
+        None | Some(Value::Null) => 1e-9,
+        Some(v) => {
+            let t = portable_num(v, "tolerance")?;
+            if !(0.0..=1.0).contains(&t) {
+                return Err(inv("tolerance must be in [0.0, 1.0]"));
+            }
+            t
+        }
+    };
+
+    let raw_items = if let Some(s) = args.get("samples") {
+        s.as_array()
+            .ok_or_else(|| inv("samples must be an array"))?
+    } else if let Some(p) = args.get("pairs") {
+        p.as_array().ok_or_else(|| inv("pairs must be an array"))?
+    } else {
+        return Ok((
+            CognitiveStatus::ProposalOnly,
+            0,
+            serde_json::json!({
+                "status": "insufficient_evidence",
+                "reason": "at least 2 finite (x, y) samples or pairs required",
+                "sample_count": 0,
+                "proposal": true,
+                "committed": false,
+                "verified_on_samples": false,
+                "out_of_sample_verified": false,
+            }),
+        ));
+    };
+
+    if raw_items.len() > 4096 {
+        return Err((
+            CognitiveStatus::BudgetExhausted,
+            "math.discover sample limit exceeded (max 4096)".to_string(),
+        ));
+    }
+
+    let mut pts = Vec::with_capacity(raw_items.len());
+    for item in raw_items {
+        let (x, y) = if let Some(obj) = item.as_object() {
+            let xv = obj
+                .get("x")
+                .ok_or_else(|| inv("sample object requires x"))?;
+            let yv = obj
+                .get("y")
+                .ok_or_else(|| inv("sample object requires y"))?;
+            (portable_num(xv, "x")?, portable_num(yv, "y")?)
+        } else if let Some(arr) = item.as_array() {
+            if arr.len() != 2 {
+                return Err(inv("pair entry must have length 2"));
+            }
+            (portable_num(&arr[0], "x")?, portable_num(&arr[1], "y")?)
+        } else {
+            return Err(inv("sample entries must be {x,y} objects or [x,y] pairs"));
+        };
+        pts.push((x, y));
+    }
+
+    let n = pts.len();
+    if n < 2 {
+        return Ok((
+            CognitiveStatus::ProposalOnly,
+            0,
+            serde_json::json!({
+                "status": "insufficient_evidence",
+                "reason": "at least 2 finite (x, y) samples required",
+                "sample_count": n,
+                "proposal": true,
+                "committed": false,
+                "verified_on_samples": false,
+                "out_of_sample_verified": false,
+            }),
+        ));
+    }
+
+    let n_f = n as f64;
+    let x_mean = pts.iter().map(|(x, _)| *x).sum::<f64>() / n_f;
+    let y_mean = pts.iter().map(|(_, y)| *y).sum::<f64>() / n_f;
+    let mut x_min = f64::INFINITY;
+    let mut x_max = f64::NEG_INFINITY;
+    let mut y_max_abs = 1.0_f64;
+    let mut s_xx = 0.0_f64;
+    let mut s_xy = 0.0_f64;
+    let mut s_yy = 0.0_f64;
+    for &(x, y) in &pts {
+        x_min = x_min.min(x);
+        x_max = x_max.max(x);
+        y_max_abs = y_max_abs.max(y.abs());
+        let dx = x - x_mean;
+        let dy = y - y_mean;
+        s_xx += dx * dx;
+        s_xy += dx * dy;
+        s_yy += dy * dy;
+    }
+    let x_span = x_max - x_min;
+    if !s_xx.is_finite() || s_xx <= 0.0 || x_span <= 1e-12 {
+        return Ok((
+            CognitiveStatus::ProposalOnly,
+            0,
+            serde_json::json!({
+                "status": "insufficient_evidence",
+                "reason": "degenerate_x_variance",
+                "sample_count": n,
+                "proposal": true,
+                "committed": false,
+                "verified_on_samples": false,
+                "out_of_sample_verified": false,
+            }),
+        ));
+    }
+
+    let slope = s_xy / s_xx;
+    let intercept = y_mean - slope * x_mean;
+    let max_residual = pts
+        .iter()
+        .map(|&(x, y)| (y - (slope * x + intercept)).abs())
+        .fold(0.0_f64, f64::max);
+    let ss_res: f64 = pts
+        .iter()
+        .map(|&(x, y)| {
+            let r = y - (slope * x + intercept);
+            r * r
+        })
+        .sum();
+    let r_squared = if s_yy > 0.0 {
+        (1.0 - ss_res / s_yy).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let fits = max_residual.is_finite() && max_residual <= tol * y_max_abs;
+    let is_constant = slope.abs() * x_span <= tol * y_max_abs;
+
+    let payload = if fits && is_constant {
+        serde_json::json!({
+            "status": "proposed_relation",
+            "relation": "constant",
+            "formula": format!("y = {y_mean}"),
+            "slope": 0.0,
+            "intercept": y_mean,
+            "max_residual": max_residual,
+            "r_squared": r_squared,
+            "tolerance": tol,
+            "sample_count": n,
+            "verified_on_samples": true,
+            "out_of_sample_verified": false,
+            "proposal": true,
+            "committed": false,
+        })
+    } else if fits {
+        serde_json::json!({
+            "status": "proposed_relation",
+            "relation": "linear",
+            "formula": format!("y = {slope}*x + {intercept}"),
+            "slope": slope,
+            "intercept": intercept,
+            "max_residual": max_residual,
+            "r_squared": r_squared,
+            "tolerance": tol,
+            "sample_count": n,
+            "verified_on_samples": true,
+            "out_of_sample_verified": false,
+            "proposal": true,
+            "committed": false,
+        })
+    } else {
+        serde_json::json!({
+            "status": "insufficient_evidence",
+            "reason": "no_linear_relation_within_tolerance",
+            "best_linear_slope": slope,
+            "best_linear_intercept": intercept,
+            "max_residual": max_residual,
+            "r_squared": r_squared,
+            "tolerance": tol,
+            "sample_count": n,
+            "verified_on_samples": false,
+            "out_of_sample_verified": false,
+            "proposal": true,
+            "committed": false,
+        })
+    };
+    Ok((CognitiveStatus::ProposalOnly, 0, payload))
+}
+
 fn math_term_unify(args: &serde_json::Value) -> AluRes {
     let lhs = args.get("lhs").ok_or_else(|| inv("lhs term required"))?;
     let rhs = args.get("rhs").ok_or_else(|| inv("rhs term required"))?;
@@ -1792,5 +1984,80 @@ mod state_error_contract {
             );
             assert_eq!(denied.effects_committed, 0);
         }
+    }
+
+    #[test]
+    fn math_discover_proposes_checkable_relations_or_insufficient_evidence() {
+        let registry = NativeCapabilityRegistry::with_all_84();
+        let scopes = BTreeSet::from(["math.propose".to_string()]);
+        let run = |args: serde_json::Value| {
+            registry.dispatch(
+                "math.discover",
+                BranchMode::Live,
+                CognitiveMode::Propose,
+                Some("tester"),
+                &scopes,
+                &args,
+            )
+        };
+
+        // Missing or <2 samples -> explicit insufficient_evidence.
+        let empty = run(json!({}));
+        assert_eq!(empty.status, CognitiveStatus::ProposalOnly);
+        assert_eq!(empty.effects_committed, 0);
+        assert_eq!(empty.payload["status"], "insufficient_evidence");
+        assert_eq!(empty.payload["committed"], false);
+
+        let one = run(json!({"samples": [{"x": 1.0, "y": 3.0}]}));
+        assert_eq!(one.status, CognitiveStatus::ProposalOnly);
+        assert_eq!(one.payload["status"], "insufficient_evidence");
+
+        // Degenerate x variance -> insufficient_evidence.
+        let deg = run(json!({"pairs": [[2.0, 1.0], [2.0, 5.0]]}));
+        assert_eq!(deg.payload["status"], "insufficient_evidence");
+        assert_eq!(deg.payload["reason"], "degenerate_x_variance");
+
+        // Exact linear y = 2x + 5.
+        let lin = run(json!({"samples": [
+            {"x": -1.0, "y": 3.0},
+            {"x": 0.0, "y": 5.0},
+            {"x": 2.0, "y": 9.0},
+            {"x": 4.0, "y": 13.0}
+        ]}));
+        assert_eq!(lin.status, CognitiveStatus::ProposalOnly);
+        assert_eq!(lin.effects_committed, 0);
+        assert_eq!(lin.payload["status"], "proposed_relation");
+        assert_eq!(lin.payload["relation"], "linear");
+        assert!((lin.payload["slope"].as_f64().unwrap() - 2.0).abs() < 1e-12);
+        assert!((lin.payload["intercept"].as_f64().unwrap() - 5.0).abs() < 1e-12);
+        assert_eq!(lin.payload["verified_on_samples"], true);
+        assert_eq!(lin.payload["out_of_sample_verified"], false);
+        assert_eq!(lin.payload["committed"], false);
+
+        // Constant y = 7.
+        let cst = run(json!({"pairs": [[-2.0, 7.0], [0.0, 7.0], [5.0, 7.0]]}));
+        assert_eq!(cst.payload["status"], "proposed_relation");
+        assert_eq!(cst.payload["relation"], "constant");
+        assert!((cst.payload["intercept"].as_f64().unwrap() - 7.0).abs() < 1e-12);
+
+        // Non-linear y = x^2 -> honest insufficient_evidence with nonzero residual.
+        let quad = run(json!({"pairs": [[0.0, 0.0], [1.0, 1.0], [2.0, 4.0], [3.0, 9.0]]}));
+        assert_eq!(quad.payload["status"], "insufficient_evidence");
+        assert_eq!(
+            quad.payload["reason"],
+            "no_linear_relation_within_tolerance"
+        );
+        assert!(quad.payload["max_residual"].as_f64().unwrap() > 0.1);
+        assert_eq!(quad.payload["verified_on_samples"], false);
+
+        // Out-of-portable-range numeric rejected.
+        let bad = run(json!({"pairs": [[9_007_199_254_740_992.0, 1.0], [0.0, 0.0]]}));
+        assert_eq!(bad.status, CognitiveStatus::InvalidInput);
+
+        // Oversized sample list rejected with BudgetExhausted.
+        let too_many: Vec<serde_json::Value> =
+            (0..4097).map(|i| json!([i as f64, i as f64])).collect();
+        let over = run(json!({"pairs": too_many}));
+        assert_eq!(over.status, CognitiveStatus::BudgetExhausted);
     }
 }

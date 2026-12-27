@@ -29,6 +29,7 @@ import argparse
 import copy
 import hashlib
 import json
+import os
 import pathlib
 import platform
 import re
@@ -88,12 +89,12 @@ def _file_sha256(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
-def _git_head_sha() -> str:
+def _git_head_sha(repo_dir: pathlib.Path = ROOT) -> str:
     proc = subprocess.run(
         ["git", "rev-parse", "HEAD"],
         capture_output=True,
         text=True,
-        cwd=str(ROOT),
+        cwd=str(repo_dir),
     )
     return proc.stdout.strip() if proc.returncode == 0 else "unknown"
 
@@ -131,8 +132,12 @@ def run_node_json(binary: pathlib.Path, *args: str) -> tuple[dict[str, Any], flo
 
 
 def run_python_oracle_subprocess(
-    py_exe: str, fixture_path: pathlib.Path
+    py_exe: str, fixture_path: pathlib.Path, python_root: pathlib.Path | None = None
 ) -> tuple[bool, dict[str, Any]]:
+    py_root = (python_root or ROOT).resolve()
+    oracle_env = dict(os.environ)
+    oracle_env["PYTHONPATH"] = str(py_root)
+    oracle_env["PYTHONDONTWRITEBYTECODE"] = "1"
     seed_script = """
 import asyncio, json, pathlib, sys
 from hbllm.hcir.graph import CognitiveGraph, HCIREdge
@@ -364,11 +369,26 @@ print(json.dumps({
 }))
 """
     with tempfile.TemporaryDirectory(prefix="hbllm_py_oracle_") as td:
+        origin_proc = subprocess.run(
+            [py_exe, "-c", "import hbllm, pathlib; print(pathlib.Path(hbllm.__file__).resolve())"],
+            capture_output=True,
+            text=True,
+            cwd=str(py_root),
+            env=oracle_env,
+        )
+        if origin_proc.returncode != 0:
+            return False, {"error": f"oracle origin check failed: {origin_proc.stderr.strip()}"}
+        origin_path = pathlib.Path(origin_proc.stdout.strip()).resolve()
+        if not origin_path.is_relative_to(py_root):
+            return False, {
+                "error": f"oracle origin escaped python_root: {origin_path} not under {py_root}"
+            }
         p1 = subprocess.run(
             [py_exe, "-c", seed_script, str(fixture_path), td],
             capture_output=True,
             text=True,
-            cwd=str(ROOT),
+            cwd=str(py_root),
+            env=oracle_env,
         )
         if p1.returncode != 0:
             return False, {"error": f"seed subprocess failed: {p1.stderr.strip()}"}
@@ -376,12 +396,15 @@ print(json.dumps({
             [py_exe, "-c", eval_script, str(fixture_path), td],
             capture_output=True,
             text=True,
-            cwd=str(ROOT),
+            cwd=str(py_root),
+            env=oracle_env,
         )
         if p2.returncode != 0:
             return False, {"error": f"eval subprocess failed: {p2.stderr.strip()}"}
         try:
-            return True, json.loads(p2.stdout)
+            parsed = json.loads(p2.stdout)
+            parsed["_oracle_module_path"] = str(origin_path)
+            return True, parsed
         except json.JSONDecodeError as exc:
             return False, {"error": f"invalid oracle JSON: {exc}"}
 
@@ -700,6 +723,12 @@ def main() -> int:
     parser.add_argument("--fixture", type=pathlib.Path, default=DEFAULT_FIXTURE)
     parser.add_argument("--expected-sha", help="Expected embedded binary build SHA")
     parser.add_argument("--python-oracle", default=sys.executable)
+    parser.add_argument(
+        "--python-root",
+        type=pathlib.Path,
+        default=ROOT,
+        help="Isolated Python baseline worktree root used for oracle subprocesses & baseline SHA",
+    )
     parser.add_argument("--require-oracle", action="store_true")
     parser.add_argument("--out", type=pathlib.Path, help="Optional JSON output report path")
     parser.add_argument("--self-test", action="store_true")
@@ -724,7 +753,8 @@ def main() -> int:
     exp_p_ids = {str(p["id"]) for p in fix_data.get("permission_cases", [])}
     fixture_digest = _file_sha256(args.fixture)
     binary_digest = _file_sha256(node)
-    python_baseline_sha = _git_head_sha()
+    python_root = args.python_root.resolve()
+    python_baseline_sha = _git_head_sha(python_root)
 
     neg_ok, neg_caught, neg_missed = execute_negative_controls()
     py_free_ok, link_preview = check_no_libpython(node)
@@ -746,7 +776,10 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="hbllm_parity_") as td:
         native_vec, eval_ms = run_node_json(node, "parity-eval", str(args.fixture), td)
 
-    oracle_ok, oracle_vec = run_python_oracle_subprocess(args.python_oracle, args.fixture)
+    oracle_ok, oracle_vec = run_python_oracle_subprocess(
+        args.python_oracle, args.fixture, python_root=python_root
+    )
+    oracle_module_path = oracle_vec.pop("_oracle_module_path", None) if oracle_ok else None
     parity_diffs: list[str] = []
     parity_status = "BLOCKED_NO_ORACLE"
     digest_equal: bool | None = None
@@ -818,6 +851,8 @@ def main() -> int:
             "status": parity_status,
             "oracle_available": oracle_ok,
             "oracle_python": args.python_oracle,
+            "oracle_python_root": str(python_root),
+            "oracle_module_path": oracle_module_path,
             "oracle_opcode_count": len(oracle_vec.get("opcodes_sorted", [])) if oracle_ok else 0,
             "schema_valid": schema_valid,
             "semantic_digest_cross_lang_match": digest_equal,
