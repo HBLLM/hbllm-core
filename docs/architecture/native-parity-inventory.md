@@ -1,8 +1,38 @@
 # Function-Level Native Rust Parity Inventory (V4 M0–M5 Status)
 
-> **Deployment distinction (updated 2026-12-27):** The Cargo workspace contains **15 pure-Rust crates** (all compile & pass **420+** workspace tests + **130** kernel failpoint tests + **1** node crash recovery test under `--no-default-features` with zero `pyo3`/`numpy`/`Python` at `8c862f57`/`47c4eeca`; re-check exact post-P0/P1 counts after the latest run) and **10 Python extension wheel crates** (`cdylib` via PyO3 selected dynamically via `cargo metadata` in `.github/workflows/ci.yml` and verified by `test_deployment_configs.py::test_la15`). The 5 non-wheel pure-Rust crates are `hcir_kernel`, `hcir_codec`, `hcir_vm`, `hcir_cognition`, and `hcir_node`.
+> **Deployment distinction (updated 2026-12-27):** The Cargo workspace contains **15 pure-Rust crates** (zero `pyo3`/`numpy`/`Python` under `--no-default-features`) and **10 Python extension wheel crates** (`cdylib` via PyO3 selected dynamically via `cargo metadata` in `.github/workflows/ci.yml` and verified by `test_deployment_configs.py::test_la15`). The 5 non-wheel pure-Rust crates are `hcir_kernel`, `hcir_codec`, `hcir_vm`, `hcir_cognition`, and `hcir_node`.
 >
-> **Honest M6 Status (NOT_IMPLEMENTED / NOT STARTED):** `699` `.py` files remain in `hbllm/` and `313` `.py` files remain in `plugins/`. Python reference implementations remain intact (`88842481e8c49f068f66d53cd32ee47e95a947ca` isolated parity oracle). Do not treat foundation crates as completed milestones.
+> **Honest M6 Status (NOT_IMPLEMENTED / NOT STARTED):** `699` `.py` files remain in `hbllm/`, `313` `.py` files remain in `plugins/`, `188` `.rs` files exist in `rust/`, and `0/103` retirement decisions are owner-signed (`entrypoint_closure_211.tsv`: `103` `OWNER_REVIEW_REQUIRED`). Python reference baseline stays pinned at `88842481e8c49f068f66d53cd32ee47e95a947ca` (isolated parity oracle). Note: `reports/migration-current/summary.json` is historical at `a8bc2696`; live table counts from `reports/migration-current/*.tsv` are `inventory_2028` (`699` runtime open, `313` plugin open, `535` oracle, `321` retained, `106` unclassified, `54` Rust source), `test_port_3600` (`1,738` + `1,617` open, `245` active arch gate), and `finding_register_current_99` (`46` verified, `52` deep-audit open, `1` `BLOCKED_ENV`).
+
+## Section 9 Pinned Python Behavior Matrix (`88842481e8c49f068f66d53cd32ee47e95a947ca`)
+
+| Python Module (at `88842481`) | LOC / Classes / Defs | Rust Owner & Route | Disposition | Evidence / Remaining Gap |
+| :--- | :--- | :--- | :--- | :--- |
+| `hcir/grounding/active_multimodal_learner.py` | 752 / 3 / 11 | `hcir_cognition::multimodal_cycle` + `/v1/multimodal/observe` | `INTENTIONAL_REPLACEMENT` (`PARTIAL`) | Delayed naming, fusion, replay (`s3`, `s8`) pass; baseline lacks event-level replay API |
+| `hcir/grounding/live_multimodal_stream.py` | 958 / 6 / 36 | `hcir_cognition::video_motion` + `video_decoder` | `PARTIAL` | Bounded `MAX_RETAINED_STREAM_SEQ=4096`, `decode_video_vfr_native`, 10× stream (`s8`, `v01`–`v30`) pass; live mic/cam hardware unverified |
+| `hcir/grounding/multimodal_dialogue.py` | 983 / 2 / 15 | `hcir_node::hcir_handlers` (`/v1/chat/completions`) | `PARTIAL` | Explicit `resolved_referent`, `uncertain_reference`, `topic_changed`, `correction_applied`, 32-turn eviction (`s7`) pass; deeper discourse pragmatics open |
+| `hcir/world/digital_twin.py` | 206 / 3 / 10 | `hcir_node::capability_port` (`world.sync_twin`) | `EQUIVALENT_CORE` | Monotonic version, stale/conflict reject, true no-op replay (`p0_1`, `w05`) |
+| `hcir/world/prediction_error.py` | 81 / 2 / 2 | `hcir_vm` (`world.evaluate_error`) + `video_pattern` | `EQUIVALENT_CORE` | Structured prefix forecast error (`s8`, `v22`) |
+| `hcir/world/verification_gate.py` | 510 / 6 / 21 | `hcir_vm::effects::DeviceDispatchOwner` | `EQUIVALENT_CORE` | Trusted observation ownership, independent reconciliation, persisted policy-derived reward (`s4`, `p0_3_4_5`, `v24`, `v25`) |
+| `hcir/world/motor_calibration.py` | 697 / 5 / 39 | `hcir_vm::effects` | `UNSUPPORTED_PROFILE` | Physical actuator calibration & hardware stop handling `BLOCKED` |
+| `hcir/planning/universal.py` | 2566 / 1 / 46 | `hcir_node::capability_port` (`plan_capability`) | `PARTIAL` | Strict additive Dijkstra + forward sim + duplicate ID reject (`s6`, `p1_1_2`) pass; non-additive/delete-effect STRIPS & SSP open |
+| `hcir/capabilities/planning_capabilities.py` | 377 / 1 / 6 | `hcir_node::capability_port` (`planning.*`) | `PARTIAL` | Proposal-only additive planning verified (`s6`, `w05`); full Python solver parity open |
+| `network/multi_agent/coordinator.py` | 352 / 1 / 16 | `hcir_node::state_persist` + `capability_port` (`agents.*`) | `EQUIVALENT_CORE` | CSPRNG owner-clock leases, monotonic incarnation across remove/re-register, zero-gen reject, boundary expiry (`s4`, `p0_3_4_5`, `w03`) |
+| `drivers/motor_authorization.py` | 185 / 0 / 3 | `hcir_vm::effects` + `hcir_node::auth` | `EQUIVALENT_CORE` | Stable `operation_id`, lost-ack non-resend, live grant check (`s4`, `p0_3_4_5`, `w04`) |
+| `serving/chat.py` | 176 / 0 / 2 | `hcir_node::hcir_handlers` (`/v1/chat/completions`) | `PARTIAL` | Frozen replay + referent tracking (`s7`, `p1_1_2`); full Python chat option matrix open |
+| `serving/streaming.py` | 258 / 1 / 10 | `hcir_node::server` (`POST /v1/turn/stream`) | `EQUIVALENT_WIRE` / `BUFFERED_ALIAS` | Wire-flushed incremental SSE proven via TCP barrier (`s7`); catalog alias `/v1/chat/stream` explicitly marked `buffered_alias` |
+| `serving/routers/audio_router.py` | 612 / 0 / 13 | `hcir_perception_rs` + `hcir_node::server` | `PARTIAL` | WAV speech ingest/synth & presence verified (`w04`); live streaming audio I/O hardware unverified |
+| `serving/studio/plugins.py` | 289 / 1 / 12 | `hcir_node::plugins::PluginHost` | `EQUIVALENT_CORE` | Transactional staging, serialized file lock, `Write`/`Sync`/`Rename`/`PostRenameDirSync` fault tests + `reconcile_from_disk` (`s4`, `p0_3_4_5`, `w06_w09`) |
+
+## Additional Unresolved / Blocked Profiles (Section 9)
+
+- **Documents (`doc_extract.rs`):** Plain text/JSON/multipart/uncompressed formats verified; compressed PDF, DOCX/OOXML, and EPUB extraction return explicit unsupported/unavailable errors (`OPEN`).
+- **External transport:** Loopback WebRTC signaling and offline web fixtures pass (`w03`, `w06_w09`); two-peer live WebRTC and authorized live HTTP web fetch remain `OPEN`/`UNAVAILABLE`.
+- **Deployment:** Zero `libpython` dynamic links verified on `hbllm-node`; standalone Python-free container image runtime check remains `PENDING_EXTERNAL_IMAGE`.
+- **Devices:** Simulated & fault-injected transports verified; physical hardware actuator transport remains `BLOCKED` (no approved hardware environment).
+- **Legacy removal (`M6`):** `0/103` owner-signed retirement approvals (`OWNER_REVIEW_REQUIRED`); no Python modules removed.
+- **Recorded multimodal dataset:** Synthetic & FFmpeg-decoded VFR MP4 tests pass (`s8`, `v21`); independently recorded real-world multimodal dataset remains `BLOCKED`.
+- **Dependency audit:** `Pillow` CVE-2026-137940 (`vision` optional extra) external blocker.
 
 ## Summary Across All 15 Workspace Crates (Wave 1 Classifications)
 
