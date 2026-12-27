@@ -435,6 +435,17 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                 .to_string();
                         let mut response_plan_json = serde_json::Value::Null;
                         let mut context_resolved = false;
+                        let mut resolved_referents: std::collections::BTreeSet<String> =
+                            std::collections::BTreeSet::new();
+                        let mut uncertain_reference = false;
+                        let mut topic_changed = false;
+                        let mut correction_applied = false;
+                        let prior_hist_snapshot: Vec<serde_json::Value> = prior_hist.clone();
+                        let prev_referent: Option<String> = prior_hist_snapshot
+                            .last()
+                            .and_then(|h| h.get("resolved_referent"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
                         if let Ok(port) = open_port(state, grant) {
                             let rv = port.read_view();
                             let query_tokens: Vec<String> = req
@@ -452,7 +463,8 @@ pub fn dispatch_catalog_http_real_with_content_type(
                             let mut contradiction_notes: Vec<String> = Vec::new();
                             let gather = |toks: &std::collections::BTreeSet<String>,
                                           ret: &mut EvidenceRetriever,
-                                          cnotes: &mut Vec<String>|
+                                          cnotes: &mut Vec<String>,
+                                          refs: &mut std::collections::BTreeSet<String>|
                              -> usize {
                                 let mut cnt = 0usize;
                                 if let Ok(re) = hydrate_reasoning_engine(&rv) {
@@ -470,6 +482,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                                 .any(|t| toks.contains(&t.to_lowercase()))
                                         });
                                         if fields_match {
+                                            refs.insert(clm.subject.clone());
                                             let is_contradicted = contras.iter().any(|p| {
                                                 p.positive_claim_id == clm.claim_id
                                                     || p.negative_claim_id == clm.claim_id
@@ -559,12 +572,30 @@ pub fn dispatch_catalog_http_real_with_content_type(
                             };
                             // R08/MM4: empty or punctuation-only queries MUST NOT admit all claims.
                             if !query_tokens.is_empty() {
-                                matched_count =
-                                    gather(&token_set, &mut retriever, &mut contradiction_notes);
-                                // Multi-turn language-blind fallback: if current turn had 0 direct hits
-                                // AND caller provided prior turns in `messages` (or prior turns exist in
-                                // this session), resolve referents from the most recent prior user turn.
-                                if matched_count == 0 {
+                                matched_count = gather(
+                                    &token_set,
+                                    &mut retriever,
+                                    &mut contradiction_notes,
+                                    &mut resolved_referents,
+                                );
+                                // S7: explicit referent/correction/topic continuity — only follow
+                                // the most recent referent (never pool unrelated older turns!).
+                                if matched_count > 0 {
+                                    if let Some(ref prev_ref) = prev_referent {
+                                        if resolved_referents.len() == 1
+                                            && !resolved_referents.contains(prev_ref)
+                                        {
+                                            topic_changed = true;
+                                            if payload
+                                                .get("correction")
+                                                .and_then(|v| v.as_bool())
+                                                .unwrap_or(false)
+                                            {
+                                                correction_applied = true;
+                                            }
+                                        }
+                                    }
+                                } else {
                                     let mut prior_toks: std::collections::BTreeSet<String> =
                                         std::collections::BTreeSet::new();
                                     if let Some(arr) =
@@ -592,7 +623,14 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                         }
                                     }
                                     if prior_toks.is_empty() {
-                                        if let Some(last_hist) = prior_hist.last() {
+                                        if let Some(ref prev_ref) = prev_referent {
+                                            prior_toks.extend(
+                                                prev_ref
+                                                    .split(|ch: char| !ch.is_alphanumeric())
+                                                    .filter(|t| t.len() >= 2)
+                                                    .map(str::to_lowercase),
+                                            );
+                                        } else if let Some(last_hist) = prior_hist_snapshot.last() {
                                             if let Some(u) =
                                                 last_hist.get("user").and_then(|v| v.as_str())
                                             {
@@ -610,6 +648,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                             &token_set,
                                             &mut retriever,
                                             &mut contradiction_notes,
+                                            &mut resolved_referents,
                                         );
                                         if m2 > 0 {
                                             matched_count = m2;
@@ -617,6 +656,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                         }
                                     }
                                 }
+                                uncertain_reference = resolved_referents.len() > 1;
                             }
                             let hits = if matched_count > 0 {
                                 retriever.retrieve(&allowed, None)
@@ -660,6 +700,12 @@ pub fn dispatch_catalog_http_real_with_content_type(
                         let can_persist_history =
                             require_permission(grant, crate::auth::OperationPermission::GraphWrite)
                                 .is_ok();
+                        let resolved_referent_opt: Option<String> = if resolved_referents.len() == 1
+                        {
+                            resolved_referents.iter().next().cloned()
+                        } else {
+                            None
+                        };
                         if can_persist_history {
                             if let Ok(mut port) = open_port(state, grant) {
                                 let idem = req.idempotency_key.clone();
@@ -668,6 +714,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                 let plan_c = response_plan_json.clone();
                                 let rev_after = receipt.turn.revision_after;
                                 let sid = session_id.to_string();
+                                let rref = resolved_referent_opt.clone();
                                 match port.mutate_operational(|ops| {
                                     let hist = ops.session_history.entry(sid.clone()).or_default();
                                     if !hist.iter().any(|e| {
@@ -681,6 +728,10 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                             "response_plan": plan_c,
                                             "revision_after": rev_after,
                                             "context_resolved": context_resolved,
+                                            "resolved_referent": rref,
+                                            "uncertain_reference": uncertain_reference,
+                                            "topic_changed": topic_changed,
+                                            "correction_applied": correction_applied,
                                         }));
                                         if hist.len() > 32 {
                                             let drop_n = hist.len() - 32;
@@ -717,6 +768,10 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                 "session_turns": session_turns,
                                 "history_persisted": history_persisted,
                                 "context_resolved_from_session": context_resolved,
+                                "resolved_referent": resolved_referent_opt,
+                                "uncertain_reference": uncertain_reference,
+                                "topic_changed": topic_changed,
+                                "correction_applied": correction_applied,
                                 "idempotency_key": req.idempotency_key,
                                 "choices": [{
                                     "index": 0,
@@ -754,9 +809,11 @@ pub fn dispatch_catalog_http_real_with_content_type(
                             &serde_json::json!({"error": format!("grant revoked before stream delivery: {e:?}")}),
                         );
                     }
+                    // Note: catalog alias dispatcher returns a complete HttpReply buffer;
+                    // true incremental wire-level SSE delivery lives on NodeServer POST /v1/turn/stream.
                     let ev = format!(
-                        "id: 1\nevent: started\ndata: {}\n\nid: 2\nevent: partial\ndata: {}\n\nid: 3\nevent: receipt\ndata: {}\n\nid: 4\nevent: done\ndata: {{\"complete\":true}}\n\n",
-                        serde_json::json!({"idempotency_key": req.idempotency_key}),
+                        "id: 1\nevent: started\ndata: {}\n\nid: 2\nevent: partial\ndata: {}\n\nid: 3\nevent: receipt\ndata: {}\n\nid: 4\nevent: done\ndata: {{\"complete\":true,\"streaming_mode\":\"buffered_alias\"}}\n\n",
+                        serde_json::json!({"idempotency_key": req.idempotency_key, "streaming_mode": "buffered_alias"}),
                         serde_json::json!({"status": "processed", "revision_after": receipt.turn.revision_after}),
                         serde_json::to_string(&receipt).unwrap_or_default(),
                     );

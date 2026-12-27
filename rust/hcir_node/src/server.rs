@@ -2200,17 +2200,49 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 }
             };
             let req = extract_chat_request(&payload, "stream");
+            if let Err(e) = require_permission(&claims, OperationPermission::TurnExecute) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": e}),
+                );
+            }
+            // S7: Flush headers + ordered `id: 1 / event: started` onto the TCP wire BEFORE
+            // entering `process_dialogue` so clients observe incremental delivery while
+            // computation is still executing!
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            let started_ev = format!(
+                "id: 1\nevent: started\ndata: {}\n\n",
+                serde_json::json!({
+                    "idempotency_key": req.idempotency_key,
+                    "streaming_mode": "incremental_wire",
+                })
+            );
+            if stream.write_all(hdr.as_bytes()).is_err()
+                || stream.write_all(started_ev.as_bytes()).is_err()
+                || stream.flush().is_err()
+            {
+                return Ok(());
+            }
             let receipt = match state.process_dialogue(&claims, &req) {
                 Ok(r) => r,
                 Err(e) => {
-                    return write_json(
-                        &mut stream,
-                        409,
-                        "Conflict",
-                        &serde_json::json!({"error": e}),
+                    let err_ev = format!(
+                        "id: 2\nevent: error\ndata: {}\n\n",
+                        serde_json::json!({"error": e})
                     );
+                    let _ = stream.write_all(err_ev.as_bytes());
+                    let _ = stream.flush();
+                    return Ok(());
                 }
             };
+            if state.verify_grant_live(&claims, now_ms()).is_err() {
+                let rev_ev = "id: 2\nevent: revoked\ndata: {\"error\":\"grant_revoked_before_delivery\"}\n\n";
+                let _ = stream.write_all(rev_ev.as_bytes());
+                let _ = stream.flush();
+                return Ok(());
+            }
             let plan = ResponsePlan::build(
                 &receipt.turn.idempotency_key,
                 &receipt.turn.receipt_digest,
@@ -2239,21 +2271,38 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 format!("{:?}", receipt.turn.action_status),
             )?;
             let mut session = StreamSession::new(plan);
-            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-            let _ = stream.write_all(hdr.as_bytes());
-            let _ = stream.flush();
+            let mut ev_id = 2u64;
             while let Some(chunk) = {
                 let ok = state.verify_grant_live(&claims, now_ms()).is_ok();
                 session.next_chunk(ok)
             } {
+                if chunk.is_final && chunk.terminal_status == Some(CognitiveStatus::Denied) {
+                    let rev_ev = format!(
+                        "id: {ev_id}\nevent: revoked\ndata: {{\"error\":\"grant_revoked_mid_stream\"}}\n\n"
+                    );
+                    let _ = stream.write_all(rev_ev.as_bytes());
+                    let _ = stream.flush();
+                    return Ok(());
+                }
                 let ev = format!(
-                    "data: {}\n\n",
+                    "id: {ev_id}\nevent: chunk\ndata: {}\n\n",
                     serde_json::to_string(&chunk).unwrap_or_default()
                 );
+                ev_id += 1;
                 if stream.write_all(ev.as_bytes()).is_err() || stream.flush().is_err() {
-                    break;
+                    return Ok(());
                 }
             }
+            let done_ev = format!(
+                "id: {ev_id}\nevent: done\ndata: {}\n\n",
+                serde_json::json!({
+                    "complete": true,
+                    "idempotency_key": receipt.turn.idempotency_key,
+                    "revision_after": receipt.turn.revision_after,
+                })
+            );
+            let _ = stream.write_all(done_ev.as_bytes());
+            let _ = stream.flush();
             Ok(())
         }
         ("POST", "/mcp") => {
