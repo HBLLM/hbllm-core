@@ -1917,7 +1917,7 @@ scripts/run_parallel_shadow_training.py,576ea1fb75d0c94e93aba43d41e6bfc60b6866cf
 scripts/train_t1_dictionaries.py,cfeb934d883816d245cec98d1ce34b517df0d344,script,tooling,true,verification/utility script,git_ls_files_inventory,INVENTORIED,,,
 scripts/train_t1_lexicon.py,54523dfb38973537e2267ef33f3c86e0566881d9,script,tooling,true,verification/utility script,git_ls_files_inventory,INVENTORIED,,,
 scripts/train_t4_reading.py,cdfb2a78704bfb7d06bac627fac4943bef87f662,script,tooling,true,verification/utility script,git_ls_files_inventory,INVENTORIED,,,
-scripts/validate_migration_current.py,aea1083a0d256e48c827c1432a50e53a332d4a30,script,platform,true,migration validation/parity script,git_ls_files_inventory,INVENTORIED,,,
+scripts/validate_migration_current.py,aa7cf496e04005a82cd54fd147061d8e75b43216,script,platform,true,migration validation/parity script,git_ls_files_inventory,INVENTORIED,,,
 scripts/verify_cu_coverage.py,b88cf4749a87b19e8b4c5452494a5d53f3aa3a9a,script,tooling,true,verification/utility script,authored_in_C0,REVIEWED,,,
 scripts/verify_iiec_release.py,9382a1a3cd8dad36d452eeedfea47d6122b58a1a,script,tooling,true,verification/utility script,git_ls_files_inventory,INVENTORIED,,,
 tests/__init__.py,ebb6a0f523655a5f089b2999d2acd8032676fdd5,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
