@@ -726,12 +726,14 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
         let rec = self
             .port
             .mutate_operational(move |ops| {
-                let next_gen = ops
+                let existing_gen = ops
                     .agents
                     .get(&aid)
                     .and_then(|a| a.get("generation").and_then(|g| g.as_u64()))
-                    .unwrap_or(0)
-                    .saturating_add(1);
+                    .unwrap_or(0);
+                let prev_mono = ops.agent_generations.get(&aid).copied().unwrap_or(0);
+                let next_gen = prev_mono.max(existing_gen).saturating_add(1);
+                ops.agent_generations.insert(aid.clone(), next_gen);
                 let rec = serde_json::json!({
                     "agent_id": aid,
                     "owner": owner_c,

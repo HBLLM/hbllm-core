@@ -67,6 +67,11 @@ pub enum RewardOutboxState {
     Quarantined,
 }
 
+/// Canonical versioned reward derivation policy (`S4`).
+pub const REWARD_POLICY_VERSION_V1: &str = "hbllm.reward_policy.v1";
+/// Fixed policy-derived reward for a verified non-simulated effect (+1.000, in milli-units).
+pub const VERIFIED_SUCCESS_REWARD_MILLI: i64 = 1_000;
+
 /// Durable persisted effect operation record.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct EffectRecord {
@@ -93,6 +98,12 @@ pub struct EffectRecord {
     pub reward_op_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reward_issued_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reward_policy_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reward_decision_milli: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reward_evidence_digest: Option<String>,
 }
 
 /// Trusted runtime observation record (`Phase 5 #39–45`) from which `DeviceDispatchOwner`
@@ -519,13 +530,27 @@ impl DeviceDispatchOwner {
         if rec.reward_emitted || st.rewards_issued.contains_key(operation_id) {
             return Ok(false);
         }
-        // Single atomic durable commit binding reward flag, scoped outbox key, state, and timestamp!
+        // Single atomic durable commit binding reward flag, scoped outbox key, policy version,
+        // derived decision, evidence digest, state, and timestamp (`S4`).
         let _ = &st.rewards_path;
         let _ = Self::persist_rewards_atomic;
+        let ev_digest = blake3::hash(
+            format!(
+                "{REWARD_POLICY_VERSION_V1}|{partition_key}|{operation_id}|{}|{}",
+                rec.payload_digest,
+                rec.evidence_id.as_deref().unwrap_or("")
+            )
+            .as_bytes(),
+        )
+        .to_hex()
+        .to_string();
         rec.reward_emitted = true;
         rec.reward_state = RewardOutboxState::Applied;
         rec.reward_op_key = Some(Self::compute_reward_op_key(partition_key, operation_id));
         rec.reward_issued_ms = Some(now_ms);
+        rec.reward_policy_version = Some(REWARD_POLICY_VERSION_V1.to_string());
+        rec.reward_decision_milli = Some(VERIFIED_SUCCESS_REWARD_MILLI);
+        rec.reward_evidence_digest = Some(ev_digest);
         st.ledger.upsert_and_persist(rec)?;
         st.rewards_issued.insert(operation_id.to_string(), now_ms);
         Ok(true)
@@ -927,6 +952,9 @@ impl DeviceDispatchOwner {
                     reward_state: RewardOutboxState::None,
                     reward_op_key: None,
                     reward_issued_ms: None,
+                    reward_policy_version: None,
+                    reward_decision_milli: None,
+                    reward_evidence_digest: None,
                 };
                 st.ledger.upsert_and_persist(rec.clone())?;
                 return Ok(rec);
@@ -951,6 +979,9 @@ impl DeviceDispatchOwner {
                     reward_state: RewardOutboxState::None,
                     reward_op_key: None,
                     reward_issued_ms: None,
+                    reward_policy_version: None,
+                    reward_decision_milli: None,
+                    reward_evidence_digest: None,
                 };
                 st.ledger.upsert_and_persist(rec.clone())?;
                 return Ok(rec);
@@ -983,6 +1014,9 @@ impl DeviceDispatchOwner {
                         reward_state: RewardOutboxState::None,
                         reward_op_key: None,
                         reward_issued_ms: None,
+                        reward_policy_version: None,
+                        reward_decision_milli: None,
+                        reward_evidence_digest: None,
                     };
                     st.ledger.upsert_and_persist(denied.clone())?;
                     return Ok(denied);
@@ -1007,6 +1041,9 @@ impl DeviceDispatchOwner {
                 reward_state: RewardOutboxState::None,
                 reward_op_key: None,
                 reward_issued_ms: None,
+                reward_policy_version: None,
+                reward_decision_milli: None,
+                reward_evidence_digest: None,
             };
             st.ledger.upsert_and_persist(rec.clone())?;
             rec

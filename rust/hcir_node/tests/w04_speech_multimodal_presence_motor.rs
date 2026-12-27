@@ -357,22 +357,18 @@ fn w04_wav_speech_mm_learner_presence_leases_motor_and_idempotent_reward() {
             .device_owner
             .issue_verified_reward_once(&part_key, "op-w04-1", now_ms())
             .unwrap());
-        let (first_apply, total1) = state
-            .consume_verified_reward_once(&grant, "op-w04-1", 1.5)
-            .unwrap();
+        let (first_apply, total1) = state.consume_verified_reward(&grant, "op-w04-1").unwrap();
         assert!(first_apply);
-        assert!((total1 - 1.5).abs() < 1e-9);
+        assert!((total1 - 1.0).abs() < 1e-9);
         assert_eq!(
             state.device_owner.record("op-w04-1").unwrap().reward_state,
             RewardOutboxState::Acknowledged
         );
 
         // Retry MUST NOT double-apply!
-        let (second_apply, total2) = state
-            .consume_verified_reward_once(&grant, "op-w04-1", 1.5)
-            .unwrap();
+        let (second_apply, total2) = state.consume_verified_reward(&grant, "op-w04-1").unwrap();
         assert!(!second_apply);
-        assert!((total2 - 1.5).abs() < 1e-9);
+        assert!((total2 - 1.0).abs() < 1e-9);
 
         drop(srv);
         drop(state);
@@ -389,11 +385,10 @@ fn w04_wav_speech_mm_learner_presence_leases_motor_and_idempotent_reward() {
             .unwrap()
             .verify_bearer_grant(&tok, now_ms())
             .unwrap();
-        let (after_restart_apply, total3) = state2
-            .consume_verified_reward_once(&grant2, "op-w04-1", 1.5)
-            .unwrap();
+        let (after_restart_apply, total3) =
+            state2.consume_verified_reward(&grant2, "op-w04-1").unwrap();
         assert!(!after_restart_apply);
-        assert!((total3 - 1.5).abs() < 1e-9);
+        assert!((total3 - 1.0).abs() < 1e-9);
     }
 
     let _ = std::fs::remove_dir_all(&dir);

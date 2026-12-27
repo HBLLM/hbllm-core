@@ -50,7 +50,7 @@ pub use network::{FederationEnvelope, FederationNode, LamportClock, SignalingSta
 pub use plugins::{
     adapter_disposition_manifest, all_41_plugin_groups, AdapterDisposition, AdapterEntry,
     DeviceWireAck, DeviceWireFrame, DriverHost, InstalledPluginRecord, InstalledPluginSummary,
-    PluginHost, PluginUninstallError,
+    PluginHost, PluginPersistFault, PluginUninstallError,
 };
 pub use server::{
     route_catalog, workspace_snapshot_path, ws_decode_text_frame, ws_encode_text_frame,

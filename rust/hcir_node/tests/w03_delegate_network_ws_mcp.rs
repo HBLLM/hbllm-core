@@ -224,15 +224,15 @@ fn w03_delegate_lifecycle_loopback_signaling_ws_protocol_and_mcp_schemas() {
         );
         assert_eq!(conf["status"], "conflict", "{conf}");
 
-        // Claim -> complete job lifecycle.
+        // Claim -> complete job lifecycle using owner-issued opaque CSPRNG lease.
         {
             let mut port = state.open_workspace_for_grant(&grant).unwrap();
-            let claimed = port
-                .claim_agent_job(&job_id, "claim-tok-1", now_ms())
-                .unwrap();
+            let claimed = port.claim_agent_job(&job_id).unwrap();
             assert_eq!(claimed.status, "claimed");
+            let lease = claimed.worker_claim_token.unwrap();
+            assert!(lease.starts_with("lease_") && lease.len() == 54);
             let done = port
-                .complete_agent_job(&job_id, "claim-tok-1", serde_json::json!({"summary": "ok"}))
+                .complete_agent_job(&job_id, &lease, serde_json::json!({"summary": "ok"}))
                 .unwrap();
             assert_eq!(done.status, "completed");
             assert!(port.cancel_agent_job(&job_id).is_err());

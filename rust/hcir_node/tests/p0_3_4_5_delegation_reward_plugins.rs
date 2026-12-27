@@ -21,7 +21,8 @@ use hbllm_hcir_vm::{
     BranchMode, CognitiveMode, CognitiveStatus, TransportOutcome, TrustedObservationRecord,
 };
 use hbllm_node::{
-    AtomicDocumentStore, AuthClaims, AuthService, NodeServerState, PluginHost, SessionKey,
+    AtomicDocumentStore, AuthClaims, AuthService, NodeServerState, PluginHost, PluginPersistFault,
+    SessionKey,
 };
 
 fn now_ms() -> u64 {
@@ -45,7 +46,7 @@ fn make_bundle(name: &str, ver: &str) -> HBPkgBundle {
             required_features: vec![],
             extra_fields: BTreeMap::new(),
         },
-        files: BTreeMap::from([("info.txt".into(), format!("{name}@{ver}"))]),
+        files: BTreeMap::from([(format!("{name}.txt"), format!("{name}@{ver}"))]),
         symbol_map: BTreeMap::new(),
         optional_extensions: BTreeMap::new(),
     }
@@ -142,20 +143,27 @@ fn p0_3_4_5_delegation_leases_motor_reward_policy_and_atomic_plugins() {
     assert_eq!(d_exp.status, CognitiveStatus::Accepted, "{d_exp:?}");
     let exp_job_id = d_exp.payload["job_id"].as_str().unwrap().to_string();
 
-    // Claim AFTER deadline -> returns Err AND durably persists "timed_out"!
+    // Claim AT EXACT deadline boundary -> returns Err AND durably persists "timed_out"!
+    // Repeated expiry attempt is a NO-OP (revision unchanged).
     {
         let mut port = state.open_workspace_for_grant(&grant).unwrap();
         assert!(port
-            .claim_agent_job_with_owner_lease(&exp_job_id, now + 10_000)
+            .claim_agent_job_at_ms_for_test(&exp_job_id, now + 5_000)
             .is_err());
+        let rev_to = port.current_revision().unwrap();
         let saved = port.read_operational().unwrap().agent_jobs[&exp_job_id].clone();
         assert_eq!(
             saved.status, "timed_out",
             "timed_out MUST survive Err return!"
         );
+        assert!(port
+            .claim_agent_job_at_ms_for_test(&exp_job_id, now + 10_000)
+            .is_err());
+        assert_eq!(port.current_revision().unwrap(), rev_to);
+        assert!(port.cancel_agent_job(&exp_job_id).is_err());
     }
 
-    // Valid claim with owner-issued lease -> complete after deadline persists "timed_out".
+    // Valid claim with owner-issued opaque lease -> complete after deadline persists "timed_out".
     let d_ok = state.execute_capability(
         &grant,
         "agents.delegate",
@@ -172,23 +180,60 @@ fn p0_3_4_5_delegation_leases_motor_reward_policy_and_atomic_plugins() {
     {
         let mut port = state.open_workspace_for_grant(&grant).unwrap();
         let claimed = port
-            .claim_agent_job_with_owner_lease(&late_job_id, now)
+            .claim_agent_job_at_ms_for_test(&late_job_id, now)
             .unwrap();
         let lease = claimed.worker_claim_token.unwrap();
-        assert!(lease.starts_with("lease_"));
+        assert!(lease.starts_with("lease_") && lease.len() == 54);
+        // Invalid result schema / missing evidence ref rejected before completion.
         assert!(port
-            .complete_agent_job_checked(
+            .complete_agent_job_at_ms_for_test(
+                &late_job_id,
+                &lease,
+                serde_json::json!("not_an_object"),
+                now,
+            )
+            .is_err());
+        assert!(port
+            .complete_agent_job_at_ms_for_test(
+                &late_job_id,
+                &lease,
+                serde_json::json!({"evidence_refs": ["missing:node"]}),
+                now,
+            )
+            .is_err());
+        // Exact boundary expiry persists timed_out.
+        assert!(port
+            .complete_agent_job_at_ms_for_test(
                 &late_job_id,
                 &lease,
                 serde_json::json!({"ok": true}),
-                now + 6_000,
+                now + 5_000,
             )
             .is_err());
         let saved = port.read_operational().unwrap().agent_jobs[&late_job_id].clone();
         assert_eq!(saved.status, "timed_out");
     }
 
-    // Re-registering ag_1 bumps generation -> stale-generation completion rejected!
+    // Legacy zero-generation job rejected on both claim and complete.
+    {
+        let mut port = state.open_workspace_for_grant(&grant).unwrap();
+        port.mutate_operational(|ops| {
+            let mut z = ops.agent_jobs[&late_job_id].clone();
+            z.job_id = "legacy_zero_job".into();
+            z.status = "accepted".into();
+            z.agent_generation = 0;
+            ops.agent_jobs.insert(z.job_id.clone(), z);
+            Ok(())
+        })
+        .unwrap();
+        assert!(port
+            .claim_agent_job_at_ms_for_test("legacy_zero_job", now)
+            .unwrap_err()
+            .contains("legacy_zero_generation"));
+    }
+
+    // Unregister + re-registering ag_1 keeps monotonic generation (1 -> remove -> 2),
+    // and stale-generation completion is rejected!
     let d_gen = state.execute_capability(
         &grant,
         "agents.delegate",
@@ -204,11 +249,18 @@ fn p0_3_4_5_delegation_leases_motor_reward_policy_and_atomic_plugins() {
     let gen_job_id = d_gen.payload["job_id"].as_str().unwrap().to_string();
     let gen_lease = {
         let mut port = state.open_workspace_for_grant(&grant).unwrap();
-        port.claim_agent_job_with_owner_lease(&gen_job_id, now)
+        port.claim_agent_job_at_ms_for_test(&gen_job_id, now)
             .unwrap()
             .worker_claim_token
             .unwrap()
     };
+    let _ = state.execute_capability(
+        &grant,
+        "agents.remove",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &serde_json::json!({"agent_id": "ag_1"}),
+    );
     let reg2 = state.execute_capability(
         &grant,
         "agents.register",
@@ -220,10 +272,49 @@ fn p0_3_4_5_delegation_leases_motor_reward_policy_and_atomic_plugins() {
     {
         let mut port = state.open_workspace_for_grant(&grant).unwrap();
         assert!(port
-            .complete_agent_job_checked(&gen_job_id, &gen_lease, serde_json::json!({"x": 1}), now)
+            .complete_agent_job_at_ms_for_test(
+                &gen_job_id,
+                &gen_lease,
+                serde_json::json!({"x": 1}),
+                now,
+            )
             .unwrap_err()
             .contains("generation"));
     }
+
+    // Concurrent claim/claim race: exactly 1 succeeds and produces a unique CSPRNG lease!
+    let d_race = state.execute_capability(
+        &grant,
+        "agents.delegate",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &serde_json::json!({
+            "agent_id": "ag_1",
+            "task": "race_claim",
+            "deadline_ms": now + 60_000,
+            "idempotency_key": "del-race-1"
+        }),
+    );
+    let race_job_id = d_race.payload["job_id"].as_str().unwrap().to_string();
+    let s1 = state.clone();
+    let g1 = grant.clone();
+    let j1 = race_job_id.clone();
+    let s2 = state.clone();
+    let g2 = grant.clone();
+    let j2 = race_job_id.clone();
+    let t1 = std::thread::spawn(move || {
+        s1.open_workspace_for_grant(&g1)
+            .unwrap()
+            .claim_agent_job(&j1)
+    });
+    let t2 = std::thread::spawn(move || {
+        s2.open_workspace_for_grant(&g2)
+            .unwrap()
+            .claim_agent_job(&j2)
+    });
+    let r1 = t1.join().unwrap();
+    let r2 = t2.join().unwrap();
+    assert_eq!(usize::from(r1.is_ok()) + usize::from(r2.is_ok()), 1);
 
     // ── P0.4: Motor dispatch stable key, send count, unknown, & reward policy ─
     let sends = Arc::new(AtomicUsize::new(0));
@@ -315,25 +406,68 @@ fn p0_3_4_5_delegation_leases_motor_reward_policy_and_atomic_plugins() {
 
     // Missing LearningWrite denied!
     assert!(state
-        .consume_verified_reward_policy_derived(&grant_nl, "op-p04-1")
+        .consume_verified_reward(&grant_nl, "op-p04-1")
         .is_err());
-    // Out-of-bounds amount rejected!
-    assert!(state
-        .consume_verified_reward_once(&grant, "op-p04-1", 999.0)
-        .is_err());
-    // Policy-derived consumption yields +1.0!
-    let (applied, total) = state
-        .consume_verified_reward_policy_derived(&grant, "op-p04-1")
-        .unwrap();
-    assert!(applied);
-    assert!((total - 1.0).abs() < 1e-12);
-    // Retry with changed amount MUST conflict!
-    assert!(state
-        .consume_verified_reward_once(&grant, "op-p04-1", 2.0)
-        .unwrap_err()
-        .contains("conflict"));
+    // Persisted issuance policy version and derived amount verified on EffectRecord!
+    let issued_rec = state.device_owner.record("op-p04-1").unwrap();
+    assert_eq!(
+        issued_rec.reward_policy_version.as_deref(),
+        Some("hbllm.reward_policy.v1")
+    );
+    assert_eq!(issued_rec.reward_decision_milli, Some(1_000));
+    assert!(issued_rec.reward_evidence_digest.is_some());
 
-    // ── P0.5: PluginHost atomic persistence failure leaves live state untouched ─
+    // Concurrent consumers: exactly 1 applies, total == 1.0!
+    let sc1 = state.clone();
+    let gc1 = grant.clone();
+    let sc2 = state.clone();
+    let gc2 = grant.clone();
+    let ct1 = std::thread::spawn(move || sc1.consume_verified_reward(&gc1, "op-p04-1"));
+    let ct2 = std::thread::spawn(move || sc2.consume_verified_reward(&gc2, "op-p04-1"));
+    let (a1, tot1) = ct1.join().unwrap().unwrap();
+    let (a2, tot2) = ct2.join().unwrap().unwrap();
+    assert_eq!(usize::from(a1) + usize::from(a2), 1);
+    assert!((tot1 - 1.0).abs() < 1e-12 && (tot2 - 1.0).abs() < 1e-12);
+
+    // Lost-ack transport -> UnknownOutcome, ZERO auto resends, ZERO reward!
+    let lost_sends = Arc::new(AtomicUsize::new(0));
+    let lost_sends_c = lost_sends.clone();
+    state.set_device_transport(Some(Arc::new(move |_| {
+        lost_sends_c.fetch_add(1, Ordering::SeqCst);
+        TransportOutcome::LostAck
+    })));
+    let m_lost = state.execute_capability(
+        &grant,
+        "motor.activate",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &serde_json::json!({"target": "valve_p", "operation_id": "op-p04-lost"}),
+    );
+    assert_eq!(m_lost.status, CognitiveStatus::UnknownOutcome);
+    assert_eq!(m_lost.effects_committed, 0);
+    assert_eq!(lost_sends.load(Ordering::SeqCst), 1);
+    let m_lost_r = state.execute_capability(
+        &grant,
+        "motor.activate",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &serde_json::json!({"target": "valve_p", "operation_id": "op-p04-lost"}),
+    );
+    assert_eq!(
+        m_lost_r.status,
+        CognitiveStatus::Conflict,
+        "retrying UnknownOutcome must require reconciliation (never auto-resend): {m_lost_r:?}"
+    );
+    assert_eq!(
+        lost_sends.load(Ordering::SeqCst),
+        1,
+        "must NOT auto-resend unknown"
+    );
+    assert!(state
+        .consume_verified_reward(&grant, "op-p04-lost")
+        .is_err());
+
+    // ── P0.5/S4: PluginHost injected write/sync/rename/post-rename faults & reconcile ─
     let p_path = dir.join("plugins_atomic.json");
     let abi = SemVer {
         major: 1,
@@ -341,43 +475,70 @@ fn p0_3_4_5_delegation_leases_motor_reward_policy_and_atomic_plugins() {
         patch: 0,
     };
     let mut ph = PluginHost::open_or_create(&p_path, abi).unwrap();
-    let id1 = ph
+    let _id1 = ph
         .install_bundle(&make_bundle("pkg_ok", "1.0.0"), "ns_a")
         .unwrap();
-    assert!(ph.is_installed_in_namespace("pkg_ok", "ns_a"));
+    for (fault, needle) in [
+        (
+            PluginPersistFault::Write,
+            "injected_plugin_persist_write_failure",
+        ),
+        (
+            PluginPersistFault::Sync,
+            "injected_plugin_persist_sync_failure",
+        ),
+        (
+            PluginPersistFault::Rename,
+            "injected_plugin_persist_rename_failure",
+        ),
+    ] {
+        let err = ph
+            .install_bundle_with_fault_for_test(&make_bundle("pkg_bad", "1.0.0"), "ns_a", fault)
+            .unwrap_err();
+        assert!(err.contains(needle), "{fault:?}: unexpected err={err}");
+        assert!(!ph.is_installed_in_namespace("pkg_bad", "ns_a"));
+        assert!(!ph.needs_reconcile());
+        let reopened = PluginHost::open_or_create(&p_path, abi).unwrap();
+        assert!(!reopened.is_installed_in_namespace("pkg_bad", "ns_a"));
+        assert!(reopened.is_installed_in_namespace("pkg_ok", "ns_a"));
+    }
+    // PostRenameDirSync commits disk rename while leaving live swap deferred -> reconcile syncs!
+    let pr_err = ph
+        .install_bundle_with_fault_for_test(
+            &make_bundle("pkg_post_rename", "1.0.0"),
+            "ns_a",
+            PluginPersistFault::PostRenameDirSync,
+        )
+        .unwrap_err();
+    assert!(
+        pr_err.contains("post_rename_dir_sync_failed"),
+        "unexpected err={pr_err}"
+    );
+    assert!(ph.needs_reconcile());
+    assert!(!ph.is_installed_in_namespace("pkg_post_rename", "ns_a"));
+    ph.reconcile_from_disk().unwrap();
+    assert!(!ph.needs_reconcile());
+    assert!(ph.is_installed_in_namespace("pkg_post_rename", "ns_a"));
 
-    // Replace plugins_atomic.json path with a directory to force atomic write failure on a fresh host.
-    let bad_path = dir.join("unwritable_dir");
-    std::fs::create_dir_all(&bad_path).unwrap();
-    // Point persistence at bad_path? Better: test via a fresh dir whose persist_path is replaced
-    // with a directory AFTER open_or_create!
-    let swap_path = dir.join("swap_state.json");
-    let mut ph2 = PluginHost::open_or_create(&swap_path, abi).unwrap();
-    let ok_id = ph2
-        .install_bundle(&make_bundle("pkg_stable", "1.0.0"), "ns_a")
-        .unwrap();
-    // Remove file and create a directory at the exact persist path to make rename fail deterministically.
-    std::fs::remove_file(&swap_path).unwrap();
-    std::fs::create_dir_all(&swap_path).unwrap();
-    assert!(ph2
-        .install_bundle(&make_bundle("pkg_fail", "1.0.0"), "ns_a")
-        .is_err());
-    assert!(
-        !ph2.is_installed_in_namespace("pkg_fail", "ns_a"),
-        "failed persist must NOT leak pkg_fail into live PluginHost"
-    );
-    assert!(
-        ph2.is_installed_in_namespace("pkg_stable", "ns_a"),
-        "pkg_stable must remain visible after failed sibling install"
-    );
-    assert!(ph2
-        .uninstall_by_owner("pkg_stable", "ns_a", Some(&ok_id))
-        .is_err());
-    assert!(
-        ph2.is_installed_in_namespace("pkg_stable", "ns_a"),
-        "failed persist must NOT remove pkg_stable from live PluginHost"
-    );
-    let _ = id1;
+    // Serialized multi-writer installs on the same file never lose sibling plugins!
+    let p_race = dir.join("plugins_race.json");
+    let p_r1 = p_race.clone();
+    let p_r2 = p_race.clone();
+    let pt1 = std::thread::spawn(move || {
+        let mut h = PluginHost::open_or_create(&p_r1, abi).unwrap();
+        h.install_bundle(&make_bundle("race_a", "1.0.0"), "ns_r")
+            .unwrap();
+    });
+    let pt2 = std::thread::spawn(move || {
+        let mut h = PluginHost::open_or_create(&p_r2, abi).unwrap();
+        h.install_bundle(&make_bundle("race_b", "1.0.0"), "ns_r")
+            .unwrap();
+    });
+    pt1.join().unwrap();
+    pt2.join().unwrap();
+    let h_final = PluginHost::open_or_create(&p_race, abi).unwrap();
+    assert!(h_final.is_installed_in_namespace("race_a", "ns_r"));
+    assert!(h_final.is_installed_in_namespace("race_b", "ns_r"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

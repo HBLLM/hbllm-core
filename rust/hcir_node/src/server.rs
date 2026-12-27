@@ -1271,97 +1271,152 @@ impl NodeServerState {
             .dispatch_scoped(capability_id, branch, mode, &mut cap_port, args)
     }
 
-    /// Idempotent outbox reward consumer (`W04`/`P0.4`): requires `LearningWrite`, binds
-    /// `policy_version` + `evidence_digest` + amount immutably, rejects inconsistent retry
-    /// amounts/evidence, checks finite bounds, and never double-applies across restarts.
-    pub fn consume_verified_reward_once(
+    /// Single trusted reward consumer (`S4`): derives reward amount, policy version,
+    /// and evidence digest strictly from the verified persisted `EffectRecord` created
+    /// at issuance time. Raw caller-supplied reward deltas are forbidden (private only).
+    ///
+    /// Note: a durable dispatch request (`Sent`) is distinct from a confirmed physical
+    /// effect (`Verified`); only `Verified` operations with persisted issuance decisions
+    /// yield positive reward.
+    pub fn consume_verified_reward(
         &self,
         grant: &VerifiedGrant,
         operation_id: &str,
-        reward_delta: f64,
     ) -> Result<(bool, f64), String> {
         require_permission(grant, OperationPermission::LearningWrite)?;
-        if !reward_delta.is_finite() || reward_delta.abs() > 10.0 {
-            return Err("reward_delta must be finite and within [-10.0, 10.0]".into());
-        }
-        let mut port = self.open_workspace_for_grant(grant)?;
-        let part_key = port.workspace().partition().canonical_id();
         let Some(rec) = self.device_owner.record(operation_id) else {
             return Err(format!("unknown operation_id {operation_id:?}"));
         };
-        if rec.partition_key != part_key {
-            return Err("cross-partition reward consumption denied".into());
+        if rec.state != hbllm_hcir_vm::EffectLifecycleState::Verified {
+            return Err(format!(
+                "reward denied: operation {operation_id:?} in state {:?} is not Verified",
+                rec.state
+            ));
         }
         if !rec.reward_emitted {
             return Err("reward has not been issued for this verified operation".into());
         }
-        let op_key = rec
-            .reward_op_key
-            .unwrap_or_else(|| format!("{part_key}:{operation_id}"));
-        let evidence_digest = blake3::hash(
-            format!(
-                "hbllm.reward_policy.v1|{part_key}|{operation_id}|{}",
-                rec.payload_digest
+        let policy_version = rec
+            .reward_policy_version
+            .clone()
+            .unwrap_or_else(|| hbllm_hcir_vm::REWARD_POLICY_VERSION_V1.to_string());
+        let reward_milli = rec
+            .reward_decision_milli
+            .unwrap_or(hbllm_hcir_vm::VERIFIED_SUCCESS_REWARD_MILLI);
+        let reward_delta = reward_milli as f64 / 1000.0;
+        let part_key = self
+            .open_workspace_for_grant(grant)?
+            .workspace()
+            .partition()
+            .canonical_id();
+        let evidence_digest = rec.reward_evidence_digest.clone().unwrap_or_else(|| {
+            blake3::hash(
+                format!(
+                    "{policy_version}|{part_key}|{operation_id}|{}|{}",
+                    rec.payload_digest,
+                    rec.evidence_id.as_deref().unwrap_or("")
+                )
+                .as_bytes(),
             )
-            .as_bytes(),
+            .to_hex()
+            .to_string()
+        });
+        self.apply_derived_reward_private(
+            grant,
+            operation_id,
+            &rec,
+            &policy_version,
+            reward_delta,
+            &evidence_digest,
         )
-        .to_hex()
-        .to_string();
-        let res = port.mutate_operational_or_noop(move |ops| {
-            if let Some((prev_delta, prev_ev)) = ops.applied_reward_evidence.get(&op_key) {
-                if (prev_delta - reward_delta).abs() > 1e-12 || prev_ev != &evidence_digest {
-                    return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Err(
-                        "conflict: reward retry with inconsistent amount or evidence".to_string(),
-                    )));
-                }
-                return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Ok((
-                    false,
-                    ops.cumulative_verified_reward,
-                ))));
-            }
-            if ops.applied_reward_ops.contains(&op_key) {
-                return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Ok((
-                    false,
-                    ops.cumulative_verified_reward,
-                ))));
-            }
-            let next_total = ops.cumulative_verified_reward + reward_delta;
-            if !next_total.is_finite() {
-                return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Err(
-                    "reward aggregate overflow".to_string(),
-                )));
-            }
-            ops.reward_policy_version = "hbllm.reward_policy.v1".to_string();
-            ops.applied_reward_ops.insert(op_key.clone());
-            ops.applied_reward_evidence
-                .insert(op_key, (reward_delta, evidence_digest));
-            ops.cumulative_verified_reward = next_total;
-            Ok(hbllm_hcir_kernel::TxOutcome::Commit(Ok((
-                true,
-                ops.cumulative_verified_reward,
-            ))))
-        })?;
-        let (applied, total) = res?;
-        self.device_owner
-            .acknowledge_reward(&part_key, operation_id)?;
-        Ok((applied, total))
     }
 
-    /// Trusted policy-derived reward consumer (`P0.4`): derives the reward amount strictly
-    /// from the verified effect outcome (`+1.0` for verified `Succeeded`, `0.0` otherwise).
-    pub fn consume_verified_reward_policy_derived(
+    fn apply_derived_reward_private(
         &self,
         grant: &VerifiedGrant,
         operation_id: &str,
+        rec: &hbllm_hcir_vm::EffectRecord,
+        policy_version: &str,
+        reward_delta: f64,
+        evidence_digest: &str,
     ) -> Result<(bool, f64), String> {
-        let Some(rec) = self.device_owner.record(operation_id) else {
-            return Err(format!("unknown operation_id {operation_id:?}"));
+        require_permission(grant, OperationPermission::LearningWrite)?;
+        if !reward_delta.is_finite() || reward_delta.abs() > 10.0 {
+            return Err("derived reward_delta out of bounds [-10.0, 10.0]".into());
+        }
+        let mut attempt = 0u8;
+        let (applied, total, part_key) = loop {
+            attempt += 1;
+            let mut port = self.open_workspace_for_grant(grant)?;
+            let part_key = port.workspace().partition().canonical_id();
+            if rec.partition_key != part_key {
+                return Err("cross-partition reward consumption denied".into());
+            }
+            let op_key = rec
+                .reward_op_key
+                .clone()
+                .unwrap_or_else(|| format!("{part_key}:{operation_id}"));
+            let ev_owned = evidence_digest.to_string();
+            let pv_owned = policy_version.to_string();
+            let mut_res = port.mutate_operational_or_noop(move |ops| {
+                if let Some(prev_pv) = ops.applied_reward_policy_versions.get(&op_key) {
+                    if prev_pv != &pv_owned {
+                        return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Err(
+                            "conflict: reward policy_version changed for applied operation"
+                                .to_string(),
+                        )));
+                    }
+                }
+                if let Some((prev_delta, prev_ev)) = ops.applied_reward_evidence.get(&op_key) {
+                    if (prev_delta - reward_delta).abs() > 1e-12 || prev_ev != &ev_owned {
+                        return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Err(
+                            "conflict: reward retry with inconsistent amount or evidence"
+                                .to_string(),
+                        )));
+                    }
+                    return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Ok((
+                        false,
+                        ops.cumulative_verified_reward,
+                    ))));
+                }
+                if ops.applied_reward_ops.contains(&op_key) {
+                    return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Ok((
+                        false,
+                        ops.cumulative_verified_reward,
+                    ))));
+                }
+                let next_total = ops.cumulative_verified_reward + reward_delta;
+                if !next_total.is_finite() {
+                    return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit(Err(
+                        "reward aggregate overflow".to_string(),
+                    )));
+                }
+                ops.reward_policy_version = pv_owned.clone();
+                ops.applied_reward_ops.insert(op_key.clone());
+                ops.applied_reward_evidence
+                    .insert(op_key.clone(), (reward_delta, ev_owned));
+                ops.applied_reward_policy_versions.insert(op_key, pv_owned);
+                ops.cumulative_verified_reward = next_total;
+                Ok(hbllm_hcir_kernel::TxOutcome::Commit(Ok((
+                    true,
+                    ops.cumulative_verified_reward,
+                ))))
+            });
+            match mut_res {
+                Ok(Ok((applied, total))) => break (applied, total, part_key),
+                Ok(Err(e)) => return Err(e),
+                Err(e)
+                    if attempt < 4
+                        && (e.contains("DirtyLocalState") || e.contains("StaleRevision")) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         };
-        let derived = match rec.state {
-            hbllm_hcir_vm::EffectLifecycleState::Verified => 1.0,
-            _ => 0.0,
-        };
-        self.consume_verified_reward_once(grant, operation_id, derived)
+        self.device_owner
+            .acknowledge_reward(&part_key, operation_id)?;
+        Ok((applied, total))
     }
 
     /// 3. `BG:ServingTaskScheduler`

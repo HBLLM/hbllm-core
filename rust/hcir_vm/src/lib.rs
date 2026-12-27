@@ -36,7 +36,7 @@ pub use effects::{
     EffectIntent, EffectLifecycleState, EffectOperationLedger, EffectRecord,
     IndependentOutcomeEvidence, ObservationIngestorHandle, ReconciliationHandle,
     RewardIssuanceHandle, RewardOutboxState, SourceAdminHandle, TransportOutcome,
-    TrustedObservationRecord,
+    TrustedObservationRecord, REWARD_POLICY_VERSION_V1, VERIFIED_SUCCESS_REWARD_MILLI,
 };
 pub use executive::{
     BusEvent, ConsolidationBatch, ConsolidationRun, ConsolidationState, EpistemicSupport, EventBus,

@@ -312,8 +312,18 @@ pub enum PluginUninstallError {
     Internal(String),
 }
 
+/// Injected persistence fault points for testing transactional `PluginHost` durability (`S4`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PluginPersistFault {
+    Write,
+    Sync,
+    Rename,
+    PostRenameDirSync,
+}
+
 /// Pure-Rust plugin host enforcing `.hbpkg` quarantine, persistent owner-bound
-/// undo manifests, and zero Python execution.
+/// undo manifests, serialized single-writer locking, restart reconciliation,
+/// and zero Python execution.
 pub struct PluginHost {
     stores: BTreeMap<String, PackageStore>,
     host_abi: SemVer,
@@ -322,6 +332,7 @@ pub struct PluginHost {
     persist_path: Option<PathBuf>,
     installed_records: BTreeMap<(String, String), InstalledPluginRecord>,
     next_install_seq: BTreeMap<String, u64>,
+    needs_reconcile: bool,
 }
 
 impl PluginHost {
@@ -338,7 +349,58 @@ impl PluginHost {
             persist_path: None,
             installed_records: BTreeMap::new(),
             next_install_seq: BTreeMap::new(),
+            needs_reconcile: false,
         }
+    }
+
+    fn load_state_from_path(
+        path: &PathBuf,
+        host_abi: SemVer,
+        limits: &QuarantineLimits,
+    ) -> Result<
+        (
+            BTreeMap<String, PackageStore>,
+            BTreeMap<(String, String), InstalledPluginRecord>,
+            BTreeMap<String, u64>,
+        ),
+        String,
+    > {
+        let mut stores: BTreeMap<String, PackageStore> = BTreeMap::new();
+        let mut installed_records = BTreeMap::new();
+        let mut next_install_seq: BTreeMap<String, u64> = BTreeMap::new();
+        if path.exists() {
+            let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let records: Vec<InstalledPluginRecord> =
+                serde_json::from_str(&raw).map_err(|e| format!("corrupt plugins_state: {e}"))?;
+            for rec in records {
+                let mut replayed = rec.clone();
+                let store = stores.entry(rec.namespace.clone()).or_default();
+                let undo = store
+                    .commit_import(&rec.bundle, &rec.namespace, host_abi, &[], limits)
+                    .map_err(|e| {
+                        format!(
+                            "failed to replay plugin {:?} in namespace {:?}: {e}",
+                            rec.package_name, rec.namespace
+                        )
+                    })?;
+                replayed.undo = undo;
+                let parsed_seq = replayed
+                    .import_id
+                    .rsplit('-')
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let next = next_install_seq
+                    .entry(replayed.namespace.clone())
+                    .or_insert(0);
+                *next = (*next).max(parsed_seq);
+                installed_records.insert(
+                    (replayed.namespace.clone(), replayed.package_name.clone()),
+                    replayed,
+                );
+            }
+        }
+        Ok((stores, installed_records, next_install_seq))
     }
 
     /// Open a persistent plugin host backed by `path` (replaying active installations
@@ -347,60 +409,100 @@ impl PluginHost {
     pub fn open_or_create(path: impl Into<PathBuf>, host_abi: SemVer) -> Result<Self, String> {
         let path = path.into();
         let mut host = Self::new(host_abi);
-        if path.exists() {
-            let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            let records: Vec<InstalledPluginRecord> =
-                serde_json::from_str(&raw).map_err(|e| format!("corrupt plugins_state: {e}"))?;
-            for rec in records {
-                let mut replayed = rec.clone();
-                let store = host.stores.entry(rec.namespace.clone()).or_default();
-                let undo = store
-                    .commit_import(
-                        &rec.bundle,
-                        &rec.namespace,
-                        host.host_abi,
-                        &[],
-                        &host.limits,
-                    )
-                    .map_err(|e| {
-                        format!(
-                            "failed to replay plugin {:?} in namespace {:?}: {e}",
-                            rec.package_name, rec.namespace
-                        )
-                    })?;
-                // Keep internal `undo` synchronized with the replayed PackageStore,
-                // but NEVER overwrite the caller-visible persisted `import_id`!
-                replayed.undo = undo;
-                let parsed_seq = replayed
-                    .import_id
-                    .rsplit('-')
-                    .next()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
-                let next = host
-                    .next_install_seq
-                    .entry(replayed.namespace.clone())
-                    .or_insert(0);
-                *next = (*next).max(parsed_seq);
-                host.installed_records.insert(
-                    (replayed.namespace.clone(), replayed.package_name.clone()),
-                    replayed,
-                );
-            }
-        }
+        let _lock = hbllm_hcir_kernel::acquire_file_lock(&path)
+            .map_err(|e| format!("lock plugins_state: {e:?}"))?;
+        let (stores, installed_records, next_install_seq) =
+            Self::load_state_from_path(&path, host.host_abi, &host.limits)?;
+        host.stores = stores;
+        host.installed_records = installed_records;
+        host.next_install_seq = next_install_seq;
         host.persist_path = Some(path);
         Ok(host)
+    }
+
+    /// Reconcile live in-memory stores from persisted `plugins_state.json` after a
+    /// post-rename sync or swap failure so live state never diverges from disk (`S4`).
+    pub fn reconcile_from_disk(&mut self) -> Result<(), String> {
+        let Some(ref path) = self.persist_path else {
+            self.needs_reconcile = false;
+            return Ok(());
+        };
+        let _lock = hbllm_hcir_kernel::acquire_file_lock(path)
+            .map_err(|e| format!("lock plugins_state: {e:?}"))?;
+        let (stores, installed_records, next_install_seq) =
+            Self::load_state_from_path(path, self.host_abi, &self.limits)?;
+        self.stores = stores;
+        self.installed_records = installed_records;
+        self.next_install_seq = next_install_seq;
+        self.needs_reconcile = false;
+        Ok(())
+    }
+
+    pub fn needs_reconcile(&self) -> bool {
+        self.needs_reconcile
     }
 
     fn persist_records(
         persist_path: Option<&PathBuf>,
         records: &BTreeMap<(String, String), InstalledPluginRecord>,
-    ) -> Result<(), String> {
+        fault: Option<PluginPersistFault>,
+    ) -> Result<((), bool), String> {
         let Some(path) = persist_path else {
-            return Ok(());
+            return Ok(((), false));
         };
+        use std::io::Write;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
         let list: Vec<&InstalledPluginRecord> = records.values().collect();
-        crate::state_persist::write_json_atomic(path, &list)
+        let bytes = serde_json::to_vec(&list).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension(format!(
+            "tmp.{}.{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        if fault == Some(PluginPersistFault::Write) {
+            return Err("injected_plugin_persist_write_failure".to_string());
+        }
+        {
+            let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(&bytes).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                e.to_string()
+            })?;
+            if fault == Some(PluginPersistFault::Sync) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err("injected_plugin_persist_sync_failure".to_string());
+            }
+            f.sync_all().map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                e.to_string()
+            })?;
+        }
+        if fault == Some(PluginPersistFault::Rename) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("injected_plugin_persist_rename_failure".to_string());
+        }
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })?;
+        if fault == Some(PluginPersistFault::PostRenameDirSync) {
+            // Disk rename already committed — signal caller to reconcile live state from disk!
+            return Err("post_rename_dir_sync_failed: disk committed; reconcile required".into());
+        }
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let dir = std::fs::File::open(parent).map_err(|e| e.to_string())?;
+                dir.sync_all().map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(((), true))
     }
 
     fn rebuild_namespace_store(
@@ -423,16 +525,53 @@ impl PluginHost {
         Ok(store)
     }
 
-    /// Transactional plugin install (`P0.5`): stages on a private candidate store,
-    /// persists `plugins_state.json` atomically FIRST, and swaps live state ONLY after
-    /// durable persistence succeeds!
+    /// Transactional plugin install (`P0.5`/`S4`): acquires writer lock, reloads disk state
+    /// if another writer updated it, stages on a private candidate store, persists
+    /// `plugins_state.json` atomically FIRST, and swaps live state ONLY after durable
+    /// persistence succeeds!
     pub fn install_bundle(
         &mut self,
         bundle: &HBPkgBundle,
         namespace: &str,
     ) -> Result<String, String> {
+        self.install_bundle_inner(bundle, namespace, None)
+    }
+
+    /// Test-only fault-injection wrapper verifying transactional plugin durability (`S4`).
+    #[doc(hidden)]
+    pub fn install_bundle_with_fault_for_test(
+        &mut self,
+        bundle: &HBPkgBundle,
+        namespace: &str,
+        fault: PluginPersistFault,
+    ) -> Result<String, String> {
+        self.install_bundle_inner(bundle, namespace, Some(fault))
+    }
+
+    fn install_bundle_inner(
+        &mut self,
+        bundle: &HBPkgBundle,
+        namespace: &str,
+        fault: Option<PluginPersistFault>,
+    ) -> Result<String, String> {
         if self.dispositions.get(&bundle.manifest.name) == Some(&AdapterDisposition::Retired) {
             return Err(format!("plugin {:?} is retired", bundle.manifest.name));
+        }
+        let _lock = if let Some(ref path) = self.persist_path {
+            Some(
+                hbllm_hcir_kernel::acquire_file_lock(path)
+                    .map_err(|e| format!("lock plugins_state: {e:?}"))?,
+            )
+        } else {
+            None
+        };
+        if let Some(ref path) = self.persist_path {
+            let (stores, installed_records, next_install_seq) =
+                Self::load_state_from_path(path, self.host_abi, &self.limits)?;
+            self.stores = stores;
+            self.installed_records = installed_records;
+            self.next_install_seq = next_install_seq;
+            self.needs_reconcile = false;
         }
         let mut cand_store = self.rebuild_namespace_store(namespace, &self.installed_records)?;
         let undo = cand_store
@@ -460,7 +599,12 @@ impl PluginHost {
         };
         let mut next_records = self.installed_records.clone();
         next_records.insert((namespace.to_string(), bundle.manifest.name.clone()), rec);
-        Self::persist_records(self.persist_path.as_ref(), &next_records)?;
+        if let Err(e) = Self::persist_records(self.persist_path.as_ref(), &next_records, fault) {
+            if e.contains("post_rename_dir_sync_failed") {
+                self.needs_reconcile = true;
+            }
+            return Err(e);
+        }
         // Only swap visible live state after durable persistence succeeds!
         self.stores.insert(namespace.to_string(), cand_store);
         self.installed_records = next_records;
@@ -469,14 +613,53 @@ impl PluginHost {
         Ok(import_id)
     }
 
-    /// Owner-bound atomic uninstall (`W09`/`P0.5`): persists remaining records on a private
-    /// candidate store FIRST before mutating live maps or stores.
+    /// Owner-bound atomic uninstall (`W09`/`P0.5`/`S4`): acquires writer lock, reloads disk
+    /// state, persists remaining records on a private candidate store FIRST before mutating
+    /// live maps or stores.
     pub fn uninstall_by_owner(
         &mut self,
         package_name: &str,
         namespace: &str,
         expected_import_id: Option<&str>,
     ) -> Result<InstalledPluginSummary, PluginUninstallError> {
+        self.uninstall_by_owner_inner(package_name, namespace, expected_import_id, None)
+    }
+
+    /// Test-only fault-injection wrapper verifying transactional plugin uninstall (`S4`).
+    #[doc(hidden)]
+    pub fn uninstall_by_owner_with_fault_for_test(
+        &mut self,
+        package_name: &str,
+        namespace: &str,
+        expected_import_id: Option<&str>,
+        fault: PluginPersistFault,
+    ) -> Result<InstalledPluginSummary, PluginUninstallError> {
+        self.uninstall_by_owner_inner(package_name, namespace, expected_import_id, Some(fault))
+    }
+
+    fn uninstall_by_owner_inner(
+        &mut self,
+        package_name: &str,
+        namespace: &str,
+        expected_import_id: Option<&str>,
+        fault: Option<PluginPersistFault>,
+    ) -> Result<InstalledPluginSummary, PluginUninstallError> {
+        let _lock = if let Some(ref path) = self.persist_path {
+            Some(hbllm_hcir_kernel::acquire_file_lock(path).map_err(|e| {
+                PluginUninstallError::Internal(format!("lock plugins_state: {e:?}"))
+            })?)
+        } else {
+            None
+        };
+        if let Some(ref path) = self.persist_path {
+            let (stores, installed_records, next_install_seq) =
+                Self::load_state_from_path(path, self.host_abi, &self.limits)
+                    .map_err(PluginUninstallError::Internal)?;
+            self.stores = stores;
+            self.installed_records = installed_records;
+            self.next_install_seq = next_install_seq;
+            self.needs_reconcile = false;
+        }
         let key = (namespace.to_string(), package_name.to_string());
         let Some(rec) = self.installed_records.get(&key).cloned() else {
             if self
@@ -505,8 +688,12 @@ impl PluginHost {
         let cand_store = self
             .rebuild_namespace_store(namespace, &next_records)
             .map_err(PluginUninstallError::Internal)?;
-        Self::persist_records(self.persist_path.as_ref(), &next_records)
-            .map_err(PluginUninstallError::Internal)?;
+        if let Err(e) = Self::persist_records(self.persist_path.as_ref(), &next_records, fault) {
+            if e.contains("post_rename_dir_sync_failed") {
+                self.needs_reconcile = true;
+            }
+            return Err(PluginUninstallError::Internal(e));
+        }
         self.stores.insert(namespace.to_string(), cand_store);
         self.installed_records = next_records;
         Ok(InstalledPluginSummary {
