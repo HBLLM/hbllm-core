@@ -458,5 +458,15 @@ fn s3_consolidation_process_crash_recovery_and_provisional_execution_block() {
     );
     assert_eq!(conf.code, 409, "{}", conf.body);
 
+    // Reopen a second time after provisional consolidation -> still strictly 1 finalization!
+    drop(state2);
+    let (state3, _, _, grant3) = open_s3_state(&dir);
+    let ops3 = state3
+        .open_workspace_for_grant(&grant3)
+        .unwrap()
+        .read_operational()
+        .unwrap();
+    assert_eq!(ops3.consolidation_runs, 1);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

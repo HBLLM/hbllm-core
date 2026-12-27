@@ -386,5 +386,49 @@ fn s7_dialogue_referents_ambiguity_topic_switch_eviction_restart_and_isolation()
         "valve_beta"
     );
 
+    // Disconnect right after commit -> retry with same idempotency_key returns single committed turn!
+    let rev_pre = state_r
+        .open_workspace_for_grant(&grant_r)
+        .unwrap()
+        .current_revision()
+        .unwrap();
+    let srv_r = NodeServer::bind("127.0.0.1:0", state_r.clone()).unwrap();
+    let addr_r = srv_r.local_addr();
+    let dc_body = serde_json::json!({
+        "idempotency_key": "s7-disconnect-1",
+        "text_query": "disconnect after commit"
+    })
+    .to_string();
+    let dc_req = format!(
+        "POST /v1/turn/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok_w1}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{dc_body}",
+        dc_body.len()
+    );
+    {
+        let mut s = TcpStream::connect(addr_r).unwrap();
+        s.write_all(dc_req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut buf = [0u8; 64];
+        let _ = s.read(&mut buf);
+    }
+    thread::sleep(Duration::from_millis(80));
+    let (cd_ok, bd_ok) = http_post(addr_r, "/v1/turn/stream", &tok_w1, &dc_body);
+    assert_eq!(cd_ok, 200, "{bd_ok}");
+    let rev_post = state_r
+        .open_workspace_for_grant(&grant_r)
+        .unwrap()
+        .current_revision()
+        .unwrap();
+    let (cd_r, bd_r) = http_post(addr_r, "/v1/turn/stream", &tok_w1, &dc_body);
+    assert_eq!(cd_r, 200, "{bd_r}");
+    assert!(rev_post > rev_pre);
+    assert_eq!(
+        state_r
+            .open_workspace_for_grant(&grant_r)
+            .unwrap()
+            .current_revision()
+            .unwrap(),
+        rev_post
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

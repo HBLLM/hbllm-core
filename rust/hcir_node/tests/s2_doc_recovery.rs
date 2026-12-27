@@ -494,5 +494,81 @@ fn s2_crash_boundaries_stale_worker_deleted_collection_and_workspace_isolation()
         r_c2.body
     );
 
+    // Interleaved forget + reconcile_collection_uploads: forgotten doc NEVER reappears in listing,
+    // direct reads, search, or after restart!
+    let r_fg = handle_collection_document_upload_with_stop(
+        &state,
+        &grant,
+        "fg_col",
+        Some("application/json"),
+        b"",
+        Some(
+            &serde_json::json!({"doc_id": "fg_doc", "spans": ["secret ephemeral"], "idempotency_key": "fgk1"}),
+        ),
+        Some(CollectionUploadStop::AfterPublish),
+    );
+    assert_eq!(r_fg.code, 503);
+    let st_fg = state.clone();
+    let g_fg = grant.clone();
+    let st_rec = state.clone();
+    let g_rec = grant.clone();
+    let th_fg = std::thread::spawn(move || {
+        let mut docs = st_fg.docs.lock().unwrap();
+        let port = st_fg.open_workspace_for_grant(&g_fg).unwrap();
+        let _ = docs.scoped(port.workspace()).forget("fg_doc").unwrap();
+    });
+    let th_rec = std::thread::spawn(move || {
+        let _ = reconcile_collection_uploads(&st_rec, &g_rec);
+    });
+    th_fg.join().unwrap();
+    th_rec.join().unwrap();
+    // Ensure forgotten state wins after second reconciliation and restart.
+    let _ = reconcile_collection_uploads(&state, &grant).unwrap();
+    drop(state);
+    let (state_fg_r, grant_fg_r) = open_node(&dir, "w_one", "alice");
+    let _ = reconcile_collection_uploads(&state_fg_r, &grant_fg_r).unwrap();
+    let (ep_fg_list, p_fg_list) =
+        find_entrypoint("HTTP", "GET", "/collections/fg_col/documents").unwrap();
+    let fg_list = dispatch_catalog_http_real(
+        &state_fg_r,
+        ep_fg_list,
+        p_fg_list,
+        None,
+        Some(&grant_fg_r),
+        b"",
+        now_ms(),
+    );
+    let fg_v: serde_json::Value = serde_json::from_str(&fg_list.body).unwrap();
+    assert_eq!(
+        fg_v["count"], 0,
+        "forgotten doc MUST NOT reappear in listing: {fg_v}"
+    );
+    let (ep_fg_q, p_fg_q) = find_entrypoint("HTTP", "POST", "/collections/fg_col/query").unwrap();
+    let fg_q = dispatch_catalog_http_real(
+        &state_fg_r,
+        ep_fg_q,
+        p_fg_q,
+        None,
+        Some(&grant_fg_r),
+        &serde_json::json!({"query": "secret ephemeral", "top_k": 5})
+            .to_string()
+            .into_bytes(),
+        now_ms(),
+    );
+    let fg_qv: serde_json::Value = serde_json::from_str(&fg_q.body).unwrap();
+    assert_eq!(
+        fg_qv["count"], 0,
+        "forgotten doc MUST NOT reappear in search: {fg_qv}"
+    );
+    {
+        let docs = state_fg_r.docs.lock().unwrap();
+        let port = state_fg_r.open_workspace_for_grant(&grant_fg_r).unwrap();
+        assert!(docs.read_scoped(&port.read_view()).is_forgotten("fg_doc"));
+        assert!(docs
+            .read_scoped(&port.read_view())
+            .read_pinned("fg_doc", 1)
+            .is_none());
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

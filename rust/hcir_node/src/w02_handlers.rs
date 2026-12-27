@@ -1267,12 +1267,36 @@ pub fn handle_collection_document_upload_with_stop(
     }
 
     // Step 3: atomically commit generation-pinned membership & clear ONLY the matching upload_id.
-    // On failure, NEVER forget/tombstone doc_id (that would destroy an older committed generation!).
+    // Hold `state.docs` lock continuously across the `is_forgotten` check AND the operational
+    // commit so a concurrent `forget` cannot interleave and resurrect a forgotten document!
     let cid_s = cid.to_string();
     let doc_id_s = doc_id.clone();
     let uid_fin = upload_id.clone();
     let dig_fin = span_digest.clone();
     let cdig_fin = content_digest.clone();
+    let step3_docs = state.docs.lock().unwrap_or_else(|e| e.into_inner());
+    let step3_forgotten = step3_docs
+        .read_scoped(&port.read_view())
+        .is_forgotten(&doc_id);
+    if step3_forgotten {
+        let uid_fg = upload_id.clone();
+        let dig_fg = span_digest.clone();
+        let _ = port.mutate_operational(move |ops| {
+            if let Some(cur) = ops.pending_collection_uploads.get_mut(&uid_fg) {
+                if cur.upload_id == uid_fg && cur.span_digest == dig_fg {
+                    cur.phase = CollectionUploadPhase::ConflictUnresolved;
+                    cur.last_error = Some("target document was forgotten before commit".into());
+                }
+            }
+            Ok(())
+        });
+        drop(step3_docs);
+        return HttpReply::json(
+            409,
+            "Conflict",
+            &serde_json::json!({"error": "target document was forgotten before commit", "upload_id": upload_id}),
+        );
+    }
     if let Err(e) = port.mutate_operational(move |ops| {
         if ops.deleted_collections.contains(&cid_s) {
             return Err(format!("collection {cid_s:?} was deleted before commit"));
@@ -1301,12 +1325,14 @@ pub fn handle_collection_document_upload_with_stop(
         }
         Ok(())
     }) {
+        drop(step3_docs);
         return HttpReply::json(
             500,
             "Internal Server Error",
             &serde_json::json!({"error": e, "upload_id": upload_id}),
         );
     }
+    drop(step3_docs);
     if matches!(
         stop_at,
         Some(CollectionUploadStop::AfterMembershipCommit | CollectionUploadStop::BeforeAck)
@@ -1382,8 +1408,11 @@ pub fn reconcile_collection_uploads(
             continue;
         }
 
+        // Hold `state.docs` lock continuously across the receipt/erasure check AND the
+        // operational membership commit so a concurrent `forget` cannot interleave and
+        // resurrect a forgotten document into collection listings or search!
+        let docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
         let (receipt_matches, active_gen, is_forgotten) = {
-            let docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
             let rv = port.read_view();
             let scoped = docs_guard.read_scoped(&rv);
             let forgotten = scoped.is_forgotten(&prep.doc_id);
@@ -1509,6 +1538,7 @@ pub fn reconcile_collection_uploads(
                 "unresolved",
             ))
         })?;
+        drop(docs_guard);
         match outcome {
             "recovered" => report.recovered += 1,
             "already_committed" => {}
