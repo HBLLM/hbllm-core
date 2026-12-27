@@ -128,9 +128,22 @@ def parse_cargo_log(
     cur_passed = 0
     cur_failed = 0
     cur_ignored = 0
+    tgt_obs_p = 0
+    tgt_obs_f = 0
+    tgt_obs_i = 0
+    tgt_ftr_p = 0
+    tgt_ftr_f = 0
+    tgt_ftr_i = 0
     passed_total = 0
     failed_total = 0
     ignored_total = 0
+
+    def _flush_target() -> None:
+        nonlocal count_mismatch, tgt_obs_p, tgt_obs_f, tgt_obs_i, tgt_ftr_p, tgt_ftr_f, tgt_ftr_i
+        if (tgt_obs_p, tgt_obs_f, tgt_obs_i) != (tgt_ftr_p, tgt_ftr_f, tgt_ftr_i):
+            count_mismatch = True
+        tgt_obs_p = tgt_obs_f = tgt_obs_i = 0
+        tgt_ftr_p = tgt_ftr_f = tgt_ftr_i = 0
 
     def _merge_status(prev: str | None, new: str) -> str:
         if prev == "FAILED" or new == "FAILED":
@@ -148,6 +161,8 @@ def parse_cargo_log(
         if s.startswith("Running "):
             if open_target:
                 truncated_targets += 1
+            if target_headers > 0:
+                _flush_target()
             current_identity = _normalize_target_identity(s, target_meta)
             open_target = True
             target_headers += 1
@@ -171,8 +186,9 @@ def parse_cargo_log(
                 )
                 if f_status == "FAILED" or f_fail > 0:
                     is_failed_footer = True
-                if f_pass != cur_passed or f_fail != cur_failed or f_ign != cur_ignored:
-                    count_mismatch = True
+                tgt_ftr_p += f_pass
+                tgt_ftr_f += f_fail
+                tgt_ftr_i += f_ign
             if is_failed_footer:
                 failed_footers += 1
             cur_passed = 0
@@ -191,12 +207,15 @@ def parse_cargo_log(
             continue
         if status_tok == "ok":
             cur_passed += 1
+            tgt_obs_p += 1
             passed_total += 1
         elif status_tok == "FAILED":
             cur_failed += 1
+            tgt_obs_f += 1
             failed_total += 1
         elif status_tok == "ignored":
             cur_ignored += 1
+            tgt_obs_i += 1
             ignored_total += 1
         if current_identity is None:
             pkg, tkind, tname, prof = ("unknown", "unknown", "unknown", "default")
@@ -241,6 +260,7 @@ def parse_cargo_log(
         else:
             outcomes[short_key] = "COLLISION_CONFLICT"
 
+    _flush_target()
     truncated = (
         open_target
         or truncated_targets > 0
