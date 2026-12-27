@@ -6,6 +6,7 @@
 pub mod auth;
 pub mod capability_port;
 pub mod config;
+pub mod doc_extract;
 pub mod entrypoints;
 pub mod ffi_bridge;
 pub mod hcir_handlers;
@@ -16,6 +17,7 @@ pub mod plugins;
 pub mod server;
 pub mod sqlite_reader;
 pub mod state_persist;
+pub mod w02_handlers;
 
 pub use auth::{
     require_permission, route_permission, AuthClaims, AuthError, AuthService, OidcClaims,
@@ -28,7 +30,10 @@ pub use entrypoints::{
     EntrypointDescriptor, EntrypointDisposition, ALL_211_ENTRYPOINTS,
 };
 pub use ffi_bridge::MobileRuntimeBridge;
-pub use hcir_handlers::{dispatch_catalog_http_real, HttpReply, InterventionRecord};
+pub use hcir_handlers::{
+    dispatch_catalog_http_real, dispatch_catalog_http_real_with_content_type, HttpReply,
+    InterventionRecord,
+};
 pub use large_io::{
     scoped_doc_key, AtomicDocumentStore, MigrationOwnershipMap, PinnedRead, PublishFaultPoint,
     ScopedDocumentPort, ScopedDocumentReader, SpanSearchHit, StagedDocument, UpgradeReport,

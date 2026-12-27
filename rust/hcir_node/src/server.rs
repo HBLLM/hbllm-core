@@ -30,7 +30,8 @@ use crate::entrypoints::{
     EntrypointDisposition,
 };
 use crate::hcir_handlers::{
-    base64_decode, dispatch_catalog_http_real, extract_chat_request, InterventionRecord,
+    base64_decode, dispatch_catalog_http_real_with_content_type, extract_chat_request,
+    InterventionRecord,
 };
 use crate::large_io::AtomicDocumentStore;
 use crate::network::FederationNode;
@@ -1512,6 +1513,7 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
     let mut bearer: Option<String> = None;
     let mut upgrade_hdr: Option<String> = None;
     let mut ws_key: Option<String> = None;
+    let mut content_type_hdr: Option<String> = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
@@ -1526,6 +1528,8 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
             let val = v.trim();
             if kl == "content-length" {
                 content_length = val.parse().unwrap_or(0);
+            } else if kl == "content-type" {
+                content_type_hdr = Some(val.to_string());
             } else if kl == "authorization" {
                 if let Some(tok) = val
                     .strip_prefix("Bearer ")
@@ -4217,12 +4221,13 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                         );
                     }
                 }
-                let reply = dispatch_catalog_http_real(
+                let reply = dispatch_catalog_http_real_with_content_type(
                     state,
                     ep,
                     path_params,
                     query,
                     claims_opt.as_ref(),
+                    content_type_hdr.as_deref(),
                     &body,
                     now_ms(),
                 );

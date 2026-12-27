@@ -189,6 +189,31 @@ pub fn dispatch_catalog_http_real(
     body: &[u8],
     now_ms: u64,
 ) -> HttpReply {
+    dispatch_catalog_http_real_with_content_type(
+        state,
+        ep,
+        path_params,
+        query,
+        claims,
+        None,
+        body,
+        now_ms,
+    )
+}
+
+/// Same as [`dispatch_catalog_http_real`] with the HTTP `Content-Type` header preserved
+/// for bounded `multipart/form-data` document uploads (`W02`).
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_catalog_http_real_with_content_type(
+    state: &NodeServerState,
+    ep: &EntrypointDescriptor,
+    path_params: BTreeMap<String, String>,
+    query: Option<&str>,
+    claims: Option<&VerifiedGrant>,
+    content_type_header: Option<&str>,
+    body: &[u8],
+    now_ms: u64,
+) -> HttpReply {
     // Explicitly retired non-core endpoints return 410 Gone (never fake 200 OK).
     if let EntrypointDisposition::RetiredNonCore { reason } = ep.disposition {
         return HttpReply::json(
@@ -204,10 +229,16 @@ pub fn dispatch_catalog_http_real(
         );
     }
 
-    let payload = match parse_catalog_json_body(body) {
-        Ok(v) => v,
-        Err(e) => {
-            return HttpReply::json(400, "Bad Request", &serde_json::json!({"error": e}));
+    let is_multipart = content_type_header
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"));
+    let payload = if is_multipart {
+        serde_json::json!({})
+    } else {
+        match parse_catalog_json_body(body) {
+            Ok(v) => v,
+            Err(e) => {
+                return HttpReply::json(400, "Bad Request", &serde_json::json!({"error": e}));
+            }
         }
     };
     let qparams = parse_query_params(query);
@@ -267,6 +298,41 @@ pub fn dispatch_catalog_http_real(
         return HttpReply::json(403, "Forbidden", &serde_json::json!({"error": e}));
     }
     let key = grant.key();
+
+    // ── W02 Exact-Path Overrides (prevent unsafe alias collapse) ────────────
+    match (ep.method, ep.path_or_symbol) {
+        ("GET", "/api/memory/stats") => {
+            return crate::w02_handlers::handle_memory_stats(state, grant)
+        }
+        ("POST", "/api/memory/browse") => {
+            let sf = extract_str(&payload, &["session_id"]);
+            return crate::w02_handlers::handle_memory_browse(
+                state, grant, sf, &qparams, &payload, 20,
+            );
+        }
+        ("POST", "/api/memory/search") => {
+            return crate::w02_handlers::handle_memory_search(state, grant, &payload);
+        }
+        ("POST", "/api/memory/forget") => {
+            return crate::w02_handlers::handle_memory_forget_isolated(state, grant, &payload);
+        }
+        ("GET", "/api/memory/export") => {
+            let sf = qparams.get("session_id").map(String::as_str);
+            return crate::w02_handlers::handle_memory_browse(
+                state, grant, sf, &qparams, &payload, 1000,
+            );
+        }
+        ("GET", "/api/knowledge-graph/entities") => {
+            return crate::w02_handlers::handle_kg_entities(state, grant, &qparams);
+        }
+        ("GET", "/api/knowledge-graph/stats") => {
+            return crate::w02_handlers::handle_kg_stats(state, grant);
+        }
+        ("POST", "/api/knowledge-graph/neighbors") => {
+            return crate::w02_handlers::handle_kg_neighbors(state, grant, &payload);
+        }
+        _ => {}
+    }
 
     match (ep.method, canonical_path) {
         // ── Chat / Turn / Streaming Aliases ─────────────────────────────────
@@ -773,63 +839,13 @@ pub fn dispatch_catalog_http_real(
                 .get("collection_id")
                 .map(String::as_str)
                 .unwrap_or("default");
-            let doc_id = extract_str(&payload, &["doc_id", "id"]).unwrap_or("");
-            if doc_id.is_empty() {
-                return HttpReply::json(
-                    400,
-                    "Bad Request",
-                    &serde_json::json!({"error": "doc_id required"}),
-                );
-            }
-            let spans: Vec<String> = payload
-                .get("spans")
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(str::to_string))
-                        .collect()
-                })
-                .or_else(|| {
-                    extract_str(&payload, &["text", "content"]).map(|t| vec![t.to_string()])
-                })
-                .unwrap_or_default();
-            let mut port = match open_port(state, grant) {
-                Ok(p) => p,
-                Err(e) => {
-                    return HttpReply::json(
-                        500,
-                        "Internal Server Error",
-                        &serde_json::json!({"error": e}),
-                    )
-                }
-            };
-            let gen = {
-                let mut docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
-                let mut scoped = docs_guard.scoped(port.workspace());
-                match scoped.publish(doc_id, None, spans, vec![], None) {
-                    Ok(g) => g,
-                    Err(e) => {
-                        return HttpReply::json(409, "Conflict", &serde_json::json!({"error": e}))
-                    }
-                }
-            };
-            if let Err(e) = port.mutate_operational(|ops| {
-                ops.collections
-                    .entry(cid.to_string())
-                    .or_default()
-                    .insert(doc_id.to_string());
-                Ok(())
-            }) {
-                return HttpReply::json(
-                    500,
-                    "Internal Server Error",
-                    &serde_json::json!({"error": e}),
-                );
-            }
-            HttpReply::json(
-                200,
-                "OK",
-                &serde_json::json!({"collection_id": cid, "doc_id": doc_id, "generation": gen}),
+            crate::w02_handlers::handle_collection_document_upload(
+                state,
+                grant,
+                cid,
+                content_type_header,
+                body,
+                if is_multipart { None } else { Some(&payload) },
             )
         }
         ("GET", "/collections/{collection_id}/documents") => {
@@ -920,32 +936,11 @@ pub fn dispatch_catalog_http_real(
             )
         }
         ("GET", "/collections/{collection_id}/conflicts") => {
-            let port = match open_port(state, grant) {
-                Ok(p) => p,
-                Err(e) => {
-                    return HttpReply::json(
-                        500,
-                        "Internal Server Error",
-                        &serde_json::json!({"error": e}),
-                    )
-                }
-            };
-            let engine = match port.reasoning_engine() {
-                Ok(r) => r,
-                Err(e) => {
-                    return HttpReply::json(
-                        500,
-                        "Internal Server Error",
-                        &serde_json::json!({"error": e}),
-                    )
-                }
-            };
-            let conflicts = engine.detect_contradictions();
-            HttpReply::json(
-                200,
-                "OK",
-                &serde_json::json!({"conflicts": conflicts, "count": conflicts.len()}),
-            )
+            let cid = path_params
+                .get("collection_id")
+                .map(String::as_str)
+                .unwrap_or("default");
+            crate::w02_handlers::handle_collection_conflicts(state, grant, cid, &qparams)
         }
         ("POST", "/conflicts/{conflict_id}/escalate") => {
             let cid = path_params.get("conflict_id").cloned().unwrap_or_default();
@@ -1785,42 +1780,8 @@ pub fn dispatch_catalog_http_real(
             )
         }
         (_, "/memory/{session_id}") => {
-            let port = match open_port(state, grant) {
-                Ok(p) => p,
-                Err(e) => {
-                    return HttpReply::json(
-                        500,
-                        "Internal Server Error",
-                        &serde_json::json!({"error": e}),
-                    )
-                }
-            };
-            let view = port.read_view();
-            let snap = match view.snapshot() {
-                Ok(s) => s,
-                Err(e) => {
-                    return HttpReply::json(
-                        500,
-                        "Internal Server Error",
-                        &serde_json::json!({"error": format!("{e:?}")}),
-                    )
-                }
-            };
-            let docs = state
-                .docs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .read_scoped(&view)
-                .list_docs();
-            HttpReply::json(
-                200,
-                "OK",
-                &serde_json::json!({
-                    "node_count": snap.node_count(),
-                    "edge_count": snap.edge_count(),
-                    "documents": docs,
-                }),
-            )
+            let sid = path_params.get("session_id").map(String::as_str);
+            crate::w02_handlers::handle_memory_browse(state, grant, sid, &qparams, &payload, 100)
         }
         ("POST", "/feedback") => {
             let intent = serde_json::from_value::<PendingIntent>(
@@ -1978,42 +1939,7 @@ pub fn dispatch_catalog_http_real(
 
         // ── Personalization & Task Proposals ────────────────────────────────
         ("GET", "/personalization/profile") => {
-            let pref_key = qparams.get("key").map(String::as_str).unwrap_or("default");
-            let port = match open_port(state, grant) {
-                Ok(p) => p,
-                Err(e) => {
-                    return HttpReply::json(
-                        500,
-                        "Internal Server Error",
-                        &serde_json::json!({"error": e}),
-                    )
-                }
-            };
-            let pref = match port.get_preference(pref_key) {
-                Ok(p) => p,
-                Err(e) => {
-                    return HttpReply::json(
-                        500,
-                        "Internal Server Error",
-                        &serde_json::json!({"error": e}),
-                    )
-                }
-            };
-            let emotion = match port.get_emotion() {
-                Ok(em) => em,
-                Err(e) => {
-                    return HttpReply::json(
-                        500,
-                        "Internal Server Error",
-                        &serde_json::json!({"error": e}),
-                    )
-                }
-            };
-            HttpReply::json(
-                200,
-                "OK",
-                &serde_json::json!({"preference": pref, "emotion": emotion}),
-            )
+            crate::w02_handlers::handle_profile_get(state, grant, &qparams)
         }
         ("PATCH", "/personalization/profile") => {
             let pref_key = extract_str(&payload, &["key"]).unwrap_or("default");
@@ -2040,31 +1966,7 @@ pub fn dispatch_catalog_http_real(
             }
         }
         ("DELETE", "/personalization/profile") => {
-            let mut port = match open_port(state, grant) {
-                Ok(p) => p,
-                Err(e) => {
-                    return HttpReply::json(
-                        500,
-                        "Internal Server Error",
-                        &serde_json::json!({"error": e}),
-                    )
-                }
-            };
-            if let Err(e) = port.mutate_operational(|ops| {
-                ops.emotion = None;
-                Ok(())
-            }) {
-                return HttpReply::json(
-                    500,
-                    "Internal Server Error",
-                    &serde_json::json!({"error": e}),
-                );
-            }
-            HttpReply::json(
-                200,
-                "OK",
-                &serde_json::json!({"cleared": true, "tenant_id": key.tenant_id}),
-            )
+            crate::w02_handlers::handle_profile_reset(state, grant, &qparams, &payload)
         }
         ("POST", "/v1/tasks/propose") => {
             let out = state.execute_capability(

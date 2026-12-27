@@ -398,7 +398,85 @@ impl ScopedWorkspacePort {
         let Some(n) = node else {
             return Ok(None);
         };
+        if n.lifecycle != "ACTIVE" {
+            return Ok(None);
+        }
         node_to_preference(&n, self.rt.partition()).map(Some)
+    }
+
+    /// List all active scoped preferences stored in this workspace's graph (`W02`).
+    pub fn list_preferences(&self) -> Result<Vec<PreferenceEntry>, String> {
+        let snap = self.read_view().snapshot().map_err(|e| format!("{e:?}"))?;
+        let mut out = Vec::new();
+        for node in snap.nodes.values() {
+            if node.id.starts_with("pref:") && node.lifecycle == "ACTIVE" {
+                if let Ok(entry) = node_to_preference(node, self.rt.partition()) {
+                    out.push(entry);
+                }
+            }
+        }
+        out.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(out)
+    }
+
+    /// Reset scoped preference node(s) atomically with optional revision CAS (`W02`).
+    /// Never removes unrelated graph nodes, claims, skills, or emotion state.
+    pub fn reset_preferences(
+        &mut self,
+        dimension: Option<&str>,
+        expected_revision: Option<u64>,
+    ) -> Result<(usize, u64), KernelError> {
+        crate::auth::require_permission(&self.grant, crate::auth::OperationPermission::GraphWrite)
+            .map_err(|_| KernelError::Denied)?;
+        let grant = self.grant.clone();
+        let verifier = self.auth_verifier.clone();
+        let dim = dimension.map(str::to_string);
+        self.rt.transact_graph_and_extension_with_rev(
+            WORKSPACE_STATE_EXT_KEY,
+            move |base_rev, graph, _prev_ext| {
+                verifier(&grant, crate::auth::OperationPermission::GraphWrite)?;
+                if let Some(exp) = expected_revision {
+                    if base_rev != exp {
+                        return Err(KernelError::StaleRevision);
+                    }
+                }
+                let targets: Vec<String> = match &dim {
+                    Some(k) => {
+                        let nid = preference_node_id(k);
+                        if graph
+                            .nodes
+                            .get(&nid)
+                            .is_some_and(|n| n.lifecycle == "ACTIVE")
+                        {
+                            vec![nid]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    None => graph
+                        .nodes
+                        .iter()
+                        .filter(|(id, n)| id.starts_with("pref:") && n.lifecycle == "ACTIVE")
+                        .map(|(id, _)| id.clone())
+                        .collect(),
+                };
+                let mut next = graph.clone();
+                let removed = targets.len();
+                for nid in targets {
+                    if let Some(mut node) = next.nodes.get(&nid).cloned() {
+                        node.lifecycle = "RETRACTED".to_string();
+                        next = next.with_node_added(node);
+                    }
+                }
+                let rev_after = if removed > 0 {
+                    *graph = next;
+                    base_rev.saturating_add(1)
+                } else {
+                    base_rev
+                };
+                Ok((None, (removed, rev_after)))
+            },
+        )
     }
 
     pub fn set_emotion(

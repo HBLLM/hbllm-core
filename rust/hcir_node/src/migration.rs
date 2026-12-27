@@ -8,17 +8,18 @@
 //! 5. Idempotent double-replay (zero extra writes on second pass).
 //! 6. Reversible rollback preserving original source untouched.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
-use hbllm_hcir_cognition::hbllm_hcir_graph::FastNode;
-use hbllm_hcir_kernel::{LegacyAliasMap, Partition, SymbolId, WorkspaceRuntime};
+use hbllm_hcir_cognition::hbllm_hcir_graph::{FastEdge, FastNode};
+use hbllm_hcir_cognition::{claim_to_graph_ops, preference_to_node, ClaimEntry};
+use hbllm_hcir_kernel::{LegacyAliasMap, Partition, PreferenceEntry, SymbolId, WorkspaceRuntime};
 use serde::{Deserialize, Serialize};
 
 use crate::large_io::AtomicDocumentStore;
 use crate::sqlite_reader::SqliteReader;
-use crate::state_persist::WORKSPACE_STATE_EXT_KEY;
+use crate::state_persist::{WorkspaceOperationalState, WORKSPACE_STATE_EXT_KEY};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LegacySourceRecord {
@@ -345,10 +346,45 @@ impl DataMigrationEngine {
         let mut migrated_count = 0usize;
         let mut quarantined_count = 0usize;
         let mut writes = 0usize;
+        let existing_collections: BTreeMap<String, BTreeSet<String>> = runtime
+            .optional_extensions()
+            .ok()
+            .and_then(|exts| exts.get(WORKSPACE_STATE_EXT_KEY).cloned())
+            .and_then(|raw| serde_json::from_str::<WorkspaceOperationalState>(&raw).ok())
+            .map(|ops| ops.collections)
+            .unwrap_or_default();
         let mut digest_entries: BTreeMap<String, String> = BTreeMap::new();
         let mut staged_nodes: Vec<FastNode> = Vec::new();
+        let mut staged_edges: Vec<FastEdge> = Vec::new();
+        let mut staged_collections: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
-        for table in snap.tables {
+        // Sort tables into strict dependency order (`W02`):
+        // 0: tombstones -> 1: docs/spans -> 2: typed nodes & collections -> 3: typed edges -> 4: remaining.
+        let mut ordered_tables = snap.tables;
+        ordered_tables.sort_by_key(|t| match t.name.as_str() {
+            "large_io_doc_tombstones" => 0u8,
+            "hcir_documents" | "hcir_spans" | "hybrid_spans" => 1,
+            "voice_preferences"
+            | "owner_rules"
+            | "hcir_claims"
+            | "ontology_source_support"
+            | "lexical_entries"
+            | "dictionary"
+            | "surface_forms"
+            | "transliterations"
+            | "lexical_senses"
+            | "hcir_evidence_collections"
+            | "hcir_evidence_conflicts"
+            | "permission_grants"
+            | "role_assignments"
+            | "permission_audit" => 2,
+            "hypernym_edges" | "semantic_relations" | "concept_alignments" | "hcir_edges_index" => {
+                3
+            }
+            _ => 4,
+        });
+
+        for table in ordered_tables {
             let disp = classify_sql_table(&table.name);
             table_inventory.push(SqliteTableInventory {
                 table: table.name.clone(),
@@ -393,6 +429,7 @@ impl DataMigrationEngine {
                     .get("id")
                     .or_else(|| row.values.get("doc_id"))
                     .or_else(|| row.values.get("concept_id"))
+                    .or_else(|| row.values.get("claim_id"))
                     .or_else(|| row.values.get("key"))
                     .or_else(|| row.values.get("node_id"))
                     .map(|v| v.to_lossless_string())
@@ -405,6 +442,7 @@ impl DataMigrationEngine {
                     .to_hex()
                     .to_string();
 
+                // Pass 0: tombstones applied BEFORE documents are ever exposed.
                 if table.name == "large_io_doc_tombstones" {
                     let doc_id = row
                         .values
@@ -425,6 +463,7 @@ impl DataMigrationEngine {
                     continue;
                 }
 
+                // Pass 1: documents & spans (never resurrect tombstoned docs).
                 if matches!(
                     table.name.as_str(),
                     "hcir_documents" | "hcir_spans" | "hybrid_spans"
@@ -481,6 +520,284 @@ impl DataMigrationEngine {
                     continue;
                 }
 
+                // Pass 2a: never auto-promote legacy grants/roles — quarantine explicitly!
+                if matches!(
+                    table.name.as_str(),
+                    "permission_grants" | "role_assignments" | "permission_audit"
+                ) {
+                    quarantined_count += 1;
+                    let q_id = format!("migrated_quarantine_grants:{legacy_id}");
+                    let exists = runtime
+                        .workspace()
+                        .read_view()
+                        .get_node(&q_id)
+                        .map_err(|e| format!("{e:?}"))?;
+                    if exists.is_none() {
+                        let mut props = HashMap::new();
+                        props.insert("legacy_id".to_string(), legacy_id);
+                        props.insert("requires_regrant".to_string(), "true".to_string());
+                        props.insert("payload".to_string(), payload);
+                        props.insert("digest".to_string(), digest.clone());
+                        staged_nodes.push(FastNode {
+                            id: q_id,
+                            node_type: "quarantined_grant".to_string(),
+                            lifecycle: "QUARANTINED".to_string(),
+                            properties: props,
+                            created_at: watermark as f64,
+                        });
+                        writes += 1;
+                    }
+                    continue;
+                }
+
+                // Pass 2b: typed preferences readable by `port.get_preference`.
+                if matches!(table.name.as_str(), "voice_preferences" | "owner_rules") {
+                    let Some(pk) = row
+                        .values
+                        .get("key")
+                        .or_else(|| row.values.get("pref_key"))
+                        .or_else(|| row.values.get("rule_id"))
+                        .or_else(|| row.values.get("id"))
+                        .map(|v| v.to_lossless_string())
+                        .filter(|s| !s.is_empty())
+                    else {
+                        quarantined_count += 1;
+                        continue;
+                    };
+                    let val = row
+                        .values
+                        .get("value")
+                        .or_else(|| row.values.get("rule_text"))
+                        .or_else(|| row.values.get("payload"))
+                        .map(|v| v.to_lossless_string())
+                        .unwrap_or_else(|| payload.clone());
+                    let entry = PreferenceEntry {
+                        partition: partition.clone(),
+                        key: pk.clone(),
+                        value: val,
+                        metadata: BTreeMap::from([(
+                            "source_table".to_string(),
+                            table.name.clone(),
+                        )]),
+                        revision: 1,
+                    };
+                    let node = preference_to_node(&entry)?;
+                    let exists = runtime
+                        .workspace()
+                        .read_view()
+                        .get_node(&node.id)
+                        .map_err(|e| format!("{e:?}"))?;
+                    if let Some(prev) = exists {
+                        if prev.properties.get("pref_value") == node.properties.get("pref_value") {
+                            migrated_count += 1;
+                            digest_entries.insert(node.id, digest);
+                        } else {
+                            quarantined_count += 1;
+                        }
+                        continue;
+                    }
+                    digest_entries.insert(node.id.clone(), digest);
+                    staged_nodes.push(node);
+                    migrated_count += 1;
+                    writes += 1;
+                    continue;
+                }
+
+                // Pass 2c: typed claims readable by `port.reasoning_engine()`.
+                // If structured `(subject, predicate, object)` columns (or JSON payload) exist,
+                // import as a typed `claim_node`; legacy opaque `payload` blobs fall through to
+                // archival `sym:*` node preservation (never dropped).
+                if table.name == "hcir_claims" {
+                    let json_payload: Option<serde_json::Value> = row
+                        .values
+                        .get("payload")
+                        .and_then(|v| v.as_text())
+                        .and_then(|s| serde_json::from_str(s).ok());
+                    let triple = (
+                        row.values
+                            .get("subject")
+                            .and_then(|v| v.as_text())
+                            .or_else(|| {
+                                json_payload
+                                    .as_ref()
+                                    .and_then(|j| j.get("subject").and_then(|v| v.as_str()))
+                            }),
+                        row.values
+                            .get("predicate")
+                            .and_then(|v| v.as_text())
+                            .or_else(|| {
+                                json_payload
+                                    .as_ref()
+                                    .and_then(|j| j.get("predicate").and_then(|v| v.as_str()))
+                            }),
+                        row.values
+                            .get("object")
+                            .and_then(|v| v.as_text())
+                            .or_else(|| {
+                                json_payload
+                                    .as_ref()
+                                    .and_then(|j| j.get("object").and_then(|v| v.as_str()))
+                            }),
+                    );
+                    if let (Some(subj), Some(pred), Some(obj)) = triple {
+                        let neg = row
+                            .values
+                            .get("negated")
+                            .map(|v| {
+                                v.as_text() == Some("1")
+                                    || v.as_text() == Some("true")
+                                    || v.to_lossless_string() == "1"
+                            })
+                            .or_else(|| {
+                                json_payload
+                                    .as_ref()
+                                    .and_then(|j| j.get("negated").and_then(|v| v.as_bool()))
+                            })
+                            .unwrap_or(false);
+                        let conf = row
+                            .values
+                            .get("confidence")
+                            .and_then(|v| v.to_lossless_string().parse::<f64>().ok())
+                            .or_else(|| {
+                                json_payload
+                                    .as_ref()
+                                    .and_then(|j| j.get("confidence").and_then(|v| v.as_f64()))
+                            })
+                            .filter(|x| x.is_finite() && (0.0..=1.0).contains(x))
+                            .unwrap_or(0.8);
+                        let src = row
+                            .values
+                            .get("source_id")
+                            .or_else(|| row.values.get("doc_id"))
+                            .map(|v| v.to_lossless_string())
+                            .unwrap_or_else(|| "sqlite_import".into());
+                        let claim = ClaimEntry {
+                            claim_id: row_key.clone(),
+                            subject: subj.to_string(),
+                            predicate: pred.to_string(),
+                            object: obj.to_string(),
+                            negated: neg,
+                            epistemic_confidence: conf,
+                            source_id: src,
+                        };
+                        let (cnode, cedges) = claim_to_graph_ops(&claim)?;
+                        let exists = runtime
+                            .workspace()
+                            .read_view()
+                            .get_node(&cnode.id)
+                            .map_err(|e| format!("{e:?}"))?;
+                        if exists.is_some() {
+                            migrated_count += 1;
+                            digest_entries.insert(cnode.id, digest);
+                            continue;
+                        }
+                        digest_entries.insert(cnode.id.clone(), digest);
+                        staged_nodes.push(cnode);
+                        staged_edges.extend(cedges);
+                        migrated_count += 1;
+                        writes += 1;
+                        continue;
+                    } else if !row.values.contains_key("payload") {
+                        quarantined_count += 1;
+                        continue;
+                    }
+                }
+
+                // Pass 2d: collection membership rows populate `ops.collections`.
+                if table.name == "hcir_evidence_collections" {
+                    let cid = row
+                        .values
+                        .get("collection_id")
+                        .or_else(|| row.values.get("id"))
+                        .map(|v| v.to_lossless_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "default".into());
+                    let doc_id_opt = row
+                        .values
+                        .get("doc_id")
+                        .map(|v| v.to_lossless_string())
+                        .filter(|s| !s.is_empty());
+                    let already_member = doc_id_opt.as_ref().is_some_and(|d| {
+                        existing_collections
+                            .get(&cid)
+                            .is_some_and(|set| set.contains(d))
+                    });
+                    if !already_member {
+                        let entry = staged_collections.entry(cid.clone()).or_default();
+                        if doc_id_opt.is_some_and(|d| entry.insert(d)) {
+                            writes += 1;
+                        }
+                    }
+                    migrated_count += 1;
+                    digest_entries.insert(format!("collection:{cid}:{row_key}"), digest);
+                    continue;
+                }
+
+                // Pass 3: typed semantic/hypernym/concept edges readable by knowledge browser.
+                if matches!(
+                    table.name.as_str(),
+                    "hypernym_edges"
+                        | "semantic_relations"
+                        | "concept_alignments"
+                        | "hcir_edges_index"
+                ) {
+                    let src = row
+                        .values
+                        .get("source")
+                        .or_else(|| row.values.get("src"))
+                        .or_else(|| row.values.get("child"))
+                        .or_else(|| row.values.get("from_id"))
+                        .map(|v| v.to_lossless_string())
+                        .filter(|s| !s.is_empty());
+                    let tgt = row
+                        .values
+                        .get("target")
+                        .or_else(|| row.values.get("dst"))
+                        .or_else(|| row.values.get("parent"))
+                        .or_else(|| row.values.get("to_id"))
+                        .map(|v| v.to_lossless_string())
+                        .filter(|s| !s.is_empty());
+                    let (Some(s), Some(t)) = (src, tgt) else {
+                        quarantined_count += 1;
+                        continue;
+                    };
+                    let rel = row
+                        .values
+                        .get("relation")
+                        .or_else(|| row.values.get("edge_type"))
+                        .and_then(|v| v.as_text())
+                        .unwrap_or(match table.name.as_str() {
+                            "hypernym_edges" => "is_a",
+                            "concept_alignments" => "aligned_with",
+                            _ => "related_to",
+                        });
+                    let edge_id = format!("migrated_edge:{}:{row_key}", table.name);
+                    let snap_cur = runtime
+                        .workspace()
+                        .read_view()
+                        .snapshot()
+                        .map_err(|e| format!("{e:?}"))?;
+                    if snap_cur.edges.contains_key(&edge_id) {
+                        migrated_count += 1;
+                        digest_entries.insert(edge_id, digest);
+                        continue;
+                    }
+                    staged_edges.push(FastEdge {
+                        id: edge_id.clone(),
+                        edge_type: rel.to_string(),
+                        sources: vec![s],
+                        targets: vec![t],
+                        weight: 1.0,
+                        properties: HashMap::from([("source_table".into(), table.name.clone())]),
+                        created_at: watermark as f64,
+                    });
+                    digest_entries.insert(edge_id, digest);
+                    migrated_count += 1;
+                    writes += 1;
+                    continue;
+                }
+
+                // Remaining recognized rows (including lexical tables): typed opaque node.
                 let hash = blake3::hash(
                     format!("{}|{}|{}", target_tenant, target_ws, legacy_id).as_bytes(),
                 );
@@ -519,9 +836,21 @@ impl DataMigrationEngine {
                 props.insert("digest".to_string(), digest.clone());
                 props.insert("source_table".to_string(), table.name.clone());
                 props.insert("watermark".to_string(), watermark.to_string());
+                let node_type = if matches!(
+                    table.name.as_str(),
+                    "lexical_entries"
+                        | "dictionary"
+                        | "surface_forms"
+                        | "transliterations"
+                        | "lexical_senses"
+                ) {
+                    "lexical_entry".to_string()
+                } else {
+                    format!("migrated:{}", table.name)
+                };
                 staged_nodes.push(FastNode {
                     id: opaque_id.clone(),
-                    node_type: format!("migrated:{}", table.name),
+                    node_type,
                     lifecycle: "ACTIVE".to_string(),
                     properties: props,
                     created_at: watermark as f64,
@@ -532,13 +861,33 @@ impl DataMigrationEngine {
             }
         }
 
-        if !staged_nodes.is_empty() {
+        if !staged_nodes.is_empty() || !staged_edges.is_empty() || !staged_collections.is_empty() {
             runtime
-                .transact_graph_and_extension(WORKSPACE_STATE_EXT_KEY, |graph, _prev_ext| {
+                .transact_graph_and_extension(WORKSPACE_STATE_EXT_KEY, |graph, prev_ext| {
+                    let mut next = graph.clone();
                     for node in staged_nodes {
-                        *graph = graph.with_node_added(node);
+                        next = next.with_node_added(node);
                     }
-                    Ok((None, ()))
+                    for edge in staged_edges {
+                        next = next.with_edge_added(edge);
+                    }
+                    *graph = next;
+                    if !staged_collections.is_empty() {
+                        let mut ops: WorkspaceOperationalState = match prev_ext {
+                            Some(raw) => serde_json::from_str(raw).map_err(|e| {
+                                hbllm_hcir_kernel::KernelError::Codec(e.to_string())
+                            })?,
+                            None => WorkspaceOperationalState::default(),
+                        };
+                        for (cid, doc_ids) in staged_collections {
+                            ops.collections.entry(cid).or_default().extend(doc_ids);
+                        }
+                        let encoded = serde_json::to_string(&ops)
+                            .map_err(|e| hbllm_hcir_kernel::KernelError::Codec(e.to_string()))?;
+                        Ok((Some(encoded), ()))
+                    } else {
+                        Ok((None, ()))
+                    }
                 })
                 .map_err(|e| format!("{e:?}"))?;
         }
