@@ -97,6 +97,37 @@ def _normalize_target_identity(
 _FOOTER_COUNTS_RE = re.compile(
     r"^test result: (ok|FAILED)\.\s+(\d+) passed;\s+(\d+) failed;\s+(\d+) ignored"
 )
+_FILTERED_OUT_RE = re.compile(r";\s*(\d+)\s+filtered out")
+_RUNNING_BANNER_RE = re.compile(r"^running\s+(\d+)\s+tests?$")
+_DOC_TESTS_RE = re.compile(r"^Doc-tests\s+(\S+)$")
+_CARGO_PKG_NAME_RE = re.compile(r'^\s*name\s*=\s*"([^"]+)"', re.MULTILINE)
+
+
+def build_rust_target_meta(repo_root: pathlib.Path = ROOT) -> dict[str, tuple[str, str, str]]:
+    """Map unambiguous integration test binary stems to `(package, 'tests', target_name)`."""
+    meta: dict[str, tuple[str, str, str]] = {}
+    ambiguous: set[str] = set()
+    rust_root = repo_root / "rust"
+    if not rust_root.is_dir():
+        return meta
+    for cargo_toml in sorted(rust_root.glob("*/Cargo.toml")):
+        m = _CARGO_PKG_NAME_RE.search(cargo_toml.read_text(encoding="utf-8", errors="ignore"))
+        if not m:
+            continue
+        pkg = m.group(1)
+        tests_dir = cargo_toml.parent / "tests"
+        if not tests_dir.is_dir():
+            continue
+        for tf in sorted(tests_dir.glob("*.rs")):
+            stem = tf.stem
+            if stem in ambiguous:
+                continue
+            if stem in meta and meta[stem][0] != pkg:
+                meta.pop(stem, None)
+                ambiguous.add(stem)
+                continue
+            meta[stem] = (pkg, "tests", stem)
+    return meta
 
 
 def parse_cargo_log(
@@ -104,14 +135,16 @@ def parse_cargo_log(
     *,
     target_meta: dict[str, tuple[str, str, str]] | None = None,
 ) -> tuple[dict[str, str], dict[str, Any]]:
-    """Parse `cargo test` output preserving package/target/profile identity (`Section 4A`).
+    """Parse `cargo test` output preserving package/target/profile identity and ordering.
 
     Rules:
     - Never collapses distinct binaries sharing `src/lib.rs` onto one key.
     - Rejects ambiguous short references (`AMBIGUOUS_COLLISION`) even when all candidates pass.
+    - Enforces strict Cargo output ordering (`Running ...` -> `running N test(s)` -> `test ...`
+      -> `test result: ...`), flagging `ordering_error=True` on out-of-order lines.
+    - Sums observed vs footer counts per `Running ...` target so nested aborting/passing child
+      test runners stay accurate while forged/mismatched footers set `count_mismatch=True`.
     - `FAILED` wins over `ignored`, which wins over `ok`.
-    - Detects zero-test logs, truncated logs (missing `test result:` footer), failed command
-      summaries, footer count mismatches, and unparseable output lines.
     """
     text = path.read_text(encoding="utf-8", errors="ignore")
     outcomes: dict[str, str] = {}
@@ -125,6 +158,8 @@ def parse_cargo_log(
     failed_footers = 0
     unparseable_lines = 0
     count_mismatch = False
+    ordering_errors: list[str] = []
+    running_stack: list[int] = []
     cur_passed = 0
     cur_failed = 0
     cur_ignored = 0
@@ -144,6 +179,7 @@ def parse_cargo_log(
             count_mismatch = True
         tgt_obs_p = tgt_obs_f = tgt_obs_i = 0
         tgt_ftr_p = tgt_ftr_f = tgt_ftr_i = 0
+        running_stack.clear()
 
     def _merge_status(prev: str | None, new: str) -> str:
         if prev == "FAILED" or new == "FAILED":
@@ -154,29 +190,43 @@ def parse_cargo_log(
             return new
         return prev if prev != "ok" else new
 
-    for raw in text.splitlines():
+    for lineno, raw in enumerate(text.splitlines(), start=1):
         s = raw.strip()
         if not s:
             continue
-        if s.startswith("Running "):
+        dt_m = _DOC_TESTS_RE.match(s)
+        if s.startswith("Running ") or dt_m:
             if open_target:
                 truncated_targets += 1
             if target_headers > 0:
                 _flush_target()
-            current_identity = _normalize_target_identity(s, target_meta)
+            if dt_m:
+                crate = dt_m.group(1)
+                current_identity = (crate, "doctests", crate, "default")
+            else:
+                current_identity = _normalize_target_identity(s, target_meta)
             open_target = True
             target_headers += 1
             cur_passed = 0
             cur_failed = 0
             cur_ignored = 0
             continue
+        rb_m = _RUNNING_BANNER_RE.match(s)
+        if rb_m:
+            if current_identity is None:
+                ordering_errors.append(f"line {lineno}: running_banner_before_target_header")
+            elif not open_target:
+                ordering_errors.append(f"line {lineno}: running_banner_after_target_closed")
+            else:
+                running_stack.append(int(rb_m.group(1)))
+            continue
         if s.startswith("test result:"):
             result_footers += 1
-            open_target = False
             is_failed_footer = "FAILED" in s
             m = _FOOTER_COUNTS_RE.match(s)
             if not m:
                 unparseable_lines += 1
+                f_pass = f_fail = f_ign = 0
             else:
                 f_status, f_pass, f_fail, f_ign = (
                     m.group(1),
@@ -189,6 +239,31 @@ def parse_cargo_log(
                 tgt_ftr_p += f_pass
                 tgt_ftr_f += f_fail
                 tgt_ftr_i += f_ign
+            filt_m = _FILTERED_OUT_RE.search(s)
+            filtered_out = int(filt_m.group(1)) if filt_m else 0
+            footer_total = f_pass + f_fail + f_ign
+            if current_identity is None:
+                ordering_errors.append(f"line {lineno}: footer_before_running_header")
+            elif not open_target:
+                ordering_errors.append(f"line {lineno}: footer_after_target_closed")
+            elif not running_stack:
+                ordering_errors.append(f"line {lineno}: footer_without_matching_running_banner")
+            elif running_stack[-1] == footer_total:
+                running_stack.pop()
+                if not running_stack:
+                    open_target = False
+            elif filtered_out == 0 and footer_total in running_stack:
+                # Outer target finished cleanly after an aborting child runner exited without a footer.
+                idx = len(running_stack) - 1 - running_stack[::-1].index(footer_total)
+                del running_stack[idx:]
+                if not running_stack:
+                    open_target = False
+            else:
+                ordering_errors.append(f"line {lineno}: footer_count_mismatch_with_running_banner")
+                count_mismatch = True
+                running_stack.pop()
+                if not running_stack:
+                    open_target = False
             if is_failed_footer:
                 failed_footers += 1
             cur_passed = 0
@@ -199,6 +274,12 @@ def parse_cargo_log(
             if s.startswith("error:") and "could not compile" in s:
                 failed_footers += 1
             continue
+        if current_identity is None:
+            ordering_errors.append(f"line {lineno}: test_line_before_running_header")
+        elif not open_target:
+            ordering_errors.append(f"line {lineno}: test_line_after_target_closed")
+        elif not running_stack:
+            ordering_errors.append(f"line {lineno}: test_line_before_running_banner")
         left, right = s[5:].split(" ... ", 1)
         name = left.strip()
         status_tok = right.strip().split()[0] if right.strip() else ""
@@ -274,6 +355,8 @@ def parse_cargo_log(
         "truncated_targets": truncated_targets,
         "failed_footers": failed_footers,
         "count_mismatch": count_mismatch,
+        "ordering_error": bool(ordering_errors),
+        "ordering_errors": ordering_errors[:25],
         "passed_total": passed_total,
         "failed_total": failed_total,
         "ignored_total": ignored_total,
@@ -428,6 +511,10 @@ def validate_all(
                 errors.append("strict_release rejected cargo log containing FAILED summary")
             if log_diagnostics.get("count_mismatch"):
                 errors.append("strict_release rejected cargo log with footer count mismatch")
+            if log_diagnostics.get("ordering_error"):
+                errors.append(
+                    f"strict_release rejected cargo log ordering error: {log_diagnostics.get('ordering_errors')}"
+                )
             if log_diagnostics.get("unparseable_lines", 0) > 0:
                 errors.append("strict_release rejected cargo log with unparseable test lines")
 
@@ -729,6 +816,24 @@ def validate_all(
                     f"strict_release summary retirement_approved_count="
                     f"{sdata.get('retirement_approved_count', 0)} != recomputed {signed_retirements}"
                 )
+            rec_json_p = active_current / "row_level_reconciliation.json"
+            if not rec_json_p.is_file():
+                if sdata.get("generator_version") == "hbllm.migration_report_generator.v2":
+                    errors.append(
+                        "strict_release missing row_level_reconciliation.json for v2 generated report"
+                    )
+            else:
+                rec_data = json.loads(rec_json_p.read_text(encoding="utf-8"))
+                measured_stale = rec_data.get("total_stale_references")
+                sum_stale = (sdata.get("reconciliation") or {}).get("stale_references")
+                if sum_stale != measured_stale:
+                    errors.append(
+                        f"strict_release summary stale_references={sum_stale!r} != measured {measured_stale!r}"
+                    )
+                if isinstance(measured_stale, int) and measured_stale > 0:
+                    errors.append(
+                        f"strict_release rejected {measured_stale} stale row-level references"
+                    )
 
     return len(errors) == 0, report
 
@@ -778,7 +883,10 @@ def main() -> int:
     outcomes: dict[str, str] | None = None
     log_diag: dict[str, Any] | None = None
     if args.test_outcomes:
-        outcomes, log_diag = parse_cargo_log(args.test_outcomes)
+        outcomes, log_diag = parse_cargo_log(
+            args.test_outcomes,
+            target_meta=build_rust_target_meta(ROOT),
+        )
     ok, report = validate_all(
         report_dir=args.report_dir,
         discovered_tests=discovered,

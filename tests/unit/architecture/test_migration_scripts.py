@@ -6,12 +6,16 @@ import hashlib
 import json
 import pathlib
 import subprocess
+import sys
 
 from scripts.compare_python_rust_parity import (
     REQUIRED_S3_REPLAY_TESTS,
     evaluate_native_replay_status,
 )
-from scripts.generate_migration_current import generate_candidate_reports
+from scripts.generate_migration_current import (
+    generate_candidate_reports,
+    reconcile_row_level_evidence,
+)
 from scripts.validate_migration_current import (
     PINNED_PYTHON_BASELINE_SHA,
     parse_cargo_log,
@@ -210,10 +214,11 @@ def test_native_replay_rejects_truncated_failed_footer_and_missing_deltas(
 
     log = tmp_path / "s3.log"
     for label, text, rec, rc in (
-        ("truncated", hdr + tests_ok, full_receipt, 0),
+        ("truncated", hdr + "running 2 tests\n" + tests_ok, full_receipt, 0),
         (
             "failed_footer_third_test",
             hdr
+            + "running 3 tests\n"
             + tests_ok
             + "test third_case ... FAILED\ntest result: FAILED. 2 passed; 1 failed; 0 ignored\n",
             full_receipt,
@@ -221,21 +226,54 @@ def test_native_replay_rejects_truncated_failed_footer_and_missing_deltas(
         ),
         (
             "count_mismatch",
-            hdr + tests_ok + "test result: ok. 9 passed; 0 failed; 0 ignored\n",
+            hdr
+            + "running 2 tests\n"
+            + tests_ok
+            + "test result: ok. 9 passed; 0 failed; 0 ignored\n",
             full_receipt,
             0,
         ),
         (
             "missing_edge_rev_deltas",
-            hdr + tests_ok + "test result: ok. 2 passed; 0 failed; 0 ignored\n",
+            hdr
+            + "running 2 tests\n"
+            + tests_ok
+            + "test result: ok. 2 passed; 0 failed; 0 ignored\n",
             missing_deltas,
             0,
         ),
         (
             "nonzero_exit",
-            hdr + tests_ok + "test result: ok. 2 passed; 0 failed; 0 ignored\n",
+            hdr
+            + "running 2 tests\n"
+            + tests_ok
+            + "test result: ok. 2 passed; 0 failed; 0 ignored\n",
             full_receipt,
             101,
+        ),
+        (
+            "missing_exit_code",
+            hdr
+            + "running 2 tests\n"
+            + tests_ok
+            + "test result: ok. 2 passed; 0 failed; 0 ignored\n",
+            full_receipt,
+            None,
+        ),
+        (
+            "bool_exit_code",
+            hdr
+            + "running 2 tests\n"
+            + tests_ok
+            + "test result: ok. 2 passed; 0 failed; 0 ignored\n",
+            full_receipt,
+            False,
+        ),
+        (
+            "missing_running_banner",
+            hdr + tests_ok + "test result: ok. 2 passed; 0 failed; 0 ignored\n",
+            full_receipt,
+            0,
         ),
     ):
         log.write_text(text, encoding="utf-8")
@@ -249,9 +287,9 @@ def test_native_replay_rejects_truncated_failed_footer_and_missing_deltas(
         )
         assert st != "VERIFIED_NATIVE_S3_EXECUTED", f"{label} falsely verified!"
 
-    # Positive control: complete footer + matching counts + explicit zero deltas + exit 0!
+    # Positive control: running banner + complete footer + matching counts + explicit zero deltas + exit 0!
     log.write_text(
-        hdr + tests_ok + "test result: ok. 2 passed; 0 failed; 0 ignored\n",
+        hdr + "running 2 tests\n" + tests_ok + "test result: ok. 2 passed; 0 failed; 0 ignored\n",
         encoding="utf-8",
     )
     st_ok, _ = evaluate_native_replay_status(
@@ -277,3 +315,186 @@ def test_post_generation_manifest_tamper_rejected(tmp_path: pathlib.Path) -> Non
         "manifest digest mismatch: source/entrypoint_closure_211.tsv" in e for e in report["errors"]
     )
     assert json.dumps(report["errors"])
+
+
+def test_parse_cargo_log_ordering_doctests_and_nested_runners(tmp_path: pathlib.Path) -> None:
+    bad_cases = {
+        "test_before_running": (
+            "test a ... ok\nRunning tests/t.rs (target/debug/deps/t-abcd1234)\n"
+            "running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored\n"
+        ),
+        "test_before_banner": (
+            "Running tests/t.rs (target/debug/deps/t-abcd1234)\n"
+            "test a ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored\n"
+        ),
+        "footer_before_running": (
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n"
+            "Running tests/t.rs (target/debug/deps/t-abcd1234)\nrunning 1 test\ntest a ... ok\n"
+        ),
+        "extra_footer_after_close": (
+            "Running tests/t.rs (target/debug/deps/t-abcd1234)\nrunning 1 test\ntest a ... ok\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n"
+        ),
+        "running_after_close": (
+            "Running tests/t.rs (target/debug/deps/t-abcd1234)\nrunning 1 test\ntest a ... ok\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored\nrunning 1 test\n"
+        ),
+        "banner_footer_mismatch": (
+            "Running tests/t.rs (target/debug/deps/t-abcd1234)\nrunning 1 test\ntest a ... ok\n"
+            "test result: ok. 2 passed; 0 failed; 0 ignored\n"
+        ),
+    }
+    for name, body in bad_cases.items():
+        p = tmp_path / f"{name}.log"
+        p.write_text(body, encoding="utf-8")
+        _, diag = parse_cargo_log(p)
+        assert diag["ordering_error"] is True, f"{name} failed to flag ordering_error: {diag}"
+
+    # Valid nested passing child + nested aborting child + Doc-tests (0 and 1).
+    good = tmp_path / "good_nested.log"
+    good.write_text(
+        "Running tests/parent_a.rs (target/debug/deps/parent_a-abcd1234)\n"
+        "running 2 tests\n"
+        "running 1 test\n"
+        "test child_ok ... ok\n"
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.01s\n"
+        "test parent_1 ... ok\n"
+        "test parent_2 ... ok\n"
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s\n"
+        "Running tests/parent_b.rs (target/debug/deps/parent_b-ef123456)\n"
+        "running 2 tests\n"
+        "running 1 test\n"
+        "test parent_b_1 ... ok\n"
+        "test parent_b_2 ... ok\n"
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n"
+        "   Doc-tests pkg_empty\n"
+        "running 0 tests\n"
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+        "   Doc-tests pkg_one\n"
+        "running 1 test\n"
+        "test rust/pkg_one/src/lib.rs - (line 1) ... ok\n"
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s\n",
+        encoding="utf-8",
+    )
+    outcomes, diag = parse_cargo_log(good)
+    assert diag["ordering_error"] is False, diag
+    assert diag["count_mismatch"] is False, diag
+    assert diag["truncated"] is False, diag
+    assert outcomes["parent_a::parent_1"] == "ok"
+
+
+def test_comparator_main_propagates_unverified_native_replay_to_exit_code(
+    tmp_path: pathlib.Path,
+) -> None:
+    out_json = tmp_path / "parity.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "compare_python_rust_parity.py"),
+            "--out",
+            str(out_json),
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert out_json.is_file(), proc.stderr
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    bp = report["behavioral_parity"]
+    assert bp["native_replay_status"] != "VERIFIED_NATIVE_S3_EXECUTED"
+    assert report["ok"] is False
+    assert proc.returncode == 1
+
+
+def test_row_level_reconciliation_detects_all_stale_categories(tmp_path: pathlib.Path) -> None:
+    (tmp_path / "rust" / "demo" / "src").mkdir(parents=True)
+    (tmp_path / "rust" / "demo" / "src" / "lib.rs").write_text(
+        "// fake_comment_sym fake_comment_test\n"
+        "pub struct RealOwner {}\n"
+        "pub fn real_test_fn_full_name() {}\n",
+        encoding="utf-8",
+    )
+    prog = tmp_path / "progress"
+    (prog / "proof").mkdir(parents=True)
+    (prog / "proof" / "ok.txt").write_text("ok\n", encoding="utf-8")
+    (prog / "entrypoint_matrix.tsv").write_text(
+        "entrypoint_id\tproof\nEP-1\tproof/ok.txt\nEP-2\tproof/missing.txt\n",
+        encoding="utf-8",
+    )
+    (prog / "acceptance_cases.tsv").write_text(
+        "gate\tnative_owner\nG01\tdemo::MissingOwner\nG11\tOPEN\n",
+        encoding="utf-8",
+    )
+    (prog / "capability_contract_matrix.tsv").write_text(
+        "capability_name\tproof\ncap.a\t\ncap.b\t\n",
+        encoding="utf-8",
+    )
+    for empty_name, hdr in (
+        ("state_authority_matrix.tsv", "store_id\tproof\n"),
+        ("finding_register.tsv", "finding_id\tproof\n"),
+        ("inventory.tsv", "path\tproof\n"),
+        ("test-port.tsv", "path\tline\ttest\tproof\n"),
+    ):
+        (prog / empty_name).write_text(hdr, encoding="utf-8")
+
+    tables = {
+        "entrypoint_closure_211.tsv": [
+            {"entrypoint_id": "EP-1", "evidence_test": "real_test_fn_full_name"},
+            {"entrypoint_id": "EP-UNMATCHED", "evidence_test": "fake_comment_test"},
+        ],
+        "capability_closure_84.tsv": [
+            {
+                "capability_name": "cap.a",
+                "handler_source": "rust/demo/src/deleted.rs::RealOwner",
+                "evidence_test": "real_test_fn",
+            },
+            {
+                "capability_name": "cap.b",
+                "handler_source": "rust/demo/src/lib.rs::fake_comment_sym",
+                "evidence_test": "real_test_fn_full_name",
+            },
+        ],
+        "state_authority_current_16.tsv": [],
+        "finding_register_current_99.tsv": [],
+        "inventory_current_2028.tsv": [],
+        "test_port_current_3600.tsv": [],
+    }
+    rec = reconcile_row_level_evidence(
+        tables=tables,
+        progress_dir=prog,
+        repo_root=tmp_path,
+        test_outcomes={"real_test_fn_full_name": "ok"},
+    )
+    bd = rec["stale_breakdown"]
+    assert isinstance(bd, dict)
+    assert bd["stale_owner_files"] == 1
+    assert bd["stale_owner_symbols"] == 1
+    assert bd["stale_test_refs"] == 2  # comment-only fake AND shorthand prefix
+    assert bd["unmatched_progress_keys"] == 1
+    assert bd["missing_proof_files"] == 1
+    assert bd["stale_progress_owners"] == 1
+    assert rec["open_progress_owners_count"] == 1
+    assert rec["total_stale_references"] == 7
+    ev = rec["executed_evidence"]
+    assert isinstance(ev, dict)
+    assert ev["matched_ok"] == 2
+
+    # strict_release rejects summary/reconciliation mismatch AND nonzero measured stale references.
+    out_dir = tmp_path / "gen_stale"
+    generate_candidate_reports(out_dir=out_dir)
+    rec_p = out_dir / "row_level_reconciliation.json"
+    bad_rec = json.loads(rec_p.read_text(encoding="utf-8"))
+    bad_rec["total_stale_references"] = 3
+    rec_p.write_text(json.dumps(bad_rec, indent=2) + "\n", encoding="utf-8")
+    ok, report = validate_all(report_dir=out_dir, strict_release=True)
+    assert not ok
+    joined = "\n".join(report["errors"])
+    assert "stale_references=0 != measured 3" in joined
+    assert "3 stale row-level references" in joined
+
+    rec_p.unlink()
+    ok_missing, report_missing = validate_all(report_dir=out_dir, strict_release=True)
+    assert not ok_missing
+    assert any("missing row_level_reconciliation.json" in e for e in report_missing["errors"])

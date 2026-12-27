@@ -821,19 +821,26 @@ def evaluate_native_replay_status(
 ) -> tuple[str, dict[str, str]]:
     """Derive native replay verification solely from complete same-candidate S3 evidence.
 
-    Rejects missing, stale, truncated, failed, count-mismatched, ambiguous, ignored, or
-    nonzero-exit logs, AND requires explicit exact `int` `0` for `replay_node_delta`,
-    `replay_edge_delta`, and `replay_rev_delta` (never defaulting missing fields to 0).
+    Requires explicit `s3_exit_code == 0` (exact `int`, never `None` or `bool`), strict Cargo
+    log ordering, matching footer counts, zero failures/ignored/ambiguous outcomes, and explicit
+    exact `int` `0` for `replay_node_delta`, `replay_edge_delta`, and `replay_rev_delta`.
     """
     if s3_outcomes_path is None or not s3_outcomes_path.is_file():
         return "UNVERIFIED_MISSING_S3_EVIDENCE", {}
     if not candidate_sha or s3_outcomes_sha != candidate_sha:
         return "UNVERIFIED_STALE_S3_EVIDENCE", {}
-    if s3_exit_code is not None and (type(s3_exit_code) is not int or s3_exit_code != 0):
+    if s3_exit_code is None:
+        return "UNVERIFIED_MISSING_S3_EXIT_CODE", {}
+    if type(s3_exit_code) is not int or s3_exit_code != 0:
         return "FAILED_S3_COMMAND_EXIT", {"exit_code": str(s3_exit_code)}
     parse_cargo_log = _load_parse_cargo_log()
     outcomes, diag = parse_cargo_log(s3_outcomes_path)
     details: dict[str, str] = {k: outcomes.get(k, "missing") for k in REQUIRED_S3_REPLAY_TESTS}
+    if diag.get("ordering_error"):
+        return "UNVERIFIED_CARGO_LOG_ORDERING_ERROR", {
+            **details,
+            "ordering_errors": ";".join(diag.get("ordering_errors", [])[:3]),
+        }
     if diag.get("truncated"):
         return "UNVERIFIED_TRUNCATED_S3_LOG", details
     if diag.get("zero_tests"):
@@ -1250,7 +1257,8 @@ def execute_negative_controls() -> tuple[bool, list[str], list[str]]:
         ):
             log_p = pathlib.Path(td) / f"{s3_name}.log"
             lines = [
-                "Running tests/replay_and_sleep_consolidation.rs (target/debug/deps/replay_and_sleep_consolidation-abcd1234)\n"
+                "Running tests/replay_and_sleep_consolidation.rs (target/debug/deps/replay_and_sleep_consolidation-abcd1234)\n",
+                f"running {len(REQUIRED_S3_REPLAY_TESTS)} tests\n",
             ]
             for req_t in REQUIRED_S3_REPLAY_TESTS:
                 leaf = req_t.split("::", 1)[1]
@@ -1274,6 +1282,7 @@ def execute_negative_controls() -> tuple[bool, list[str], list[str]]:
         trunc_p = pathlib.Path(td) / "trunc.log"
         trunc_p.write_text(
             "Running tests/replay_and_sleep_consolidation.rs (target/debug/deps/replay_and_sleep_consolidation-abcd1234)\n"
+            + f"running {len(REQUIRED_S3_REPLAY_TESTS)} tests\n"
             + "".join(f"test {k.split('::', 1)[1]} ... ok\n" for k in REQUIRED_S3_REPLAY_TESTS),
             encoding="utf-8",
         )
@@ -1292,6 +1301,7 @@ def execute_negative_controls() -> tuple[bool, list[str], list[str]]:
         fail3_p = pathlib.Path(td) / "fail3.log"
         fail3_p.write_text(
             "Running tests/replay_and_sleep_consolidation.rs (target/debug/deps/replay_and_sleep_consolidation-abcd1234)\n"
+            + "running 3 tests\n"
             + "".join(f"test {k.split('::', 1)[1]} ... ok\n" for k in REQUIRED_S3_REPLAY_TESTS)
             + "test third_test ... FAILED\n"
             + "test result: FAILED. 2 passed; 1 failed; 0 ignored\n",
@@ -1312,6 +1322,7 @@ def execute_negative_controls() -> tuple[bool, list[str], list[str]]:
         valid_p = pathlib.Path(td) / "valid.log"
         valid_p.write_text(
             "Running tests/replay_and_sleep_consolidation.rs (target/debug/deps/replay_and_sleep_consolidation-abcd1234)\n"
+            + f"running {len(REQUIRED_S3_REPLAY_TESTS)} tests\n"
             + "".join(f"test {k.split('::', 1)[1]} ... ok\n" for k in REQUIRED_S3_REPLAY_TESTS)
             + "test result: ok. 2 passed; 0 failed; 0 ignored\n",
             encoding="utf-8",
@@ -1355,6 +1366,76 @@ def execute_negative_controls() -> tuple[bool, list[str], list[str]]:
                 s3_exit_code=101,
             )[0]
             == "FAILED_S3_COMMAND_EXIT",
+        )
+        check(
+            "native_replay_missing_exit_code_rejected",
+            evaluate_native_replay_status(
+                native_vec=base,
+                expected_replay_decision=base_obligations_rd,
+                s3_outcomes_path=valid_p,
+                s3_outcomes_sha="abc",
+                candidate_sha="abc",
+                s3_exit_code=None,
+            )[0]
+            == "UNVERIFIED_MISSING_S3_EXIT_CODE",
+        )
+        ord1_p = pathlib.Path(td) / "ord_test_before_running.log"
+        ord1_p.write_text(
+            "".join(f"test {k.split('::', 1)[1]} ... ok\n" for k in REQUIRED_S3_REPLAY_TESTS)
+            + "Running tests/replay_and_sleep_consolidation.rs (target/debug/deps/replay_and_sleep_consolidation-abcd1234)\n"
+            + "test result: ok. 2 passed; 0 failed; 0 ignored\n",
+            encoding="utf-8",
+        )
+        check(
+            "native_replay_ordering_test_before_running_rejected",
+            evaluate_native_replay_status(
+                native_vec=base,
+                expected_replay_decision=base_obligations_rd,
+                s3_outcomes_path=ord1_p,
+                s3_outcomes_sha="abc",
+                candidate_sha="abc",
+                s3_exit_code=0,
+            )[0]
+            == "UNVERIFIED_CARGO_LOG_ORDERING_ERROR",
+        )
+        ord2_p = pathlib.Path(td) / "ord_footer_before_running.log"
+        ord2_p.write_text(
+            "test result: ok. 2 passed; 0 failed; 0 ignored\n"
+            + "Running tests/replay_and_sleep_consolidation.rs (target/debug/deps/replay_and_sleep_consolidation-abcd1234)\n"
+            + "".join(f"test {k.split('::', 1)[1]} ... ok\n" for k in REQUIRED_S3_REPLAY_TESTS),
+            encoding="utf-8",
+        )
+        check(
+            "native_replay_ordering_footer_before_running_rejected",
+            evaluate_native_replay_status(
+                native_vec=base,
+                expected_replay_decision=base_obligations_rd,
+                s3_outcomes_path=ord2_p,
+                s3_outcomes_sha="abc",
+                candidate_sha="abc",
+                s3_exit_code=0,
+            )[0]
+            == "UNVERIFIED_CARGO_LOG_ORDERING_ERROR",
+        )
+        ord3_p = pathlib.Path(td) / "ord_test_after_footer.log"
+        ord3_p.write_text(
+            "Running tests/replay_and_sleep_consolidation.rs (target/debug/deps/replay_and_sleep_consolidation-abcd1234)\n"
+            + "running 2 tests\n"
+            + "test result: ok. 2 passed; 0 failed; 0 ignored\n"
+            + "".join(f"test {k.split('::', 1)[1]} ... ok\n" for k in REQUIRED_S3_REPLAY_TESTS),
+            encoding="utf-8",
+        )
+        check(
+            "native_replay_ordering_test_after_footer_rejected",
+            evaluate_native_replay_status(
+                native_vec=base,
+                expected_replay_decision=base_obligations_rd,
+                s3_outcomes_path=ord3_p,
+                s3_outcomes_sha="abc",
+                candidate_sha="abc",
+                s3_exit_code=0,
+            )[0]
+            == "UNVERIFIED_CARGO_LOG_ORDERING_ERROR",
         )
     return len(missed) == 0, caught, missed
 
@@ -1584,6 +1665,7 @@ def main() -> int:
         "ok": native_smoke_ok
         and py_free_ok
         and neg_ok
+        and (native_replay_status == "VERIFIED_NATIVE_S3_EXECUTED")
         and (parity_status == "PASS" or not args.require_oracle),
     }
     rendered = json.dumps(report, indent=2)
@@ -1593,7 +1675,7 @@ def main() -> int:
     print(rendered)
     if not oracle_ok and args.require_oracle:
         return 3
-    if parity_diffs or not neg_ok:
+    if parity_diffs or not neg_ok or native_replay_status != "VERIFIED_NATIVE_S3_EXECUTED":
         return 1
     return 0 if (native_smoke_ok and py_free_ok) else 1
 

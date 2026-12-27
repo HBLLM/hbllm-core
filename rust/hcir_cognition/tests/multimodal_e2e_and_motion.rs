@@ -570,15 +570,28 @@ fn s8_production_prefix_predictor_vs_baselines_turning_and_occlusion() {
         "production predict_track_suffix MUST be invariant to withheld suffix"
     );
 
-    let last_pos: Vec<(i64, f64, f64)> = future_pts.iter().map(|&t| (t, 25.0, 5.0)).collect();
+    let p0 = prefix.first().unwrap();
+    let p_last = prefix.last().unwrap();
+    let dt_prefix = (p_last.pts_ms - p0.pts_ms) as f64;
+    let cv_vx = (p_last.cx - p0.cx) / dt_prefix;
+    let cv_vy = (p_last.cy - p0.cy) / dt_prefix;
+    let last_pos: Vec<(i64, f64, f64)> = future_pts
+        .iter()
+        .map(|&t| (t, p_last.cx, p_last.cy))
+        .collect();
     let cv_base: Vec<(i64, f64, f64)> = future_pts
         .iter()
-        .map(|&t| (t, 25.0 + 0.02 * ((t - 750) as f64), 5.0))
+        .map(|&t| {
+            let dt = (t - p_last.pts_ms) as f64;
+            (t, p_last.cx + cv_vx * dt, p_last.cy + cv_vy * dt)
+        })
         .collect();
     let (prod_lin_ade, prod_lin_fde) = ade_fde(&pred_a, &truth_linear);
     let (last_lin_ade, last_lin_fde) = ade_fde(&last_pos, &truth_linear);
-    let (cv_lin_ade, _) = ade_fde(&cv_base, &truth_linear);
+    let (cv_lin_ade, cv_lin_fde) = ade_fde(&cv_base, &truth_linear);
     let (prod_turn_ade, prod_turn_fde) = ade_fde(&pred_b, &truth_turn);
+    let (last_turn_ade, last_turn_fde) = ade_fde(&last_pos, &truth_turn);
+    let (cv_turn_ade, cv_turn_fde) = ade_fde(&cv_base, &truth_turn);
     let eval_prod =
         evaluate_prefix_forecast(&pred_a, &truth_linear, 0.0, 0.0, 0.5, false, 10.0, 1.0).unwrap();
     assert!(
@@ -587,33 +600,66 @@ fn s8_production_prefix_predictor_vs_baselines_turning_and_occlusion() {
     );
     assert!(eval_prod.pos_error_px.is_finite());
 
-    // Occluded prefix (only 1 measured + 2 interpolated samples) -> predictor MUST abstain (Err)!
-    let occluded = vec![
-        mk_sample(0, 0, 10.0, 5.0, false),
-        mk_sample(1, 250, 15.0, 5.0, true),
-        mk_sample(2, 500, 20.0, 5.0, true),
+    // Occluded prefixes (fewer than 2 measured samples) -> count actual abstentions!
+    let occlusion_cases = vec![
+        vec![
+            mk_sample(0, 0, 10.0, 5.0, false),
+            mk_sample(1, 250, 15.0, 5.0, true),
+            mk_sample(2, 500, 20.0, 5.0, true),
+        ],
+        vec![
+            mk_sample(0, 0, 10.0, 5.0, true),
+            mk_sample(1, 250, 15.0, 5.0, true),
+        ],
     ];
-    let occ_res = predict_track_suffix(&occluded, occluded.len(), &future_pts, 0.5, 0.5);
-    assert!(
-        occ_res.is_err(),
-        "occluded prefix with <2 measured samples must abstain: {occ_res:?}"
+    let mut abstentions_occluded = 0usize;
+    for case in &occlusion_cases {
+        if predict_track_suffix(case, case.len(), &future_pts, 0.5, 0.5).is_err() {
+            abstentions_occluded += 1;
+        }
+    }
+    assert_eq!(
+        abstentions_occluded,
+        occlusion_cases.len(),
+        "every occluded prefix with <2 measured samples must abstain"
     );
+    let measured_horizon_ms = future_pts.last().unwrap() - prefix.last().unwrap().pts_ms;
+    let coverage_num = pred_a.len();
+    let coverage_den = future_pts.len();
+    let coverage_ratio = (coverage_num as f64) / (coverage_den.max(1) as f64);
+    let max_lin_prod_ade = 1.0_f64;
+    let min_coverage_ratio = 1.0_f64;
+    assert!(prod_lin_ade <= max_lin_prod_ade);
+    assert!(coverage_ratio >= min_coverage_ratio);
     let eval_json = serde_json::json!({
         "evidence_class": "synthetic_track_evaluation",
         "recorded_data_status": "BLOCKED_NO_AUTHORIZED_DATASET",
-        "horizon_ms": 750,
-        "coverage": "3/3",
-        "abstentions_occluded": 1,
+        "horizon_ms": measured_horizon_ms,
+        "coverage_predicted": coverage_num,
+        "coverage_total": coverage_den,
+        "coverage_ratio": coverage_ratio,
+        "occlusion_cases_total": occlusion_cases.len(),
+        "abstentions_occluded": abstentions_occluded,
+        "thresholds": {
+            "max_linear_prod_ade": max_lin_prod_ade,
+            "min_coverage_ratio": min_coverage_ratio,
+            "require_all_occluded_abstain": true,
+        },
         "linear": {
             "prod_ade": prod_lin_ade,
             "prod_fde": prod_lin_fde,
             "last_pos_ade": last_lin_ade,
             "last_pos_fde": last_lin_fde,
             "cv_ade": cv_lin_ade,
+            "cv_fde": cv_lin_fde,
         },
         "turning": {
             "prod_ade": prod_turn_ade,
             "prod_fde": prod_turn_fde,
+            "last_pos_ade": last_turn_ade,
+            "last_pos_fde": last_turn_fde,
+            "cv_ade": cv_turn_ade,
+            "cv_fde": cv_turn_fde,
         },
     });
     println!("s8_prefix_eval_json: {eval_json}");
