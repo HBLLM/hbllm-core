@@ -1611,12 +1611,38 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
                 )
             })?;
 
-        let tokens: Vec<String> = action_intent
+        let tokens: BTreeSet<String> = action_intent
             .to_lowercase()
-            .split(|c: char| !c.is_alphanumeric())
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
             .filter(|s| s.len() >= 2)
             .map(str::to_string)
             .collect();
+        let req_subj = args
+            .get("subject")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let req_pred = args
+            .get("predicate")
+            .or_else(|| args.get("relation"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let req_obj = args
+            .get("object")
+            .or_else(|| args.get("property"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let horizon = args
+            .get("horizon")
+            .or_else(|| args.get("time_interval"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("unspecified");
+        let scope = args
+            .get("scope")
+            .and_then(|v| v.as_str())
+            .unwrap_or("workspace");
         let initial_state: BTreeMap<String, String> = args
             .get("initial_state")
             .and_then(|v| v.as_object())
@@ -1635,28 +1661,70 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
             .port
             .reasoning_engine()
             .map_err(|e| (CognitiveStatus::Failed, e))?;
+
+        // S6: Retrieve candidates lexically, filter by explicit initial_state prerequisites,
+        // and partition evidence strictly by canonical proposition key `(subject, predicate, object)`
+        // so unrelated negations or high-token noise claims NEVER contaminate another proposition.
+        type PropKey = (String, String, String);
+        let mut by_prop: BTreeMap<PropKey, (usize, usize, Vec<&hbllm_hcir_cognition::ClaimEntry>)> =
+            BTreeMap::new();
+        for clm in engine.claims().values() {
+            let s_lo = clm.subject.trim().to_lowercase();
+            let p_lo = clm.predicate.trim().to_lowercase();
+            let o_lo = clm.object.trim().to_lowercase();
+            if req_subj.as_deref().is_some_and(|rs| rs != s_lo)
+                || req_pred.as_deref().is_some_and(|rp| rp != p_lo)
+                || req_obj.as_deref().is_some_and(|ro| ro != o_lo)
+            {
+                continue;
+            }
+            let claim_tokens: BTreeSet<String> = format!("{s_lo} {p_lo} {o_lo}")
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .filter(|s| s.len() >= 2)
+                .map(str::to_string)
+                .collect();
+            let hits = tokens.intersection(&claim_tokens).count();
+            if hits == 0 {
+                continue;
+            }
+            if let Some(cond_val) = initial_state.get(&s_lo) {
+                if !cond_val.is_empty() && !o_lo.contains(cond_val.as_str()) && p_lo == "requires" {
+                    continue;
+                }
+            }
+            let exact_typed_bonus = usize::from(req_subj.is_some())
+                + usize::from(req_pred.is_some())
+                + usize::from(req_obj.is_some());
+            // Precision-weighted score: exact matches on compact propositions beat high-token spam.
+            let extra = claim_tokens.len().saturating_sub(hits);
+            let rank_key = (hits.saturating_add(exact_typed_bonus))
+                .saturating_mul(100)
+                .saturating_div(extra.saturating_add(1));
+            let entry = by_prop
+                .entry((s_lo, p_lo, o_lo))
+                .or_insert((0, 0, Vec::new()));
+            entry.0 = entry.0.max(rank_key);
+            entry.1 = entry.1.max(hits);
+            entry.2.push(clm);
+        }
+        let Some((winning_prop, (_, _, prop_claims))) =
+            by_prop
+                .into_iter()
+                .max_by(|(ka, (ra, ha, _)), (kb, (rb, hb, _))| {
+                    ra.cmp(rb).then_with(|| ha.cmp(hb)).then_with(|| kb.cmp(ka))
+                })
+        else {
+            return Err((
+                CognitiveStatus::UnavailableProvider,
+                format!("no supporting workspace world model for action_intent {action_intent:?}"),
+            ));
+        };
         let mut matched_claims = Vec::new();
         let mut contradicting_claims = Vec::new();
         let mut pos_mass = 0.0_f64;
         let mut neg_mass = 0.0_f64;
-        let mut best_claim: Option<(&hbllm_hcir_cognition::ClaimEntry, usize)> = None;
-        for clm in engine.claims().values() {
-            let hay = format!("{} {} {}", clm.subject, clm.predicate, clm.object).to_lowercase();
-            let hits = tokens.iter().filter(|t| hay.contains(t.as_str())).count();
-            if hits == 0 {
-                continue;
-            }
-            // P1.1: if initial_state specifies the claim's subject key with a conflicting value,
-            // exclude it rather than predicting from an incompatible starting state.
-            if let Some(cond_val) = initial_state.get(&clm.subject.to_lowercase()) {
-                let obj_lo = clm.object.to_lowercase();
-                if !cond_val.is_empty()
-                    && !obj_lo.contains(cond_val.as_str())
-                    && clm.predicate == "requires"
-                {
-                    continue;
-                }
-            }
+        let mut best_claim: Option<&hbllm_hcir_cognition::ClaimEntry> = None;
+        for clm in &prop_claims {
             matched_claims.push(clm.claim_id.clone());
             if clm.negated {
                 neg_mass += clm.epistemic_confidence.max(0.0);
@@ -1664,16 +1732,13 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
             } else {
                 pos_mass += clm.epistemic_confidence.max(0.0);
             }
-            if best_claim.is_none_or(|(_, bh)| hits > bh) {
-                best_claim = Some((clm, hits));
+            if best_claim.is_none_or(|b| clm.epistemic_confidence > b.epistemic_confidence) {
+                best_claim = Some(clm);
             }
         }
-        let Some((clm, _)) = best_claim else {
-            return Err((
-                CognitiveStatus::UnavailableProvider,
-                format!("no supporting workspace world model for action_intent {action_intent:?}"),
-            ));
-        };
+        matched_claims.sort();
+        contradicting_claims.sort();
+        let clm = best_claim.expect("winning partition non-empty");
         let total_mass = pos_mass + neg_mass;
         let contested = pos_mass > 0.0 && neg_mass > 0.0;
         let pos_prob = if total_mass > 0.0 {
@@ -1682,26 +1747,53 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
             0.5
         };
         let rev = self.port.current_revision().unwrap_or(0);
-        let pred_id = format!(
-            "pred_{}",
-            &blake3::hash(format!("{action_intent}:{rev}:{}", clm.claim_id).as_bytes()).to_hex()
-                [..12]
-        );
+        let init_canonical = serde_json::to_string(&initial_state).unwrap_or_else(|_| "{}".into());
+        let pred_id = {
+            let mut h = blake3::Hasher::new();
+            for part in [
+                action_intent,
+                &init_canonical,
+                horizon,
+                scope,
+                &winning_prop.0,
+                &winning_prop.1,
+                &winning_prop.2,
+            ] {
+                h.update(&(part.len() as u64).to_le_bytes());
+                h.update(part.as_bytes());
+            }
+            h.update(&rev.to_le_bytes());
+            for cid in &matched_claims {
+                h.update(&(cid.len() as u64).to_le_bytes());
+                h.update(cid.as_bytes());
+            }
+            format!("pred_{}", &h.finalize().to_hex()[..12])
+        };
         Ok((
             CognitiveStatus::Ok,
             0,
             serde_json::json!({
                 "prediction_id": pred_id,
                 "action_intent": action_intent,
+                "horizon": horizon,
+                "scope": scope,
+                "proposition": {
+                    "subject": winning_prop.0,
+                    "predicate": winning_prop.1,
+                    "object": winning_prop.2,
+                },
                 "predicted_outcome": format!(
-                    "{} {} {}",
+                    "{} {}{} {}",
                     clm.subject,
                     if clm.negated { "not " } else { "" },
-                    format!("{} {}", clm.predicate, clm.object)
+                    clm.predicate,
+                    clm.object
                 ),
                 "confidence": if contested { pos_prob.max(1.0 - pos_prob) } else { clm.epistemic_confidence },
                 "confidence_kind": if contested { "contested_support_ratio" } else { "evidence_claim_confidence" },
-                "epistemic_kind": if contested { "contested" } else { "predicted" },
+                "epistemic_kind": if contested { "contested" } else { "retrieved_claim" },
+                "abstained": contested,
+                "causal_claim": false,
                 "calibrated_forecast": false,
                 "evidence_basis": "workspace_transition_claims",
                 "distribution": {"positive": pos_prob, "negative": 1.0 - pos_prob},
@@ -1717,19 +1809,56 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
         capability: &str,
         args: &serde_json::Value,
     ) -> Result<(CognitiveStatus, u64, serde_json::Value), (CognitiveStatus, String)> {
-        let budget_limit = args
-            .get("budget_limit")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(100);
-        let mut satisfied: BTreeSet<String> = args
-            .get("satisfied_facts")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+        const MAX_PLAN_BYTES: usize = 65_536;
+        const MAX_OPS: usize = 256;
+        const MAX_FRONTIER: usize = 2_048;
+        const MAX_DEPTH: usize = 64;
+        const MAX_EXPANDED: usize = 512;
+
+        if serde_json::to_vec(args)
+            .map(|b| b.len())
+            .unwrap_or(usize::MAX)
+            > MAX_PLAN_BYTES
+        {
+            return Err((
+                CognitiveStatus::InvalidInput,
+                "planning request exceeds maximum input byte limit".into(),
+            ));
+        }
+        let budget_limit = match args.get("budget_limit") {
+            None => 100u64,
+            Some(v) => v.as_u64().ok_or_else(|| {
+                (
+                    CognitiveStatus::InvalidInput,
+                    "budget_limit must be a non-negative integer".into(),
+                )
+            })?,
+        };
+        let parse_fact_set = |val: Option<&serde_json::Value>,
+                              field: &str|
+         -> Result<BTreeSet<String>, (CognitiveStatus, String)> {
+            let Some(v) = val else {
+                return Ok(BTreeSet::new());
+            };
+            let Some(arr) = v.as_array() else {
+                return Err((
+                    CognitiveStatus::InvalidInput,
+                    format!("{field} must be an array of non-empty strings"),
+                ));
+            };
+            let mut out = BTreeSet::new();
+            for (i, item) in arr.iter().enumerate() {
+                let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Err((
+                        CognitiveStatus::InvalidInput,
+                        format!("{field}[{i}] must be a non-empty string"),
+                    ));
+                };
+                out.insert(s.to_string());
+            }
+            Ok(out)
+        };
+        let mut satisfied = parse_fact_set(args.get("satisfied_facts"), "satisfied_facts")?;
         if let Ok(re) = self.port.reasoning_engine() {
             for c in re.claims().values().filter(|c| !c.negated) {
                 satisfied.insert(format!("{}:{}", c.subject, c.object));
@@ -1776,24 +1905,23 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
             };
         }
 
-        // P1.1: Real goal-directed minimum-cost operator search when `goal` + `operators`
-        // are provided WITHOUT a pre-supplied `steps` solution!
+        // S6 / P1.1: Strict typed goal-directed minimum-cost additive operator search.
+        // Rejects duplicate IDs, malformed facts/costs, and delete effects; uses stable operator
+        // indices and checked arithmetic; independently simulates the returned plan!
         if let Some(goal_val) = args.get("goal") {
             let goal_facts: BTreeSet<String> = if let Some(s) = goal_val.as_str() {
-                BTreeSet::from([s.to_string()])
-            } else if let Some(arr) = goal_val.as_array() {
-                arr.iter()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect()
+                let st = s.trim();
+                if st.is_empty() {
+                    return Err((CognitiveStatus::InvalidInput, "goal cannot be empty".into()));
+                }
+                BTreeSet::from([st.to_string()])
             } else {
-                return Err((
-                    CognitiveStatus::InvalidInput,
-                    "goal must be a fact string or array of fact strings".into(),
-                ));
+                let set = parse_fact_set(Some(goal_val), "goal")?;
+                if set.is_empty() {
+                    return Err((CognitiveStatus::InvalidInput, "goal cannot be empty".into()));
+                }
+                set
             };
-            if goal_facts.is_empty() {
-                return Err((CognitiveStatus::InvalidInput, "goal cannot be empty".into()));
-            }
             let Some(ops_val) = args.get("operators").and_then(|v| v.as_array()) else {
                 return Err((
                     CognitiveStatus::UnavailableProvider,
@@ -1801,6 +1929,12 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
                         .into(),
                 ));
             };
+            if ops_val.len() > MAX_OPS {
+                return Err((
+                    CognitiveStatus::InvalidInput,
+                    format!("operators count {} exceeds limit {MAX_OPS}", ops_val.len()),
+                ));
+            }
             #[derive(Clone)]
             struct Op {
                 id: String,
@@ -1810,40 +1944,65 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
                 cost: u64,
             }
             let mut ops = Vec::with_capacity(ops_val.len());
-            for o in ops_val {
+            let mut seen_ids = BTreeSet::new();
+            for (idx, o) in ops_val.iter().enumerate() {
+                if !o.is_object() {
+                    return Err((
+                        CognitiveStatus::InvalidInput,
+                        format!("operators[{idx}] must be an object"),
+                    ));
+                }
                 let (Some(id), Some(cap)) = (
                     o.get("id")
                         .and_then(|v| v.as_str())
+                        .map(str::trim)
                         .filter(|s| !s.is_empty()),
                     o.get("capability")
                         .or_else(|| o.get("action"))
                         .and_then(|v| v.as_str())
+                        .map(str::trim)
                         .filter(|s| !s.is_empty()),
                 ) else {
                     return Err((
                         CognitiveStatus::InvalidInput,
-                        "each operator requires non-empty id and capability".into(),
+                        format!("operators[{idx}] requires non-empty string id and capability"),
                     ));
                 };
-                let pre = o
-                    .get("preconditions")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let eff = o
-                    .get("effects")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let cost = o.get("cost").and_then(|v| v.as_u64()).unwrap_or(1);
+                if !seen_ids.insert(id.to_string()) {
+                    return Err((
+                        CognitiveStatus::InvalidInput,
+                        format!("duplicate operator id {id:?}"),
+                    ));
+                }
+                if o.get("delete_effects").is_some() {
+                    return Err((
+                        CognitiveStatus::InvalidInput,
+                        format!("operators[{idx}] delete_effects unsupported in additive profile"),
+                    ));
+                }
+                let pre = parse_fact_set(
+                    o.get("preconditions"),
+                    &format!("operators[{idx}].preconditions"),
+                )?;
+                let eff = parse_fact_set(o.get("effects"), &format!("operators[{idx}].effects"))?;
+                if eff
+                    .iter()
+                    .any(|f| f.starts_with('!') || f.to_lowercase().starts_with("not "))
+                {
+                    return Err((
+                        CognitiveStatus::InvalidInput,
+                        format!("operators[{idx}] negative/delete effects unsupported in additive profile"),
+                    ));
+                }
+                let cost = match o.get("cost") {
+                    None => 1u64,
+                    Some(v) => v.as_u64().ok_or_else(|| {
+                        (
+                            CognitiveStatus::InvalidInput,
+                            format!("operators[{idx}].cost must be a non-negative u64 integer"),
+                        )
+                    })?,
+                };
                 ops.push(Op {
                     id: id.to_string(),
                     capability: cap.to_string(),
@@ -1852,66 +2011,145 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
                     cost,
                 });
             }
-            // Bounded best-first (Dijkstra) search over monotonic fact sets.
-            let mut frontier: std::collections::BinaryHeap<(
-                std::cmp::Reverse<u64>,
-                BTreeSet<String>,
-                Vec<String>,
-            )> = std::collections::BinaryHeap::new();
+
+            #[derive(Eq, PartialEq)]
+            struct SearchNode {
+                cost: u64,
+                path_ids: Vec<String>,
+                path_idx: Vec<usize>,
+                facts: BTreeSet<String>,
+            }
+            impl Ord for SearchNode {
+                fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                    other
+                        .cost
+                        .cmp(&self.cost)
+                        .then_with(|| other.path_ids.cmp(&self.path_ids))
+                }
+            }
+            impl PartialOrd for SearchNode {
+                fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                    Some(self.cmp(other))
+                }
+            }
+
+            let mut frontier = std::collections::BinaryHeap::new();
             let mut visited: BTreeSet<BTreeSet<String>> = BTreeSet::new();
             let mut saw_over_budget = false;
-            frontier.push((std::cmp::Reverse(0), satisfied.clone(), Vec::new()));
+            let mut hit_search_limit = false;
+            frontier.push(SearchNode {
+                cost: 0,
+                path_ids: Vec::new(),
+                path_idx: Vec::new(),
+                facts: satisfied.clone(),
+            });
             let mut expanded = 0usize;
-            while let Some((std::cmp::Reverse(cost), facts, path)) = frontier.pop() {
-                if goal_facts.is_subset(&facts) {
-                    let steps_json: Vec<serde_json::Value> = path
-                        .iter()
-                        .filter_map(|pid| ops.iter().find(|o| &o.id == pid))
-                        .map(|o| {
-                            serde_json::json!({
-                                "id": o.id,
-                                "capability": o.capability,
-                                "cost": o.cost,
-                            })
-                        })
-                        .collect();
+            while let Some(cur) = frontier.pop() {
+                if goal_facts.is_subset(&cur.facts) {
+                    // Independent forward simulation of the returned plan from initial facts.
+                    let mut sim_facts = satisfied.clone();
+                    let mut sim_cost = 0u64;
+                    let mut steps_json = Vec::with_capacity(cur.path_idx.len());
+                    for &oi in &cur.path_idx {
+                        let op = &ops[oi];
+                        if !op.pre.is_subset(&sim_facts) {
+                            return Err((
+                                CognitiveStatus::Failed,
+                                format!(
+                                    "planner simulation failed prerequisite check for {}",
+                                    op.id
+                                ),
+                            ));
+                        }
+                        sim_cost = sim_cost.checked_add(op.cost).ok_or_else(|| {
+                            (CognitiveStatus::InvalidInput, "plan cost overflow".into())
+                        })?;
+                        sim_facts.extend(op.eff.iter().cloned());
+                        steps_json.push(serde_json::json!({
+                            "id": op.id,
+                            "capability": op.capability,
+                            "cost": op.cost,
+                        }));
+                    }
+                    if sim_cost != cur.cost || !goal_facts.is_subset(&sim_facts) {
+                        return Err((
+                            CognitiveStatus::Failed,
+                            "planner simulation mismatch on cost or goal satisfaction".into(),
+                        ));
+                    }
                     return Ok((
                         CognitiveStatus::ProposalOnly,
                         0,
                         serde_json::json!({
                             "valid": true,
                             "solved_from_goal": true,
-                            "order": path,
+                            "simulated_verified": true,
+                            "order": cur.path_ids,
                             "steps": steps_json,
-                            "total_cost": cost,
+                            "total_cost": sim_cost,
                             "expanded_states": expanded,
-                            "candidates": path,
+                            "candidates": cur.path_ids,
                         }),
                     ));
                 }
-                if !visited.insert(facts.clone()) {
+                if !visited.insert(cur.facts.clone()) {
                     continue;
                 }
                 expanded += 1;
-                if expanded > 512 {
+                if expanded > MAX_EXPANDED {
+                    hit_search_limit = true;
                     break;
                 }
-                for op in &ops {
-                    if op.pre.is_subset(&facts) && !op.eff.is_subset(&facts) {
-                        let next_cost = cost.saturating_add(op.cost);
+                if cur.path_idx.len() >= MAX_DEPTH {
+                    hit_search_limit = true;
+                    continue;
+                }
+                for (oi, op) in ops.iter().enumerate() {
+                    if op.pre.is_subset(&cur.facts) && !op.eff.is_subset(&cur.facts) {
+                        let Some(next_cost) = cur.cost.checked_add(op.cost) else {
+                            return Err((
+                                CognitiveStatus::InvalidInput,
+                                format!("plan cost overflow adding operator {:?}", op.id),
+                            ));
+                        };
                         if next_cost > budget_limit {
                             saw_over_budget = true;
                             continue;
                         }
-                        let mut next_facts = facts.clone();
+                        if frontier.len() >= MAX_FRONTIER {
+                            hit_search_limit = true;
+                            break;
+                        }
+                        let mut next_facts = cur.facts.clone();
                         next_facts.extend(op.eff.iter().cloned());
-                        let mut next_path = path.clone();
-                        next_path.push(op.id.clone());
-                        frontier.push((std::cmp::Reverse(next_cost), next_facts, next_path));
+                        let mut next_ids = cur.path_ids.clone();
+                        next_ids.push(op.id.clone());
+                        let mut next_idx = cur.path_idx.clone();
+                        next_idx.push(oi);
+                        frontier.push(SearchNode {
+                            cost: next_cost,
+                            path_ids: next_ids,
+                            path_idx: next_idx,
+                            facts: next_facts,
+                        });
                     }
                 }
+                if hit_search_limit {
+                    break;
+                }
             }
-            return if saw_over_budget {
+            return if hit_search_limit {
+                Ok((
+                    CognitiveStatus::BudgetExhausted,
+                    0,
+                    serde_json::json!({
+                        "valid": false,
+                        "candidates": [],
+                        "reason": "search_limit_exceeded",
+                        "expanded_states": expanded,
+                    }),
+                ))
+            } else if saw_over_budget {
                 Err((
                     CognitiveStatus::BudgetExhausted,
                     format!("goal unreachable within budget {budget_limit}"),

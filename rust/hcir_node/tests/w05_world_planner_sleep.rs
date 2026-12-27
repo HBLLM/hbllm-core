@@ -137,7 +137,9 @@ fn w05_world_predict_twin_sync_real_planner_and_executive_sleep() {
             serde_json::json!({"action_intent": "open boiler_valve"}),
         );
         assert_eq!(ok_pred["status"], "ok", "{ok_pred}");
-        assert_eq!(ok_pred["payload"]["epistemic_kind"], "predicted");
+        assert_eq!(ok_pred["payload"]["epistemic_kind"], "retrieved_claim");
+        assert_eq!(ok_pred["payload"]["calibrated_forecast"], false);
+        assert_eq!(ok_pred["payload"]["causal_claim"], false);
         assert!(ok_pred["payload"]["prediction_id"]
             .as_str()
             .unwrap()
