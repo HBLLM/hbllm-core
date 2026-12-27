@@ -1557,13 +1557,13 @@ reports/heldout/aeca4f6e0a0f96663643ccdbe7d623e44cbb7035_handcrafted_20261113_08
 reports/heldout/bd076556eccb325cf11c91adff2bf9edd1c51f21_handcrafted_20261110_042821.json,ef9903064680ac2598e531c524b7a025d904c724,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,
 reports/heldout/edbc9c413ff7a8cb76d9e0e9a54bbe29745ef511_handcrafted_20261113_093702.json,e976c6a548a20030598ba67c9f93ae322528f7cc,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,
 reports/heldout/f0587fc183b07a732fb7886d4b4bb3473f79c730_handcrafted_20261117_054729.json,31c5eaca323259d98f768ae9cc51486a73c26136,config,infra,true,config/build/workflow,git_ls_files_inventory,INVENTORIED,,,
-reports/migration-current/capability_closure_84.tsv,c2db6c6356846220f4821753e3b3431ab84c0586,report,migration_audit,false,additive_migration_closure_report,git_ls_files_inventory,INVENTORIED,,,
+reports/migration-current/capability_closure_84.tsv,ec4801d7f2df1c9817745345db56dda548199f37,report,migration_audit,false,additive_migration_closure_report,git_ls_files_inventory,INVENTORIED,,,
 reports/migration-current/discovery_summary_51680.tsv,d70bd5dd90384869615f0264fe73d82b9f5d7d62,report,migration_audit,false,additive_migration_closure_report,git_ls_files_inventory,INVENTORIED,,,
 reports/migration-current/entrypoint_closure_211.tsv,26bc0c4ca94d6ce222aa8b357ae11301a1d56cb0,report,migration_audit,false,additive_migration_closure_report,git_ls_files_inventory,INVENTORIED,,,
 reports/migration-current/finding_register_current_99.tsv,694ba8623bcee1ab2a30040c856d354e26765d33,report,migration_audit,false,additive_migration_closure_report,git_ls_files_inventory,INVENTORIED,,,
 reports/migration-current/inventory_current_2028.tsv,42393c46570b3b9ce48c0ed907f362cfbaf049c4,report,migration_audit,false,additive_migration_closure_report,git_ls_files_inventory,INVENTORIED,,,
 reports/migration-current/native_routes_current.json,bce569732f221c91db1825f416db1c08626950b0,other,core,false,added_in_80076271_remediation_pass,git_ls_files_inventory,INVENTORIED,,,
-reports/migration-current/state_authority_current_16.tsv,acdb14a354503157df95509c077c8f3f8d61618e,report,migration_audit,false,additive_migration_closure_report,git_ls_files_inventory,INVENTORIED,,,
+reports/migration-current/state_authority_current_16.tsv,c4e7c52af483ccdbdce9a0f4eed4c1ac8a3e54d3,report,migration_audit,false,additive_migration_closure_report,git_ls_files_inventory,INVENTORIED,,,
 reports/migration-current/summary.json,a692103c2e0c25fbb1749f56d082df329b580472,report,migration_audit,false,additive_migration_closure_report,git_ls_files_inventory,INVENTORIED,,,
 reports/migration-current/test_port_current_3600.tsv,ffac30463b840dba6a9df4767ec0c563716046b6,report,migration_audit,false,additive_migration_closure_report,git_ls_files_inventory,INVENTORIED,,,
 reports/migration-progress/acceptance_cases.tsv,3594556652abfd2803524711f3ea6d3482f35761,report,migration,false,migration_progress_report,git_ls_files_inventory,INVENTORIED,,,M0-M5 migration progress ledger/proof
@@ -1729,7 +1729,7 @@ rust/hcir_cognition/tests/durable_identity_and_erasure.rs,ab5abaa723248881ec35a5
 rust/hcir_cognition/tests/fixtures/mm_observation_golden_v1.json,89a0a54b5bcc56a2bf220ca9868fee751564cb5e,fixture,qa,true,golden cross-language fixture,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/tests/historical_replay_compat.rs,d16cc1209eb0b9ebda12aca7d0845241913f929b,test,qa,true,automated Rust test/fixture,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/tests/integrated_cognition_acceptance.rs,543bb8d575aed9ecc254340551c14f8e9e3909de,test,qa,true,automated Rust test/fixture,git_ls_files_inventory,INVENTORIED,,,
-rust/hcir_cognition/tests/multimodal_e2e_and_motion.rs,f5a0e0e933c99ae5d203dffc8e6dc3b93261e133,test,rust_test,true,HBLLM_8ff8a52f Sections 2-8 regression suite @ b74282af,cargo_test_and_clippy_no_default_features,REVIEWED,,multimodal_e2e_and_motion,"S8 e2e developmental learning, ffprobe VFR native PTS, forecast baselines, 10x stream"
+rust/hcir_cognition/tests/multimodal_e2e_and_motion.rs,ff7df0550f0e3275dd600ee6c811d1259e7b2a1d,test,rust_test,true,HBLLM_8ff8a52f Sections 2-8 regression suite @ b74282af,cargo_test_and_clippy_no_default_features,REVIEWED,,multimodal_e2e_and_motion,"S8 e2e developmental learning, ffprobe VFR native PTS, forecast baselines, 10x stream"
 rust/hcir_cognition/tests/multimodal_fusion_and_language.rs,cec47e0e6bc233417f67f36ab8ba0e8d2a6888c9,rust,rust_migration,true,phases1_9_addition,git_ls_tree_inventory,INVENTORIED,,,added in Phases 1-9 (ce410c17..e169c95e)
 rust/hcir_cognition/tests/semantics_and_calibration.rs,0289137214ca45cc92b388290a2b21361db6da19,rust,rust_migration,false,added_in_80076271_remediation_pass,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/tests/video_motion_pipeline.rs,920fde31f3a70894436d04d6b4bca9c0d585ed25,rust,rust_migration,false,added_in_80076271_remediation_pass,git_ls_files_inventory,INVENTORIED,,,
@@ -1906,18 +1906,18 @@ rust/tokenizer/src/lib.rs,93c0edb64e1c4b8cf826d7555aa4fb0a7f1fc6f9,rust_native,r
 rust/tokenizer/src/python.rs,9ce91b26a8b1cb75d8d9600f685a4b52bf1261a9,rust_native,rust,true,native ALU/substrate,git_ls_files_inventory,INVENTORIED,,,
 rust/tokenizer/src/trainer.rs,559347b58ccff490e635dc593d788773a0dfee54,rust_native,rust,true,native ALU/substrate,git_ls_files_inventory,INVENTORIED,,,
 rust/tokenizer/src/vocab.rs,7b02c8c3896e534a2bc4dcbef03aca448bbe7593,rust_native,rust,true,native ALU/substrate,git_ls_files_inventory,INVENTORIED,,,
-scripts/compare_python_rust_parity.py,940ef84b993c27ac0bf043e359064e19f06ea3e5,script,platform,true,migration validation/parity script,git_ls_files_inventory,INVENTORIED,,,synced W01-W10 @ 7d1d50f9
+scripts/compare_python_rust_parity.py,b889405ed3b54fe3e0f3e6cc65fb26859de66729,script,platform,true,migration validation/parity script,git_ls_files_inventory,INVENTORIED,,,synced W01-W10 @ 7d1d50f9
 scripts/demo_real_world.py,5879af090f045c4ef2dfa13d21f5d74f5a8214f8,script,tooling,true,verification/utility script,git_ls_files_inventory,INVENTORIED,,,
 scripts/eval_adversarial_dialogue.py,b8e832419377d9b5f44abc8f6f6ec078039ea594,script,tooling,true,verification/utility script,git_ls_files_inventory,INVENTORIED,,,
 scripts/eval_pure_hcir_autonomy.py,6925eba6fd427c29abf90506098584e262574ade,script,tooling,true,verification/utility script,git_ls_files_inventory,INVENTORIED,,,
-scripts/generate_migration_current.py,39122bb17c98c0720ce79225076fd975cca12f3e,script,platform,true,HBLLM_bae3b784 Section 4B disposable candidate report generator @ 9a12e250,mypy_ruff_pytest_migration_scripts,REVIEWED,,tests/unit/architecture/test_migration_scripts.py,Generates candidate migration-current tables and summary.json without mutating baselines
+scripts/generate_migration_current.py,a909430fc6365e01d5602bd168cb34eb4f0c46e3,script,platform,true,HBLLM_bae3b784 Section 4B disposable candidate report generator @ 9a12e250,mypy_ruff_pytest_migration_scripts,REVIEWED,,tests/unit/architecture/test_migration_scripts.py,Generates candidate migration-current tables and summary.json without mutating baselines
 scripts/hcir_chat.py,198815e9faa15d25a1b09247289f14785a05b677,script,tooling,true,verification/utility script,git_ls_files_inventory,INVENTORIED,,,
 scripts/reproduce_all_benchmarks.py,70062358a8c8c20cbda7a5066720ce364ddd7a03,script,tooling,true,verification/utility script,git_ls_files_inventory,INVENTORIED,,,
 scripts/run_parallel_shadow_training.py,576ea1fb75d0c94e93aba43d41e6bfc60b6866cf,script,tooling,true,verification/utility script,git_ls_files_inventory,INVENTORIED,,,
 scripts/train_t1_dictionaries.py,cfeb934d883816d245cec98d1ce34b517df0d344,script,tooling,true,verification/utility script,git_ls_files_inventory,INVENTORIED,,,
 scripts/train_t1_lexicon.py,54523dfb38973537e2267ef33f3c86e0566881d9,script,tooling,true,verification/utility script,git_ls_files_inventory,INVENTORIED,,,
 scripts/train_t4_reading.py,cdfb2a78704bfb7d06bac627fac4943bef87f662,script,tooling,true,verification/utility script,git_ls_files_inventory,INVENTORIED,,,
-scripts/validate_migration_current.py,aa7cf496e04005a82cd54fd147061d8e75b43216,script,platform,true,migration validation/parity script,git_ls_files_inventory,INVENTORIED,,,
+scripts/validate_migration_current.py,6add7928528b2a434c8383b88e3c9797daf5f1cc,script,platform,true,migration validation/parity script,git_ls_files_inventory,INVENTORIED,,,
 scripts/verify_cu_coverage.py,b88cf4749a87b19e8b4c5452494a5d53f3aa3a9a,script,tooling,true,verification/utility script,authored_in_C0,REVIEWED,,,
 scripts/verify_iiec_release.py,9382a1a3cd8dad36d452eeedfea47d6122b58a1a,script,tooling,true,verification/utility script,git_ls_files_inventory,INVENTORIED,,,
 tests/__init__.py,ebb6a0f523655a5f089b2999d2acd8032676fdd5,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
@@ -1971,7 +1971,7 @@ tests/unit/architecture/test_layering.py,851ad3f2f1c7075bb2da33a83a520b306a49607
 tests/unit/architecture/test_ledger_integrity.py,c2f93e5945db838711e2ed5865677d38f8df850b,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
 tests/unit/architecture/test_loc_budget.py,13802bf20219b22a51e0d51518639bc1e07621c4,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
 tests/unit/architecture/test_m0_substrate_hygiene.py,dd691c280017511880d6fbbefc2608f6f756f84a,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
-tests/unit/architecture/test_migration_scripts.py,344b1316fd69e6574020ee11cd4d012788d0bb72,test,platform,true,HBLLM_bae3b784 Sections 4A-4C regression tests @ 9a12e250,mypy_ruff_pytest,REVIEWED,,tests/unit/architecture/test_migration_scripts.py,"Tests lib.rs collision rejection, candidate report generation, and git-object oracle digest verification"
+tests/unit/architecture/test_migration_scripts.py,143571fbcfb0ab98edddd7be16295ed5493d1623,test,platform,true,HBLLM_bae3b784 Sections 4A-4C regression tests @ 9a12e250,mypy_ruff_pytest,REVIEWED,,tests/unit/architecture/test_migration_scripts.py,"Tests lib.rs collision rejection, candidate report generation, and git-object oracle digest verification"
 tests/unit/architecture/test_multimodal_grounding_invariants.py,ad9f2c76b041745d6249c6ba99b54914277814a4,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
 tests/unit/architecture/test_no_direct_sqlite.py,3524f9bb9c8ff46ff277b58dba46d078405ee4f9,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
 tests/unit/architecture/test_no_duplicate_faculties.py,bca11c85dc016e9ba9a2a077c14503e5fcd4685d,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
