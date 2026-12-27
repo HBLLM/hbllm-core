@@ -132,6 +132,7 @@ fn w06_w09_chat_offline_web_sse_aliases_and_plugins() {
     assert_eq!(all_41_plugin_groups().len(), 41);
 
     let import_b_v1: String;
+    let import_a_keep: String;
     {
         let docs = AtomicDocumentStore::open_or_create(dir.join("docs")).unwrap();
         let state = Arc::new(NodeServerState::try_new(auth, docs, dir.clone()).unwrap());
@@ -298,9 +299,61 @@ fn w06_w09_chat_offline_web_sse_aliases_and_plugins() {
             }
         }
 
-        // Durable DELETE /interventions/delegations/{grant_id}
+        // Non-admin CANNOT revoke another caller's delegation grant (403); token stays valid.
         let (c_ok_eph, _, _) = http_call(addr, "GET", "/interventions", Some(&tok_ephem), "");
         assert_eq!(c_ok_eph, 200);
+        let (c_rvk_deny, _, b_rvk_deny) = http_call(
+            addr,
+            "DELETE",
+            "/interventions/delegations/tok-eph",
+            Some(&tok_a),
+            "",
+        );
+        assert_eq!(c_rvk_deny, 403, "{b_rvk_deny}");
+        let (c_still_ok, _, _) = http_call(addr, "GET", "/interventions", Some(&tok_ephem), "");
+        assert_eq!(c_still_ok, 200);
+
+        // Non-admin Tenant A CANNOT revoke a device not present in Tenant A's workspace.
+        let dev_gen_before = state
+            .device_owner
+            .grant_device("dev-b-only", "t_b::w_b", "bob");
+        let (c_dev_deny, _, b_dev_deny) =
+            http_call(addr, "DELETE", "/v1/devices/dev-b-only", Some(&tok_a), "");
+        assert_eq!(c_dev_deny, 404, "{b_dev_deny}");
+        let dev_gen_after = state
+            .device_owner
+            .grant_device("dev-b-only", "t_b::w_b", "bob");
+        assert_eq!(
+            dev_gen_after,
+            dev_gen_before + 1,
+            "unexpected extra generation bump (cross-tenant revoke happened)"
+        );
+
+        // Admin durable DELETE /interventions/delegations/{grant_id}
+        let (c_rvk_deny, _, b_rvk_deny) = http_call(
+            addr,
+            "DELETE",
+            "/interventions/delegations/tok-eph",
+            Some(&tok_a),
+            "",
+        );
+        assert_eq!(c_rvk_deny, 403, "{b_rvk_deny}");
+        let (c_still_ok, _, _) = http_call(addr, "GET", "/interventions", Some(&tok_ephem), "");
+        assert_eq!(c_still_ok, 200);
+
+        // Non-admin Tenant A CANNOT revoke a device not present in Tenant A's workspace.
+        let dev_gen_before = state.device_owner.grant_device("dev-b-only", "t_b::w_b", "bob");
+        let (c_dev_deny, _, b_dev_deny) =
+            http_call(addr, "DELETE", "/v1/devices/dev-b-only", Some(&tok_a), "");
+        assert_eq!(c_dev_deny, 404, "{b_dev_deny}");
+        let dev_gen_after = state.device_owner.grant_device("dev-b-only", "t_b::w_b", "bob");
+        assert_eq!(
+            dev_gen_after,
+            dev_gen_before + 1,
+            "unexpected extra generation bump (cross-tenant revoke happened)"
+        );
+
+        // Admin durable DELETE /interventions/delegations/{grant_id}
         let (c_rvk, _, b_rvk) = http_call(
             addr,
             "DELETE",
@@ -426,6 +479,41 @@ fn w06_w09_chat_offline_web_sse_aliases_and_plugins() {
             .lock()
             .unwrap()
             .is_installed_in_namespace("shared_pkg", "t_a"));
+
+        // Install pkg_x (seq 3), pkg_y (seq 4), uninstall pkg_x so pkg_y must retain
+        // its exact pre-restart import_id across replay (no seq reset drift).
+        let (c_ix, _, b_ix) = http_call(
+            addr,
+            "POST",
+            "/api/plugins/install",
+            Some(&tok_a),
+            &serde_json::json!({"bundle": make_bundle("pkg_x", "1.0.0")}).to_string(),
+        );
+        let (c_iy, _, b_iy) = http_call(
+            addr,
+            "POST",
+            "/api/plugins/install",
+            Some(&tok_a),
+            &serde_json::json!({"bundle": make_bundle("pkg_y", "1.0.0")}).to_string(),
+        );
+        assert_eq!(c_ix, 200, "{b_ix}");
+        assert_eq!(c_iy, 200, "{b_iy}");
+        let import_x = serde_json::from_str::<serde_json::Value>(&b_ix).unwrap()["import_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        import_a_keep = serde_json::from_str::<serde_json::Value>(&b_iy).unwrap()["import_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (c_ux, _, b_ux) = http_call(
+            addr,
+            "DELETE",
+            "/api/plugins/uninstall",
+            Some(&tok_a),
+            &serde_json::json!({"name": "pkg_x", "import_id": import_x}).to_string(),
+        );
+        assert_eq!(c_ux, 200, "{b_ux}");
     }
 
     // ── Restart persistence check (W06 session_history + W09 plugins + W08 revocation) ──
@@ -454,13 +542,33 @@ fn w06_w09_chat_offline_web_sse_aliases_and_plugins() {
         let (c_lb, _, b_lb) = http_call(addr2, "GET", "/v1/plugins", Some(&tok_b2), "");
         assert_eq!(c_la, 200, "{b_la}");
         assert_eq!(c_lb, 200, "{b_lb}");
+        let la_after = serde_json::from_str::<serde_json::Value>(&b_la).unwrap()["installed"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(la_after.len(), 1);
+        assert_eq!(la_after[0]["package_name"], "pkg_y");
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&b_la).unwrap()["installed"]
-                .as_array()
-                .unwrap()
-                .len(),
-            0
+            la_after[0]["import_id"], import_a_keep,
+            "import_id drifted across restart replay"
         );
+        // Wrong import_id returns 409; exact pre-restart import_id succeeds (200).
+        let (c_bad_id, _, _) = http_call(
+            addr2,
+            "DELETE",
+            "/api/plugins/uninstall",
+            Some(&tok_a2),
+            &serde_json::json!({"name": "pkg_y", "import_id": "import-pkg_y-1"}).to_string(),
+        );
+        assert_eq!(c_bad_id, 409);
+        let (c_good_id, _, b_good_id) = http_call(
+            addr2,
+            "DELETE",
+            "/api/plugins/uninstall",
+            Some(&tok_a2),
+            &serde_json::json!({"name": "pkg_y", "import_id": import_a_keep}).to_string(),
+        );
+        assert_eq!(c_good_id, 200, "{b_good_id}");
         let lb_after = serde_json::from_str::<serde_json::Value>(&b_lb).unwrap()["installed"]
             .as_array()
             .unwrap()

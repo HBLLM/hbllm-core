@@ -321,6 +321,7 @@ pub struct PluginHost {
     dispositions: BTreeMap<String, AdapterDisposition>,
     persist_path: Option<PathBuf>,
     installed_records: BTreeMap<(String, String), InstalledPluginRecord>,
+    next_install_seq: BTreeMap<String, u64>,
 }
 
 impl PluginHost {
@@ -336,11 +337,13 @@ impl PluginHost {
             dispositions,
             persist_path: None,
             installed_records: BTreeMap::new(),
+            next_install_seq: BTreeMap::new(),
         }
     }
 
     /// Open a persistent plugin host backed by `path` (replaying active installations
-    /// into namespace-isolated `PackageStore`s so uninstall/undo survives restarts cleanly; `W09`).
+    /// into namespace-isolated `PackageStore`s while preserving each record's original
+    /// owner-bound `import_id` across restarts; `W09`).
     pub fn open_or_create(path: impl Into<PathBuf>, host_abi: SemVer) -> Result<Self, String> {
         let path = path.into();
         let mut host = Self::new(host_abi);
@@ -365,8 +368,20 @@ impl PluginHost {
                             rec.package_name, rec.namespace
                         )
                     })?;
+                // Keep internal `undo` synchronized with the replayed PackageStore,
+                // but NEVER overwrite the caller-visible persisted `import_id`!
                 replayed.undo = undo;
-                replayed.import_id = replayed.undo.import_id.clone();
+                let parsed_seq = replayed
+                    .import_id
+                    .rsplit('-')
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let next = host
+                    .next_install_seq
+                    .entry(replayed.namespace.clone())
+                    .or_insert(0);
+                *next = (*next).max(parsed_seq);
                 host.installed_records.insert(
                     (replayed.namespace.clone(), replayed.package_name.clone()),
                     replayed,
@@ -403,7 +418,12 @@ impl PluginHost {
             .to_hex()
             .to_string();
         let ver = bundle.manifest.version.clone();
-        let import_id = undo.import_id.clone();
+        let seq_entry = self
+            .next_install_seq
+            .entry(namespace.to_string())
+            .or_insert(0);
+        *seq_entry += 1;
+        let import_id = format!("import-{}-{}", bundle.manifest.name, *seq_entry);
         let rec = InstalledPluginRecord {
             package_name: bundle.manifest.name.clone(),
             namespace: namespace.to_string(),

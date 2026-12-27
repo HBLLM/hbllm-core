@@ -1466,6 +1466,14 @@ pub fn dispatch_catalog_http_real_with_content_type(
                         )
                     }
                 };
+            // Never let a non-admin caller revoke a device belonging to another tenant.
+            if !removed && !grant.is_admin() {
+                return HttpReply::json(
+                    404,
+                    "Not Found",
+                    &serde_json::json!({"error": "device not found in caller workspace"}),
+                );
+            }
             let gen = state.device_owner.revoke_device(dev_id);
             HttpReply::json(
                 200,
@@ -1696,6 +1704,13 @@ pub fn dispatch_catalog_http_real_with_content_type(
             }
         }
         ("DELETE", "/interventions/delegations/{grant_id}") => {
+            if !grant.is_admin() {
+                return HttpReply::json(
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": "admin role required to revoke delegation grants"}),
+                );
+            }
             let gid = path_params.get("grant_id").cloned().unwrap_or_default();
             state
                 .auth

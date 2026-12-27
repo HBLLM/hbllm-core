@@ -546,7 +546,9 @@ pub fn require_permission(
 
 /// Map a canonical HTTP route `(method, canonical_path)` to its required [`OperationPermission`].
 pub fn route_permission(method: &str, canonical_path: &str) -> OperationPermission {
-    if canonical_path.starts_with("/v1/admin") {
+    if canonical_path.starts_with("/v1/admin")
+        || (canonical_path.starts_with("/interventions/delegations/") && method == "DELETE")
+    {
         return OperationPermission::Admin;
     }
     if canonical_path.starts_with("/v1/devices/") && method == "POST" {
