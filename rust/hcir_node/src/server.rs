@@ -2147,17 +2147,22 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 format!("{:?}", receipt.turn.action_status),
             )?;
             let mut session = StreamSession::new(plan);
-            let mut out = String::new();
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.flush();
             while let Some(chunk) = {
                 let ok = state.verify_grant_live(&claims, now_ms()).is_ok();
                 session.next_chunk(ok)
             } {
-                out.push_str(&format!(
+                let ev = format!(
                     "data: {}\n\n",
                     serde_json::to_string(&chunk).unwrap_or_default()
-                ));
+                );
+                if stream.write_all(ev.as_bytes()).is_err() || stream.flush().is_err() {
+                    break;
+                }
             }
-            write_raw(&mut stream, 200, "OK", "text/event-stream", &out)
+            Ok(())
         }
         ("POST", "/mcp") => {
             let claims = match verify_auth(false) {

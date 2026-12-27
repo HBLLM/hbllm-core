@@ -320,6 +320,9 @@ struct ActiveTrackState {
     occlusion_recoveries: usize,
 }
 
+/// Maximum number of frame sequences/digests retained per stream for dedup/replay (`P1.4`).
+pub const MAX_RETAINED_STREAM_SEQ: usize = 4_096;
+
 /// Persistent per-scoped-stream state atomically checkpointed with graph commits (`Phase 1 #1`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct VideoStreamState {
@@ -340,6 +343,9 @@ pub struct VideoStreamState {
     cum_shift_from_bg: (i32, i32),
     pub seen_frame_digests: BTreeSet<String>,
     pub seq_to_digest: BTreeMap<u64, String>,
+    /// Oldest evicted frame sequence (`P1.4`); resubmitting `frame_seq <= floor` yields `replay_too_old`.
+    #[serde(default)]
+    pub replay_floor_seq: Option<u64>,
     pub checkpoint_seq: u64,
     pub job_state: VideoJobState,
     pub retention_policy: String,
@@ -1201,6 +1207,14 @@ impl VideoStreamSession {
                 )));
             }
             let dig = f.digest();
+            if let Some(floor) = st.replay_floor_seq {
+                if f.frame_seq <= floor {
+                    return Err(VideoError::Conflict(format!(
+                        "replay_too_old: stream {:?} seq {} <= replay_floor_seq {floor}",
+                        packet.stream_id, f.frame_seq
+                    )));
+                }
+            }
             if let Some(prev_d) = st.seq_to_digest.get(&f.frame_seq) {
                 if prev_d != &dig {
                     return Err(VideoError::Conflict(format!(
@@ -1287,6 +1301,13 @@ impl VideoStreamSession {
                 let curr_gray = to_gray(&frame.rgba, w, h);
                 st.seen_frame_digests.insert(dig.clone());
                 st.seq_to_digest.insert(frame.frame_seq, dig.clone());
+                while st.seq_to_digest.len() > MAX_RETAINED_STREAM_SEQ {
+                    if let Some((ev_seq, ev_dig)) = st.seq_to_digest.pop_first() {
+                        st.seen_frame_digests.remove(&ev_dig);
+                        st.replay_floor_seq =
+                            Some(st.replay_floor_seq.map_or(ev_seq, |fl| fl.max(ev_seq)));
+                    }
+                }
                 st.last_seq = Some(
                     st.last_seq
                         .map_or(frame.frame_seq, |l| l.max(frame.frame_seq)),

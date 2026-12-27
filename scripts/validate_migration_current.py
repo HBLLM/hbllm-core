@@ -165,25 +165,15 @@ def validate_all(
                     if not ref:
                         continue
                     if test_outcomes is not None:
-                        if "::" in ref:
-                            # Preserve module/target qualifier — never strip prefixes (`P0.9`)!
-                            norm_ref = ref
-                            hits = [
-                                st
-                                for tname, st in test_outcomes.items()
-                                if tname == norm_ref or tname.endswith(f"::{norm_ref}")
-                            ]
-                        else:
-                            exact = test_outcomes.get(ref)
-                            hits = [exact] if exact is not None else []
+                        # P2: exact qualified/leaf matching ONLY (no permissive suffix fallback!).
+                        exact = test_outcomes.get(ref)
+                        hits = [exact] if exact is not None else []
                         if not hits:
                             missing_tests += 1
                         elif any(st != "ok" for st in hits):
                             unpassed_tests += 1
                     elif discovered_tests is not None:
-                        matched = any(
-                            dt == ref or dt.endswith(f"::{ref}") for dt in discovered_tests
-                        )
+                        matched = ref in discovered_tests
                         if not matched:
                             missing_tests += 1
                     else:
@@ -324,6 +314,12 @@ def validate_all(
             if expected_sha and par.get("binary_build_sha") != expected_sha:
                 errors.append(
                     f"strict_release rejected stale parity binary_build_sha={par.get('binary_build_sha')!r}"
+                )
+            py_root = str(bp.get("oracle_python_root") or "")
+            py_mod = str(bp.get("oracle_module_path") or "")
+            if not py_root or not py_mod or not py_mod.startswith(py_root):
+                errors.append(
+                    "strict_release rejected parity report missing isolated oracle_python_root/oracle_module_path provenance"
                 )
         if summary_path.exists():
             sdata = json.loads(summary_path.read_text(encoding="utf-8"))

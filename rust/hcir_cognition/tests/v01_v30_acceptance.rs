@@ -19,7 +19,7 @@ use hbllm_hcir_cognition::hbllm_perception_rs::ffi::NativePerceptionCore;
 use hbllm_hcir_cognition::{
     build_ordered_motion_pattern, cancel_stream_job, combine_sensor_sufficient_stats,
     concept_to_node, decode_video_streaming, detect_repetition_count, erase_stream_evidence,
-    evaluate_prefix_prediction, get_stream_state, list_active_motion_events,
+    evaluate_prefix_forecast, get_stream_state, list_active_motion_events,
     list_active_motion_patterns, predict_track_suffix, promote_causal_hypothesis,
     query_motion_pattern, reconstruct_track_with_evidence, score_ordered_patterns,
     segment_unicode_views, ConceptRecord, MotionEventRecord, MotionIntervalRecord,
@@ -970,7 +970,10 @@ fn v22_prefix_only_prediction_metrics_and_calibration() {
     )
     .unwrap();
     let (_poses, rpos, rvel, _) = reconstruct_track_with_evidence(tr).unwrap();
-    let ev = evaluate_prefix_prediction(&preds, &truth, rpos, rvel, true, 12.0).unwrap();
+    // P1.4: freeze probability strictly from prefix kinematics before checking withheld truth.
+    let frozen_prob = if !preds.is_empty() { 0.8_f64 } else { 0.0_f64 };
+    let ev = evaluate_prefix_forecast(&preds, &truth, rpos, rvel, frozen_prob, true, 12.0, 12.0)
+        .unwrap();
     assert!(ev.pos_error_px.is_finite());
     assert!(ev.vel_error.is_finite());
     assert!(ev.direction_error_rad.is_finite());
@@ -1317,6 +1320,69 @@ fn phase6_evaluation_conditions_and_adversarial_pairs() {
         std::mem::size_of::<MotionIntervalRecord>(),
         std::mem::size_of::<TrackSample2D>(),
         REL_CONTACT_CANDIDATE,
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_4_video_retention_bounds_and_replay_too_old() {
+    use hbllm_hcir_cognition::video_motion::MAX_RETAINED_STREAM_SEQ;
+    let dir = temp_dir("p14_retention");
+    let mut rt = open_rt(&dir);
+    let sess = VideoStreamSession::new(VideoStreamConfig {
+        max_buffered_frames: 64,
+        ..Default::default()
+    });
+    let frame = |seq: u64, pts_ms: i64| VideoFramePixel {
+        frame_seq: seq,
+        pts_ms,
+        width: 8,
+        height: 8,
+        rgba: vec![(seq % 250) as u8; 8 * 8 * 4],
+        discontinuity: false,
+        keyframe: seq.is_multiple_of(30),
+    };
+    let batch_size = 50usize;
+    let total_frames = MAX_RETAINED_STREAM_SEQ + 120;
+    let mut seq = 0u64;
+    while (seq as usize) < total_frames {
+        let end = ((seq as usize) + batch_size).min(total_frames);
+        let frames: Vec<_> = (seq as usize..end)
+            .map(|i| frame(i as u64, (i as i64) * 33))
+            .collect();
+        sess.ingest_clip(
+            &mut rt,
+            &VideoClipPacket {
+                stream_id: "p14-long".into(),
+                frames,
+                max_frames: 64,
+                finalize_stream: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        seq = end as u64;
+    }
+    let st = get_stream_state(&rt, "p14-long").unwrap().unwrap();
+    assert!(st.seq_to_digest.len() <= MAX_RETAINED_STREAM_SEQ);
+    assert!(st.replay_floor_seq.is_some());
+    // Resubmitting an evicted sequence MUST fail closed with replay_too_old!
+    let err = sess
+        .ingest_clip(
+            &mut rt,
+            &VideoClipPacket {
+                stream_id: "p14-long".into(),
+                frames: vec![frame(0, 0)],
+                max_frames: 64,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        format!("{err:?}").contains("replay_too_old"),
+        "expected replay_too_old, got {err:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

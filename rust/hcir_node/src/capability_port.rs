@@ -1615,20 +1615,55 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
             .filter(|s| s.len() >= 2)
             .map(str::to_string)
             .collect();
+        let initial_state: BTreeMap<String, String> = args
+            .get("initial_state")
+            .and_then(|v| v.as_object())
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| {
+                        (
+                            k.to_lowercase(),
+                            v.to_string().trim_matches('"').to_lowercase(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let engine = self
             .port
             .reasoning_engine()
             .map_err(|e| (CognitiveStatus::Failed, e))?;
         let mut matched_claims = Vec::new();
+        let mut contradicting_claims = Vec::new();
+        let mut pos_mass = 0.0_f64;
+        let mut neg_mass = 0.0_f64;
         let mut best_claim: Option<(&hbllm_hcir_cognition::ClaimEntry, usize)> = None;
         for clm in engine.claims().values() {
             let hay = format!("{} {} {}", clm.subject, clm.predicate, clm.object).to_lowercase();
             let hits = tokens.iter().filter(|t| hay.contains(t.as_str())).count();
-            if hits > 0 {
-                matched_claims.push(clm.claim_id.clone());
-                if best_claim.is_none_or(|(_, bh)| hits > bh) {
-                    best_claim = Some((clm, hits));
+            if hits == 0 {
+                continue;
+            }
+            // P1.1: if initial_state specifies the claim's subject key with a conflicting value,
+            // exclude it rather than predicting from an incompatible starting state.
+            if let Some(cond_val) = initial_state.get(&clm.subject.to_lowercase()) {
+                let obj_lo = clm.object.to_lowercase();
+                if !cond_val.is_empty()
+                    && !obj_lo.contains(cond_val.as_str())
+                    && clm.predicate == "requires"
+                {
+                    continue;
                 }
+            }
+            matched_claims.push(clm.claim_id.clone());
+            if clm.negated {
+                neg_mass += clm.epistemic_confidence.max(0.0);
+                contradicting_claims.push(clm.claim_id.clone());
+            } else {
+                pos_mass += clm.epistemic_confidence.max(0.0);
+            }
+            if best_claim.is_none_or(|(_, bh)| hits > bh) {
+                best_claim = Some((clm, hits));
             }
         }
         let Some((clm, _)) = best_claim else {
@@ -1636,6 +1671,13 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
                 CognitiveStatus::UnavailableProvider,
                 format!("no supporting workspace world model for action_intent {action_intent:?}"),
             ));
+        };
+        let total_mass = pos_mass + neg_mass;
+        let contested = pos_mass > 0.0 && neg_mass > 0.0;
+        let pos_prob = if total_mass > 0.0 {
+            pos_mass / total_mass
+        } else {
+            0.5
         };
         let rev = self.port.current_revision().unwrap_or(0);
         let pred_id = format!(
@@ -1650,17 +1692,20 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
                 "prediction_id": pred_id,
                 "action_intent": action_intent,
                 "predicted_outcome": format!(
-                    "{} {} {}{}",
+                    "{} {} {}",
                     clm.subject,
                     if clm.negated { "not " } else { "" },
-                    clm.predicate,
-                    format!(" {}", clm.object)
+                    format!("{} {}", clm.predicate, clm.object)
                 ),
-                "confidence": clm.epistemic_confidence,
-                "confidence_kind": "model_prediction",
-                "epistemic_kind": "predicted",
+                "confidence": if contested { pos_prob.max(1.0 - pos_prob) } else { clm.epistemic_confidence },
+                "confidence_kind": if contested { "contested_support_ratio" } else { "evidence_claim_confidence" },
+                "epistemic_kind": if contested { "contested" } else { "predicted" },
+                "calibrated_forecast": false,
+                "evidence_basis": "workspace_transition_claims",
+                "distribution": {"positive": pos_prob, "negative": 1.0 - pos_prob},
                 "supporting_model_revision": rev,
                 "supporting_claim_ids": matched_claims,
+                "contradicting_claim_ids": contradicting_claims,
             }),
         ))
     }
@@ -1729,23 +1774,185 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
             };
         }
 
+        // P1.1: Real goal-directed minimum-cost operator search when `goal` + `operators`
+        // are provided WITHOUT a pre-supplied `steps` solution!
+        if let Some(goal_val) = args.get("goal") {
+            let goal_facts: BTreeSet<String> = if let Some(s) = goal_val.as_str() {
+                BTreeSet::from([s.to_string()])
+            } else if let Some(arr) = goal_val.as_array() {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            } else {
+                return Err((
+                    CognitiveStatus::InvalidInput,
+                    "goal must be a fact string or array of fact strings".into(),
+                ));
+            };
+            if goal_facts.is_empty() {
+                return Err((CognitiveStatus::InvalidInput, "goal cannot be empty".into()));
+            }
+            let Some(ops_val) = args.get("operators").and_then(|v| v.as_array()) else {
+                return Err((
+                    CognitiveStatus::UnavailableProvider,
+                    "goal planning requires explicit operators (no solver provider configured)"
+                        .into(),
+                ));
+            };
+            #[derive(Clone)]
+            struct Op {
+                id: String,
+                capability: String,
+                pre: BTreeSet<String>,
+                eff: BTreeSet<String>,
+                cost: u64,
+            }
+            let mut ops = Vec::with_capacity(ops_val.len());
+            for o in ops_val {
+                let (Some(id), Some(cap)) = (
+                    o.get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty()),
+                    o.get("capability")
+                        .or_else(|| o.get("action"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty()),
+                ) else {
+                    return Err((
+                        CognitiveStatus::InvalidInput,
+                        "each operator requires non-empty id and capability".into(),
+                    ));
+                };
+                let pre = o
+                    .get("preconditions")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let eff = o
+                    .get("effects")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let cost = o.get("cost").and_then(|v| v.as_u64()).unwrap_or(1);
+                ops.push(Op {
+                    id: id.to_string(),
+                    capability: cap.to_string(),
+                    pre,
+                    eff,
+                    cost,
+                });
+            }
+            // Bounded best-first (Dijkstra) search over monotonic fact sets.
+            let mut frontier: std::collections::BinaryHeap<(
+                std::cmp::Reverse<u64>,
+                BTreeSet<String>,
+                Vec<String>,
+            )> = std::collections::BinaryHeap::new();
+            let mut visited: BTreeSet<BTreeSet<String>> = BTreeSet::new();
+            let mut saw_over_budget = false;
+            frontier.push((std::cmp::Reverse(0), satisfied.clone(), Vec::new()));
+            let mut expanded = 0usize;
+            while let Some((std::cmp::Reverse(cost), facts, path)) = frontier.pop() {
+                if goal_facts.is_subset(&facts) {
+                    let steps_json: Vec<serde_json::Value> = path
+                        .iter()
+                        .filter_map(|pid| ops.iter().find(|o| &o.id == pid))
+                        .map(|o| {
+                            serde_json::json!({
+                                "id": o.id,
+                                "capability": o.capability,
+                                "cost": o.cost,
+                            })
+                        })
+                        .collect();
+                    return Ok((
+                        CognitiveStatus::ProposalOnly,
+                        0,
+                        serde_json::json!({
+                            "valid": true,
+                            "solved_from_goal": true,
+                            "order": path,
+                            "steps": steps_json,
+                            "total_cost": cost,
+                            "expanded_states": expanded,
+                            "candidates": path,
+                        }),
+                    ));
+                }
+                if !visited.insert(facts.clone()) {
+                    continue;
+                }
+                expanded += 1;
+                if expanded > 512 {
+                    break;
+                }
+                for op in &ops {
+                    if op.pre.is_subset(&facts) && !op.eff.is_subset(&facts) {
+                        let next_cost = cost.saturating_add(op.cost);
+                        if next_cost > budget_limit {
+                            saw_over_budget = true;
+                            continue;
+                        }
+                        let mut next_facts = facts.clone();
+                        next_facts.extend(op.eff.iter().cloned());
+                        let mut next_path = path.clone();
+                        next_path.push(op.id.clone());
+                        frontier.push((std::cmp::Reverse(next_cost), next_facts, next_path));
+                    }
+                }
+            }
+            return if saw_over_budget {
+                Err((
+                    CognitiveStatus::BudgetExhausted,
+                    format!("goal unreachable within budget {budget_limit}"),
+                ))
+            } else {
+                Ok((
+                    CognitiveStatus::ProposalOnly,
+                    0,
+                    serde_json::json!({
+                        "valid": false,
+                        "candidates": [],
+                        "reason": "no_feasible_plan",
+                        "expanded_states": expanded,
+                    }),
+                ))
+            };
+        }
+
         if capability == "planning.generate_candidates" {
             let mut steps = Vec::new();
             if let Some(cands) = args.get("candidate_actions").and_then(|v| v.as_array()) {
                 for (i, c) in cands.iter().enumerate() {
-                    let id = c
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("cand_{i}"));
-                    let cap = c
+                    let Some(cap) = c
                         .get("capability")
                         .or_else(|| c.get("action_type"))
                         .or_else(|| c.get("intent"))
                         .and_then(|v| v.as_str())
                         .or_else(|| c.as_str())
-                        .unwrap_or("observe")
-                        .to_string();
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                    else {
+                        return Err((
+                            CognitiveStatus::InvalidInput,
+                            format!(
+                                "candidate_actions[{i}] missing non-empty capability/action_type"
+                            ),
+                        ));
+                    };
+                    let id = c
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("cand_{i}"));
                     let depends_on = c
                         .get("depends_on")
                         .and_then(|v| v.as_array())

@@ -382,13 +382,59 @@ pub fn dispatch_catalog_http_real_with_content_type(
             match state.process_dialogue(grant, &req) {
                 Ok(receipt) => {
                     if ep.path_or_symbol == "/v1/chat/completions" {
-                        // MM4: synthesize grounded answer text from ACTIVE workspace claims &
-                        // learned multimodal bindings via AnswerPlanner, keeping hcir_receipt
-                        // strictly separate from assistant message content.
+                        let session_id =
+                            extract_str(&payload, &["session_id"]).unwrap_or("default");
+                        // P1.2: If this exact idempotency_key was already answered in this session,
+                        // return the frozen committed answer + response_plan EVEN if workspace
+                        // evidence changed afterwards!
+                        let prior_hist = open_port(state, grant)
+                            .ok()
+                            .and_then(|p| p.read_operational().ok())
+                            .and_then(|ops| ops.session_history.get(session_id).cloned())
+                            .unwrap_or_default();
+                        if let Some(frozen) = prior_hist.iter().find(|e| {
+                            e.get("idempotency_key").and_then(|v| v.as_str())
+                                == Some(req.idempotency_key.as_str())
+                        }) {
+                            let frozen_answer =
+                                frozen.get("assistant").and_then(|v| v.as_str()).unwrap_or(
+                                    "I do not have sufficient grounded evidence to answer that.",
+                                );
+                            let frozen_plan = frozen
+                                .get("response_plan")
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null);
+                            return HttpReply::json(
+                                200,
+                                "OK",
+                                &serde_json::json!({
+                                    "id": format!("chatcmpl-{}", &receipt.turn.receipt_digest[..12.min(receipt.turn.receipt_digest.len())]),
+                                    "object": "chat.completion",
+                                    "model": "hbllm-hcir-pure-rust",
+                                    "session_id": session_id,
+                                    "session_turns": prior_hist.len(),
+                                    "idempotency_key": req.idempotency_key,
+                                    "replayed_frozen_answer": true,
+                                    "choices": [{
+                                        "index": 0,
+                                        "message": {"role": "assistant", "content": frozen_answer},
+                                        "finish_reason": "stop"
+                                    }],
+                                    "response_plan": frozen_plan,
+                                    "hcir_receipt": receipt,
+                                    "durable": true,
+                                }),
+                            );
+                        }
+                        // MM4/P1.2: synthesize grounded answer text from ACTIVE workspace claims &
+                        // learned multimodal bindings via AnswerPlanner, with language-independent
+                        // multi-turn session referent continuity (prior turns in same request/session
+                        // supply context tokens ONLY when current non-empty query has 0 direct hits).
                         let mut answer_text =
                             "I do not have sufficient grounded evidence to answer that."
                                 .to_string();
                         let mut response_plan_json = serde_json::Value::Null;
+                        let mut context_resolved = false;
                         if let Ok(port) = open_port(state, grant) {
                             let rv = port.read_view();
                             let query_tokens: Vec<String> = req
@@ -397,15 +443,18 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                 .filter(|t| !t.is_empty())
                                 .map(str::to_lowercase)
                                 .collect();
-                            let token_set: std::collections::BTreeSet<&str> =
-                                query_tokens.iter().map(String::as_str).collect();
+                            let mut token_set: std::collections::BTreeSet<String> =
+                                query_tokens.iter().cloned().collect();
                             let mut retriever = EvidenceRetriever::new();
                             let allowed =
                                 std::collections::BTreeSet::from(["workspace".to_string()]);
                             let mut matched_count = 0usize;
                             let mut contradiction_notes: Vec<String> = Vec::new();
-                            // R08/MM4: empty or punctuation-only queries MUST NOT admit all claims.
-                            if !query_tokens.is_empty() {
+                            let gather = |toks: &std::collections::BTreeSet<String>,
+                                          ret: &mut EvidenceRetriever,
+                                          cnotes: &mut Vec<String>|
+                             -> usize {
+                                let mut cnt = 0usize;
                                 if let Ok(re) = hydrate_reasoning_engine(&rv) {
                                     let contras = re.detect_contradictions();
                                     for clm in re.claims().values() {
@@ -418,9 +467,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                         .any(|f| {
                                             f.split(|c: char| !c.is_alphanumeric())
                                                 .filter(|t| !t.is_empty())
-                                                .any(|t| {
-                                                    token_set.contains(t.to_lowercase().as_str())
-                                                })
+                                                .any(|t| toks.contains(&t.to_lowercase()))
                                         });
                                         if fields_match {
                                             let is_contradicted = contras.iter().any(|p| {
@@ -428,12 +475,12 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                                     || p.negative_claim_id == clm.claim_id
                                             });
                                             if is_contradicted {
-                                                contradiction_notes.push(format!(
+                                                cnotes.push(format!(
                                                     "contradiction_detected:{}",
                                                     clm.claim_id
                                                 ));
                                             }
-                                            retriever.index(RoleBoundClaim {
+                                            ret.index(RoleBoundClaim {
                                                 claim_id: clm.claim_id.clone(),
                                                 subject: clm.subject.clone(),
                                                 relation: if clm.negated {
@@ -459,12 +506,12 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                                     (1.0 - clm.epistemic_confidence).clamp(0.0, 1.0)
                                                 }),
                                             });
-                                            matched_count += 1;
+                                            cnt += 1;
                                         }
                                     }
                                 }
                                 // Ground active multimodal concept names matching exact Unicode tokens.
-                                for tok in &query_tokens {
+                                for tok in toks {
                                     if let Ok(pred) = MultimodalCycleLearner::query_text_only(
                                         &rv, "chat-q", tok, None,
                                     ) {
@@ -474,7 +521,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                             } else {
                                                 pred.names.join(", ")
                                             };
-                                            retriever.index(RoleBoundClaim {
+                                            ret.index(RoleBoundClaim {
                                                 claim_id: format!("mm:{tok}"),
                                                 subject: tok.clone(),
                                                 relation: "denotes".into(),
@@ -489,9 +536,9 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                                     (1.0 - pred.confidence).clamp(0.0, 1.0),
                                                 ),
                                             });
-                                            matched_count += 1;
+                                            cnt += 1;
                                         } else if !pred.ambiguous_candidates.is_empty() {
-                                            retriever.index(RoleBoundClaim {
+                                            ret.index(RoleBoundClaim {
                                                 claim_id: format!("mm-amb:{tok}"),
                                                 subject: tok.clone(),
                                                 relation: "is_ambiguous_among".into(),
@@ -504,7 +551,69 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                                 entailed: false,
                                                 uncertainty: Some(1.0),
                                             });
-                                            matched_count += 1;
+                                            cnt += 1;
+                                        }
+                                    }
+                                }
+                                cnt
+                            };
+                            // R08/MM4: empty or punctuation-only queries MUST NOT admit all claims.
+                            if !query_tokens.is_empty() {
+                                matched_count =
+                                    gather(&token_set, &mut retriever, &mut contradiction_notes);
+                                // Multi-turn language-blind fallback: if current turn had 0 direct hits
+                                // AND caller provided prior turns in `messages` (or prior turns exist in
+                                // this session), resolve referents from the most recent prior user turn.
+                                if matched_count == 0 {
+                                    let mut prior_toks: std::collections::BTreeSet<String> =
+                                        std::collections::BTreeSet::new();
+                                    if let Some(arr) =
+                                        payload.get("messages").and_then(|v| v.as_array())
+                                    {
+                                        if arr.len() > 1 {
+                                            for m in arr.iter().take(arr.len() - 1).rev() {
+                                                if m.get("role").and_then(|v| v.as_str())
+                                                    == Some("user")
+                                                {
+                                                    if let Some(c) =
+                                                        m.get("content").and_then(|v| v.as_str())
+                                                    {
+                                                        prior_toks.extend(
+                                                            c.split(|ch: char| {
+                                                                !ch.is_alphanumeric()
+                                                            })
+                                                            .filter(|t| t.len() >= 2)
+                                                            .map(str::to_lowercase),
+                                                        );
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if prior_toks.is_empty() {
+                                        if let Some(last_hist) = prior_hist.last() {
+                                            if let Some(u) =
+                                                last_hist.get("user").and_then(|v| v.as_str())
+                                            {
+                                                prior_toks.extend(
+                                                    u.split(|ch: char| !ch.is_alphanumeric())
+                                                        .filter(|t| t.len() >= 2)
+                                                        .map(str::to_lowercase),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if !prior_toks.is_empty() {
+                                        token_set.extend(prior_toks);
+                                        let m2 = gather(
+                                            &token_set,
+                                            &mut retriever,
+                                            &mut contradiction_notes,
+                                        );
+                                        if m2 > 0 {
+                                            matched_count = m2;
+                                            context_resolved = true;
                                         }
                                     }
                                 }
@@ -546,33 +655,16 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                     serde_json::to_value(&plan).unwrap_or(serde_json::Value::Null);
                             }
                         }
-                        let session_id =
-                            extract_str(&payload, &["session_id"]).unwrap_or("default");
                         let mut session_turns = 0usize;
+                        let mut history_persisted = false;
                         if let Ok(mut port) = open_port(state, grant) {
                             let idem = req.idempotency_key.clone();
                             let user_txt = req.text_query.clone();
                             let asst_txt = answer_text.clone();
+                            let plan_c = response_plan_json.clone();
                             let rev_after = receipt.turn.revision_after;
                             let sid = session_id.to_string();
-                            let already_recorded = port
-                                .read_operational()
-                                .ok()
-                                .and_then(|ops| {
-                                    ops.session_history.get(&sid).map(|h| {
-                                        (
-                                            h.iter().any(|e| {
-                                                e.get("idempotency_key").and_then(|v| v.as_str())
-                                                    == Some(idem.as_str())
-                                            }),
-                                            h.len(),
-                                        )
-                                    })
-                                })
-                                .unwrap_or((false, 0));
-                            if already_recorded.0 {
-                                session_turns = already_recorded.1;
-                            } else if let Ok(n) = port.mutate_operational(|ops| {
+                            match port.mutate_operational(|ops| {
                                 let hist = ops.session_history.entry(sid.clone()).or_default();
                                 if !hist.iter().any(|e| {
                                     e.get("idempotency_key").and_then(|v| v.as_str())
@@ -582,7 +674,9 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                         "idempotency_key": idem,
                                         "user": user_txt,
                                         "assistant": asst_txt,
+                                        "response_plan": plan_c,
                                         "revision_after": rev_after,
+                                        "context_resolved": context_resolved,
                                     }));
                                     if hist.len() > 32 {
                                         let drop_n = hist.len() - 32;
@@ -591,7 +685,20 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                 }
                                 Ok(hist.len())
                             }) {
-                                session_turns = n;
+                                Ok(n) => {
+                                    session_turns = n;
+                                    history_persisted = true;
+                                }
+                                Err(e) => {
+                                    return HttpReply::json(
+                                        500,
+                                        "Internal Server Error",
+                                        &serde_json::json!({
+                                            "error": format!("session history persist failed: {e}"),
+                                            "history_persisted": false,
+                                        }),
+                                    );
+                                }
                             }
                         }
                         HttpReply::json(
@@ -603,6 +710,8 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                 "model": "hbllm-hcir-pure-rust",
                                 "session_id": session_id,
                                 "session_turns": session_turns,
+                                "history_persisted": history_persisted,
+                                "context_resolved_from_session": context_resolved,
                                 "idempotency_key": req.idempotency_key,
                                 "choices": [{
                                     "index": 0,

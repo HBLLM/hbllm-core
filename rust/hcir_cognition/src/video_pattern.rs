@@ -1287,6 +1287,9 @@ pub fn evaluate_prefix_forecast(
 
 /// Evaluate prefix-only predictions strictly against withheld ground-truth suffix samples (`Phase 3 #13`).
 /// Uses fixed threshold `12.0 px` independent of `uncertainty_px` (`P1.1`).
+#[deprecated(
+    note = "compatibility helper derives probability from hit flag; use evaluate_prefix_forecast with pre-outcome frozen probability"
+)]
 pub fn evaluate_prefix_prediction(
     predicted: &[(i64, f64, f64)],
     withheld_truth: &[(i64, f64, f64)],
