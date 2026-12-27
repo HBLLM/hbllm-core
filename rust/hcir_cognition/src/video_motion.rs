@@ -117,6 +117,10 @@ pub struct ResourceUsage {
     pub resampling_applied: bool,
     #[serde(default)]
     pub resample_map: Vec<(u64, i64)>,
+    #[serde(default)]
+    pub source_pts_ticks: Vec<Option<i64>>,
+    #[serde(default)]
+    pub keyframe_flags: Vec<Option<bool>>,
 }
 
 /// Options for bounded streaming `ffmpeg` decoding (`Phase 1 #5`, `V07`).

@@ -23,6 +23,7 @@ use crate::video_motion::{
 };
 
 const MAX_STDERR_BYTES: usize = 8 * 1024;
+const MAX_PROBE_JSON_BYTES: usize = 1024 * 1024;
 const POLL_SLICE_MS: u64 = 15;
 
 fn kill_and_reap(child: &mut Child) {
@@ -73,23 +74,32 @@ fn parse_rational_time_base(raw: &str) -> Option<(u32, u32)> {
     }
 }
 
-/// Probe stream rational `time_base` and ordered frame presentation timestamps (`pts`)
-/// using `ffprobe` under the shared wall-clock deadline (`S8`).
-fn probe_source_timing(
+type ProbedTiming = (u32, u32, Vec<(Option<i64>, Option<bool>)>);
+
+/// Probe explicit video stream `stream_index` rational `time_base` and ordered frame slots
+/// `(Option<pts_tick>, Option<key_frame>)` using `ffprobe` under producer-side frame bounding.
+/// Never drops missing timestamps (preserving frame-slot alignment) and fails closed if probe
+/// JSON exceeds `MAX_PROBE_JSON_BYTES` instead of silently truncating!
+fn probe_source_timing_slots(
     video_path: &Path,
     ffprobe_bin: &str,
+    stream_index: usize,
     max_frames: usize,
     deadline: Instant,
     cancelled: &AtomicBool,
-) -> Result<(u32, u32, Vec<i64>), VideoError> {
+) -> Result<ProbedTiming, VideoError> {
+    let stream_sel = format!("v:{stream_index}");
+    let read_iv = format!("%+#{}", max_frames.max(1));
     let mut child = Command::new(ffprobe_bin)
         .args([
             "-v",
             "error",
             "-select_streams",
-            "v:0",
+            &stream_sel,
+            "-read_intervals",
+            &read_iv,
             "-show_entries",
-            "stream=time_base:frame=pts",
+            "stream=time_base:frame=pts,key_frame",
             "-of",
             "json",
             &video_path.to_string_lossy(),
@@ -106,16 +116,28 @@ fn probe_source_timing(
         .stdout
         .take()
         .ok_or_else(|| VideoError::ProviderUnavailable("ffprobe stdout unavailable".into()))?;
-    let reader = thread::spawn(move || -> Vec<u8> {
+    let reader = thread::spawn(move || -> Result<Vec<u8>, VideoError> {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
-        while buf.len() < 1024 * 1024 {
+        loop {
             match stdout.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > MAX_PROBE_JSON_BYTES {
+                        return Err(VideoError::LimitExceeded(
+                            "ffprobe JSON exceeded MAX_PROBE_JSON_BYTES".to_string(),
+                        ));
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) => {
+                    return Err(VideoError::InvalidFrame(format!(
+                        "ffprobe read failed: {e}"
+                    )));
+                }
             }
         }
-        buf
+        Ok(buf)
     });
     let st = match wait_with_deadline(&mut child, deadline, cancelled) {
         Ok(s) => s,
@@ -124,7 +146,9 @@ fn probe_source_timing(
             return Err(e);
         }
     };
-    let bytes = reader.join().unwrap_or_default();
+    let bytes = reader
+        .join()
+        .map_err(|_| VideoError::InvalidFrame("ffprobe reader panicked".into()))??;
     if !st.success() {
         return Err(VideoError::InvalidFrame(format!(
             "ffprobe exited non-zero ({st})"
@@ -133,20 +157,26 @@ fn probe_source_timing(
     let val: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|e| VideoError::InvalidFrame(format!("ffprobe JSON parse failed: {e}")))?;
     let tb_str = val["streams"][0]["time_base"].as_str().ok_or_else(|| {
-        VideoError::InvalidFrame("ffprobe missing video stream time_base".to_string())
+        VideoError::InvalidFrame(format!(
+            "ffprobe missing video stream {stream_sel} time_base"
+        ))
     })?;
     let (tb_num, tb_den) = parse_rational_time_base(tb_str)
         .ok_or_else(|| VideoError::InvalidFrame(format!("invalid ffprobe time_base {tb_str:?}")))?;
-    let mut pts_list: Vec<i64> = val["frames"]
+    let slots: Vec<(Option<i64>, Option<bool>)> = val["frames"]
         .as_array()
         .map(|arr| {
             arr.iter()
-                .filter_map(|f| f.get("pts").and_then(|x| x.as_i64()))
+                .take(max_frames)
+                .map(|f| {
+                    let pts = f.get("pts").and_then(|x| x.as_i64());
+                    let kf = f.get("key_frame").and_then(|x| x.as_i64()).map(|v| v == 1);
+                    (pts, kf)
+                })
                 .collect()
         })
         .unwrap_or_default();
-    pts_list.truncate(max_frames);
-    Ok((tb_num, tb_den, pts_list))
+    Ok((tb_num, tb_den, slots))
 }
 
 fn sibling_ffprobe_bin(ffmpeg_bin: Option<&str>) -> String {
@@ -163,11 +193,25 @@ fn sibling_ffprobe_bin(ffmpeg_bin: Option<&str>) -> String {
 }
 
 /// Bounded streaming FFmpeg decoder preserving source rational `time_base` and variable-frame-rate
-/// presentation timestamps WITHOUT applying an `fps=` resampling filter (`S8`).
+/// presentation timestamps on video stream `v:0` WITHOUT applying an `fps=` resampling filter.
 pub fn decode_video_vfr_native(
     video_path: &Path,
     ffmpeg_bin: Option<&str>,
     ffprobe_bin: Option<&str>,
+    opts: &StreamingDecodeOptions,
+    cancelled: &AtomicBool,
+) -> Result<(VideoClipPacket, ResourceUsage), VideoError> {
+    decode_video_vfr_native_stream(video_path, ffmpeg_bin, ffprobe_bin, 0, opts, cancelled)
+}
+
+/// Explicit-stream variant selecting the exact same `v:{stream_index}` in both `ffprobe` and
+/// `ffmpeg`, preserving optional frame slots (rejecting missing source PTS instead of inventing
+/// sequence indices), and storing real source ticks separately from timeline milliseconds.
+pub fn decode_video_vfr_native_stream(
+    video_path: &Path,
+    ffmpeg_bin: Option<&str>,
+    ffprobe_bin: Option<&str>,
+    stream_index: usize,
     opts: &StreamingDecodeOptions,
     cancelled: &AtomicBool,
 ) -> Result<(VideoClipPacket, ResourceUsage), VideoError> {
@@ -176,11 +220,17 @@ pub fn decode_video_vfr_native(
     let probe_bin = ffprobe_bin
         .map(str::to_string)
         .unwrap_or_else(|| sibling_ffprobe_bin(ffmpeg_bin));
-    let (tb_num, tb_den, src_pts) =
-        probe_source_timing(video_path, &probe_bin, opts.max_frames, deadline, cancelled)?;
-    if src_pts.is_empty() {
+    let (tb_num, tb_den, src_slots) = probe_source_timing_slots(
+        video_path,
+        &probe_bin,
+        stream_index,
+        opts.max_frames,
+        deadline,
+        cancelled,
+    )?;
+    if src_slots.is_empty() {
         return Err(VideoError::InvalidFrame(
-            "ffprobe found zero presentation timestamps".to_string(),
+            "ffprobe found zero decoded frames".to_string(),
         ));
     }
     let frame_bytes = (opts.width as usize)
@@ -193,14 +243,17 @@ pub fn decode_video_vfr_native(
         ));
     }
     let bin = ffmpeg_bin.unwrap_or("ffmpeg");
+    let map_arg = format!("0:v:{stream_index}");
     let mut child = Command::new(bin)
         .args([
             "-v",
             "error",
             "-i",
             &video_path.to_string_lossy(),
-            "-vsync",
-            "0",
+            "-map",
+            &map_arg,
+            "-fps_mode",
+            "passthrough",
             "-vf",
             &format!("scale={}:{}", opts.width, opts.height),
             "-frames:v",
@@ -300,14 +353,19 @@ pub fn decode_video_vfr_native(
                     break;
                 }
                 let idx = frames.len();
-                let raw_pts = src_pts.get(idx).copied().unwrap_or(idx as i64);
+                let Some(&(Some(raw_pts), kf_opt)) = src_slots.get(idx) else {
+                    err_out = Some(VideoError::InvalidFrame(format!(
+                        "missing_source_pts: decoded frame {idx} lacks authoritative source timestamp"
+                    )));
+                    break;
+                };
                 let pts_ms = opts.pts_offset_ms.saturating_add(
                     ((raw_pts as f64) * (tb_num as f64) * 1000.0 / (tb_den as f64)).round() as i64,
                 );
                 frames.push(VideoFramePixel {
                     pts_ms,
                     frame_seq: idx as u64,
-                    keyframe: idx == 0,
+                    keyframe: kf_opt.unwrap_or(false),
                     discontinuity: false,
                     width: opts.width,
                     height: opts.height,
@@ -348,10 +406,21 @@ pub fn decode_video_vfr_native(
             frames.len()
         )));
     }
+    if frames.len() > src_slots.len() {
+        return Err(VideoError::InvalidFrame(format!(
+            "decoded frame count {} exceeded probed timestamp slots {}",
+            frames.len(),
+            src_slots.len()
+        )));
+    }
+    let source_pts_ticks: Vec<Option<i64>> =
+        src_slots.iter().take(frames.len()).map(|s| s.0).collect();
+    let keyframe_flags: Vec<Option<bool>> =
+        src_slots.iter().take(frames.len()).map(|s| s.1).collect();
     let resample_map: Vec<(u64, i64)> = frames
         .iter()
-        .enumerate()
-        .map(|(i, f)| (f.frame_seq, src_pts.get(i).copied().unwrap_or(f.pts_ms)))
+        .zip(source_pts_ticks.iter())
+        .filter_map(|(f, tick)| tick.map(|t| (f.frame_seq, t)))
         .collect();
     let usage = ResourceUsage {
         peak_buffer_bytes: frame_bytes.saturating_add(total_bytes),
@@ -365,6 +434,8 @@ pub fn decode_video_vfr_native(
         source_time_base_den: tb_den,
         resampling_applied: false,
         resample_map,
+        source_pts_ticks,
+        keyframe_flags,
     };
     Ok((
         VideoClipPacket {
@@ -637,30 +708,42 @@ pub fn decode_video_streaming(
         )));
     }
     let probe_bin = sibling_ffprobe_bin(ffmpeg_bin);
-    let source_timing =
-        probe_source_timing(video_path, &probe_bin, opts.max_frames, deadline, cancelled).ok();
-    let (src_tb_num, src_tb_den, resample_map) = match source_timing {
-        Some((n, d, pts)) => {
-            let map: Vec<(u64, i64)> = frames
-                .iter()
-                .enumerate()
-                .map(|(i, f)| {
-                    let mapped = if pts.is_empty() {
-                        f.pts_ms
-                    } else {
-                        let target_tick = ((f.pts_ms - opts.pts_offset_ms) as f64 * (d as f64))
-                            / (1000.0 * (n as f64));
-                        *pts.iter()
-                            .min_by_key(|p| ((**p as f64) - target_tick).abs() as i64)
-                            .unwrap_or(&pts[i.min(pts.len() - 1)])
-                    };
-                    (f.frame_seq, mapped)
-                })
-                .collect();
-            (n, d, map)
-        }
-        None => (1, 1000, Vec::new()),
-    };
+    let source_timing = probe_source_timing_slots(
+        video_path,
+        &probe_bin,
+        0,
+        opts.max_frames,
+        deadline,
+        cancelled,
+    )
+    .ok();
+    let (src_tb_num, src_tb_den, resample_map, source_pts_ticks, keyframe_flags) =
+        match source_timing {
+            Some((n, d, slots)) => {
+                let valid_pts: Vec<i64> = slots.iter().filter_map(|s| s.0).collect();
+                let map: Vec<(u64, i64)> = if valid_pts.is_empty() {
+                    Vec::new()
+                } else {
+                    frames
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| {
+                            let target_tick = ((f.pts_ms - opts.pts_offset_ms) as f64 * (d as f64))
+                                / (1000.0 * (n as f64));
+                            let mapped = *valid_pts
+                                .iter()
+                                .min_by_key(|p| ((**p as f64) - target_tick).abs() as i64)
+                                .unwrap_or(&valid_pts[i.min(valid_pts.len() - 1)]);
+                            (f.frame_seq, mapped)
+                        })
+                        .collect()
+                };
+                let ticks: Vec<Option<i64>> = slots.iter().map(|s| s.0).collect();
+                let kfs: Vec<Option<bool>> = slots.iter().map(|s| s.1).collect();
+                (n, d, map, ticks, kfs)
+            }
+            None => (1, 1000, Vec::new(), Vec::new(), Vec::new()),
+        };
     let usage = ResourceUsage {
         peak_buffer_bytes: frame_bytes.saturating_add(retained_bytes),
         scratch_buffer_bytes: frame_bytes,
@@ -673,6 +756,8 @@ pub fn decode_video_streaming(
         source_time_base_den: src_tb_den,
         resampling_applied: true,
         resample_map,
+        source_pts_ticks,
+        keyframe_flags,
     };
     Ok((
         VideoClipPacket {

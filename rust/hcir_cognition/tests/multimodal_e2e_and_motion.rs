@@ -12,7 +12,9 @@ use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use hbllm_hcir_cognition::video_decoder::decode_video_vfr_native;
+use hbllm_hcir_cognition::video_decoder::{
+    decode_video_vfr_native, decode_video_vfr_native_stream,
+};
 use hbllm_hcir_cognition::video_motion::{
     get_stream_state, predict_track_suffix, StreamingDecodeOptions, TrackSample2D, VideoClipPacket,
     VideoFramePixel, VideoStreamConfig, VideoStreamSession, MAX_RETAINED_STREAM_SEQ,
@@ -425,18 +427,110 @@ fn s8_decoder_vfr_native_pts_requires_ffmpeg_ffprobe() {
         None,
         &StreamingDecodeOptions {
             max_frames: 2,
-            ..base_opts
+            ..base_opts.clone()
         },
         &cancel,
     )
     .unwrap();
     assert_eq!(pkt_trunc.frames.len(), 2);
 
+    // Item 5: keyframe_flags & source_pts_ticks recorded explicitly from ffprobe (no fake fallback).
+    assert_eq!(usage.source_pts_ticks.len(), pkt.frames.len());
+    assert!(usage.source_pts_ticks.iter().all(|t| t.is_some()));
+    assert_eq!(usage.keyframe_flags.len(), pkt.frames.len());
+    assert_eq!(usage.keyframe_flags[0], Some(true));
+
+    // Item 5: pre-cancelled AtomicBool returns Cancelled cleanly; malformed file returns InvalidFrame!
+    let pre_cancel = AtomicBool::new(true);
+    let c_err = decode_video_vfr_native(&mp4, None, None, &base_opts, &pre_cancel).unwrap_err();
+    assert!(
+        matches!(
+            c_err,
+            hbllm_hcir_cognition::video_motion::VideoError::Cancelled
+        ),
+        "{c_err:?}"
+    );
+    let bad_file = dir.join("corrupt.mkv");
+    std::fs::write(&bad_file, b"not a valid matroska stream").unwrap();
+    let m_err = decode_video_vfr_native(&bad_file, None, None, &base_opts, &cancel).unwrap_err();
+    assert!(
+        matches!(
+            m_err,
+            hbllm_hcir_cognition::video_motion::VideoError::InvalidFrame(_)
+        ),
+        "{m_err:?}"
+    );
+
+    // Item 5: Two-video-track MKV (track 0 red, track 1 blue, nonzero start offset via -itsoffset).
+    let two_track = dir.join("two_tracks.mkv");
+    let st2 = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=16x16:d=0.4:r=10",
+            "-itsoffset",
+            "0.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=16x16:d=0.4:r=10",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:v:0",
+            "-c:v",
+            "libx264",
+            "-bf",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            &two_track.to_string_lossy(),
+        ])
+        .status()
+        .expect("ffmpeg two-track mux must start");
+    assert!(
+        st2.success() && two_track.exists(),
+        "two-track mux failed: {st2}"
+    );
+    let (trk1_pkt, trk1_usage) = decode_video_vfr_native_stream(
+        &two_track,
+        None,
+        None,
+        1,
+        &StreamingDecodeOptions {
+            max_frames: 2,
+            ..base_opts
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(trk1_pkt.frames.len(), 2);
+    // Track 1 is blue (b > r) and starts near +500ms!
+    let px = &trk1_pkt.frames[0].rgba;
+    assert!(
+        px[2] > px[0],
+        "expected stream_index=1 (blue track), got RGB=({},{},{})",
+        px[0],
+        px[1],
+        px[2]
+    );
+    assert!(
+        trk1_pkt.frames[0].pts_ms >= 400,
+        "expected nonzero start time >= 400ms on track 1, got {}",
+        trk1_pkt.frames[0].pts_ms
+    );
+    assert!(trk1_usage.source_pts_ticks.iter().all(|t| t.is_some()));
+
     println!(
-        "s8_decoder_vfr: evidence_class=decoded_video_evidence frames={} gaps_ms={:?} tick_ms={:.3}",
+        "s8_decoder_vfr: evidence_class=decoded_video_evidence frames={} gaps_ms={:?} tick_ms={:.3} trk1_start_ms={}",
         pkt.frames.len(),
         gaps,
-        tick_ms
+        tick_ms,
+        trk1_pkt.frames[0].pts_ms
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -504,9 +598,25 @@ fn s8_production_prefix_predictor_vs_baselines_turning_and_occlusion() {
         occ_res.is_err(),
         "occluded prefix with <2 measured samples must abstain: {occ_res:?}"
     );
-    println!(
-        "s8_prefix_eval: evidence_class=synthetic_track_evaluation horizon_ms=750 coverage=3/3 abstentions_occluded=1 lin_ade_prod={prod_lin_ade:.3} lin_fde_prod={prod_lin_fde:.3} lin_ade_last={last_lin_ade:.3} lin_fde_last={last_lin_fde:.3} lin_ade_cv={cv_lin_ade:.3} turn_ade_prod={prod_turn_ade:.3} turn_fde_prod={prod_turn_fde:.3}"
-    );
+    let eval_json = serde_json::json!({
+        "evidence_class": "synthetic_track_evaluation",
+        "recorded_data_status": "BLOCKED_NO_AUTHORIZED_DATASET",
+        "horizon_ms": 750,
+        "coverage": "3/3",
+        "abstentions_occluded": 1,
+        "linear": {
+            "prod_ade": prod_lin_ade,
+            "prod_fde": prod_lin_fde,
+            "last_pos_ade": last_lin_ade,
+            "last_pos_fde": last_lin_fde,
+            "cv_ade": cv_lin_ade,
+        },
+        "turning": {
+            "prod_ade": prod_turn_ade,
+            "prod_fde": prod_turn_fde,
+        },
+    });
+    println!("s8_prefix_eval_json: {eval_json}");
 }
 
 #[test]
