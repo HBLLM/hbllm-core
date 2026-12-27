@@ -279,8 +279,8 @@ fn p4_universal_ingress_sensors_retry_and_all_endpoints() {
         })),
     );
     assert_eq!(
-        c_a_dup, 400,
-        "changing metadata under same event_id must fail"
+        c_a_dup, 409,
+        "changing metadata under same event_id must fail with 409 Conflict"
     );
 
     // 7. Read-only endpoints: query, hypotheses, concepts, evidence, relationships!
