@@ -181,14 +181,16 @@ jobs:
       - name: Run mandatory Python-vs-Rust shared-fixture parity gate
         run: |
           cargo build --locked -p hbllm_node --no-default-features
+          cargo test --locked -p hbllm_node --no-default-features --test s3_replay_and_consolidation --color never 2>&1 | tee /tmp/s3_outcomes.log
           REF_BASE=88842481e8c49f068f66d53cd32ee47e95a947ca
           REF_DIR="$(mktemp -d)"
           trap 'git worktree remove --force "$REF_DIR" 2>/dev/null || rm -rf "$REF_DIR"' EXIT
           git fetch --depth=1 origin "$REF_BASE" || true
           git worktree add --detach "$REF_DIR" "$REF_BASE"
           test "$(git -C "$REF_DIR" rev-parse HEAD)" = "$REF_BASE"
+          SHA="$(git rev-parse HEAD)"
           python scripts/compare_python_rust_parity.py --self-test
-          python scripts/compare_python_rust_parity.py --binary target/debug/hbllm-node --python-root "$REF_DIR" --expected-sha "$(git rev-parse HEAD)" --require-oracle --out /tmp/parity_report.json
+          python scripts/compare_python_rust_parity.py --binary target/debug/hbllm-node --python-root "$REF_DIR" --expected-sha "$SHA" --s3-outcomes /tmp/s3_outcomes.log --s3-outcomes-sha "$SHA" --require-oracle --out /tmp/parity_report.json
 
       - name: Upload parity report artifact
         if: always()
@@ -285,6 +287,13 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Install FFmpeg and FFprobe for mandatory decoder suite
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          command -v ffmpeg && command -v ffprobe
+          ffmpeg -encoders | grep -q libx264
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -298,6 +307,8 @@ jobs:
         run: cargo check --workspace
 
       - name: Run Rust tests
+        env:
+          HBLLM_REQUIRE_FFMPEG_DECODER: "1"
         run: cargo test --workspace --no-default-features
 
       - name: Clippy hcir_kernel (failpoints)
@@ -306,8 +317,10 @@ jobs:
       - name: Run hcir_kernel tests (failpoints)
         run: cargo test -p hbllm_hcir_kernel --no-default-features --features failpoints
 
-      - name: Run standalone hbllm-node crash recovery test (failpoints)
-        run: cargo test -p hbllm_node --no-default-features --features failpoints --test r29_10_node_crash_recovery
+      - name: Run hbllm_node failpoint-gated hook tests
+        run: |
+          cargo test -p hbllm_node --no-default-features --features failpoints --test p0_3_4_5_delegation_reward_plugins
+          cargo test -p hbllm_node --no-default-features --features failpoints --test r29_10_node_crash_recovery
 
       - name: Build standalone pure-Rust binaries
         run: |
@@ -362,28 +375,54 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Download parity report artifact
+      - name: Install FFmpeg and FFprobe for mandatory decoder suite
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          command -v ffmpeg && command -v ffprobe
+          ffmpeg -encoders | grep -q libx264
+
+      - name: Download parity report artifact (if upstream job ran)
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: parity-report
           path: /tmp/release_in
 
-      - name: Collect candidate test outcomes and evaluate strict release gate
+      - name: Collect candidate test outcomes, generate candidate reports, and evaluate strict release gate
         env:
           REF_BASE: 88842481e8c49f068f66d53cd32ee47e95a947ca
+          HBLLM_REQUIRE_FFMPEG_DECODER: "1"
         run: |
           set -euo pipefail
+          git cat-file -e "$REF_BASE^{commit}" || git fetch --depth=1 origin "$REF_BASE"
           SHA="$(git rev-parse HEAD)"
           OUT=/tmp/release_out
-          mkdir -p "$OUT"
+          mkdir -p "$OUT/reports"
+          set +e
           cargo test --locked --workspace --no-default-features --color never 2>&1 | tee "$OUT/workspace.log"
+          WS_RC=${PIPESTATUS[0]}
           cargo test --locked -p hbllm_hcir_kernel --no-default-features --features failpoints --color never 2>&1 | tee "$OUT/kernel.log"
-          cargo test --locked -p hbllm_node --no-default-features --features failpoints --test r29_10_node_crash_recovery --color never 2>&1 | tee "$OUT/node.log"
+          KR_RC=${PIPESTATUS[0]}
+          cargo test --locked -p hbllm_node --no-default-features --features failpoints --test p0_3_4_5_delegation_reward_plugins --test r29_10_node_crash_recovery --color never 2>&1 | tee "$OUT/node.log"
+          ND_RC=${PIPESTATUS[0]}
+          set -e
           cat "$OUT/workspace.log" "$OUT/kernel.log" "$OUT/node.log" > "$OUT/outcomes.log"
-          python3 scripts/validate_migration_current.py --json --strict-release \
-            --expected-sha "$SHA" \
+          PAR_ARG=()
+          if [ -f /tmp/release_in/parity_report.json ]; then
+            PAR_ARG=(--parity-report /tmp/release_in/parity_report.json)
+          fi
+          python3 scripts/generate_migration_current.py \
+            --out-dir "$OUT/reports" \
             --test-outcomes "$OUT/outcomes.log" \
-            --parity-report /tmp/release_in/parity_report.json > "$OUT/release.json"
+            "${PAR_ARG[@]}" > "$OUT/generator_summary.json"
+          python3 scripts/validate_migration_current.py --json --strict-release \
+            --report-dir "$OUT/reports" \
+            --expected-sha "$SHA" \
+            --expected-oracle-sha "$REF_BASE" \
+            --test-outcomes "$OUT/outcomes.log" \
+            "${PAR_ARG[@]}" > "$OUT/release.json"
+          test "$WS_RC" -eq 0 && test "$KR_RC" -eq 0 && test "$ND_RC" -eq 0
 
       - name: Upload strict release report and logs (even when blocked)
         if: always()

@@ -20,13 +20,19 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import pathlib
+import re
+import subprocess
 import sys
+from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 AUDIT = ROOT / "HBLLM_Rust_Migration" / "audit"
 CURRENT = ROOT / "reports" / "migration-current"
+PINNED_PYTHON_BASELINE_SHA = "88842481e8c49f068f66d53cd32ee47e95a947ca"
+_HASH_SUFFIX_RE = re.compile(r"-[0-9a-f]{8,}$")
 
 TABLE_SPECS = [
     ("entrypoint_matrix.tsv", "entrypoint_closure_211.tsv", ["entrypoint_id"]),
@@ -43,66 +49,284 @@ def load_tsv(path: pathlib.Path) -> list[dict[str, str]]:
         return list(csv.DictReader(fh, delimiter="\t"))
 
 
-def parse_test_outcomes(path: pathlib.Path) -> dict[str, str]:
-    """Parse `cargo test` output lines preserving target/module qualifiers (`P0.9`).
+def _normalize_target_identity(
+    header_line: str,
+    target_meta: dict[str, tuple[str, str, str]] | None = None,
+) -> tuple[str, str, str, str]:
+    """Extract `(package, target_kind, target_name, profile)` from a Cargo `Running ...` line."""
+    # Examples:
+    #   Running unittests src/lib.rs (target/debug/deps/pkg_a-12ab34cd)
+    #   Running tests/s2_doc_recovery.rs (target/debug/deps/s2_doc_recovery-9f8e7d6c)
+    s = header_line.strip()
+    target_kind = "unknown"
+    source_path = ""
+    bin_path = ""
+    if " (" in s and s.endswith(")"):
+        left, right = s[len("Running ") :].split(" (", 1)
+        bin_path = right[:-1].strip()
+        lparts = left.strip().split(None, 1)
+        if len(lparts) == 2 and lparts[0] in ("unittests", "tests", "benches"):
+            target_kind = lparts[0]
+            source_path = lparts[1].strip()
+        else:
+            source_path = left.strip()
+            target_kind = "tests" if source_path.startswith("tests/") else "unittests"
+    else:
+        source_path = s[len("Running ") :].strip()
+    bin_stem = pathlib.Path(bin_path).name if bin_path else pathlib.Path(source_path).stem
+    bin_stem = _HASH_SUFFIX_RE.sub("", bin_stem)
+    profile = "default"
+    norm_bin = bin_path.replace("\\", "/")
+    if "/release/" in norm_bin:
+        profile = "release"
+    elif "/debug/" in norm_bin:
+        profile = "debug"
+    pkg = bin_stem
+    tname = bin_stem
+    if target_meta and bin_stem in target_meta:
+        pkg, mk, mt = target_meta[bin_stem]
+        if mk:
+            target_kind = mk
+        if mt:
+            tname = mt
+    elif source_path.startswith("tests/"):
+        tname = pathlib.Path(source_path).stem
+    return pkg, target_kind, tname, profile
 
-    Rejects colliding leaf names with conflicting outcomes (`FAILED` or `ignored` wins over `ok`)
-    and records qualified `<target>::<test_name>` keys so different modules sharing a leaf test
-    name never silently mask failures!
+
+def parse_cargo_log(
+    path: pathlib.Path,
+    *,
+    target_meta: dict[str, tuple[str, str, str]] | None = None,
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """Parse `cargo test` output preserving package/target/profile identity (`Section 4A`).
+
+    Rules:
+    - Never collapses distinct binaries sharing `src/lib.rs` onto one key.
+    - Rejects ambiguous short references (`AMBIGUOUS_COLLISION`) even when all candidates pass.
+    - `FAILED` wins over `ignored`, which wins over `ok`.
+    - Detects zero-test logs, truncated logs (missing `test result:` footer), failed command
+      summaries, and unparseable output lines.
     """
+    text = path.read_text(encoding="utf-8", errors="ignore")
     outcomes: dict[str, str] = {}
-    current_target = ""
-    leaf_statuses: dict[str, set[str]] = {}
-    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        s = line.strip()
+    observations: list[dict[str, str]] = []
+    short_sources: dict[str, dict[str, set[str]]] = {}
+    current_identity: tuple[str, str, str, str] | None = None
+    open_target = False
+    target_headers = 0
+    result_footers = 0
+    truncated_targets = 0
+    failed_footers = 0
+    unparseable_lines = 0
+
+    def _merge_status(prev: str | None, new: str) -> str:
+        if prev == "FAILED" or new == "FAILED":
+            return "FAILED"
+        if prev == "ignored" or new == "ignored":
+            return "ignored"
+        if prev is None:
+            return new
+        return prev if prev != "ok" else new
+
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s:
+            continue
         if s.startswith("Running "):
-            # e.g. `Running tests/v01_v30_acceptance.rs (target/debug/deps/...)`
-            parts = s.split(" ", 2)
-            if len(parts) >= 2:
-                tok = parts[1].strip()
-                if tok == "unittests" and len(parts) >= 3:
-                    current_target = parts[2].split(" ", 1)[0].strip()
-                else:
-                    current_target = pathlib.Path(tok).stem
+            if open_target:
+                truncated_targets += 1
+            current_identity = _normalize_target_identity(s, target_meta)
+            open_target = True
+            target_headers += 1
+            continue
+        if s.startswith("test result:"):
+            result_footers += 1
+            open_target = False
+            if "FAILED" in s:
+                failed_footers += 1
             continue
         if not s.startswith("test ") or " ... " not in s:
+            if s.startswith("error:") and "could not compile" in s:
+                failed_footers += 1
             continue
         left, right = s[5:].split(" ... ", 1)
         name = left.strip()
-        status = right.strip().split()[0]
-        qualified = f"{current_target}::{name}" if current_target else name
-        for key in (qualified, name):
-            if key == name:
-                leaf_statuses.setdefault(name, set()).add(status)
-                continue
-            prev = outcomes.get(key)
-            if prev == "FAILED" or status == "FAILED":
-                outcomes[key] = "FAILED"
-            elif status == "ok":
-                outcomes[key] = "ok"
-            elif prev is None:
-                outcomes[key] = status
-    # Record leaf keys ONLY when unambiguous or surface conflict conservatively!
-    for leaf, statuses in leaf_statuses.items():
-        if "FAILED" in statuses:
-            outcomes[leaf] = "FAILED"
-        elif statuses == {"ok"}:
-            outcomes[leaf] = "ok"
-        elif len(statuses) > 1:
-            outcomes[leaf] = "COLLISION_CONFLICT"
+        status_tok = right.strip().split()[0] if right.strip() else ""
+        if not name or status_tok not in ("ok", "FAILED", "ignored", "bench"):
+            unparseable_lines += 1
+            continue
+        if current_identity is None:
+            pkg, tkind, tname, prof = ("unknown", "unknown", "unknown", "default")
         else:
-            outcomes[leaf] = next(iter(statuses))
+            pkg, tkind, tname, prof = current_identity
+        full_key = f"{pkg}::{tkind}::{tname}::{prof}::{name}"
+        pkg_target_key = f"{pkg}::{tname}::{name}"
+        outcomes[full_key] = _merge_status(outcomes.get(full_key), status_tok)
+        observations.append(
+            {
+                "package": pkg,
+                "target_kind": tkind,
+                "target_name": tname,
+                "profile": prof,
+                "test_path": name,
+                "status": status_tok,
+            }
+        )
+        # Track short/ambiguous keys alongside their distinct source identities.
+        source_id = f"{pkg}::{tkind}::{tname}::{prof}"
+        for short_key in (pkg_target_key, f"{tname}::{name}", name):
+            if short_key == full_key:
+                continue
+            by_src = short_sources.setdefault(short_key, {})
+            by_src.setdefault(source_id, set()).add(status_tok)
+
+    for short_key, by_src in short_sources.items():
+        all_statuses: set[str] = set()
+        for sts in by_src.values():
+            all_statuses.update(sts)
+        if "FAILED" in all_statuses:
+            outcomes[short_key] = "FAILED"
+        elif "ignored" in all_statuses and len(by_src) > 1:
+            outcomes[short_key] = "COLLISION_CONFLICT"
+        elif "ignored" in all_statuses:
+            outcomes[short_key] = "ignored"
+        elif len(by_src) > 1:
+            # Section 4A: reject ambiguous short references even when all candidates pass!
+            outcomes[short_key] = "AMBIGUOUS_COLLISION"
+        elif all_statuses == {"ok"}:
+            outcomes[short_key] = "ok"
+        else:
+            outcomes[short_key] = "COLLISION_CONFLICT"
+
+    truncated = open_target or truncated_targets > 0 or target_headers > result_footers
+    diag: dict[str, Any] = {
+        "target_headers": target_headers,
+        "result_footers": result_footers,
+        "truncated_targets": truncated_targets,
+        "failed_footers": failed_footers,
+        "truncated": truncated,
+        "zero_tests": len(observations) == 0,
+        "unparseable_lines": unparseable_lines,
+        "observation_count": len(observations),
+        "observations": observations,
+    }
+    return outcomes, diag
+
+
+def parse_test_outcomes(path: pathlib.Path) -> dict[str, str]:
+    """Parse `cargo test` output lines preserving package/target/profile qualifiers."""
+    outcomes, _ = parse_cargo_log(path)
     return outcomes
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: pathlib.Path) -> str:
+    return _sha256_bytes(path.read_bytes())
+
+
+def verify_oracle_git_provenance(
+    bp: dict[str, Any],
+    par: dict[str, Any],
+    *,
+    repo_root: pathlib.Path = ROOT,
+    expected_oracle_sha: str = PINNED_PYTHON_BASELINE_SHA,
+) -> list[str]:
+    """Recompute pinned oracle module digest from Git object bytes (`Section 4C`)."""
+    errs: list[str] = []
+    commit_sha = str(bp.get("oracle_commit_sha") or par.get("python_baseline_sha") or "")
+    rel_mod = str(bp.get("oracle_relative_module_path") or "")
+    recorded_mod_digest = str(bp.get("oracle_module_digest_sha256") or "")
+    py_root = str(bp.get("oracle_python_root") or "")
+    py_mod = str(bp.get("oracle_module_path") or "")
+
+    if commit_sha != expected_oracle_sha:
+        errs.append(
+            f"strict_release rejected oracle_commit_sha={commit_sha!r} != {expected_oracle_sha!r}"
+        )
+        return errs
+    if not rel_mod or pathlib.Path(rel_mod).is_absolute() or ".." in pathlib.Path(rel_mod).parts:
+        errs.append(f"strict_release rejected invalid oracle_relative_module_path={rel_mod!r}")
+        return errs
+    if len(recorded_mod_digest) != 64:
+        errs.append("strict_release rejected missing/malformed oracle_module_digest_sha256")
+        return errs
+    anc = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", commit_sha, "HEAD"],
+        capture_output=True,
+        cwd=str(repo_root),
+    )
+    if anc.returncode != 0:
+        errs.append(
+            f"strict_release rejected oracle commit {commit_sha} not reachable/ancestor of HEAD"
+        )
+        return errs
+    blob = subprocess.run(
+        ["git", "show", f"{commit_sha}:{rel_mod}"],
+        capture_output=True,
+        cwd=str(repo_root),
+    )
+    if blob.returncode != 0:
+        errs.append(f"strict_release could not read pinned git object {commit_sha}:{rel_mod}")
+        return errs
+    expected_mod_digest = _sha256_bytes(blob.stdout)
+    if recorded_mod_digest != expected_mod_digest:
+        errs.append(
+            f"strict_release oracle_module_digest_sha256 mismatch for {commit_sha}:{rel_mod} "
+            f"(recorded={recorded_mod_digest} git_object={expected_mod_digest})"
+        )
+    if py_root and py_mod:
+        root_p = pathlib.Path(py_root).resolve()
+        mod_p = pathlib.Path(py_mod).resolve()
+        if not mod_p.is_relative_to(root_p):
+            errs.append(
+                "strict_release rejected parity report oracle_module_path escaping oracle_python_root"
+            )
+        elif root_p.exists() and mod_p.is_file():
+            live_digest = _sha256_file(mod_p)
+            if live_digest != expected_mod_digest:
+                errs.append(
+                    f"strict_release live worktree oracle file digest mismatch "
+                    f"(live={live_digest} git_object={expected_mod_digest})"
+                )
+    else:
+        errs.append("strict_release rejected parity report missing oracle_python_root/module_path")
+
+    # Verify fixture digest against current fixture file when available.
+    fix_raw = str(par.get("fixture") or "")
+    recorded_fix_dig = str(par.get("fixture_digest_sha256") or "")
+    fix_path = (
+        pathlib.Path(fix_raw)
+        if fix_raw
+        else repo_root / "tests" / "fixtures" / "parity_shared_fixture.json"
+    )
+    if not fix_path.is_file():
+        fix_path = repo_root / "tests" / "fixtures" / "parity_shared_fixture.json"
+    if fix_path.is_file():
+        actual_fix_dig = _sha256_file(fix_path)
+        if recorded_fix_dig != actual_fix_dig:
+            errs.append(
+                f"strict_release fixture_digest_sha256 mismatch "
+                f"(recorded={recorded_fix_dig!r} actual={actual_fix_dig})"
+            )
+    return errs
 
 
 def validate_all(
     *,
+    report_dir: pathlib.Path | None = None,
     discovered_tests: set[str] | None = None,
     test_outcomes: dict[str, str] | None = None,
+    log_diagnostics: dict[str, Any] | None = None,
     expected_sha: str | None = None,
+    expected_oracle_sha: str = PINNED_PYTHON_BASELINE_SHA,
     strict_release: bool = False,
     parity_report: pathlib.Path | None = None,
-) -> tuple[bool, dict]:
+) -> tuple[bool, dict[str, Any]]:
+    active_current = report_dir or CURRENT
     errors: list[str] = []
     mode = "source_symbol_fallback"
     if test_outcomes is not None:
@@ -110,13 +334,27 @@ def validate_all(
     elif discovered_tests is not None:
         mode = "discovered_test_list"
 
-    report: dict = {
+    report: dict[str, Any] = {
+        "report_dir": str(active_current),
         "tables": {},
         "discovery_records": 0,
         "test_verification_mode": mode,
         "strict_release": strict_release,
         "errors": errors,
     }
+    if log_diagnostics is not None:
+        report["test_log_diagnostics"] = {
+            k: v for k, v in log_diagnostics.items() if k != "observations"
+        }
+        if strict_release:
+            if log_diagnostics.get("zero_tests"):
+                errors.append("strict_release rejected zero-test cargo log")
+            if log_diagnostics.get("truncated"):
+                errors.append("strict_release rejected truncated cargo log")
+            if log_diagnostics.get("failed_footers", 0) > 0:
+                errors.append("strict_release rejected cargo log containing FAILED summary")
+            if log_diagnostics.get("unparseable_lines", 0) > 0:
+                errors.append("strict_release rejected cargo log with unparseable test lines")
 
     rust_files = {str(p.relative_to(ROOT)) for p in (ROOT / "rust").rglob("*.rs")}
     rust_test_stems = {p.stem for p in (ROOT / "rust").rglob("tests/*.rs")}
@@ -124,14 +362,22 @@ def validate_all(
         p.read_text(encoding="utf-8", errors="ignore") for p in (ROOT / "rust").rglob("*.rs")
     )
 
+    signed_retirements = 0
+    total_retirements = 0
     for base_name, cur_name, key_cols in TABLE_SPECS:
         base_path = AUDIT / base_name
-        cur_path = CURRENT / cur_name
+        cur_path = active_current / cur_name
         if not base_path.exists() or not cur_path.exists():
             errors.append(f"missing table pair: {base_name} / {cur_name}")
             continue
         base_rows = load_tsv(base_path)
         cur_rows = load_tsv(cur_path)
+        if cur_name == "entrypoint_closure_211.tsv":
+            for row in cur_rows:
+                if row.get("current_disposition") == "RETIRED_NON_CORE_410":
+                    total_retirements += 1
+                    if row.get("owner_approval") == "SIGNED_APPROVED":
+                        signed_retirements += 1
 
         base_keys = [tuple(r.get(c, "") for c in key_cols) for r in base_rows]
         cur_keys = [tuple(r.get(c, "") for c in key_cols) for r in cur_rows]
@@ -224,7 +470,7 @@ def validate_all(
             "dispositions": disp_counts,
         }
 
-    disc_path = CURRENT / "discovery_summary_51680.tsv"
+    disc_path = active_current / "discovery_summary_51680.tsv"
     if not disc_path.exists():
         errors.append("missing discovery_summary_51680.tsv")
     else:
@@ -247,7 +493,7 @@ def validate_all(
         if total != 51_680:
             errors.append(f"discovery total mismatch: expected 51680, got {total}")
 
-    summary_path = CURRENT / "summary.json"
+    summary_path = active_current / "summary.json"
     if summary_path.exists():
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
         table_map = {
@@ -315,36 +561,37 @@ def validate_all(
                 errors.append(
                     f"strict_release rejected stale parity binary_build_sha={par.get('binary_build_sha')!r}"
                 )
-            py_root = str(bp.get("oracle_python_root") or "")
-            py_mod = str(bp.get("oracle_module_path") or "")
-            rel_mod = str(bp.get("oracle_relative_module_path") or "")
-            mod_dig = str(bp.get("oracle_module_digest_sha256") or "")
-            provenance_ok = False
-            if py_root and py_mod:
-                root_p = pathlib.Path(py_root).resolve()
-                mod_p = pathlib.Path(py_mod).resolve()
-                if mod_p.is_relative_to(root_p):
-                    if root_p.exists() and mod_p.exists():
-                        provenance_ok = True
-                    elif rel_mod and len(mod_dig) == 64:
-                        # Cleaned-up disposable worktree: trust recorded relative path + content digest!
-                        provenance_ok = (
-                            not pathlib.Path(rel_mod).is_absolute()
-                            and ".." not in pathlib.Path(rel_mod).parts
-                        )
-            if not provenance_ok:
-                errors.append(
-                    "strict_release rejected parity report missing isolated oracle_python_root/oracle_module_path component-ancestry provenance"
+            errors.extend(
+                verify_oracle_git_provenance(
+                    bp,
+                    par,
+                    repo_root=ROOT,
+                    expected_oracle_sha=expected_oracle_sha,
                 )
+            )
+            if bp.get("native_replay_status") not in (None, "VERIFIED_NATIVE_S3_EXECUTED"):
+                errors.append(
+                    f"strict_release rejected native_replay_status={bp.get('native_replay_status')!r}"
+                )
+        report["retirement_approvals"] = {
+            "signed": signed_retirements,
+            "total": total_retirements,
+        }
+        if total_retirements != 103 or signed_retirements != 103:
+            errors.append(
+                f"strict_release rejected recomputed retirement approvals "
+                f"{signed_retirements}/{total_retirements} (expected 103/103)"
+            )
         if summary_path.exists():
             sdata = json.loads(summary_path.read_text(encoding="utf-8"))
             if not sdata.get("retirement_approvals_signed", False):
                 errors.append(
                     "strict_release rejected unsigned retirement_approvals_signed in summary.json"
                 )
-            if sdata.get("retirement_approved_count", 0) != 103:
+            if sdata.get("retirement_approved_count", 0) != signed_retirements:
                 errors.append(
-                    f"strict_release rejected retirement_approved_count={sdata.get('retirement_approved_count', 0)} != 103"
+                    f"strict_release summary retirement_approved_count="
+                    f"{sdata.get('retirement_approved_count', 0)} != recomputed {signed_retirements}"
                 )
 
     return len(errors) == 0, report
@@ -356,6 +603,12 @@ def main() -> int:
     )
     parser.add_argument("--json", action="store_true", help="Emit JSON report")
     parser.add_argument(
+        "--report-dir",
+        type=pathlib.Path,
+        default=CURRENT,
+        help="Directory containing generated migration-current TSVs and summary.json",
+    )
+    parser.add_argument(
         "--discovered-tests",
         type=pathlib.Path,
         help="File containing `cargo test -- --list` output for exact test verification",
@@ -366,6 +619,11 @@ def main() -> int:
         help="File containing executed `cargo test` output verifying actual `ok` outcomes",
     )
     parser.add_argument("--expected-sha", help="Reject stale summary.json SHA")
+    parser.add_argument(
+        "--expected-oracle-sha",
+        default=PINNED_PYTHON_BASELINE_SHA,
+        help="Pinned Python reference commit SHA verified via git show",
+    )
     parser.add_argument(
         "--strict-release",
         action="store_true",
@@ -381,11 +639,17 @@ def main() -> int:
     if args.discovered_tests:
         raw_lines = args.discovered_tests.read_text(encoding="utf-8").splitlines()
         discovered = {ln.split(": test", 1)[0].strip() for ln in raw_lines if ln.endswith(": test")}
-    outcomes = parse_test_outcomes(args.test_outcomes) if args.test_outcomes else None
+    outcomes: dict[str, str] | None = None
+    log_diag: dict[str, Any] | None = None
+    if args.test_outcomes:
+        outcomes, log_diag = parse_cargo_log(args.test_outcomes)
     ok, report = validate_all(
+        report_dir=args.report_dir,
         discovered_tests=discovered,
         test_outcomes=outcomes,
+        log_diagnostics=log_diag,
         expected_sha=args.expected_sha,
+        expected_oracle_sha=args.expected_oracle_sha,
         strict_release=args.strict_release,
         parity_report=args.parity_report,
     )
