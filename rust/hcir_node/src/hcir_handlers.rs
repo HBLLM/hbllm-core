@@ -2355,7 +2355,16 @@ pub fn dispatch_catalog_http_real_with_content_type(
             )
         }
         ("POST", "sleep_consolidate") => {
-            match state.sleep_consolidate_detailed(grant, None, 2, 2) {
+            let run_id = extract_str(&payload, &["run_id"]);
+            let min_support = payload
+                .get("min_support")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(2) as usize;
+            let window_len = payload
+                .get("window_len")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(2) as usize;
+            match state.sleep_consolidate_detailed(grant, run_id, min_support, window_len) {
                 Ok(summary) => {
                     let runs = open_port(state, grant)
                         .and_then(|p| p.read_operational())
@@ -2369,6 +2378,12 @@ pub fn dispatch_catalog_http_real_with_content_type(
                             "summary": summary,
                         }),
                     )
+                }
+                Err(e) if e.contains("conflict") => {
+                    HttpReply::json(409, "Conflict", &serde_json::json!({"error": e}))
+                }
+                Err(e) if e.contains("must be >= 1") => {
+                    HttpReply::json(400, "Bad Request", &serde_json::json!({"error": e}))
                 }
                 Err(e) => HttpReply::json(
                     500,

@@ -254,12 +254,17 @@ pub struct GroundedPrediction {
     pub reason: String,
 }
 
+pub const MAX_MM_SEEN_EVENTS: usize = 4_096;
+pub const MAX_MM_EVICTED_DIGESTS: usize = 16_384;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct SeenEventV3 {
     op_kind: String,
     schema_version: String,
     policy_version: String,
     decision_rev: u64,
+    #[serde(default)]
+    recorded_seq: u64,
     payload_digest: String,
     result_concept_id: String,
     provisional: bool,
@@ -287,6 +292,45 @@ enum SeenEntry {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct SeenEventsLedger {
     events: BTreeMap<String, SeenEntry>,
+    #[serde(default)]
+    next_seq: u64,
+    #[serde(default)]
+    evicted_event_digests: BTreeSet<String>,
+    #[serde(default)]
+    replay_requires_reconciliation: bool,
+}
+
+fn mm_event_digest(event_id: &str) -> String {
+    blake3::hash(event_id.as_bytes()).to_hex()[..16].to_string()
+}
+
+fn record_seen_entry(ledger: &mut SeenEventsLedger, event_id: String, mut entry: SeenEventV3) {
+    if ledger.events.len() >= MAX_MM_SEEN_EVENTS && !ledger.events.contains_key(&event_id) {
+        if let Some((evict_id, _)) = ledger
+            .events
+            .iter()
+            .map(|(k, v)| {
+                let seq = match v {
+                    SeenEntry::V3(r) => r.recorded_seq,
+                    SeenEntry::V2(_) | SeenEntry::Legacy(_) => 0,
+                };
+                (k.clone(), seq)
+            })
+            .min_by(|(ka, sa), (kb, sb)| sa.cmp(sb).then_with(|| ka.cmp(kb)))
+        {
+            ledger.events.remove(&evict_id);
+            if ledger.evicted_event_digests.len() >= MAX_MM_EVICTED_DIGESTS {
+                ledger.replay_requires_reconciliation = true;
+            } else {
+                ledger
+                    .evicted_event_digests
+                    .insert(mm_event_digest(&evict_id));
+            }
+        }
+    }
+    ledger.next_seq = ledger.next_seq.saturating_add(1);
+    entry.recorded_seq = ledger.next_seq;
+    ledger.events.insert(event_id, SeenEntry::V3(entry));
 }
 
 fn check_replay_entry_outcome(
@@ -297,6 +341,15 @@ fn check_replay_entry_outcome(
     payload_digest: &str,
 ) -> Result<Option<FusionOutcome>, KernelError> {
     let Some(entry) = ledger.events.get(event_id) else {
+        if ledger.replay_requires_reconciliation
+            || ledger
+                .evicted_event_digests
+                .contains(&mm_event_digest(event_id))
+        {
+            return Err(KernelError::Codec(format!(
+                "idempotency_evicted_requires_reconciliation: event_id {event_id:?} fell outside bounded seen_events window"
+            )));
+        }
         return Ok(None);
     };
     match entry {
@@ -1264,7 +1317,7 @@ impl MultimodalCycleLearner {
         };
 
         runtime
-            .transact_graph_and_extension_with_rev(
+            .transact_graph_and_extension_or_noop(
                 MULTIMODAL_DEDUP_EXT_KEY,
                 |rev, graph, prev_ext| {
                     // Phase 5 #37: revalidate live grant/permission inside the M1 commit lock!
@@ -1279,7 +1332,10 @@ impl MultimodalCycleLearner {
                         "observe_batch",
                         &batch_digest,
                     )? {
-                        return Ok((None, replayed_outcome));
+                        return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit((
+                            None,
+                            replayed_outcome,
+                        )));
                     }
 
                     let hyps =
@@ -1556,25 +1612,27 @@ impl MultimodalCycleLearner {
 
                     let cid = concept_node_id(&concept.concept_id);
                     let top_hyps: Vec<ConceptHypothesis> = hyps.into_iter().take(5).collect();
-                    ledger.events.insert(
+                    record_seen_entry(
+                        &mut ledger,
                         batch.event_id.clone(),
-                        SeenEntry::V3(SeenEventV3 {
+                        SeenEventV3 {
                             op_kind: "observe_batch".to_string(),
                             schema_version: batch.schema_version.clone(),
                             policy_version: cfg.policy_version.clone(),
                             decision_rev: rev,
+                            recorded_seq: 0,
                             payload_digest: batch_digest,
                             result_concept_id: cid.clone(),
                             provisional,
                             ambiguous,
                             competing_hypotheses: top_hyps.clone(),
                             explanation: explanation.clone(),
-                        }),
+                        },
                     );
                     let encoded = serde_json::to_string(&ledger)
                         .map_err(|e| KernelError::Codec(e.to_string()))?;
                     *graph = next;
-                    Ok((
+                    Ok(hbllm_hcir_kernel::TxOutcome::Commit((
                         Some(encoded),
                         FusionOutcome {
                             concept_id: cid,
@@ -1584,7 +1642,7 @@ impl MultimodalCycleLearner {
                             competing_hypotheses: top_hyps,
                             explanation,
                         },
-                    ))
+                    )))
                 },
             )
             .map_err(|e| format!("{e:?}"))
@@ -1683,7 +1741,7 @@ impl MultimodalCycleLearner {
         let w_s = written_form.map(str::to_string);
 
         runtime
-            .transact_graph_and_extension_with_rev(
+            .transact_graph_and_extension_or_noop(
                 MULTIMODAL_DEDUP_EXT_KEY,
                 |rev, graph, prev_ext| {
                     if let Some(guard) = pre_commit_guard {
@@ -1697,7 +1755,10 @@ impl MultimodalCycleLearner {
                         "attach_to_concept",
                         &payload_digest,
                     )? {
-                        return Ok((None, (prev, true)));
+                        return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit((
+                            None,
+                            (prev, true),
+                        )));
                     }
                     let cnode = graph.get_node(&cid_norm).ok_or_else(|| {
                         KernelError::Codec(format!("concept {cid_norm} not found"))
@@ -1851,25 +1912,30 @@ impl MultimodalCycleLearner {
                     concept.confidence = compute_calibrated_confidence(&concept);
                     next = next
                         .with_node_added(concept_to_node(&concept).map_err(KernelError::Codec)?);
-                    ledger.events.insert(
+                    record_seen_entry(
+                        &mut ledger,
                         eid_s,
-                        SeenEntry::V3(SeenEventV3 {
+                        SeenEventV3 {
                             op_kind: "attach_to_concept".to_string(),
                             schema_version: MM_OBS_SCHEMA_VERSION.to_string(),
                             policy_version: "v1".to_string(),
                             decision_rev: rev,
+                            recorded_seq: 0,
                             payload_digest,
                             result_concept_id: cid_norm.clone(),
                             provisional: concept.provisional,
                             ambiguous: false,
                             competing_hypotheses: Vec::new(),
                             explanation: "attached_to_concept".to_string(),
-                        }),
+                        },
                     );
                     let encoded = serde_json::to_string(&ledger)
                         .map_err(|e| KernelError::Codec(e.to_string()))?;
                     *graph = next;
-                    Ok((Some(encoded), (cid_norm, false)))
+                    Ok(hbllm_hcir_kernel::TxOutcome::Commit((
+                        Some(encoded),
+                        (cid_norm, false),
+                    )))
                 },
             )
             .map_err(|e| format!("{e:?}"))
@@ -2162,7 +2228,7 @@ impl MultimodalCycleLearner {
         .to_string();
 
         runtime
-            .transact_graph_and_extension_with_rev(
+            .transact_graph_and_extension_or_noop(
                 MULTIMODAL_DEDUP_EXT_KEY,
                 |rev, graph, prev_ext| {
                     let mut ledger = parse_seen_ledger(prev_ext)?;
@@ -2173,7 +2239,10 @@ impl MultimodalCycleLearner {
                         "bind_delayed_name",
                         &payload_digest,
                     )? {
-                        return Ok((None, (existing_cid, true)));
+                        return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit((
+                            None,
+                            (existing_cid, true),
+                        )));
                     }
 
                     let ev_admitted = AdmittedEvidence {
@@ -2330,25 +2399,30 @@ impl MultimodalCycleLearner {
                     }
 
                     let cid = concept_node_id(&concept.concept_id);
-                    ledger.events.insert(
+                    record_seen_entry(
+                        &mut ledger,
                         ev.event_id.clone(),
-                        SeenEntry::V3(SeenEventV3 {
+                        SeenEventV3 {
                             op_kind: "bind_delayed_name".to_string(),
                             schema_version: MM_OBS_SCHEMA_VERSION.to_string(),
                             policy_version: cfg.policy_version.clone(),
                             decision_rev: rev,
+                            recorded_seq: 0,
                             payload_digest,
                             result_concept_id: cid.clone(),
                             provisional: concept.provisional,
                             ambiguous: false,
                             competing_hypotheses: Vec::new(),
                             explanation: "delayed_name_bound".to_string(),
-                        }),
+                        },
                     );
                     let encoded = serde_json::to_string(&ledger)
                         .map_err(|e| KernelError::Codec(e.to_string()))?;
                     *graph = next;
-                    Ok((Some(encoded), (cid, false)))
+                    Ok(hbllm_hcir_kernel::TxOutcome::Commit((
+                        Some(encoded),
+                        (cid, false),
+                    )))
                 },
             )
             .map_err(|e| format!("{e:?}"))

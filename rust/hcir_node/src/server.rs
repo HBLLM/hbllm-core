@@ -1497,6 +1497,40 @@ impl NodeServerState {
         min_support: usize,
         window_len: usize,
     ) -> Result<crate::state_persist::ConsolidationSummary, String> {
+        self.sleep_consolidate_detailed_inner(grant, explicit_run_id, min_support, window_len, None)
+    }
+
+    /// Detailed sleep consolidation with an optional deterministic hook fired strictly
+    /// after Step 2 (provisional candidate commit) and before Step 3 (`ExecutiveRuntime::finalize_run`)
+    /// for genuine process-crash recovery testing (`S3`).
+    pub fn sleep_consolidate_detailed_with_hook(
+        &self,
+        grant: &VerifiedGrant,
+        explicit_run_id: Option<&str>,
+        min_support: usize,
+        window_len: usize,
+        after_commit_before_finalize: &(dyn Fn() + Send + Sync),
+    ) -> Result<crate::state_persist::ConsolidationSummary, String> {
+        self.sleep_consolidate_detailed_inner(
+            grant,
+            explicit_run_id,
+            min_support,
+            window_len,
+            Some(after_commit_before_finalize),
+        )
+    }
+
+    fn sleep_consolidate_detailed_inner(
+        &self,
+        grant: &VerifiedGrant,
+        explicit_run_id: Option<&str>,
+        min_support: usize,
+        window_len: usize,
+        after_commit_before_finalize: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<crate::state_persist::ConsolidationSummary, String> {
+        if min_support == 0 || window_len == 0 {
+            return Err("min_support and window_len must be >= 1".to_string());
+        }
         let mut port = self.open_workspace_for_grant(grant)?;
         let snap = port.read_view().snapshot().map_err(|e| format!("{e:?}"))?;
         let mut valid_traces: Vec<hbllm_hcir_codec::InstructionStream> = Vec::new();
@@ -1690,6 +1724,9 @@ impl NodeServerState {
             .map_err(|e| format!("{e:?}"))?;
 
         // Step 3: derive executive finalization strictly from the COMMITTED workspace receipt!
+        if let Some(hook) = after_commit_before_finalize {
+            hook();
+        }
         let persisted_digest = port
             .read_operational()?
             .consolidation_history
@@ -2419,6 +2456,19 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     "Forbidden",
                     &serde_json::json!({"error": e}),
                 ),
+                Err(e)
+                    if e.contains("idempotency_conflict")
+                        || e.contains("idempotency_evicted")
+                        || e.contains("replay_target_inactive")
+                        || e.contains("obs_id_conflict") =>
+                {
+                    write_json(
+                        &mut stream,
+                        409,
+                        "Conflict",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
                 Err(e) => write_json(
                     &mut stream,
                     400,
@@ -2617,6 +2667,19 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     "Forbidden",
                     &serde_json::json!({"error": e}),
                 ),
+                Err(e)
+                    if e.contains("idempotency_conflict")
+                        || e.contains("idempotency_evicted")
+                        || e.contains("replay_target_inactive")
+                        || e.contains("obs_id_conflict") =>
+                {
+                    write_json(
+                        &mut stream,
+                        409,
+                        "Conflict",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
                 Err(e) => write_json(
                     &mut stream,
                     400,
@@ -2755,6 +2818,19 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
             };
             match res {
                 Ok(out) => write_json(&mut stream, 200, "OK", &out),
+                Err(e)
+                    if e.contains("idempotency_conflict")
+                        || e.contains("idempotency_evicted")
+                        || e.contains("replay_target_inactive")
+                        || e.contains("obs_id_conflict") =>
+                {
+                    write_json(
+                        &mut stream,
+                        409,
+                        "Conflict",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
                 Err(e) => write_json(
                     &mut stream,
                     400,
@@ -2828,6 +2904,19 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     "OK",
                     &serde_json::json!({"hypotheses": hyps, "count": hyps.len()}),
                 ),
+                Err(e)
+                    if e.contains("idempotency_conflict")
+                        || e.contains("idempotency_evicted")
+                        || e.contains("replay_target_inactive")
+                        || e.contains("obs_id_conflict") =>
+                {
+                    write_json(
+                        &mut stream,
+                        409,
+                        "Conflict",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
                 Err(e) => write_json(
                     &mut stream,
                     400,
@@ -2937,6 +3026,19 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     "Forbidden",
                     &serde_json::json!({"error": e}),
                 ),
+                Err(e)
+                    if e.contains("idempotency_conflict")
+                        || e.contains("idempotency_evicted")
+                        || e.contains("replay_target_inactive")
+                        || e.contains("obs_id_conflict") =>
+                {
+                    write_json(
+                        &mut stream,
+                        409,
+                        "Conflict",
+                        &serde_json::json!({"error": e}),
+                    )
+                }
                 Err(e) => write_json(
                     &mut stream,
                     400,
