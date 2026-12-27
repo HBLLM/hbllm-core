@@ -666,15 +666,14 @@ fn run() -> Result<String, String> {
                 300_000,
             )?;
             let mut port2 = state2.open_workspace_for_grant(&rw_grant2)?;
-            let nodes_before_replay = port2
-                .read_view()
-                .node_count()
-                .map_err(|e| format!("{e:?}"))?;
-            let digest_before_replay = port2
+            let snap_before_replay = port2
                 .read_view()
                 .snapshot()
-                .map_err(|e| format!("{e:?}"))?
-                .canonical_hash();
+                .map_err(|e| format!("{e:?}"))?;
+            let nodes_before_replay = snap_before_replay.nodes.len() as i64;
+            let edges_before_replay = snap_before_replay.edges.len() as i64;
+            let rev_before_replay = port2.current_revision().map_err(|e| format!("{e:?}"))?;
+            let digest_before_replay = snap_before_replay.canonical_hash();
 
             // Replay identical first event -> must return replayed=true & identical full graph digest!
             let f00 = &fix["concepts"][0]["forms"][0];
@@ -744,15 +743,14 @@ fn run() -> Result<String, String> {
             } else {
                 cid_to_alias.get(&replayed_cid).cloned()
             };
-            let nodes_after_replay = port2
-                .read_view()
-                .node_count()
-                .map_err(|e| format!("{e:?}"))?;
-            let digest_after_replay = port2
+            let snap_after_replay = port2
                 .read_view()
                 .snapshot()
-                .map_err(|e| format!("{e:?}"))?
-                .canonical_hash();
+                .map_err(|e| format!("{e:?}"))?;
+            let nodes_after_replay = snap_after_replay.nodes.len() as i64;
+            let edges_after_replay = snap_after_replay.edges.len() as i64;
+            let rev_after_replay = port2.current_revision().map_err(|e| format!("{e:?}"))?;
+            let digest_after_replay = snap_after_replay.canonical_hash();
 
             // Evaluate permission cases dynamically (full canonical_hash check, not node count!).
             let mut permission_outcomes: BTreeMap<String, String> = BTreeMap::new();
@@ -918,7 +916,15 @@ fn run() -> Result<String, String> {
                 "positive_control_mutated": positive_control_mutated,
                 "restart_persisted": replayed_cid == replay_event_cid && !replay_event_cid.is_empty(),
                 "replay_idempotent": replayed,
-                "replay_node_delta": nodes_after_replay.saturating_sub(nodes_before_replay),
+                "replay_nodes_before": nodes_before_replay,
+                "replay_nodes_after": nodes_after_replay,
+                "replay_node_delta": nodes_after_replay - nodes_before_replay,
+                "replay_edges_before": edges_before_replay,
+                "replay_edges_after": edges_after_replay,
+                "replay_edge_delta": edges_after_replay - edges_before_replay,
+                "replay_rev_before": rev_before_replay,
+                "replay_rev_after": rev_after_replay,
+                "replay_rev_delta": (rev_after_replay as i64) - (rev_before_replay as i64),
                 "replay_graph_digest_unchanged": digest_after_replay == digest_before_replay,
                 "replay_decision": {
                     "concept_alias": replay_alias,

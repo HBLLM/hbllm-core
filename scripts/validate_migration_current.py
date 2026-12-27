@@ -317,9 +317,24 @@ def validate_all(
                 )
             py_root = str(bp.get("oracle_python_root") or "")
             py_mod = str(bp.get("oracle_module_path") or "")
-            if not py_root or not py_mod or not py_mod.startswith(py_root):
+            rel_mod = str(bp.get("oracle_relative_module_path") or "")
+            mod_dig = str(bp.get("oracle_module_digest_sha256") or "")
+            provenance_ok = False
+            if py_root and py_mod:
+                root_p = pathlib.Path(py_root).resolve()
+                mod_p = pathlib.Path(py_mod).resolve()
+                if mod_p.is_relative_to(root_p):
+                    if root_p.exists() and mod_p.exists():
+                        provenance_ok = True
+                    elif rel_mod and len(mod_dig) == 64:
+                        # Cleaned-up disposable worktree: trust recorded relative path + content digest!
+                        provenance_ok = (
+                            not pathlib.Path(rel_mod).is_absolute()
+                            and ".." not in pathlib.Path(rel_mod).parts
+                        )
+            if not provenance_ok:
                 errors.append(
-                    "strict_release rejected parity report missing isolated oracle_python_root/oracle_module_path provenance"
+                    "strict_release rejected parity report missing isolated oracle_python_root/oracle_module_path component-ancestry provenance"
                 )
         if summary_path.exists():
             sdata = json.loads(summary_path.read_text(encoding="utf-8"))

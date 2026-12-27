@@ -581,6 +581,9 @@ def compare_behavioral(
     actual_build_sha: str | None = None,
     expected_query_ids: set[str] | None = None,
     expected_perm_ids: set[str] | None = None,
+    expected_permissions: dict[str, str] | None = None,
+    expected_queries: dict[str, dict[str, Any]] | None = None,
+    expected_replay_decision: dict[str, Any] | None = None,
 ) -> list[str]:
     diffs: list[str] = []
     diffs.extend(
@@ -620,7 +623,8 @@ def compare_behavioral(
     ):
         if expected[key] != actual[key]:
             diffs.append(f"mismatch[{key}]: expected={expected[key]!r} actual={actual[key]!r}")
-    # P0.8: Independent contract invariants — matching-but-wrong results MUST be rejected!
+    # S5 / P0.8: Check EACH side independently against fixture-supplied obligations BEFORE
+    # comparing agreement, so matching-but-wrong results always fail!
     for label, obj in (("expected", expected), ("actual", actual)):
         for req_true in (
             "valid_stream_accepted",
@@ -640,6 +644,33 @@ def compare_behavioral(
                 diffs.append(
                     f"contract_failed[{label}.{req_zero}]: expected 0, got {obj.get(req_zero)!r}"
                 )
+        for opt_zero in ("replay_edge_delta", "replay_rev_delta"):
+            if opt_zero in obj and obj.get(opt_zero) != 0:
+                diffs.append(
+                    f"contract_failed[{label}.{opt_zero}]: expected 0, got {obj.get(opt_zero)!r}"
+                )
+        if expected_permissions is not None:
+            for pid, exp_outcome in expected_permissions.items():
+                got_outcome = obj.get("permission_outcomes", {}).get(pid)
+                if got_outcome != exp_outcome:
+                    diffs.append(
+                        f"obligation_failed[{label}.permission_outcomes.{pid}]: expected={exp_outcome!r} got={got_outcome!r}"
+                    )
+        if expected_queries is not None:
+            for qid, exp_q in expected_queries.items():
+                got_q = obj.get("queries", {}).get(qid, {})
+                for field, exp_val in exp_q.items():
+                    if got_q.get(field) != exp_val:
+                        diffs.append(
+                            f"obligation_failed[{label}.queries.{qid}.{field}]: expected={exp_val!r} got={got_q.get(field)!r}"
+                        )
+        if expected_replay_decision is not None:
+            got_rd = obj.get("replay_decision", {})
+            for field, exp_val in expected_replay_decision.items():
+                if got_rd.get(field) != exp_val:
+                    diffs.append(
+                        f"obligation_failed[{label}.replay_decision.{field}]: expected={exp_val!r} got={got_rd.get(field)!r}"
+                    )
     if "replay_decision" in expected or "replay_decision" in actual:
         if expected.get("replay_decision") != actual.get("replay_decision"):
             diffs.append(
@@ -703,9 +734,113 @@ def execute_negative_controls() -> tuple[bool, list[str], list[str]]:
     def check(name: str, ok: bool) -> None:
         (caught if ok else missed).append(name)
 
+    base_obligations_perm = {"ro_learning_write": "forbidden"}
+    base_obligations_q = {
+        "q1": {"concept_alias": "concept_alpha", "abstained": False, "candidate_count": 1},
+        "q_neg": {"concept_alias": None, "abstained": True, "candidate_count": 0},
+    }
+    base_obligations_rd = {
+        "concept_alias": "concept_alpha",
+        "abstained": False,
+        "candidate_count": 1,
+        "learning_count": 1,
+    }
     check(
         "baseline_matches",
-        compare_behavioral(base, base, expected_sha="abc", actual_build_sha="abc") == [],
+        compare_behavioral(
+            base,
+            base,
+            expected_sha="abc",
+            actual_build_sha="abc",
+            expected_permissions=base_obligations_perm,
+            expected_queries=base_obligations_q,
+            expected_replay_decision=base_obligations_rd,
+        )
+        == [],
+    )
+    # S5: Valid alternate fixture with DIFFERENT legitimate alias and count must pass!
+    alt = copy.deepcopy(base)
+    alt["queries"]["q1"]["concept_alias"] = "concept_zephyr"
+    alt["replay_decision"]["concept_alias"] = "concept_zephyr"
+    alt["replay_decision"]["learning_count"] = 3
+    check(
+        "valid_alternate_fixture_passes",
+        compare_behavioral(
+            alt,
+            alt,
+            expected_permissions=base_obligations_perm,
+            expected_queries={
+                "q1": {
+                    "concept_alias": "concept_zephyr",
+                    "abstained": False,
+                    "candidate_count": 1,
+                },
+                "q_neg": {"concept_alias": None, "abstained": True, "candidate_count": 0},
+            },
+            expected_replay_decision={
+                "concept_alias": "concept_zephyr",
+                "abstained": False,
+                "candidate_count": 1,
+                "learning_count": 3,
+            },
+        )
+        == [],
+    )
+    # S5: Three previously missed matching-but-wrong controls MUST now fail!
+    bad_ro = copy.deepcopy(base)
+    bad_ro["permission_outcomes"]["ro_learning_write"] = "ok"
+    check(
+        "matching_wrong_ro_learning_write_ok_rejected",
+        bool(
+            compare_behavioral(
+                bad_ro,
+                bad_ro,
+                expected_permissions=base_obligations_perm,
+                expected_queries=base_obligations_q,
+                expected_replay_decision=base_obligations_rd,
+            )
+        ),
+    )
+    bad_alias = copy.deepcopy(base)
+    bad_alias["replay_decision"]["concept_alias"] = "other"
+    check(
+        "matching_wrong_replay_alias_rejected",
+        bool(
+            compare_behavioral(
+                bad_alias,
+                bad_alias,
+                expected_permissions=base_obligations_perm,
+                expected_queries=base_obligations_q,
+                expected_replay_decision=base_obligations_rd,
+            )
+        ),
+    )
+    bad_lcount = copy.deepcopy(base)
+    bad_lcount["replay_decision"]["learning_count"] = 99
+    check(
+        "matching_wrong_replay_learning_count_rejected",
+        bool(
+            compare_behavioral(
+                bad_lcount,
+                bad_lcount,
+                expected_permissions=base_obligations_perm,
+                expected_queries=base_obligations_q,
+                expected_replay_decision=base_obligations_rd,
+            )
+        ),
+    )
+    # S5: Removed node (-1 signed delta) and nonzero rev delta rejected!
+    bad_neg_node = copy.deepcopy(base)
+    bad_neg_node["replay_node_delta"] = -1
+    check(
+        "matching_negative_replay_node_delta_rejected",
+        bool(compare_behavioral(bad_neg_node, bad_neg_node)),
+    )
+    bad_rev_delta = copy.deepcopy(base)
+    bad_rev_delta["replay_rev_delta"] = 1
+    check(
+        "matching_nonzero_replay_rev_delta_rejected",
+        bool(compare_behavioral(bad_rev_delta, bad_rev_delta)),
     )
     check("empty_objects_rejected", bool(compare_behavioral({}, {})))
 
@@ -882,6 +1017,37 @@ def main() -> int:
     fix_data = json.loads(args.fixture.read_text(encoding="utf-8"))
     exp_q_ids = {str(q["id"]) for q in fix_data.get("queries", [])}
     exp_p_ids = {str(p["id"]) for p in fix_data.get("permission_cases", [])}
+    exp_permissions: dict[str, str] = {
+        str(p["id"]): ("ok" if p.get("expect_allow") else "forbidden")
+        for p in fix_data.get("permission_cases", [])
+        if "expect_allow" in p
+    }
+    exp_queries: dict[str, dict[str, Any]] = {}
+    for q in fix_data.get("queries", []):
+        q_ob: dict[str, Any] = {}
+        for src_k, dst_k in (
+            ("expected_concept_alias", "concept_alias"),
+            ("expected_abstained", "abstained"),
+            ("expected_candidate_count", "candidate_count"),
+        ):
+            if src_k in q:
+                q_ob[dst_k] = q[src_k]
+        if q_ob:
+            exp_queries[str(q["id"])] = q_ob
+    exp_rd: dict[str, Any] | None = None
+    if isinstance(fix_data.get("replay_event"), dict):
+        re_obj = fix_data["replay_event"]
+        rd_ob: dict[str, Any] = {}
+        for src_k, dst_k in (
+            ("expected_concept_alias", "concept_alias"),
+            ("expected_abstained", "abstained"),
+            ("expected_candidate_count", "candidate_count"),
+            ("expected_learning_count", "learning_count"),
+        ):
+            if src_k in re_obj:
+                rd_ob[dst_k] = re_obj[src_k]
+        if rd_ob:
+            exp_rd = rd_ob
     fixture_digest = _file_sha256(args.fixture)
     binary_digest = _file_sha256(node)
     python_root = args.python_root.resolve()
@@ -911,6 +1077,14 @@ def main() -> int:
         args.python_oracle, args.fixture, python_root=python_root
     )
     oracle_module_path = oracle_vec.pop("_oracle_module_path", None) if oracle_ok else None
+    oracle_rel_module_path: str | None = None
+    oracle_module_digest: str | None = None
+    if oracle_module_path:
+        mp = pathlib.Path(oracle_module_path).resolve()
+        if mp.is_relative_to(python_root):
+            oracle_rel_module_path = mp.relative_to(python_root).as_posix()
+        if mp.is_file():
+            oracle_module_digest = _file_sha256(mp)
     parity_diffs: list[str] = []
     parity_status = "BLOCKED_NO_ORACLE"
     digest_equal: bool | None = None
@@ -944,6 +1118,9 @@ def main() -> int:
             actual_build_sha=native_vec.get("build_sha"),
             expected_query_ids=exp_q_ids,
             expected_perm_ids=exp_p_ids,
+            expected_permissions=exp_permissions or None,
+            expected_queries=exp_queries or None,
+            expected_replay_decision=exp_rd,
         )
         parity_status = "PASS" if (not parity_diffs and neg_ok) else "FAIL"
 
@@ -984,6 +1161,16 @@ def main() -> int:
             "oracle_python": args.python_oracle,
             "oracle_python_root": str(python_root),
             "oracle_module_path": oracle_module_path,
+            "oracle_relative_module_path": oracle_rel_module_path,
+            "oracle_commit_sha": python_baseline_sha,
+            "oracle_module_digest_sha256": oracle_module_digest,
+            "oracle_replay_support": "UNSUPPORTED_NO_EVENT_REPLAY_API_AT_88842481",
+            "evidence_classes": {
+                "schema_parity": schema_valid,
+                "semantic_digest_parity": digest_equal,
+                "query_and_permission_parity": parity_status == "PASS",
+                "replay_contract_parity": "RUST_NATIVE_VERIFIED_BASELINE_API_ABSENT",
+            },
             "oracle_opcode_count": len(oracle_vec.get("opcodes_sorted", [])) if oracle_ok else 0,
             "schema_valid": schema_valid,
             "semantic_digest_cross_lang_match": digest_equal,
