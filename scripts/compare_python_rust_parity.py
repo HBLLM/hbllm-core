@@ -799,6 +799,17 @@ REQUIRED_S3_REPLAY_TESTS: tuple[str, ...] = (
 )
 
 
+def _load_parse_cargo_log() -> Any:
+    try:
+        from scripts.validate_migration_current import parse_cargo_log
+
+        return parse_cargo_log
+    except ImportError:
+        from validate_migration_current import parse_cargo_log  # type: ignore[no-redef]
+
+        return parse_cargo_log
+
+
 def evaluate_native_replay_status(
     *,
     native_vec: dict[str, Any],
@@ -806,56 +817,55 @@ def evaluate_native_replay_status(
     s3_outcomes_path: pathlib.Path | None,
     s3_outcomes_sha: str | None,
     candidate_sha: str,
+    s3_exit_code: int | None = None,
 ) -> tuple[str, dict[str, str]]:
-    """Derive native replay verification solely from same-candidate executed S3 evidence."""
+    """Derive native replay verification solely from complete same-candidate S3 evidence.
+
+    Rejects missing, stale, truncated, failed, count-mismatched, ambiguous, ignored, or
+    nonzero-exit logs, AND requires explicit exact `int` `0` for `replay_node_delta`,
+    `replay_edge_delta`, and `replay_rev_delta` (never defaulting missing fields to 0).
+    """
     if s3_outcomes_path is None or not s3_outcomes_path.is_file():
         return "UNVERIFIED_MISSING_S3_EVIDENCE", {}
     if not candidate_sha or s3_outcomes_sha != candidate_sha:
         return "UNVERIFIED_STALE_S3_EVIDENCE", {}
-    current_target = ""
-    observed: dict[str, str] = {}
-    for line in s3_outcomes_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        s = line.strip()
-        if s.startswith("Running "):
-            parts = s.split(" ", 2)
-            if len(parts) >= 2:
-                tok = parts[1].strip()
-                if tok == "unittests" and len(parts) >= 3:
-                    current_target = parts[2].split(" ", 1)[0].strip()
-                else:
-                    current_target = pathlib.Path(tok).stem
-            continue
-        if not s.startswith("test ") or " ... " not in s:
-            continue
-        left, right = s[5:].split(" ... ", 1)
-        tname = left.strip()
-        status = right.strip().split()[0]
-        if current_target:
-            key = f"{current_target}::{tname}"
-            if observed.get(key) == "FAILED" or status == "FAILED":
-                observed[key] = "FAILED"
-            elif observed.get(key) == "ignored" or status == "ignored":
-                observed[key] = "ignored"
-            else:
-                observed[key] = status
-    details: dict[str, str] = {k: observed.get(k, "missing") for k in REQUIRED_S3_REPLAY_TESTS}
+    if s3_exit_code is not None and (type(s3_exit_code) is not int or s3_exit_code != 0):
+        return "FAILED_S3_COMMAND_EXIT", {"exit_code": str(s3_exit_code)}
+    parse_cargo_log = _load_parse_cargo_log()
+    outcomes, diag = parse_cargo_log(s3_outcomes_path)
+    details: dict[str, str] = {k: outcomes.get(k, "missing") for k in REQUIRED_S3_REPLAY_TESTS}
+    if diag.get("truncated"):
+        return "UNVERIFIED_TRUNCATED_S3_LOG", details
+    if diag.get("zero_tests"):
+        return "UNVERIFIED_ZERO_TESTS_S3_LOG", details
+    if diag.get("unparseable_lines", 0) > 0:
+        return "UNVERIFIED_UNPARSEABLE_S3_LOG", details
+    if diag.get("count_mismatch"):
+        return "FAILED_S3_FOOTER_COUNT_MISMATCH", details
+    if diag.get("failed_footers", 0) > 0 or diag.get("failed_total", 0) > 0:
+        return "FAILED_S3_EVIDENCE", details
     if any(v == "FAILED" for v in details.values()):
         return "FAILED_S3_EVIDENCE", details
     if any(v != "ok" for v in details.values()):
         return "UNVERIFIED_MISSING_OR_IGNORED_S3_EVIDENCE", details
     if (
         native_vec.get("replay_idempotent") is not True
-        or native_vec.get("replay_node_delta") != 0
         or native_vec.get("replay_graph_digest_unchanged") is not True
-        or native_vec.get("replay_edge_delta", 0) != 0
-        or native_vec.get("replay_rev_delta", 0) != 0
     ):
         return "FAILED_NATIVE_REPLAY_RECEIPT", details
+    for delta_key in ("replay_node_delta", "replay_edge_delta", "replay_rev_delta"):
+        dval = native_vec.get(delta_key)
+        if type(dval) is not int or dval != 0:
+            return "FAILED_NATIVE_REPLAY_RECEIPT", {**details, "bad_delta": f"{delta_key}={dval!r}"}
     got_rd = native_vec.get("replay_decision")
     if not isinstance(got_rd, dict):
         return "FAILED_NATIVE_REPLAY_RECEIPT", details
     for field, exp_val in expected_replay_decision.items():
-        if got_rd.get(field) != exp_val:
+        if (
+            field not in got_rd
+            or got_rd[field] != exp_val
+            or type(got_rd[field]) is not type(exp_val)
+        ):
             return "FAILED_NATIVE_REPLAY_RECEIPT", details
     return "VERIFIED_NATIVE_S3_EXECUTED", details
 
@@ -890,6 +900,8 @@ def execute_negative_controls() -> tuple[bool, list[str], list[str]]:
         "restart_persisted": True,
         "replay_idempotent": True,
         "replay_node_delta": 0,
+        "replay_edge_delta": 0,
+        "replay_rev_delta": 0,
         "replay_graph_digest_unchanged": True,
         "replay_decision": {
             "concept_alias": "concept_alpha",
@@ -1237,10 +1249,17 @@ def execute_negative_controls() -> tuple[bool, list[str], list[str]]:
             ("native_replay_ok_s3_verified", "ok", "abc", "VERIFIED_NATIVE_S3_EXECUTED"),
         ):
             log_p = pathlib.Path(td) / f"{s3_name}.log"
-            lines = ["Running tests/replay_and_sleep_consolidation.rs (target/debug/deps/s3)\n"]
+            lines = [
+                "Running tests/replay_and_sleep_consolidation.rs (target/debug/deps/replay_and_sleep_consolidation-abcd1234)\n"
+            ]
             for req_t in REQUIRED_S3_REPLAY_TESTS:
                 leaf = req_t.split("::", 1)[1]
                 lines.append(f"test {leaf} ... {s3_status}\n")
+            p_cnt = 2 if s3_status == "ok" else 0
+            f_cnt = 2 if s3_status == "FAILED" else 0
+            i_cnt = 2 if s3_status == "ignored" else 0
+            f_st = "FAILED" if f_cnt else "ok"
+            lines.append(f"test result: {f_st}. {p_cnt} passed; {f_cnt} failed; {i_cnt} ignored\n")
             log_p.write_text("".join(lines), encoding="utf-8")
             got_st, _ = evaluate_native_replay_status(
                 native_vec=base,
@@ -1248,8 +1267,95 @@ def execute_negative_controls() -> tuple[bool, list[str], list[str]]:
                 s3_outcomes_path=log_p,
                 s3_outcomes_sha=s3_sha,
                 candidate_sha="abc",
+                s3_exit_code=0,
             )
             check(s3_name, got_st == expect_st)
+        # Item 2: Truncated, failed-footer, missing deltas, bool delta, nonzero exit!
+        trunc_p = pathlib.Path(td) / "trunc.log"
+        trunc_p.write_text(
+            "Running tests/replay_and_sleep_consolidation.rs (target/debug/deps/replay_and_sleep_consolidation-abcd1234)\n"
+            + "".join(f"test {k.split('::', 1)[1]} ... ok\n" for k in REQUIRED_S3_REPLAY_TESTS),
+            encoding="utf-8",
+        )
+        check(
+            "native_replay_truncated_log_rejected",
+            evaluate_native_replay_status(
+                native_vec=base,
+                expected_replay_decision=base_obligations_rd,
+                s3_outcomes_path=trunc_p,
+                s3_outcomes_sha="abc",
+                candidate_sha="abc",
+                s3_exit_code=0,
+            )[0]
+            == "UNVERIFIED_TRUNCATED_S3_LOG",
+        )
+        fail3_p = pathlib.Path(td) / "fail3.log"
+        fail3_p.write_text(
+            "Running tests/replay_and_sleep_consolidation.rs (target/debug/deps/replay_and_sleep_consolidation-abcd1234)\n"
+            + "".join(f"test {k.split('::', 1)[1]} ... ok\n" for k in REQUIRED_S3_REPLAY_TESTS)
+            + "test third_test ... FAILED\n"
+            + "test result: FAILED. 2 passed; 1 failed; 0 ignored\n",
+            encoding="utf-8",
+        )
+        check(
+            "native_replay_failed_footer_third_test_rejected",
+            evaluate_native_replay_status(
+                native_vec=base,
+                expected_replay_decision=base_obligations_rd,
+                s3_outcomes_path=fail3_p,
+                s3_outcomes_sha="abc",
+                candidate_sha="abc",
+                s3_exit_code=0,
+            )[0]
+            == "FAILED_S3_EVIDENCE",
+        )
+        valid_p = pathlib.Path(td) / "valid.log"
+        valid_p.write_text(
+            "Running tests/replay_and_sleep_consolidation.rs (target/debug/deps/replay_and_sleep_consolidation-abcd1234)\n"
+            + "".join(f"test {k.split('::', 1)[1]} ... ok\n" for k in REQUIRED_S3_REPLAY_TESTS)
+            + "test result: ok. 2 passed; 0 failed; 0 ignored\n",
+            encoding="utf-8",
+        )
+        no_edge = copy.deepcopy(base)
+        no_edge.pop("replay_edge_delta")
+        check(
+            "native_replay_missing_edge_delta_rejected",
+            evaluate_native_replay_status(
+                native_vec=no_edge,
+                expected_replay_decision=base_obligations_rd,
+                s3_outcomes_path=valid_p,
+                s3_outcomes_sha="abc",
+                candidate_sha="abc",
+                s3_exit_code=0,
+            )[0]
+            == "FAILED_NATIVE_REPLAY_RECEIPT",
+        )
+        bool_rev = copy.deepcopy(base)
+        bool_rev["replay_rev_delta"] = False
+        check(
+            "native_replay_bool_delta_rejected",
+            evaluate_native_replay_status(
+                native_vec=bool_rev,
+                expected_replay_decision=base_obligations_rd,
+                s3_outcomes_path=valid_p,
+                s3_outcomes_sha="abc",
+                candidate_sha="abc",
+                s3_exit_code=0,
+            )[0]
+            == "FAILED_NATIVE_REPLAY_RECEIPT",
+        )
+        check(
+            "native_replay_nonzero_exit_rejected",
+            evaluate_native_replay_status(
+                native_vec=base,
+                expected_replay_decision=base_obligations_rd,
+                s3_outcomes_path=valid_p,
+                s3_outcomes_sha="abc",
+                candidate_sha="abc",
+                s3_exit_code=101,
+            )[0]
+            == "FAILED_S3_COMMAND_EXIT",
+        )
     return len(missed) == 0, caught, missed
 
 
@@ -1291,6 +1397,11 @@ def main() -> int:
     parser.add_argument(
         "--s3-outcomes-sha",
         help="Candidate git SHA that produced --s3-outcomes",
+    )
+    parser.add_argument(
+        "--s3-exit-code",
+        type=int,
+        help="Exact process exit code of the S3 cargo test command",
     )
     parser.add_argument("--out", type=pathlib.Path, help="Optional JSON output report path")
     parser.add_argument("--self-test", action="store_true")
@@ -1398,6 +1509,7 @@ def main() -> int:
         s3_outcomes_path=args.s3_outcomes,
         s3_outcomes_sha=args.s3_outcomes_sha,
         candidate_sha=binary_build_sha,
+        s3_exit_code=args.s3_exit_code,
     )
     native_smoke_ok = (
         status_data.get("status") == "ok"
@@ -1442,6 +1554,14 @@ def main() -> int:
             "oracle_replay_support": "UNSUPPORTED_NO_EVENT_REPLAY_API_AT_88842481",
             "native_replay_status": native_replay_status,
             "native_replay_evidence": native_replay_details,
+            "native_replay_receipt": {
+                "replay_idempotent": native_vec.get("replay_idempotent"),
+                "replay_node_delta": native_vec.get("replay_node_delta"),
+                "replay_edge_delta": native_vec.get("replay_edge_delta"),
+                "replay_rev_delta": native_vec.get("replay_rev_delta"),
+                "replay_graph_digest_unchanged": native_vec.get("replay_graph_digest_unchanged"),
+                "replay_decision": native_vec.get("replay_decision"),
+            },
             "evidence_classes": {
                 "schema_parity": schema_valid,
                 "semantic_digest_parity": digest_equal,

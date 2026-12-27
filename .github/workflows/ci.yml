@@ -7,6 +7,7 @@ on:
 
 env:
   PYTHON_VERSION: "3.11"
+  REF_BASE: "88842481e8c49f068f66d53cd32ee47e95a947ca"
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
@@ -159,6 +160,12 @@ jobs:
           path: dist/*.whl
           retention-days: 1
 
+      - name: Fetch and verify pinned Python oracle baseline before pytest
+        run: |
+          set -euo pipefail
+          git cat-file -e "$REF_BASE^{commit}" || git fetch --depth=1 origin "$REF_BASE"
+          git cat-file -e "$REF_BASE:hbllm/__init__.py"
+
       - name: Run unit and hermetic plugin tests
         run: |
           echo "External-simulator plugin modules excluded (no optional external binary/physics engine in CI):"
@@ -180,17 +187,20 @@ jobs:
 
       - name: Run mandatory Python-vs-Rust shared-fixture parity gate
         run: |
+          set -euo pipefail
           cargo build --locked -p hbllm_node --no-default-features
+          set +e
           cargo test --locked -p hbllm_node --no-default-features --test replay_and_sleep_consolidation --color never 2>&1 | tee /tmp/s3_outcomes.log
-          REF_BASE=88842481e8c49f068f66d53cd32ee47e95a947ca
+          S3_RC=${PIPESTATUS[0]}
+          set -e
           REF_DIR="$(mktemp -d)"
           trap 'git worktree remove --force "$REF_DIR" 2>/dev/null || rm -rf "$REF_DIR"' EXIT
-          git fetch --depth=1 origin "$REF_BASE" || true
+          git cat-file -e "$REF_BASE^{commit}" || git fetch --depth=1 origin "$REF_BASE"
           git worktree add --detach "$REF_DIR" "$REF_BASE"
           test "$(git -C "$REF_DIR" rev-parse HEAD)" = "$REF_BASE"
           SHA="$(git rev-parse HEAD)"
           python scripts/compare_python_rust_parity.py --self-test
-          python scripts/compare_python_rust_parity.py --binary target/debug/hbllm-node --python-root "$REF_DIR" --expected-sha "$SHA" --s3-outcomes /tmp/s3_outcomes.log --s3-outcomes-sha "$SHA" --require-oracle --out /tmp/parity_report.json
+          python scripts/compare_python_rust_parity.py --binary target/debug/hbllm-node --python-root "$REF_DIR" --expected-sha "$SHA" --s3-outcomes /tmp/s3_outcomes.log --s3-outcomes-sha "$SHA" --s3-exit-code "$S3_RC" --require-oracle --out /tmp/parity_report.json
 
       - name: Upload parity report artifact
         if: always()
@@ -391,7 +401,6 @@ jobs:
 
       - name: Collect candidate test outcomes, generate candidate reports, and evaluate strict release gate
         env:
-          REF_BASE: 88842481e8c49f068f66d53cd32ee47e95a947ca
           HBLLM_REQUIRE_FFMPEG_DECODER: "1"
         run: |
           set -euo pipefail
@@ -435,6 +444,46 @@ jobs:
       - name: Cleanup any stray oracle worktrees
         if: always()
         run: git worktree prune || true
+
+  # ── Always-on Release Blocked Summary (skipped prereqs != approval) ──
+  release-blocked-summary:
+    name: "📋 Release Evidence Summary"
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [rust, test, strict-release-gate]
+    steps:
+      - name: Emit machine-readable release status
+        env:
+          RUST_RES: ${{ needs.rust.result }}
+          TEST_RES: ${{ needs.test.result }}
+          STRICT_RES: ${{ needs.strict-release-gate.result }}
+        run: |
+          mkdir -p /tmp/release_summary
+          python3 - <<'PY'
+          import json, os, sys
+          res = {
+              "rust": os.environ["RUST_RES"],
+              "test": os.environ["TEST_RES"],
+              "strict_release_gate": os.environ["STRICT_RES"],
+          }
+          approved = all(v == "success" for v in res.values())
+          out = {
+              "release_approved": approved,
+              "status": "APPROVED" if approved else "BLOCKED",
+              "upstream_results": res,
+              "blocking_jobs": [k for k, v in res.items() if v != "success"],
+          }
+          with open("/tmp/release_summary/status.json", "w", encoding="utf-8") as fh:
+              json.dump(out, fh, indent=2)
+          print(json.dumps(out, indent=2))
+          if not approved:
+              sys.exit(0)
+          PY
+      - name: Upload release status summary
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-status-summary
+          path: /tmp/release_summary/status.json
 
   # ── Documentation Build ──────────────────────────────────────────────
   docs-build:

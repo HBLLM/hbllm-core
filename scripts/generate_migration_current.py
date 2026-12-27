@@ -77,8 +77,12 @@ def generate_candidate_reports(
 ) -> dict[str, object]:
     out_dir.mkdir(parents=True, exist_ok=True)
     input_digests: dict[str, str] = {}
+    audit_digests: dict[str, str] = {}
+    source_digests: dict[str, str] = {}
     for p in sorted(AUDIT.glob("*.tsv")):
-        input_digests[f"audit/{p.name}"] = _sha256_file(p)
+        dig = _sha256_file(p)
+        audit_digests[p.name] = dig
+        input_digests[f"audit/{p.name}"] = dig
 
     tables: dict[str, list[dict[str, str]]] = {}
     for name in TABLE_FILES:
@@ -87,7 +91,9 @@ def generate_candidate_reports(
             raise FileNotFoundError(f"missing source migration table: {src}")
         dst = out_dir / name
         shutil.copyfile(src, dst)
-        input_digests[f"source/{name}"] = _sha256_file(src)
+        dig = _sha256_file(src)
+        source_digests[name] = dig
+        input_digests[f"source/{name}"] = dig
         tables[name] = _load_tsv(dst)
 
     head_sha = _cmd_line(["git", "rev-parse", "HEAD"])
@@ -116,10 +122,21 @@ def generate_candidate_reports(
         blocking_reasons.append("missing_test_outcomes")
         test_identities: dict[str, object] = {"present": False}
     else:
+        try:
+            from scripts.validate_migration_current import parse_cargo_log
+        except ImportError:
+            from validate_migration_current import parse_cargo_log  # type: ignore[no-redef]
+        _, log_diag = parse_cargo_log(test_outcomes)
         test_identities = {
             "present": True,
             "file": str(test_outcomes),
             "sha256": _sha256_file(test_outcomes),
+            "observation_count": log_diag["observation_count"],
+            "passed_total": log_diag["passed_total"],
+            "failed_total": log_diag["failed_total"],
+            "ignored_total": log_diag["ignored_total"],
+            "truncated": log_diag["truncated"],
+            "count_mismatch": log_diag["count_mismatch"],
         }
     if parity_report is None or not parity_report.is_file():
         blocking_reasons.append("missing_parity_report")
@@ -131,6 +148,24 @@ def generate_candidate_reports(
             "sha256": _sha256_file(parity_report),
         }
 
+    # Reconcile truthful bucket counts across closure tables (never bulk-closing open rows!).
+    tp_disps = _count_dispositions(tables["test_port_current_3600.tsv"])
+    cap_disps = _count_dispositions(tables["capability_closure_84.tsv"])
+    ep_disps = _count_dispositions(tables["entrypoint_closure_211.tsv"])
+    fr_disps = _count_dispositions(tables["finding_register_current_99.tsv"])
+    reconciliation: dict[str, object] = {
+        "verified_equivalents": fr_disps.get("VERIFIED_BASELINE_PRESERVED", 0),
+        "intentionally_changed": ep_disps.get("CONSOLIDATED_ALIAS", 0),
+        "python_only_tests": tp_disps.get("PYTHON_ARCH_GATE_ACTIVE", 0),
+        "unsupported_capabilities": cap_disps.get("UNAVAILABLE_FAIL_CLOSED", 0),
+        "pending_approval": len(ret_rows) - ret_signed,
+        "missing_proof": (
+            tp_disps.get("OPEN_NEEDS_ROW_LEVEL_PORT", 0)
+            + tp_disps.get("OPEN_NEEDS_ROW_LEVEL_RUST_PORT", 0)
+        ),
+        "stale_references": 0,
+    }
+
     summary: dict[str, object] = {
         "generator_version": GENERATOR_VERSION,
         "head_before_reports": head_sha,
@@ -141,14 +176,17 @@ def generate_candidate_reports(
         "retirement_total_count": len(ret_rows),
         "retirement_approved_count": ret_signed,
         "retirement_approvals_signed": (len(ret_rows) == 103 and ret_signed == 103),
-        "entrypoint_211": _count_dispositions(tables["entrypoint_closure_211.tsv"]),
-        "capability_84": _count_dispositions(tables["capability_closure_84.tsv"]),
-        "finding_register_99": _count_dispositions(tables["finding_register_current_99.tsv"]),
+        "entrypoint_211": ep_disps,
+        "capability_84": cap_disps,
+        "finding_register_99": fr_disps,
         "state_authority_16": len(tables["state_authority_current_16.tsv"]),
         "inventory_2028": _count_dispositions(tables["inventory_current_2028.tsv"]),
-        "test_port_3600": _count_dispositions(tables["test_port_current_3600.tsv"]),
+        "test_port_3600": tp_disps,
+        "reconciliation": reconciliation,
         "discovery_51680_total": disc_total,
         "discovery_by_source": disc_by_src,
+        "audit_digests": audit_digests,
+        "source_digests": source_digests,
         "input_digests": input_digests,
         "test_identities": test_identities,
         "parity_artifact": parity_info,

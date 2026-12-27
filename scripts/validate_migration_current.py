@@ -94,6 +94,11 @@ def _normalize_target_identity(
     return pkg, target_kind, tname, profile
 
 
+_FOOTER_COUNTS_RE = re.compile(
+    r"^test result: (ok|FAILED)\.\s+(\d+) passed;\s+(\d+) failed;\s+(\d+) ignored"
+)
+
+
 def parse_cargo_log(
     path: pathlib.Path,
     *,
@@ -106,7 +111,7 @@ def parse_cargo_log(
     - Rejects ambiguous short references (`AMBIGUOUS_COLLISION`) even when all candidates pass.
     - `FAILED` wins over `ignored`, which wins over `ok`.
     - Detects zero-test logs, truncated logs (missing `test result:` footer), failed command
-      summaries, and unparseable output lines.
+      summaries, footer count mismatches, and unparseable output lines.
     """
     text = path.read_text(encoding="utf-8", errors="ignore")
     outcomes: dict[str, str] = {}
@@ -119,6 +124,13 @@ def parse_cargo_log(
     truncated_targets = 0
     failed_footers = 0
     unparseable_lines = 0
+    count_mismatch = False
+    cur_passed = 0
+    cur_failed = 0
+    cur_ignored = 0
+    passed_total = 0
+    failed_total = 0
+    ignored_total = 0
 
     def _merge_status(prev: str | None, new: str) -> str:
         if prev == "FAILED" or new == "FAILED":
@@ -139,12 +151,33 @@ def parse_cargo_log(
             current_identity = _normalize_target_identity(s, target_meta)
             open_target = True
             target_headers += 1
+            cur_passed = 0
+            cur_failed = 0
+            cur_ignored = 0
             continue
         if s.startswith("test result:"):
             result_footers += 1
             open_target = False
-            if "FAILED" in s:
+            is_failed_footer = "FAILED" in s
+            m = _FOOTER_COUNTS_RE.match(s)
+            if not m:
+                unparseable_lines += 1
+            else:
+                f_status, f_pass, f_fail, f_ign = (
+                    m.group(1),
+                    int(m.group(2)),
+                    int(m.group(3)),
+                    int(m.group(4)),
+                )
+                if f_status == "FAILED" or f_fail > 0:
+                    is_failed_footer = True
+                if f_pass != cur_passed or f_fail != cur_failed or f_ign != cur_ignored:
+                    count_mismatch = True
+            if is_failed_footer:
                 failed_footers += 1
+            cur_passed = 0
+            cur_failed = 0
+            cur_ignored = 0
             continue
         if not s.startswith("test ") or " ... " not in s:
             if s.startswith("error:") and "could not compile" in s:
@@ -156,6 +189,15 @@ def parse_cargo_log(
         if not name or status_tok not in ("ok", "FAILED", "ignored", "bench"):
             unparseable_lines += 1
             continue
+        if status_tok == "ok":
+            cur_passed += 1
+            passed_total += 1
+        elif status_tok == "FAILED":
+            cur_failed += 1
+            failed_total += 1
+        elif status_tok == "ignored":
+            cur_ignored += 1
+            ignored_total += 1
         if current_identity is None:
             pkg, tkind, tname, prof = ("unknown", "unknown", "unknown", "default")
         else:
@@ -199,12 +241,22 @@ def parse_cargo_log(
         else:
             outcomes[short_key] = "COLLISION_CONFLICT"
 
-    truncated = open_target or truncated_targets > 0 or target_headers > result_footers
+    truncated = (
+        open_target
+        or truncated_targets > 0
+        or target_headers == 0
+        or result_footers == 0
+        or target_headers > result_footers
+    )
     diag: dict[str, Any] = {
         "target_headers": target_headers,
         "result_footers": result_footers,
         "truncated_targets": truncated_targets,
         "failed_footers": failed_footers,
+        "count_mismatch": count_mismatch,
+        "passed_total": passed_total,
+        "failed_total": failed_total,
+        "ignored_total": ignored_total,
         "truncated": truncated,
         "zero_tests": len(observations) == 0,
         "unparseable_lines": unparseable_lines,
@@ -320,6 +372,7 @@ def validate_all(
     report_dir: pathlib.Path | None = None,
     discovered_tests: set[str] | None = None,
     test_outcomes: dict[str, str] | None = None,
+    test_outcomes_path: pathlib.Path | None = None,
     log_diagnostics: dict[str, Any] | None = None,
     expected_sha: str | None = None,
     expected_oracle_sha: str = PINNED_PYTHON_BASELINE_SHA,
@@ -353,6 +406,8 @@ def validate_all(
                 errors.append("strict_release rejected truncated cargo log")
             if log_diagnostics.get("failed_footers", 0) > 0:
                 errors.append("strict_release rejected cargo log containing FAILED summary")
+            if log_diagnostics.get("count_mismatch"):
+                errors.append("strict_release rejected cargo log with footer count mismatch")
             if log_diagnostics.get("unparseable_lines", 0) > 0:
                 errors.append("strict_release rejected cargo log with unparseable test lines")
 
@@ -569,10 +624,41 @@ def validate_all(
                     expected_oracle_sha=expected_oracle_sha,
                 )
             )
-            if bp.get("native_replay_status") not in (None, "VERIFIED_NATIVE_S3_EXECUTED"):
+            if bp.get("native_replay_status") != "VERIFIED_NATIVE_S3_EXECUTED":
                 errors.append(
-                    f"strict_release rejected native_replay_status={bp.get('native_replay_status')!r}"
+                    f"strict_release rejected native_replay_status={bp.get('native_replay_status')!r} "
+                    f"(must equal 'VERIFIED_NATIVE_S3_EXECUTED')"
                 )
+            elif test_outcomes is not None:
+                # Recompute native replay verification independently from raw outcome log + receipt!
+                req_s3 = (
+                    "replay_and_sleep_consolidation::s3_multimodal_replay_physical_noop_eviction_and_access_check",
+                    "replay_and_sleep_consolidation::s3_consolidation_process_crash_recovery_and_provisional_execution_block",
+                )
+                for req_k in req_s3:
+                    st = test_outcomes.get(req_k)
+                    if st != "ok":
+                        errors.append(
+                            f"strict_release recomputed S3 replay test {req_k} status={st!r} != 'ok'"
+                        )
+                rec = bp.get("native_replay_receipt")
+                if not isinstance(rec, dict):
+                    errors.append(
+                        "strict_release rejected parity report missing native_replay_receipt"
+                    )
+                else:
+                    for dk in ("replay_node_delta", "replay_edge_delta", "replay_rev_delta"):
+                        if type(rec.get(dk)) is not int or rec.get(dk) != 0:
+                            errors.append(
+                                f"strict_release rejected native_replay_receipt.{dk}={rec.get(dk)!r}"
+                            )
+                    if (
+                        rec.get("replay_idempotent") is not True
+                        or rec.get("replay_graph_digest_unchanged") is not True
+                    ):
+                        errors.append(
+                            "strict_release rejected invalid native_replay_receipt boolean flags"
+                        )
         report["retirement_approvals"] = {
             "signed": signed_retirements,
             "total": total_retirements,
@@ -584,6 +670,36 @@ def validate_all(
             )
         if summary_path.exists():
             sdata = json.loads(summary_path.read_text(encoding="utf-8"))
+            if not sdata.get("source_sha") or not sdata.get("generator_version"):
+                errors.append(
+                    "strict_release rejected summary.json missing source_sha or generator_version"
+                )
+            if sdata.get("release_status") == "UNKNOWN":
+                errors.append("strict_release rejected UNKNOWN release_status in summary.json")
+            # Recompute and verify recorded manifest digests to detect post-generation tampering!
+            digs = sdata.get("input_digests")
+            if isinstance(digs, dict):
+                for rel_k, exp_dig in digs.items():
+                    target_p: pathlib.Path | None = None
+                    if rel_k.startswith("audit/"):
+                        target_p = AUDIT / rel_k[len("audit/") :]
+                    elif rel_k.startswith("source/"):
+                        target_p = active_current / rel_k[len("source/") :]
+                    if target_p is not None:
+                        if not target_p.is_file():
+                            errors.append(f"strict_release manifest file missing: {rel_k}")
+                        elif _sha256_file(target_p) != exp_dig:
+                            errors.append(f"strict_release manifest digest mismatch: {rel_k}")
+            else:
+                errors.append("strict_release rejected summary.json missing input_digests")
+            ti = sdata.get("test_identities")
+            if test_outcomes_path is not None and test_outcomes_path.is_file():
+                if not isinstance(ti, dict) or ti.get("sha256") != _sha256_file(test_outcomes_path):
+                    errors.append("strict_release summary test_identities.sha256 mismatch")
+            pa = sdata.get("parity_artifact")
+            if parity_report is not None and parity_report.is_file():
+                if not isinstance(pa, dict) or pa.get("sha256") != _sha256_file(parity_report):
+                    errors.append("strict_release summary parity_artifact.sha256 mismatch")
             if not sdata.get("retirement_approvals_signed", False):
                 errors.append(
                     "strict_release rejected unsigned retirement_approvals_signed in summary.json"
@@ -647,6 +763,7 @@ def main() -> int:
         report_dir=args.report_dir,
         discovered_tests=discovered,
         test_outcomes=outcomes,
+        test_outcomes_path=args.test_outcomes,
         log_diagnostics=log_diag,
         expected_sha=args.expected_sha,
         expected_oracle_sha=args.expected_oracle_sha,
