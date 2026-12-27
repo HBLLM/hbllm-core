@@ -1230,31 +1230,10 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
                 (CognitiveStatus::InvalidInput, e)
             }
         })?;
-        let key = format!("{capability}:{label}");
-        let rec = serde_json::json!({
-            "label": label,
-            "concept_id": outcome.concept_id,
-            "provisional": outcome.provisional,
-            "ambiguous": outcome.ambiguous,
-            "routed_through": "MultimodalCycleLearner",
-        });
-        let grant2 = self.port.grant().clone();
-        let verifier2 = self.port.auth_verifier();
-        let rec_clone = rec.clone();
-        self.port
-            .runtime_mut()
-            .transact_graph_and_extension_with_rev(
-                WORKSPACE_STATE_EXT_KEY,
-                move |_rev, _graph, prev_ext| {
-                    verifier2(&grant2, OperationPermission::LearningWrite)?;
-                    let mut ops = Self::decode_ops(prev_ext)?;
-                    ops.prototypes.insert(key, rec_clone);
-                    let encoded = serde_json::to_string(&ops)
-                        .map_err(|e| KernelError::Codec(e.to_string()))?;
-                    Ok((Some(encoded), ()))
-                },
-            )
-            .map_err(Self::map_kernel_err)?;
+        // P0.2: Do NOT issue a second write-only transaction into ops.prototypes (duplicate state
+        // owner). MultimodalCycleLearner::observe_batch_fused already committed the graph node,
+        // evidence edges, and hcir.mm.seen_events.v1 replay receipt atomically in one M1 commit.
+        let authoritative = !outcome.provisional && !outcome.ambiguous;
         Ok((
             CognitiveStatus::Accepted,
             u64::from(!outcome.replayed),
@@ -1262,6 +1241,7 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
                 "capability": capability,
                 "label": label,
                 "concept_id": outcome.concept_id,
+                "authoritative": authoritative,
                 "replayed": outcome.replayed,
                 "provisional": outcome.provisional,
                 "ambiguous": outcome.ambiguous,

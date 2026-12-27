@@ -573,6 +573,9 @@ pub fn handle_collection_conflicts(
     cid: &str,
     qparams: &BTreeMap<String, String>,
 ) -> HttpReply {
+    if grant.scopes().contains("kb.write") || grant.scopes().contains("state.write") {
+        let _ = recover_pending_collection_uploads(state, grant);
+    }
     let port = match open_port(state, grant) {
         Ok(p) => p,
         Err(r) => return r,
@@ -807,22 +810,68 @@ pub fn handle_collection_document_upload(
         Ok(p) => p,
         Err(r) => return r,
     };
+    let span_digest = {
+        let mut h = blake3::Hasher::new();
+        for s in &spans {
+            h.update(s.as_bytes());
+            h.update(&[0u8]);
+        }
+        h.finalize().to_hex().to_string()
+    };
+    // P0.2 Step 1: durable prepare record binding owner + collection before file publication.
+    let prep = crate::state_persist::PendingCollectionUpload {
+        doc_id: doc_id.clone(),
+        collection_id: cid.to_string(),
+        span_digest,
+        prepared_at_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64),
+    };
+    let prep_doc = doc_id.clone();
+    if let Err(e) = port.mutate_operational(move |ops| {
+        ops.pending_collection_uploads.insert(prep_doc, prep);
+        Ok(())
+    }) {
+        return HttpReply::json(
+            500,
+            "Internal Server Error",
+            &serde_json::json!({"error": e}),
+        );
+    }
+
+    // P0.2 Step 2: publish document spans. On failure, clear prepare record so no ghost entry persists.
     let gen = {
         let mut docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
         let mut scoped = docs_guard.scoped(port.workspace());
         match scoped.publish(&doc_id, None, spans, vec![], None) {
             Ok(g) => g,
             Err(e) => {
+                let clear_doc = doc_id.clone();
+                let _ = port.mutate_operational(move |ops| {
+                    ops.pending_collection_uploads.remove(&clear_doc);
+                    Ok(())
+                });
                 return HttpReply::json(409, "Conflict", &serde_json::json!({"error": e}));
             }
         }
     };
+
+    // P0.2 Step 3: atomically attach collection membership & clear prepare record.
+    // If membership commit fails (e.g. revoked grant / disk error), withdraw the unpublished
+    // generation best-effort so no orphaned document becomes visible outside the collection.
     let cid_s = cid.to_string();
     let doc_id_s = doc_id.clone();
     if let Err(e) = port.mutate_operational(move |ops| {
-        ops.collections.entry(cid_s).or_default().insert(doc_id_s);
+        ops.collections
+            .entry(cid_s)
+            .or_default()
+            .insert(doc_id_s.clone());
+        ops.pending_collection_uploads.remove(&doc_id_s);
         Ok(())
     }) {
+        let mut docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut scoped = docs_guard.scoped(port.workspace());
+        let _ = scoped.forget(&doc_id);
         return HttpReply::json(
             500,
             "Internal Server Error",
@@ -839,6 +888,42 @@ pub fn handle_collection_document_upload(
             "extraction": meta_json,
         }),
     )
+}
+
+/// Recover interrupted collection uploads (`P0.2`) using durable `pending_collection_uploads`
+/// records: attaches documents proven active in `AtomicDocumentStore` and drops stale prepares
+/// whose document publication never completed.
+pub fn recover_pending_collection_uploads(
+    state: &NodeServerState,
+    grant: &VerifiedGrant,
+) -> Result<usize, String> {
+    let mut port = state.open_workspace_for_grant(grant)?;
+    let pending = port.read_operational()?.pending_collection_uploads;
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    let mut recovered = 0usize;
+    for (doc_id, prep) in pending {
+        let is_active = {
+            let docs_guard = state.docs.lock().unwrap_or_else(|e| e.into_inner());
+            let rv = port.read_view();
+            let scoped = docs_guard.read_scoped(&rv);
+            scoped.pin_active(&doc_id).is_some()
+        };
+        let cid = prep.collection_id;
+        let d = doc_id.clone();
+        port.mutate_operational(move |ops| {
+            if is_active {
+                ops.collections.entry(cid).or_default().insert(d.clone());
+            }
+            ops.pending_collection_uploads.remove(&d);
+            Ok(())
+        })?;
+        if is_active {
+            recovered += 1;
+        }
+    }
+    Ok(recovered)
 }
 
 /// Knowledge browser adapters (`entities`, `stats`, `neighbors`).

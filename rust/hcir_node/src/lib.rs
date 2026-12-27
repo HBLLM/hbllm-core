@@ -61,6 +61,6 @@ pub use sqlite_reader::{
     SqliteValue,
 };
 pub use state_persist::{
-    partition_snapshot_path, AdminDirectory, ScopedWorkspacePort, WorkspaceOperationalState,
-    WORKSPACE_STATE_EXT_KEY,
+    partition_snapshot_path, AdminDirectory, ConsolidationSummary, PendingCollectionUpload,
+    ScopedWorkspacePort, WorkspaceOperationalState, WORKSPACE_STATE_EXT_KEY,
 };

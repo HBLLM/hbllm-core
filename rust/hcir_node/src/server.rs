@@ -1433,7 +1433,16 @@ impl NodeServerState {
     }
 
     /// Detailed sleep consolidation returning input/output/rejected trace counts and
-    /// induced candidate skill IDs (`W05`).
+    /// induced provisional candidate skill IDs (`W05`/`P0.2`).
+    ///
+    /// Ordering guarantee:
+    /// 1. Validate `run_id` + `input_digest` (`trace_digest`, `min_support`, `window_len`) —
+    ///    conflicting reuse of an existing `run_id` returns `Err(conflict...)`.
+    /// 2. Record pending run in `ExecutiveRuntime` (NOT finalized yet).
+    /// 3. Commit provisional `skill_node` definitions + `ConsolidationSummary` atomically to
+    ///    the workspace snapshot FIRST (re-checking `LearningWrite` inside the lock).
+    /// 4. Read the committed `tx_digest` back from the workspace snapshot and ONLY THEN call
+    ///    `ExecutiveRuntime::finalize_run`.
     pub fn sleep_consolidate_detailed(
         &self,
         grant: &VerifiedGrant,
@@ -1444,31 +1453,38 @@ impl NodeServerState {
         let mut port = self.open_workspace_for_grant(grant)?;
         let snap = port.read_view().snapshot().map_err(|e| format!("{e:?}"))?;
         let mut valid_traces: Vec<hbllm_hcir_codec::InstructionStream> = Vec::new();
-        let mut rejected_traces = 0usize;
+        let mut source_trace_versions: Vec<String> = Vec::new();
+        let mut rejected_reasons: Vec<String> = Vec::new();
         for node in snap.nodes.values() {
             if node.lifecycle == "ACTIVE" && node.node_type == "instruction_trace" {
                 if let Some(raw) = node.properties.get("stream_json") {
                     match serde_json::from_str::<hbllm_hcir_codec::InstructionStream>(raw) {
                         Ok(stream) => {
-                            if hbllm_hcir_codec::verify_stream(
+                            match hbllm_hcir_codec::verify_stream(
                                 &stream,
                                 hbllm_hcir_codec::StreamLimits::default(),
-                            )
-                            .is_ok()
-                            {
-                                valid_traces.push(stream);
-                            } else {
-                                rejected_traces += 1;
+                            ) {
+                                Ok(()) => {
+                                    source_trace_versions.push(format!(
+                                        "{}@{}",
+                                        stream.id,
+                                        stream.semantic_digest().unwrap_or_default()
+                                    ));
+                                    valid_traces.push(stream);
+                                }
+                                Err(e) => rejected_reasons
+                                    .push(format!("{}: invalid_stream: {e:?}", node.id)),
                             }
                         }
-                        Err(_) => rejected_traces += 1,
+                        Err(e) => rejected_reasons.push(format!("{}: parse_error: {e}", node.id)),
                     }
                 } else {
-                    rejected_traces += 1;
+                    rejected_reasons.push(format!("{}: missing_stream_json", node.id));
                 }
             }
         }
         valid_traces.sort_by(|a, b| a.id.cmp(&b.id));
+        source_trace_versions.sort();
         let trace_digest = {
             let mut h = blake3::Hasher::new();
             for t in &valid_traces {
@@ -1480,12 +1496,14 @@ impl NodeServerState {
             }
             h.finalize().to_hex().to_string()
         };
+        let input_digest = blake3::hash(
+            format!("{trace_digest}|min_support={min_support}|window_len={window_len}").as_bytes(),
+        )
+        .to_hex()
+        .to_string();
         let run_id = explicit_run_id
             .map(str::to_string)
-            .unwrap_or_else(|| format!("sleep_{}", &trace_digest[..16]));
-        let induced =
-            hbllm_hcir_cognition::induce_repeated_skills(&valid_traces, min_support, window_len);
-        let induced_ids: Vec<String> = induced.iter().map(|s| s.skill_id.clone()).collect();
+            .unwrap_or_else(|| format!("sleep_{}", &input_digest[..16]));
 
         let part_hash = blake3::hash(port.workspace().partition().canonical_id().as_bytes())
             .to_hex()
@@ -1493,11 +1511,37 @@ impl NodeServerState {
         let exec_path = self
             .data_dir
             .join(format!("executive_{}.json", &part_hash[..24]));
-        let mut exec = hbllm_hcir_vm::ExecutiveRuntime::open_or_create(&exec_path)?;
+
+        // Pre-check committed workspace receipt for idempotency / parameter conflict / crash recovery.
+        if let Some(prev) = port
+            .read_operational()?
+            .consolidation_history
+            .get(&run_id)
+            .cloned()
+        {
+            if !prev.input_digest.is_empty() && prev.input_digest != input_digest {
+                return Err(format!(
+                    "conflict: consolidation run_id {run_id:?} reused with different inputs or parameters"
+                ));
+            }
+            let mut exec = hbllm_hcir_vm::ExecutiveRuntime::open_or_create(&exec_path)?;
+            if exec.run_state(&run_id).is_some_and(|r| !r.promoted) {
+                let committed_digests = BTreeSet::from([prev.tx_digest.clone()]);
+                let _ = exec.finalize_run(&run_id, &committed_digests)?;
+            }
+            return Ok(prev);
+        }
+
+        let induced =
+            hbllm_hcir_cognition::induce_repeated_skills(&valid_traces, min_support, window_len);
+        let induced_ids: Vec<String> = induced.iter().map(|s| s.skill_id.clone()).collect();
         let tx_digest =
-            blake3::hash(format!("{run_id}:{trace_digest}:{}", induced_ids.join(",")).as_bytes())
+            blake3::hash(format!("{run_id}:{input_digest}:{}", induced_ids.join(",")).as_bytes())
                 .to_hex()
                 .to_string();
+
+        // Step 1: persist pending executive run BEFORE committing workspace state (never finalized yet).
+        let mut exec = hbllm_hcir_vm::ExecutiveRuntime::open_or_create(&exec_path)?;
         exec.begin_run(&run_id, 1)?;
         exec.record_batch(
             &run_id,
@@ -1506,27 +1550,110 @@ impl NodeServerState {
                 tx_digest: tx_digest.clone(),
             },
         )?;
-        let durable_digests = BTreeSet::from([tx_digest.clone()]);
-        let final_state = exec.finalize_run(&run_id, &durable_digests)?;
 
-        let summary = crate::state_persist::ConsolidationSummary {
+        // Step 2: commit PROVISIONAL candidate skill nodes + summary atomically in ONE M1 tx.
+        let grant_c = grant.clone();
+        let verifier = port.auth_verifier();
+        let summary_base = crate::state_persist::ConsolidationSummary {
             run_id: run_id.clone(),
             input_trace_count: valid_traces.len(),
-            rejected_trace_count: rejected_traces,
+            rejected_trace_count: rejected_reasons.len(),
             induced_skill_count: induced_ids.len(),
-            induced_skill_ids: induced_ids,
-            tx_digest,
-            state: format!("{final_state:?}"),
+            induced_skill_ids: induced_ids.clone(),
+            tx_digest: tx_digest.clone(),
+            state: "Committed".to_string(),
+            input_digest: input_digest.clone(),
+            rejection_reasons: rejected_reasons,
+            provisional: true,
         };
-        let summary_c = summary.clone();
-        port.mutate_operational(move |ops| {
-            if ops.completed_consolidation_runs.insert(run_id) {
-                ops.consolidation_runs = ops.consolidation_runs.saturating_add(1);
-            }
-            ops.last_consolidation = Some(summary_c);
-            Ok(())
-        })?;
-        Ok(summary)
+        let trace_versions_json =
+            serde_json::to_string(&source_trace_versions).unwrap_or_else(|_| "[]".into());
+        let now = now_ms();
+        let run_id_tx = run_id.clone();
+        let input_digest_tx = input_digest.clone();
+        let summary_tx = summary_base.clone();
+
+        let committed_summary = port
+            .runtime_mut()
+            .transact_graph_and_extension_or_noop(
+                crate::state_persist::WORKSPACE_STATE_EXT_KEY,
+                move |_base_rev, graph, prev_ext| {
+                    verifier(&grant_c, OperationPermission::LearningWrite)?;
+                    let mut ops: crate::state_persist::WorkspaceOperationalState = match prev_ext {
+                        Some(raw) => serde_json::from_str(raw).map_err(|e| {
+                            hbllm_hcir_kernel::KernelError::Codec(format!(
+                                "corrupt operational state: {e}"
+                            ))
+                        })?,
+                        None => crate::state_persist::WorkspaceOperationalState::default(),
+                    };
+                    if let Some(prev) = ops.consolidation_history.get(&run_id_tx) {
+                        if !prev.input_digest.is_empty() && prev.input_digest != input_digest_tx {
+                            return Err(hbllm_hcir_kernel::KernelError::IdempotencyMismatch);
+                        }
+                        return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit((
+                            None,
+                            prev.clone(),
+                        )));
+                    }
+                    // Store every induced skill as a PROVISIONAL candidate pending independent verification.
+                    let mut next = graph.clone();
+                    for skill in &induced {
+                        let mut props = std::collections::HashMap::new();
+                        props.insert("skill_id".to_string(), skill.skill_id.clone());
+                        props.insert("support".to_string(), skill.support_count.to_string());
+                        props.insert(
+                            "source_trace_versions".to_string(),
+                            trace_versions_json.clone(),
+                        );
+                        props.insert("semantic_digest".to_string(), skill.semantic_digest.clone());
+                        props.insert("input_digest".to_string(), input_digest_tx.clone());
+                        props.insert(
+                            "status".to_string(),
+                            "provisional_pending_verification".to_string(),
+                        );
+                        if let Ok(sj) = serde_json::to_string(&skill.stream) {
+                            props.insert("stream_json".to_string(), sj);
+                        }
+                        next = next.with_node_added(
+                            hbllm_hcir_cognition::hbllm_hcir_graph::FastNode {
+                                id: format!("skill:cand:{}", skill.skill_id),
+                                node_type: "skill_candidate".to_string(),
+                                lifecycle: "PROVISIONAL".to_string(),
+                                properties: props,
+                                created_at: now as f64,
+                            },
+                        );
+                    }
+                    *graph = next;
+                    if ops.completed_consolidation_runs.insert(run_id_tx.clone()) {
+                        ops.consolidation_runs = ops.consolidation_runs.saturating_add(1);
+                    }
+                    ops.consolidation_history
+                        .insert(run_id_tx, summary_tx.clone());
+                    ops.last_consolidation = Some(summary_tx.clone());
+                    let encoded = serde_json::to_string(&ops)
+                        .map_err(|e| hbllm_hcir_kernel::KernelError::Codec(e.to_string()))?;
+                    Ok(hbllm_hcir_kernel::TxOutcome::Commit((
+                        Some(encoded),
+                        summary_tx,
+                    )))
+                },
+            )
+            .map_err(|e| format!("{e:?}"))?;
+
+        // Step 3: derive executive finalization strictly from the COMMITTED workspace receipt!
+        let persisted_digest = port
+            .read_operational()?
+            .consolidation_history
+            .get(&run_id)
+            .map(|s| s.tx_digest.clone())
+            .ok_or_else(|| "consolidation summary missing after workspace commit".to_string())?;
+        let committed_digests = BTreeSet::from([persisted_digest]);
+        let final_state = exec.finalize_run(&run_id, &committed_digests)?;
+        let mut out = committed_summary;
+        out.state = format!("{final_state:?}");
+        Ok(out)
     }
 
     /// 8. `RT:DialogueService.process`

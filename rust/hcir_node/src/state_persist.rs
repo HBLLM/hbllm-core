@@ -121,10 +121,23 @@ pub struct WorkspaceOperationalState {
     #[serde(default)]
     pub completed_consolidation_runs: BTreeSet<String>,
     #[serde(default)]
+    pub consolidation_history: BTreeMap<String, ConsolidationSummary>,
+    #[serde(default)]
+    pub pending_collection_uploads: BTreeMap<String, PendingCollectionUpload>,
+    #[serde(default)]
     pub session_history: BTreeMap<String, Vec<serde_json::Value>>,
 }
 
-/// Durable summary of a real `ExecutiveRuntime` + `induce_repeated_skills` consolidation run (`W05`).
+/// Durable prepare record linking a staged document upload to its target collection (`P0.2`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PendingCollectionUpload {
+    pub doc_id: String,
+    pub collection_id: String,
+    pub span_digest: String,
+    pub prepared_at_ms: u64,
+}
+
+/// Durable summary of a real `ExecutiveRuntime` + `induce_repeated_skills` consolidation run (`W05`/`P0.2`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ConsolidationSummary {
     pub run_id: String,
@@ -134,6 +147,12 @@ pub struct ConsolidationSummary {
     pub induced_skill_ids: Vec<String>,
     pub tx_digest: String,
     pub state: String,
+    #[serde(default)]
+    pub input_digest: String,
+    #[serde(default)]
+    pub rejection_reasons: Vec<String>,
+    #[serde(default)]
+    pub provisional: bool,
 }
 
 /// Non-optional final-publication authority verifier invoked inside the M1 transaction lock
