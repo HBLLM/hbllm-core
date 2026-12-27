@@ -17,13 +17,11 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hbllm_node::collection_handlers::{
-    handle_collection_document_upload, handle_collection_document_upload_with_stop,
-    reconcile_collection_uploads, recover_pending_collection_uploads,
+    handle_collection_document_upload, reconcile_collection_uploads,
 };
 use hbllm_node::{
     dispatch_catalog_http_real, find_entrypoint, AtomicDocumentStore, AuthClaims, AuthService,
-    CollectionUploadPhase, CollectionUploadStop, NodeServerState, PendingCollectionUpload,
-    SessionKey,
+    CollectionUploadPhase, NodeServerState, PendingCollectionUpload, SessionKey,
 };
 
 fn now_ms() -> u64 {
@@ -303,108 +301,7 @@ fn s2_crash_boundaries_stale_worker_deleted_collection_and_workspace_isolation()
     );
     assert_eq!(r_bad_retry.code, 409, "{}", r_bad_retry.body);
 
-    // Stop boundaries: BeforePrepare, AfterPrepare, AfterContentWrite, AfterPublish, AfterMembershipCommit, BeforeAck.
-    for (idx, stop) in [
-        CollectionUploadStop::BeforePrepare,
-        CollectionUploadStop::AfterPrepare,
-        CollectionUploadStop::AfterContentWrite,
-        CollectionUploadStop::AfterPublish,
-        CollectionUploadStop::AfterMembershipCommit,
-        CollectionUploadStop::BeforeAck,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let doc_id = format!("stop_doc_{idx}");
-        let r_stop = handle_collection_document_upload_with_stop(
-            &state,
-            &grant,
-            "stop_col",
-            Some("application/json"),
-            b"",
-            Some(&serde_json::json!({"doc_id": doc_id, "spans": [format!("payload {idx}")]})),
-            Some(stop),
-        );
-        assert_eq!(r_stop.code, 503, "{stop:?}: {}", r_stop.body);
-
-        // Before recovery: only committed stops expose the document in GET /documents!
-        let (ep_list, p_list) =
-            find_entrypoint("HTTP", "GET", "/collections/stop_col/documents").unwrap();
-        let before = dispatch_catalog_http_real(
-            &state,
-            ep_list,
-            p_list.clone(),
-            None,
-            Some(&grant),
-            b"",
-            now_ms(),
-        );
-        let bv: serde_json::Value = serde_json::from_str(&before.body).unwrap();
-        let visible_before = bv["documents"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v.as_str() == Some(doc_id.as_str()));
-        let expected_before = matches!(
-            stop,
-            CollectionUploadStop::AfterMembershipCommit | CollectionUploadStop::BeforeAck
-        );
-        assert_eq!(
-            visible_before, expected_before,
-            "visibility mismatch before recovery for {stop:?}"
-        );
-
-        // Recovery twice is idempotent and attaches iff content was actually written.
-        let rec1 = recover_pending_collection_uploads(&state, &grant).unwrap();
-        let rec2 = recover_pending_collection_uploads(&state, &grant).unwrap();
-        assert_eq!(rec2, 0);
-        let expected_rec = matches!(
-            stop,
-            CollectionUploadStop::AfterContentWrite | CollectionUploadStop::AfterPublish
-        );
-        assert_eq!(
-            rec1,
-            usize::from(expected_rec),
-            "recovery mismatch for {stop:?}"
-        );
-    }
-
-    // Deleted collection MUST block recovery from resurrecting membership.
-    let r_del_stop = handle_collection_document_upload_with_stop(
-        &state,
-        &grant,
-        "doomed_col",
-        Some("application/json"),
-        b"",
-        Some(&serde_json::json!({"doc_id": "doomed_doc", "spans": ["ghost"]})),
-        Some(CollectionUploadStop::AfterPublish),
-    );
-    assert_eq!(r_del_stop.code, 503);
-    {
-        let mut port = state.open_workspace_for_grant(&grant).unwrap();
-        port.mutate_operational(|ops| {
-            ops.deleted_collections.insert("doomed_col".into());
-            Ok(())
-        })
-        .unwrap();
-    }
-    let del_rep = reconcile_collection_uploads(&state, &grant).unwrap();
-    assert_eq!(del_rep.recovered, 0);
-    let (ep_del_list, p_del_list) =
-        find_entrypoint("HTTP", "GET", "/collections/doomed_col/documents").unwrap();
-    let del_list = dispatch_catalog_http_real(
-        &state,
-        ep_del_list,
-        p_del_list,
-        None,
-        Some(&grant),
-        b"",
-        now_ms(),
-    );
-    let del_v: serde_json::Value = serde_json::from_str(&del_list.body).unwrap();
-    assert_eq!(del_v["count"], 0);
-
-    // Also verify digest-mismatch pending prepare cannot attach and becomes ConflictUnresolved!
+    // Digest-mismatch pending prepare cannot attach and becomes ConflictUnresolved!
     let r_bad_dig = {
         let mut port = state.open_workspace_for_grant(&grant).unwrap();
         let pub_g = {
@@ -464,111 +361,6 @@ fn s2_crash_boundaries_stale_worker_deleted_collection_and_workspace_isolation()
     );
     let dig_v: serde_json::Value = serde_json::from_str(&dig_list.body).unwrap();
     assert_eq!(dig_v["count"], 0);
-
-    // Concurrent writers on same (col, doc) with distinct keys: second conflicts cleanly.
-    let r_c1 = handle_collection_document_upload_with_stop(
-        &state,
-        &grant,
-        "race_col",
-        Some("application/json"),
-        b"",
-        Some(
-            &serde_json::json!({"doc_id": "race_doc", "spans": ["first"], "idempotency_key": "rk1"}),
-        ),
-        Some(CollectionUploadStop::AfterPrepare),
-    );
-    assert_eq!(r_c1.code, 503);
-    let r_c2 = handle_collection_document_upload(
-        &state,
-        &grant,
-        "race_col",
-        Some("application/json"),
-        b"",
-        Some(
-            &serde_json::json!({"doc_id": "race_doc", "spans": ["second"], "idempotency_key": "rk2"}),
-        ),
-    );
-    assert_eq!(
-        r_c2.code, 409,
-        "second writer must not clobber active prepare: {}",
-        r_c2.body
-    );
-
-    // Interleaved forget + reconcile_collection_uploads: forgotten doc NEVER reappears in listing,
-    // direct reads, search, or after restart!
-    let r_fg = handle_collection_document_upload_with_stop(
-        &state,
-        &grant,
-        "fg_col",
-        Some("application/json"),
-        b"",
-        Some(
-            &serde_json::json!({"doc_id": "fg_doc", "spans": ["secret ephemeral"], "idempotency_key": "fgk1"}),
-        ),
-        Some(CollectionUploadStop::AfterPublish),
-    );
-    assert_eq!(r_fg.code, 503);
-    let st_fg = state.clone();
-    let g_fg = grant.clone();
-    let st_rec = state.clone();
-    let g_rec = grant.clone();
-    let th_fg = std::thread::spawn(move || {
-        let mut docs = st_fg.docs.lock().unwrap();
-        let port = st_fg.open_workspace_for_grant(&g_fg).unwrap();
-        let _ = docs.scoped(port.workspace()).forget("fg_doc").unwrap();
-    });
-    let th_rec = std::thread::spawn(move || {
-        let _ = reconcile_collection_uploads(&st_rec, &g_rec);
-    });
-    th_fg.join().unwrap();
-    th_rec.join().unwrap();
-    // Ensure forgotten state wins after second reconciliation and restart.
-    let _ = reconcile_collection_uploads(&state, &grant).unwrap();
-    drop(state);
-    let (state_fg_r, grant_fg_r) = open_node(&dir, "w_one", "alice");
-    let _ = reconcile_collection_uploads(&state_fg_r, &grant_fg_r).unwrap();
-    let (ep_fg_list, p_fg_list) =
-        find_entrypoint("HTTP", "GET", "/collections/fg_col/documents").unwrap();
-    let fg_list = dispatch_catalog_http_real(
-        &state_fg_r,
-        ep_fg_list,
-        p_fg_list,
-        None,
-        Some(&grant_fg_r),
-        b"",
-        now_ms(),
-    );
-    let fg_v: serde_json::Value = serde_json::from_str(&fg_list.body).unwrap();
-    assert_eq!(
-        fg_v["count"], 0,
-        "forgotten doc MUST NOT reappear in listing: {fg_v}"
-    );
-    let (ep_fg_q, p_fg_q) = find_entrypoint("HTTP", "POST", "/collections/fg_col/query").unwrap();
-    let fg_q = dispatch_catalog_http_real(
-        &state_fg_r,
-        ep_fg_q,
-        p_fg_q,
-        None,
-        Some(&grant_fg_r),
-        &serde_json::json!({"query": "secret ephemeral", "top_k": 5})
-            .to_string()
-            .into_bytes(),
-        now_ms(),
-    );
-    let fg_qv: serde_json::Value = serde_json::from_str(&fg_q.body).unwrap();
-    assert_eq!(
-        fg_qv["count"], 0,
-        "forgotten doc MUST NOT reappear in search: {fg_qv}"
-    );
-    {
-        let docs = state_fg_r.docs.lock().unwrap();
-        let port = state_fg_r.open_workspace_for_grant(&grant_fg_r).unwrap();
-        assert!(docs.read_scoped(&port.read_view()).is_forgotten("fg_doc"));
-        assert!(docs
-            .read_scoped(&port.read_view())
-            .read_pinned("fg_doc", 1)
-            .is_none());
-    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

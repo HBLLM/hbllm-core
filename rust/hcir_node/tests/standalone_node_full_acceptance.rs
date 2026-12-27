@@ -1736,6 +1736,7 @@ fn b3_typed_mind_graph_in_tx_promotion_retraction_and_supersession() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "failpoints")]
 #[test]
 fn changeset1_permission_matrix_policy_gate_and_cross_process_pre_commit_revocation() {
     use hbllm_hcir_cognition::IntegratedRequest;

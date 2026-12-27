@@ -16,7 +16,8 @@ use crate::state_persist::{
     ScopedWorkspacePort, WorkspaceOperationalState, WORKSPACE_STATE_EXT_KEY,
 };
 
-/// Deterministic stop points for crash-boundary testing of collection uploads (`S2`).
+/// Deterministic stop points for crash-boundary testing (compiled strictly under `failpoints`).
+#[cfg(feature = "failpoints")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CollectionUploadStop {
     BeforePrepare,
@@ -728,18 +729,20 @@ pub fn handle_collection_document_upload(
     raw_body: &[u8],
     parsed_json: Option<&serde_json::Value>,
 ) -> HttpReply {
-    handle_collection_document_upload_with_stop(
+    handle_collection_document_upload_inner(
         state,
         grant,
         cid,
         content_type_header,
         raw_body,
         parsed_json,
+        #[cfg(feature = "failpoints")]
         None,
     )
 }
 
-/// Collection upload implementation with an optional deterministic crash-boundary stop (`S2`).
+/// Collection upload implementation with deterministic stop injection (strictly `failpoints`).
+#[cfg(feature = "failpoints")]
 pub fn handle_collection_document_upload_with_stop(
     state: &NodeServerState,
     grant: &VerifiedGrant,
@@ -748,6 +751,26 @@ pub fn handle_collection_document_upload_with_stop(
     raw_body: &[u8],
     parsed_json: Option<&serde_json::Value>,
     stop_at: Option<CollectionUploadStop>,
+) -> HttpReply {
+    handle_collection_document_upload_inner(
+        state,
+        grant,
+        cid,
+        content_type_header,
+        raw_body,
+        parsed_json,
+        stop_at,
+    )
+}
+
+fn handle_collection_document_upload_inner(
+    state: &NodeServerState,
+    grant: &VerifiedGrant,
+    cid: &str,
+    content_type_header: Option<&str>,
+    raw_body: &[u8],
+    parsed_json: Option<&serde_json::Value>,
+    #[cfg(feature = "failpoints")] stop_at: Option<CollectionUploadStop>,
 ) -> HttpReply {
     let extracted_opt = if let Some(ct) = content_type_header {
         if ct.to_ascii_lowercase().starts_with("multipart/form-data") {
@@ -896,6 +919,7 @@ pub fn handle_collection_document_upload_with_stop(
         Ok(p) => p,
         Err(r) => return r,
     };
+    #[cfg(feature = "failpoints")]
     if stop_at == Some(CollectionUploadStop::BeforePrepare) {
         return HttpReply::json(
             503,
@@ -1149,6 +1173,7 @@ pub fn handle_collection_document_upload_with_stop(
             );
         }
     }
+    #[cfg(feature = "failpoints")]
     if stop_at == Some(CollectionUploadStop::AfterPrepare) {
         return HttpReply::json(
             503,
@@ -1231,6 +1256,7 @@ pub fn handle_collection_document_upload_with_stop(
         });
         return HttpReply::json(409, "Conflict", &serde_json::json!({"error": msg}));
     }
+    #[cfg(feature = "failpoints")]
     if stop_at == Some(CollectionUploadStop::AfterContentWrite) {
         return HttpReply::json(
             503,
@@ -1258,6 +1284,7 @@ pub fn handle_collection_document_upload_with_stop(
             );
         }
     }
+    #[cfg(feature = "failpoints")]
     if stop_at == Some(CollectionUploadStop::AfterPublish) {
         return HttpReply::json(
             503,
@@ -1333,6 +1360,7 @@ pub fn handle_collection_document_upload_with_stop(
         );
     }
     drop(step3_docs);
+    #[cfg(feature = "failpoints")]
     if matches!(
         stop_at,
         Some(CollectionUploadStop::AfterMembershipCommit | CollectionUploadStop::BeforeAck)

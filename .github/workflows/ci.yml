@@ -329,8 +329,13 @@ jobs:
 
       - name: Run hbllm_node failpoint-gated hook tests
         run: |
-          cargo test -p hbllm_node --no-default-features --features failpoints --test delegation_reward_plugins_failpoints
-          cargo test -p hbllm_node --no-default-features --features failpoints --test node_crash_recovery_failpoints
+          cargo test -p hbllm_node --no-default-features --features failpoints \
+            --test delegation_reward_plugins_failpoints \
+            --test node_crash_recovery_failpoints \
+            --test collection_document_recovery_failpoints \
+            --test dialogue_stream_failpoints \
+            --test multimodal_ingress_and_auth \
+            --test standalone_node_full_acceptance
 
       - name: Build standalone pure-Rust binaries
         run: |
@@ -413,7 +418,14 @@ jobs:
           WS_RC=${PIPESTATUS[0]}
           cargo test --locked -p hbllm_hcir_kernel --no-default-features --features failpoints --color never 2>&1 | tee "$OUT/kernel.log"
           KR_RC=${PIPESTATUS[0]}
-          cargo test --locked -p hbllm_node --no-default-features --features failpoints --test delegation_reward_plugins_failpoints --test node_crash_recovery_failpoints --color never 2>&1 | tee "$OUT/node.log"
+          cargo test --locked -p hbllm_node --no-default-features --features failpoints \
+            --test delegation_reward_plugins_failpoints \
+            --test node_crash_recovery_failpoints \
+            --test collection_document_recovery_failpoints \
+            --test dialogue_stream_failpoints \
+            --test multimodal_ingress_and_auth \
+            --test standalone_node_full_acceptance \
+            --color never 2>&1 | tee "$OUT/node.log"
           ND_RC=${PIPESTATUS[0]}
           set -e
           cat "$OUT/workspace.log" "$OUT/kernel.log" "$OUT/node.log" > "$OUT/outcomes.log"

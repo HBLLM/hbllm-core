@@ -7,6 +7,7 @@
 //!   and `DeviceDispatchOwner::reconcile_from_trusted_observation` binding expected
 //!   postconditions internally without caller-supplied booleans (`#37–45`).
 
+#[cfg(feature = "failpoints")]
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -16,6 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hbllm_hcir_cognition::hbllm_perception_rs::ffi::NativePerceptionCore;
 use hbllm_hcir_cognition::render_synthetic_rgba;
+#[cfg(feature = "failpoints")]
 use hbllm_hcir_vm::{
     DeviceDispatchOwner, EffectIntent, EffectLifecycleState, TransportOutcome,
     TrustedObservationRecord,
@@ -405,6 +407,7 @@ fn p4_universal_ingress_sensors_retry_and_all_endpoints() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "failpoints")]
 #[test]
 fn p5_in_tx_revocation_cross_process_grant_and_trusted_effect_verification() {
     let dir = temp_dir("auth_eff");

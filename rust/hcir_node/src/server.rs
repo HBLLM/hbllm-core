@@ -751,7 +751,8 @@ pub fn ws_decode_text_frame(buf: &[u8]) -> Result<String, &'static str> {
 /// Pluggable physical device transport callback registered by the host runtime.
 pub type DeviceTransportFn = Arc<dyn Fn(&EffectIntent) -> TransportOutcome + Send + Sync>;
 
-/// Optional deterministic test barrier hook invoked inside M1 commit locks.
+/// Optional deterministic test barrier hook invoked inside M1 commit locks (strictly `failpoints`).
+#[cfg(feature = "failpoints")]
 pub type PreCommitHookFn = Arc<dyn Fn() + Send + Sync>;
 
 pub struct NodeServerState {
@@ -773,6 +774,7 @@ pub struct NodeServerState {
     pub active_policy_version: String,
     pub policy_allows_turns: bool,
     pub supported_schemas: BTreeSet<String>,
+    #[cfg(feature = "failpoints")]
     pub pre_commit_hook: Arc<Mutex<Option<PreCommitHookFn>>>,
     pub video_cancel_flags: Arc<Mutex<BTreeMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
     pub video_jobs: Arc<Mutex<BTreeMap<String, serde_json::Value>>>,
@@ -834,6 +836,7 @@ impl NodeServerState {
                 "node-v1".to_string(),
                 "k1".to_string(),
             ]),
+            #[cfg(feature = "failpoints")]
             pre_commit_hook: Arc::new(Mutex::new(None)),
             video_cancel_flags: Arc::new(Mutex::new(BTreeMap::new())),
             video_jobs: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1005,13 +1008,17 @@ impl NodeServerState {
     /// re-entering `self.host.revoke(...)` under `partition_tx_lock` (`A4`).
     pub(crate) fn commit_auth_verifier(&self) -> crate::state_persist::CommitAuthVerifier {
         let auth = self.auth.clone();
+        #[cfg(feature = "failpoints")]
         let hook = self.pre_commit_hook.clone();
         let auth_path = self.data_dir.join("auth_state.json");
         let policy_allows = self.policy_allows_turns;
         Arc::new(move |grant: &VerifiedGrant, perm: OperationPermission| {
-            let h = hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if let Some(f) = h {
-                f();
+            #[cfg(feature = "failpoints")]
+            {
+                let h = hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(f) = h {
+                    f();
+                }
             }
             if !policy_allows {
                 return Err(hbllm_hcir_kernel::KernelError::Denied);
@@ -1101,13 +1108,16 @@ impl NodeServerState {
         grant: &VerifiedGrant,
         perm: OperationPermission,
     ) -> Result<(), hbllm_hcir_kernel::KernelError> {
-        let hook = self
-            .pre_commit_hook
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(h) = hook {
-            h();
+        #[cfg(feature = "failpoints")]
+        {
+            let hook = self
+                .pre_commit_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(h) = hook {
+                h();
+            }
         }
         if !self.policy_allows_turns {
             return Err(hbllm_hcir_kernel::KernelError::Denied);
@@ -1181,13 +1191,16 @@ impl NodeServerState {
             ..hbllm_hcir_cognition::TrustedVerificationEnv::default()
         };
         let guard = || -> Result<(), hbllm_hcir_kernel::KernelError> {
-            let hook = self
-                .pre_commit_hook
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            if let Some(h) = hook {
-                h();
+            #[cfg(feature = "failpoints")]
+            {
+                let hook = self
+                    .pre_commit_hook
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(h) = hook {
+                    h();
+                }
             }
             // Check persisted auth state WITHOUT re-entering `self.host.revoke(...)`,
             // because the caller already holds `partition_tx_lock` (strict lock ordering).
@@ -2292,6 +2305,15 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 if stream.write_all(ev.as_bytes()).is_err() || stream.flush().is_err() {
                     return Ok(());
                 }
+            }
+            // Final grant liveness verification before emitting terminal metadata!
+            if state.verify_grant_live(&claims, now_ms()).is_err() {
+                let rev_ev = format!(
+                    "id: {ev_id}\nevent: revoked\ndata: {{\"error\":\"grant_revoked_before_done\"}}\n\n"
+                );
+                let _ = stream.write_all(rev_ev.as_bytes());
+                let _ = stream.flush();
+                return Ok(());
             }
             let done_ev = format!(
                 "id: {ev_id}\nevent: done\ndata: {}\n\n",

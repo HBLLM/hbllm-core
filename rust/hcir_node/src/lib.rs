@@ -25,7 +25,9 @@ pub use auth::{
     require_permission, route_permission, AuthClaims, AuthError, AuthService, OidcClaims,
     OperationPermission, SessionEntry, SessionKey, VerifiedGrant,
 };
-pub use collection_handlers::{CollectionRecoveryReport, CollectionUploadStop};
+pub use collection_handlers::CollectionRecoveryReport;
+#[cfg(feature = "failpoints")]
+pub use collection_handlers::CollectionUploadStop;
 pub use config::{parse_deployment_profile, resolve_auth_secret, NodeConfig};
 pub use entrypoints::{
     all_211_entrypoints, base64_encode, compute_ws_accept_key, entrypoint_audit_summary,
