@@ -459,7 +459,8 @@ fn m2_multilingual_lexicon_preserves_homonyms_without_english_pivot() {
         symbol_id: "sym:riverbank".into(),
         prior_weight: 0.4,
         ..Default::default()
-    });
+    })
+    .unwrap();
     lex.insert_sense(LexicalSenseEntry {
         language_tag: "en".into(),
         surface_normalized: "bank".into(),
@@ -467,7 +468,8 @@ fn m2_multilingual_lexicon_preserves_homonyms_without_english_pivot() {
         symbol_id: "sym:bank_inst".into(),
         prior_weight: 0.6,
         ..Default::default()
-    });
+    })
+    .unwrap();
     // Direct Sinhala & Tamil entries (zero English pivot).
     lex.insert_sense(LexicalSenseEntry {
         language_tag: "si".into(),
@@ -476,7 +478,8 @@ fn m2_multilingual_lexicon_preserves_homonyms_without_english_pivot() {
         symbol_id: "sym:door".into(),
         prior_weight: 1.0,
         ..Default::default()
-    });
+    })
+    .unwrap();
     lex.insert_sense(LexicalSenseEntry {
         language_tag: "ta".into(),
         surface_normalized: "கதவு".into(),
@@ -484,7 +487,8 @@ fn m2_multilingual_lexicon_preserves_homonyms_without_english_pivot() {
         symbol_id: "sym:door".into(),
         prior_weight: 1.0,
         ..Default::default()
-    });
+    })
+    .unwrap();
 
     let en = lower_with_lexicon("bank", Some("en"), &lex);
     assert_eq!(en.token_senses[0].len(), 2);
@@ -980,4 +984,68 @@ fn section3_lexical_index_lifecycle_determinism_relations_cycles_and_scripts() {
         "s:si.doors"
     );
     assert_eq!(multi.lookup_senses("x-dev", "𐐀𐐁")[0].sense_id, "s:x.door");
+
+    // 7. Section 5: Stale replay over retired sense MUST fail; authorized reactivation succeeds;
+    //    language tags normalize consistently; nonempty LexicalIndex round-trips through JSON!
+    let orig_active = mk(
+        "EN",
+        "wave",
+        "sense:wave.b",
+        "sym:tampered",
+        0.99,
+        5.0,
+        &["ev-old"],
+    );
+    assert!(l1.try_insert_sense(orig_active).is_err());
+    // Also reject stale revision on active sense & unauthorized reactivation via revise_sense.
+    let mut stale_rev = mk(
+        "en",
+        "wave",
+        "sense:wave.a",
+        "sym:old",
+        0.2,
+        0.1,
+        &["ev-stale"],
+    );
+    stale_rev.revision = 0;
+    assert!(l1.try_insert_sense(stale_rev).is_err());
+    assert!(l1
+        .revise_sense("sense:wave.b", None, None, Some(SenseStatus::Active), None)
+        .is_err());
+    assert!(l1
+        .reactivate_sense_authorized("sense:wave.b", "", "why", None)
+        .is_err());
+    assert_eq!(
+        l1.reactivate_sense_authorized(
+            "sense:wave.b",
+            "teacher-admin",
+            "verified-restore",
+            Some(0.65)
+        ),
+        Ok(true)
+    );
+    assert!(l1
+        .lookup_senses("EN", "wave")
+        .iter()
+        .any(|s| s.sense_id == "sense:wave.b" && s.status == SenseStatus::Active));
+    // Bad span rejected via checked insert.
+    let mut bad_span = mk("en", "spanbad", "s:spanbad", "y", 0.5, 1.0, &[]);
+    bad_span.byte_spans = vec![(10, 2)];
+    assert!(l1.try_insert_sense(bad_span).is_err());
+    // Nonempty JSON round-trip (must NOT fail on tuple map keys!).
+    let json = serde_json::to_string(&multi).expect("LexicalIndex JSON serialize");
+    let reloaded: LexicalIndex =
+        serde_json::from_str(&json).expect("LexicalIndex JSON deserialize");
+    assert_eq!(
+        reloaded.lookup_by_pronunciation("SI", "d̪orə", false)[0].sense_id,
+        "s:si.door"
+    );
+    assert_eq!(
+        reloaded.lookup_aligned("s:ta.door", false)[0].sense_id,
+        "s:si.door"
+    );
+    assert_eq!(
+        reloaded.lookup_senses_with_options("si", "දොර", true).len(),
+        1
+    );
 }

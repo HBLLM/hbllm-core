@@ -334,13 +334,78 @@ fn merge_unique_spans(dst: &mut Vec<(usize, usize)>, src: &[(usize, usize)]) {
     *dst = set.into_iter().collect();
 }
 
+/// Normalize a language tag consistently (trimmed + ASCII lowercase, matching Python
+/// `language.strip().lower()`). Preserves non-ASCII/private-use subtags verbatim.
+pub fn normalize_language_tag(tag: &str) -> String {
+    tag.trim().to_ascii_lowercase()
+}
+
+#[derive(Serialize, Deserialize)]
+struct SerializedLexicalBucket {
+    language_tag: String,
+    surface_normalized: String,
+    senses: Vec<LexicalSenseEntry>,
+}
+
+mod lex_entries_serde {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S>(
+        map: &BTreeMap<(String, String), Vec<LexicalSenseEntry>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let buckets: Vec<SerializedLexicalBucket> = map
+            .iter()
+            .map(|((lang, surf), senses)| SerializedLexicalBucket {
+                language_tag: lang.clone(),
+                surface_normalized: surf.clone(),
+                senses: senses.clone(),
+            })
+            .collect();
+        buckets.serialize(serializer)
+    }
+
+    type EntryMap = BTreeMap<(String, String), Vec<LexicalSenseEntry>>;
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<EntryMap, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let buckets = Vec::<SerializedLexicalBucket>::deserialize(deserializer)?;
+        let mut map = BTreeMap::new();
+        for mut b in buckets {
+            sort_senses_deterministic(&mut b.senses);
+            map.insert(
+                (
+                    normalize_language_tag(&b.language_tag),
+                    normalize_token_preserve_unicode(b.surface_normalized.trim()),
+                ),
+                b.senses,
+            );
+        }
+        Ok(map)
+    }
+}
+
 /// Pure-data multilingual lexical index supporting homonyms (preserves ALL candidate senses),
 /// lifecycle status (active-only default lookup + explicit historical lookup), deterministic
-/// ranking independent of insertion order, deduplicated evidence support, and hypernym cycle checks.
+/// ranking independent of insertion order, deduplicated evidence support, hypernym cycle checks,
+/// and lossless JSON persistence (serializes buckets as a string-keyed array, never tuple keys).
 ///
-/// Indexes strictly by `(language_tag, normalized_surface)` — zero English pivoting.
+/// Tie-break policy vs Python `ontology_store.py:1254`:
+/// - Python orders `confidence DESC, sense_id ASC` (no `prior_weight` column in SQLite).
+/// - Rust keeps `confidence` strictly separate from `prior_weight`, ordering `Active` first,
+///   then `confidence DESC`, then `prior_weight DESC`, then `sense_id ASC` (matches Python
+///   identically whenever `prior_weight` ties).
+///
+/// Indexes strictly by `(normalized_language_tag, normalized_surface)` — zero English pivoting.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LexicalIndex {
+    #[serde(with = "lex_entries_serde")]
     entries: BTreeMap<(String, String), Vec<LexicalSenseEntry>>,
     profiles: BTreeMap<String, LanguageProfile>,
 }
@@ -350,12 +415,14 @@ impl LexicalIndex {
         Self::default()
     }
 
-    pub fn register_profile(&mut self, profile: LanguageProfile) {
+    pub fn register_profile(&mut self, mut profile: LanguageProfile) {
+        profile.language_tag = normalize_language_tag(&profile.language_tag);
         self.profiles.insert(profile.language_tag.clone(), profile);
     }
 
     pub fn profile(&self, language_tag: &str) -> Option<&LanguageProfile> {
-        self.profiles.get(language_tag)
+        let key = normalize_language_tag(language_tag);
+        self.profiles.get(&key)
     }
 
     fn hypernym_reaches(&self, start_sense_id: &str, target_sense_id: &str) -> bool {
@@ -386,11 +453,12 @@ impl LexicalIndex {
         false
     }
 
-    /// Validated insertion/upsert deduplicating by `(language_tag, surface_normalized, sense_id)`.
-    /// Rejects invalid confidence/prior weights, empty keys, and hypernym cycles.
+    /// Validated insertion/upsert deduplicating by `(normalized_language_tag, surface_normalized, sense_id)`.
+    /// Rejects invalid confidence/prior weights, empty keys, bad spans, stale revisions,
+    /// replaying active records over retired/deprecated senses, and hypernym cycles.
     /// Returns `Ok(true)` if new state/evidence was recorded, `Ok(false)` on duplicate evidence no-op.
     pub fn try_insert_sense(&mut self, mut entry: LexicalSenseEntry) -> Result<bool, String> {
-        entry.language_tag = entry.language_tag.trim().to_string();
+        entry.language_tag = normalize_language_tag(&entry.language_tag);
         entry.surface_normalized =
             normalize_token_preserve_unicode(entry.surface_normalized.trim());
         entry.sense_id = entry.sense_id.trim().to_string();
@@ -439,6 +507,42 @@ impl LexicalIndex {
         let key = (entry.language_tag.clone(), entry.surface_normalized.clone());
         let list = self.entries.entry(key).or_default();
         if let Some(existing) = list.iter_mut().find(|e| e.sense_id == entry.sense_id) {
+            // Section 5: Stale or active replays MUST NEVER overwrite a retired/deprecated/superseded
+            // sense's status, source, symbol, or confidence!
+            if existing.status != SenseStatus::Active {
+                if entry.revision < existing.revision {
+                    return Err(format!(
+                        "stale_revision: sense {:?} at rev {} > incoming rev {}",
+                        existing.sense_id, existing.revision, entry.revision
+                    ));
+                }
+                if entry.status == SenseStatus::Active {
+                    return Err(format!(
+                        "stale_sense_conflict: sense {:?} is {:?}; use reactivate_sense_authorized to reactivate",
+                        existing.sense_id, existing.status
+                    ));
+                }
+                if entry
+                    .seen_evidence_ids
+                    .is_subset(&existing.seen_evidence_ids)
+                    && entry.symbol_id == existing.symbol_id
+                    && entry.confidence == existing.confidence
+                    && entry.prior_weight == existing.prior_weight
+                    && entry.status == existing.status
+                {
+                    return Ok(false);
+                }
+                return Err(format!(
+                    "stale_sense_conflict: cannot mutate non-active sense {:?} via insert",
+                    existing.sense_id
+                ));
+            }
+            if entry.revision < existing.revision {
+                return Err(format!(
+                    "stale_revision: sense {:?} at rev {} > incoming rev {}",
+                    existing.sense_id, existing.revision, entry.revision
+                ));
+            }
             let mut changed = false;
             let new_ev_count = entry
                 .seen_evidence_ids
@@ -522,10 +626,9 @@ impl LexicalIndex {
         }
     }
 
-    /// Insert or update a sense entry preserving deterministic ordering and dedup invariants.
-    /// For explicit error handling on invalid weights/hypernym cycles, call [`Self::try_insert_sense`].
-    pub fn insert_sense(&mut self, entry: LexicalSenseEntry) {
-        let _ = self.try_insert_sense(entry);
+    /// Checked insertion alias delegating directly to [`Self::try_insert_sense`] (never discards errors).
+    pub fn insert_sense(&mut self, entry: LexicalSenseEntry) -> Result<bool, String> {
+        self.try_insert_sense(entry)
     }
 
     /// Return ALL active candidate senses for `(language_tag, surface)` in deterministic order
@@ -542,8 +645,9 @@ impl LexicalIndex {
         surface: &str,
         include_historical: bool,
     ) -> Vec<LexicalSenseEntry> {
+        let lang = normalize_language_tag(language_tag);
         let norm = normalize_token_preserve_unicode(surface.trim());
-        let Some(list) = self.entries.get(&(language_tag.trim().to_string(), norm)) else {
+        let Some(list) = self.entries.get(&(lang, norm)) else {
             return Vec::new();
         };
         let mut out: Vec<LexicalSenseEntry> = list
@@ -557,6 +661,8 @@ impl LexicalIndex {
 
     /// Non-destructively revise a sense (supports confidence decreases, prior weight updates,
     /// status deprecation/retirement, and provenance updates) bumping `revision`.
+    /// Reactivating a `Retired` sense back to `Active` is blocked here; use
+    /// [`Self::reactivate_sense_authorized`] with explicit authority and reason.
     pub fn revise_sense(
         &mut self,
         sense_id: &str,
@@ -580,6 +686,12 @@ impl LexicalIndex {
             let mut touched = false;
             for e in list.iter_mut() {
                 if e.sense_id == sense_id {
+                    if e.status == SenseStatus::Retired && status == Some(SenseStatus::Active) {
+                        return Err(format!(
+                            "unauthorized_reactivation: sense {:?} is Retired; use reactivate_sense_authorized",
+                            e.sense_id
+                        ));
+                    }
                     if let Some(c) = confidence {
                         e.confidence = c;
                     }
@@ -591,6 +703,45 @@ impl LexicalIndex {
                     }
                     if let Some(src) = source {
                         e.source = src.trim().to_string();
+                    }
+                    e.revision = e.revision.saturating_add(1);
+                    touched = true;
+                    found = true;
+                }
+            }
+            if touched {
+                sort_senses_deterministic(list);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Separately authorized reactivation of a retired/deprecated sense (§5).
+    pub fn reactivate_sense_authorized(
+        &mut self,
+        sense_id: &str,
+        authority: &str,
+        reason: &str,
+        confidence: Option<f64>,
+    ) -> Result<bool, String> {
+        if authority.trim().is_empty() || reason.trim().is_empty() {
+            return Err("reactivation requires non-empty authority and reason".into());
+        }
+        if let Some(c) = confidence {
+            if !c.is_finite() || !(0.0..=1.0).contains(&c) {
+                return Err(format!("confidence must be finite in [0, 1], got {c}"));
+            }
+        }
+        let prov = format!("{}:{}", authority.trim(), reason.trim());
+        let mut found = false;
+        for list in self.entries.values_mut() {
+            let mut touched = false;
+            for e in list.iter_mut() {
+                if e.sense_id == sense_id {
+                    e.status = SenseStatus::Active;
+                    e.source = prov.clone();
+                    if let Some(c) = confidence {
+                        e.confidence = c;
                     }
                     e.revision = e.revision.saturating_add(1);
                     touched = true;
@@ -642,7 +793,7 @@ impl LexicalIndex {
         pronunciation: &str,
         include_historical: bool,
     ) -> Vec<LexicalSenseEntry> {
-        let lang = language_tag.trim();
+        let lang = normalize_language_tag(language_tag);
         let pron = pronunciation.trim();
         let mut out: Vec<LexicalSenseEntry> = self
             .entries
@@ -686,7 +837,7 @@ impl LexicalIndex {
         base_surface: &str,
         include_historical: bool,
     ) -> Vec<LexicalSenseEntry> {
-        let lang = language_tag.trim();
+        let lang = normalize_language_tag(language_tag);
         let base = normalize_token_preserve_unicode(base_surface.trim());
         let mut out: Vec<LexicalSenseEntry> = self
             .entries

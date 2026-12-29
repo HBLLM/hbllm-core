@@ -23,7 +23,7 @@ use crate::abi::{
 use crate::capability_context::{
     estimate_requested_steps, CapabilityAuthoritySnapshot, ScopedCapabilityPort,
 };
-use crate::capability_handlers::execute_non_math_handler;
+use crate::capability_handlers::execute_non_math_handler_with_mode;
 use crate::verification::{VerificationContext, VerificationPipeline, VerificationStageKind};
 use crate::vm::{SyscallRouter, VmError};
 
@@ -367,6 +367,7 @@ impl NativeCapabilityRegistry {
         let handler_res = execute_native_handler(
             capability_id,
             route.class,
+            mode,
             auth.principal_id.as_deref(),
             args,
             port,
@@ -527,9 +528,11 @@ fn build_manifest(name: &str) -> CapabilityManifest {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_native_handler(
     name: &str,
     class: CapabilityClass,
+    mode: CognitiveMode,
     principal: Option<&str>,
     args: &serde_json::Value,
     port: Option<&mut dyn ScopedCapabilityPort>,
@@ -661,7 +664,7 @@ fn execute_native_handler(
                 "world prediction requires a workspace-backed model (fail closed, W05)".to_string(),
             ))
         }
-        _ => execute_non_math_handler(name, class, principal, args, port, ws),
+        _ => execute_non_math_handler_with_mode(name, class, mode, principal, args, port, ws),
     }
 }
 

@@ -456,14 +456,19 @@ pub trait ScopedCapabilityPort {
         ))
     }
 
-    /// Check and durably record a curiosity evidence receipt so repeated receipts cannot add new support (§3).
-    /// Returns `Ok(true)` if fresh (recorded now), `Ok(false)` if already seen.
-    fn record_curiosity_receipt(
+    /// Authoritative curiosity resolution over active, permitted workspace evidence (§2).
+    /// Replaces raw caller-supplied receipt booleans: checks live authority (non-read-only),
+    /// resolves every evidence ID inside the scoped workspace, validates hypothesis IDs/order
+    /// and canonical payload digest, records typed idempotency receipts atomically, and
+    /// returns the exact `effects_committed` count (`1` on fresh commit, `0` on replay).
+    fn resolve_curiosity_authoritative(
         &mut self,
-        _question_id: &str,
-        _receipt_id: &str,
-    ) -> Result<bool, (CognitiveStatus, String)> {
-        Ok(true)
+        _args: &serde_json::Value,
+    ) -> Result<(CognitiveStatus, u64, serde_json::Value), (CognitiveStatus, String)> {
+        Err((
+            CognitiveStatus::UnavailableProvider,
+            "authoritative curiosity resolution requires a live scoped workspace port".to_string(),
+        ))
     }
 
     /// Query workspace observations matching physical corroboration checks for `multimodal.verify_book_beliefs` (§3).
@@ -485,7 +490,6 @@ pub struct InMemoryScopedPort {
     modality_buffers: Mutex<BTreeMap<String, Vec<serde_json::Value>>>,
     prototypes: Mutex<BTreeMap<String, serde_json::Value>>,
     twin: Mutex<BTreeMap<String, serde_json::Value>>,
-    curiosity_receipts: Mutex<BTreeSet<(String, String)>>,
     rev: Mutex<u64>,
 }
 
@@ -502,7 +506,6 @@ impl InMemoryScopedPort {
             modality_buffers: Mutex::new(BTreeMap::new()),
             prototypes: Mutex::new(BTreeMap::new()),
             twin: Mutex::new(BTreeMap::new()),
-            curiosity_receipts: Mutex::new(BTreeSet::new()),
             rev: Mutex::new(0),
         }
     }
@@ -1114,20 +1117,273 @@ impl ScopedCapabilityPort for InMemoryScopedPort {
         ))
     }
 
-    fn record_curiosity_receipt(
+    fn resolve_curiosity_authoritative(
         &mut self,
-        question_id: &str,
-        receipt_id: &str,
-    ) -> Result<bool, (CognitiveStatus, String)> {
-        if self.simulation {
-            return Ok(!self
-                .curiosity_receipts
-                .lock()
-                .contains(&(question_id.to_string(), receipt_id.to_string())));
+        args: &serde_json::Value,
+    ) -> Result<(CognitiveStatus, u64, serde_json::Value), (CognitiveStatus, String)> {
+        let qid = args
+            .get("question_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                (
+                    CognitiveStatus::InvalidInput,
+                    "missing question_id".to_string(),
+                )
+            })?;
+        let receipt_id = args
+            .get("receipt_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                (
+                    CognitiveStatus::InvalidInput,
+                    "authoritative resolve requires receipt_id".to_string(),
+                )
+            })?;
+        let ev_ids: Vec<String> = args
+            .get("after_evidence_ids")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| {
+                        x.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if ev_ids.is_empty() {
+            return Err((
+                CognitiveStatus::InvalidInput,
+                "authoritative resolve requires non-empty after_evidence_ids".to_string(),
+            ));
         }
-        Ok(self
-            .curiosity_receipts
-            .lock()
-            .insert((question_id.to_string(), receipt_id.to_string())))
+        let mut uniq_ev = BTreeSet::new();
+        for eid in &ev_ids {
+            if !uniq_ev.insert(eid.as_str()) {
+                return Err((
+                    CognitiveStatus::InvalidInput,
+                    format!("duplicate evidence_id {eid:?} in after_evidence_ids"),
+                ));
+            }
+        }
+        let lookup_key = |id: &str| -> (String, String, String) {
+            (
+                id.to_string(),
+                format!("{CAP_MEM_PREFIX}{id}"),
+                format!("{CAP_KB_PREFIX}{id}"),
+            )
+        };
+        let (q_raw, q_mem, q_kb) = lookup_key(qid);
+        let q_rev: u64 = if let Some(handle) = &self.ws {
+            let view = handle.read_view();
+            let qnode = view
+                .get_node(&q_raw)
+                .or_else(|_| view.get_node(&q_mem))
+                .or_else(|_| view.get_node(&q_kb))
+                .map_err(|e| (CognitiveStatus::Failed, format!("{e:?}")))?
+                .ok_or_else(|| {
+                    (
+                        CognitiveStatus::InvalidInput,
+                        format!("question_id {qid:?} not found in scoped workspace"),
+                    )
+                })?;
+            if qnode.lifecycle != "ACTIVE" {
+                return Err((
+                    CognitiveStatus::InvalidInput,
+                    format!("question_id {qid:?} is not active"),
+                ));
+            }
+            for eid in &ev_ids {
+                let (e_raw, e_mem, e_kb) = lookup_key(eid);
+                let enode = view
+                    .get_node(&e_raw)
+                    .or_else(|_| view.get_node(&e_mem))
+                    .or_else(|_| view.get_node(&e_kb))
+                    .map_err(|e| (CognitiveStatus::Failed, format!("{e:?}")))?
+                    .ok_or_else(|| {
+                        (
+                            CognitiveStatus::InvalidInput,
+                            format!("evidence_id {eid:?} not found in scoped workspace"),
+                        )
+                    })?;
+                if enode.lifecycle != "ACTIVE" {
+                    return Err((
+                        CognitiveStatus::InvalidInput,
+                        format!("evidence_id {eid:?} is not active"),
+                    ));
+                }
+            }
+            qnode
+                .properties
+                .get("question_revision")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(1)
+        } else {
+            let mem = self.memory.lock();
+            let kb = self.knowledge.lock();
+            let qrec = mem
+                .get(&q_raw)
+                .or_else(|| mem.get(&q_mem))
+                .or_else(|| kb.get(&q_raw))
+                .or_else(|| kb.get(&q_kb))
+                .ok_or_else(|| {
+                    (
+                        CognitiveStatus::InvalidInput,
+                        format!("question_id {qid:?} not found in scoped workspace"),
+                    )
+                })?;
+            let prior_ev: BTreeSet<String> = qrec
+                .get("value")
+                .and_then(|v| v.get("prior_evidence_ids"))
+                .or_else(|| qrec.get("prior_evidence_ids"))
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for eid in &ev_ids {
+                let (e_raw, e_mem, e_kb) = lookup_key(eid);
+                if !mem.contains_key(&e_raw)
+                    && !mem.contains_key(&e_mem)
+                    && !kb.contains_key(&e_raw)
+                    && !kb.contains_key(&e_kb)
+                {
+                    return Err((
+                        CognitiveStatus::InvalidInput,
+                        format!("evidence_id {eid:?} not found in scoped workspace"),
+                    ));
+                }
+            }
+            if !prior_ev.is_empty() && ev_ids.iter().all(|e| prior_ev.contains(e)) {
+                return Err((
+                    CognitiveStatus::InvalidInput,
+                    "after_evidence_ids contains no new evidence beyond prior_evidence_ids".into(),
+                ));
+            }
+            qrec.get("value")
+                .and_then(|v| v.get("question_revision"))
+                .or_else(|| qrec.get("question_revision"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+        };
+
+        let sorted_ev: Vec<String> = uniq_ev.into_iter().map(str::to_string).collect();
+        let digest = capability_payload_digest(
+            "multimodal.resolve_curiosity",
+            &serde_json::json!({
+                "question_id": qid,
+                "question_revision": q_rev,
+                "evidence_ids": sorted_ev,
+                "args": args,
+            }),
+        );
+        let key = format!("curiosity::{qid}::{receipt_id}");
+        if let Some(prev) = self.idem.lock().get(&key) {
+            if prev.payload_digest != digest {
+                return Err((
+                    CognitiveStatus::Conflict,
+                    format!("idempotency conflict on receipt_id {receipt_id:?}"),
+                ));
+            }
+            let mut v = prev.result.clone();
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("duplicate_receipt".into(), serde_json::json!(true));
+                obj.insert("effects_committed".into(), serde_json::json!(0));
+            }
+            return Ok((CognitiveStatus::Ok, 0, v));
+        }
+        let resolved_flag = args
+            .get("resolved")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let reason_str = args
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or(if resolved_flag {
+                "resolved"
+            } else {
+                "unresolved"
+            });
+        let rev_after = if self.simulation {
+            self.revision()
+        } else {
+            let mut r = self.rev.lock();
+            *r = r.saturating_add(1);
+            *r
+        };
+        if !self.simulation {
+            if let Some(handle) = &self.ws {
+                let view = handle.read_view();
+                if let Some(mut qnode) = view
+                    .get_node(&q_raw)
+                    .or_else(|_| view.get_node(&q_mem))
+                    .or_else(|_| view.get_node(&q_kb))
+                    .map_err(|e| (CognitiveStatus::Failed, format!("{e:?}")))?
+                {
+                    qnode.properties.insert(
+                        "question_revision".to_string(),
+                        q_rev.saturating_add(1).to_string(),
+                    );
+                    qnode.properties.insert(
+                        "resolution_status".to_string(),
+                        if resolved_flag {
+                            "resolved"
+                        } else {
+                            "unresolved"
+                        }
+                        .to_string(),
+                    );
+                    qnode
+                        .properties
+                        .insert("last_receipt_id".to_string(), receipt_id.to_string());
+                    handle
+                        .commit_port()
+                        .upsert_node(qnode)
+                        .map_err(|e| (CognitiveStatus::Failed, format!("{e:?}")))?;
+                }
+            }
+        }
+        let res = serde_json::json!({
+            "question_id": qid,
+            "question_revision": q_rev,
+            "receipt_id": receipt_id,
+            "result_kind": "authoritative_resolution",
+            "authoritative": !self.simulation,
+            "simulated": self.simulation,
+            "duplicate_receipt": false,
+            "resolved": resolved_flag,
+            "status": if resolved_flag { "resolved" } else { "unresolved" },
+            "reason": reason_str,
+            "prior_entropy": args.get("prior_entropy"),
+            "posterior_entropy": args.get("posterior_entropy"),
+            "entropy_delta": args.get("entropy_delta"),
+            "information_gain": args.get("information_gain"),
+            "uncertainty_increased": args.get("uncertainty_increased"),
+            "effects_committed": u64::from(!self.simulation),
+            "evidence_verified": sorted_ev,
+            "revision_after": rev_after,
+            "payload_digest": digest,
+        });
+        // Record locally in BOTH live and simulation modes so simulated retries deduplicate!
+        self.idem.lock().insert(
+            key,
+            CapabilityIdemRecord {
+                payload_digest: digest,
+                revision_after: rev_after,
+                result: res.clone(),
+                recorded_seq: rev_after,
+                recorded_at_ms: self.authority.now_ms,
+                scope_key: "in_memory::curiosity".into(),
+            },
+        );
+        Ok((CognitiveStatus::Accepted, u64::from(!self.simulation), res))
     }
 }

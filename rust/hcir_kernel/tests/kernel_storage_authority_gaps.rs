@@ -1271,7 +1271,7 @@ fn m1_fresh_reads_after_erasure_correction_corrupt_store_and_unordered_restore()
     );
 
     // Unordered input spans are canonicalized strictly by manifest.span_ids order.
-    let mut c = NativeSpanStore::open(&dir.join("spans_ord.json")).unwrap();
+    let mut c = NativeSpanStore::open(dir.join("spans_ord.json")).unwrap();
     let m_ord = c
         .put_document(
             &p1,
@@ -1405,18 +1405,16 @@ fn m2_split_cycle_guard_upsert_protection_import_authority_and_overlap_reverse_o
             .err(),
         Some(KernelError::InvalidRoles)
     );
-    assert_eq!(
-        store
-            .import_symbol_record(&p, mk_sym(sym(1), "concept", "core"), "seed-v1")
-            .unwrap(),
-        true
-    );
-    assert_eq!(
-        store
-            .import_symbol_record(&p, mk_sym(sym(1), "concept", "core"), "seed-v1")
-            .unwrap(),
-        false
-    );
+    assert!(store
+        .import_symbol_record(&p, mk_sym(sym(1), "concept", "core"), "seed-v1")
+        .unwrap());
+    let audits = store.import_audits().unwrap();
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].import_provenance, "seed-v1");
+    assert_eq!(audits[0].symbol_id, sym(1));
+    assert!(!store
+        .import_symbol_record(&p, mk_sym(sym(1), "concept", "core"), "seed-v1")
+        .unwrap());
     assert_eq!(
         store
             .import_symbol_record(&p, mk_sym(sym(1), "other", "core"), "seed-v1")
@@ -1583,5 +1581,106 @@ fn m2_split_cycle_guard_upsert_protection_import_authority_and_overlap_reverse_o
         assert_eq!(reopened.events().unwrap().len(), 4);
     }
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn section5_multiprocess_span_erasure_and_ontology_conflict_guards() {
+    let spath_env = std::env::var("HBLLM_SEC5_CHILD_SPANS").ok();
+    let opath_env = std::env::var("HBLLM_SEC5_CHILD_ONT").ok();
+    if let (Some(sp), Some(op)) = (spath_env, opath_env) {
+        let p1 = Partition::from_legacy_delimited("t1::w1::alice").unwrap();
+        let mut ss = NativeSpanStore::open(&sp).unwrap();
+        ss.tombstone_document(&p1, "shared-doc", 2).unwrap();
+        let mut os = NativeOntologyStore::open(&op).unwrap();
+        // Cross-process cycle attempt merge A(1)->B(2) already done; split B(2)->(A(1), C(3)) MUST fail!
+        assert_eq!(
+            os.split_symbol(
+                &p1,
+                sym(2),
+                vec![(sym(1), "concept".into()), (sym(3), "concept".into())],
+                ev(201),
+            )
+            .err(),
+            Some(KernelError::Conflict)
+        );
+        // Cross-process stale upsert MUST fail with StaleRevision!
+        assert_eq!(
+            os.upsert_symbol(
+                &p1,
+                SymbolRecord {
+                    id: sym(1),
+                    namespace: "core".into(),
+                    kind: "concept".into(),
+                    revision: 1,
+                    lifecycle: SymbolLifecycle::Active,
+                    redirects: Vec::new(),
+                    support: SupportSnapshot::default(),
+                },
+            )
+            .err(),
+            Some(KernelError::StaleRevision)
+        );
+        return;
+    }
+
+    let dir = fresh_dir("sec5_mp");
+    let spath = dir.join("spans.json");
+    let opath = dir.join("ont.json");
+    let p1 = Partition::from_legacy_delimited("t1::w1::alice").unwrap();
+    let p2 = Partition::from_legacy_delimited("t2::w2::bob").unwrap();
+
+    let mut ss_parent = NativeSpanStore::open(&spath).unwrap();
+    ss_parent
+        .put_document(&p1, "shared-doc", 1, &[("s1".into(), 0, 5, "alpha".into())])
+        .unwrap();
+    ss_parent
+        .put_document(&p2, "shared-doc", 1, &[("s1".into(), 0, 5, "alpha".into())])
+        .unwrap();
+
+    let mut os_parent = NativeOntologyStore::open(&opath).unwrap();
+    for id in [sym(1), sym(2), sym(3)] {
+        os_parent
+            .import_symbol_record(
+                &p1,
+                SymbolRecord {
+                    id,
+                    namespace: "core".into(),
+                    kind: "concept".into(),
+                    revision: 1,
+                    lifecycle: SymbolLifecycle::Active,
+                    redirects: Vec::new(),
+                    support: SupportSnapshot::default(),
+                },
+                "mp-seed",
+            )
+            .unwrap();
+    }
+    os_parent
+        .merge_symbols(&p1, vec![sym(1)], sym(2), ev(200))
+        .unwrap();
+
+    // Parent keeps long-lived handles open while child OS process erases p1/shared-doc
+    // and verifies cross-process cycle + stale upsert rejections.
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "section5_multiprocess_span_erasure_and_ontology_conflict_guards",
+            "--nocapture",
+        ])
+        .env("HBLLM_SEC5_CHILD_SPANS", &spath)
+        .env("HBLLM_SEC5_CHILD_ONT", &opath)
+        .status()
+        .unwrap();
+    assert!(status.success(), "child process failed: {status}");
+
+    // Without reopening parent handles, p1 erasure is immediately visible and p2 is untouched!
+    assert!(ss_parent.search_spans(&p1, "alpha").unwrap().is_empty());
+    assert_eq!(ss_parent.search_spans(&p2, "alpha").unwrap().len(), 1);
+    assert_eq!(os_parent.events().unwrap().len(), 1);
+    assert_eq!(
+        os_parent.resolve_redirect_detailed(&p1, sym(1)).unwrap(),
+        RedirectResolution::Resolved(sym(2))
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

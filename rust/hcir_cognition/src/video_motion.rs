@@ -53,7 +53,8 @@ pub const NODE_TYPE_MOTION_EVENT: &str = "motion_event_node";
 pub const NODE_TYPE_MOTION_PATTERN: &str = "motion_pattern_node";
 pub const VIDEO_DEDUP_EXT_KEY: &str = "hcir.video_dedup.v1";
 pub const VIDEO_STATE_EXT_KEY: &str = "hcir.video_state.v1";
-pub const VIDEO_SCHEMA_VERSION: &str = "hbllm.video_motion.v2";
+pub const VIDEO_SCHEMA_VERSION: &str = "hbllm.video_motion.v3";
+pub const VIDEO_FRAME_DIGEST_VERSION: &[u8] = b"hbllm.frame_digest.v2";
 pub const MAX_DEFAULT_FRAMES: usize = 240;
 pub const MAX_DEFAULT_DIM: u32 = 512;
 pub const MAX_DEFAULT_DECODED_BYTES: usize = 32 * 1024 * 1024;
@@ -178,6 +179,10 @@ pub struct ResourceUsage {
     pub source_frames_probed: usize,
     #[serde(default)]
     pub timing_quality: TimingQuality,
+    #[serde(default)]
+    pub duration_known: bool,
+    #[serde(default)]
+    pub map_overhead_bytes: usize,
 }
 
 /// Options for bounded streaming `ffmpeg` decoding (`Phase 1 #5`, `V07`).
@@ -213,6 +218,8 @@ pub struct VideoFramePixel {
     #[serde(default)]
     pub source_pts_tick: Option<i64>,
     #[serde(default)]
+    pub source_pts_ms: Option<i64>,
+    #[serde(default)]
     pub pts_offset_ms: i64,
     #[serde(default)]
     pub keyframe_state: KeyframeState,
@@ -239,6 +246,7 @@ impl Default for VideoFramePixel {
             source_ordinal: None,
             source_frame_index: None,
             source_pts_tick: None,
+            source_pts_ms: None,
             pts_offset_ms: 0,
             keyframe_state: KeyframeState::Unknown,
             timing_quality: TimingQuality::ExactRational,
@@ -248,12 +256,56 @@ impl Default for VideoFramePixel {
 }
 
 impl VideoFramePixel {
-    /// Content + interpretation digest including `keyframe` & `discontinuity` flags (`P0.4 #3`).
+    /// Versioned interpretation-complete digest (`v2`, §4): covers pixels, rounded `pts_ms`,
+    /// `frame_seq`, `keyframe`, `discontinuity`, dimensions, AND source stream ordinal, source
+    /// frame index, exact rational source PTS tick, `pts_offset_ms`, tri-state `keyframe_state`,
+    /// `timing_quality`, and `duplicate_of_source_index`.
     pub fn digest(&self) -> String {
         let mut h = blake3::Hasher::new();
+        h.update(VIDEO_FRAME_DIGEST_VERSION);
         h.update(&self.frame_seq.to_le_bytes());
         h.update(&self.pts_ms.to_le_bytes());
-        h.update(&[u8::from(self.keyframe), u8::from(self.discontinuity)]);
+        h.update(&self.pts_offset_ms.to_le_bytes());
+        h.update(&[
+            u8::from(self.keyframe),
+            u8::from(self.discontinuity),
+            match self.keyframe_state {
+                KeyframeState::Unknown => 0,
+                KeyframeState::KnownFalse => 1,
+                KeyframeState::KnownTrue => 2,
+            },
+            match self.timing_quality {
+                TimingQuality::Unknown => 0,
+                TimingQuality::EstimatedFps => 1,
+                TimingQuality::ExactRational => 2,
+            },
+        ]);
+        for opt in [
+            self.source_ordinal,
+            self.source_frame_index,
+            self.duplicate_of_source_index,
+        ] {
+            match opt {
+                Some(v) => {
+                    h.update(&[1]);
+                    h.update(&(v as u64).to_le_bytes());
+                }
+                None => {
+                    h.update(&[0]);
+                }
+            }
+        }
+        for opt_i in [self.source_pts_tick, self.source_pts_ms] {
+            match opt_i {
+                Some(v) => {
+                    h.update(&[1]);
+                    h.update(&v.to_le_bytes());
+                }
+                None => {
+                    h.update(&[0]);
+                }
+            }
+        }
         h.update(&self.width.to_le_bytes());
         h.update(&self.height.to_le_bytes());
         h.update(&self.rgba);
@@ -308,6 +360,8 @@ pub struct VideoClipPacket {
     pub source_time_base_den: u32,
     #[serde(default = "default_exact_timing")]
     pub timing_quality: TimingQuality,
+    #[serde(default = "default_finalize_true")]
+    pub duration_known: bool,
 }
 
 fn default_finalize_true() -> bool {
@@ -341,6 +395,7 @@ impl Default for VideoClipPacket {
             source_time_base_num: 1,
             source_time_base_den: 1000,
             timing_quality: TimingQuality::ExactRational,
+            duration_known: true,
         }
     }
 }

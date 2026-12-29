@@ -710,10 +710,50 @@ fn non_math_active_capabilities_sandbox_workspace_world_multimodal_agents_and_mo
     );
     assert_eq!(bare_dlg.status, CognitiveStatus::UnavailableProvider);
 
-    // (f) Curiosity rejects missing entropy/probs (no 1.0/0.5 default!), invalid dists, missing evidence,
-    //     handles contradictory entropy increase, and deduplicates repeated receipts!
+    // (f) Curiosity splits pure read-only `estimate` from authoritative `resolve` (§2):
+    //     rejects missing entropy/probs, invalid dists, missing evidence, duplicate IDs,
+    //     hypothesis order mismatch, ReadOnly authoritative commits, and ambiguity remaining;
+    //     verifies read-only estimate never consumes a future live receipt; verifies simulation
+    //     deduplicates locally without touching live storage or blocking live commit!
+    let mut cur_scopes = scopes.clone();
+    cur_scopes.insert("learning.write".to_string());
+    cur_scopes.insert("state.write".to_string());
     let mut sim_cur = hbllm_hcir_vm::InMemoryScopedPort::new(
-        hbllm_hcir_vm::CapabilityAuthoritySnapshot::stateless(Some("alice"), &scopes, 100, 10_000),
+        hbllm_hcir_vm::CapabilityAuthoritySnapshot::stateless(
+            Some("alice"),
+            &cur_scopes,
+            100,
+            10_000,
+        ),
+    );
+    // Register question + evidence nodes in the in-memory scoped workspace.
+    reg.dispatch_scoped(
+        "memory.store",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &mut sim_cur,
+        &serde_json::json!({"id": "q2", "value": {"question_revision": 1, "prior_evidence_ids": ["e-prior"]}}),
+    );
+    reg.dispatch_scoped(
+        "memory.store",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &mut sim_cur,
+        &serde_json::json!({"id": "e-ok", "value": {"source": "sensor"}}),
+    );
+    reg.dispatch_scoped(
+        "memory.store",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &mut sim_cur,
+        &serde_json::json!({"id": "e-prior", "value": {"source": "sensor"}}),
+    );
+    reg.dispatch_scoped(
+        "memory.store",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &mut sim_cur,
+        &serde_json::json!({"id": "e-ambig", "value": {"source": "sensor"}}),
     );
     let bad_cur = reg.dispatch_scoped(
         "multimodal.resolve_curiosity",
@@ -745,6 +785,9 @@ fn non_math_active_capabilities_sandbox_workspace_world_multimodal_agents_and_mo
     );
     assert_eq!(no_ev.payload["resolved"], false);
     assert_eq!(no_ev.payload["reason"], "missing_evidence");
+    assert_eq!(no_ev.payload["result_kind"], "estimate");
+    assert_eq!(no_ev.payload["authoritative"], false);
+    assert_eq!(no_ev.effects_committed, 0);
     let contra_cur = reg.dispatch_scoped(
         "multimodal.resolve_curiosity",
         BranchMode::Live,
@@ -759,36 +802,310 @@ fn non_math_active_capabilities_sandbox_workspace_world_multimodal_agents_and_mo
     );
     assert_eq!(contra_cur.payload["uncertainty_increased"], true);
     assert_eq!(contra_cur.payload["resolved"], false);
+    // Pure estimate in ReadOnly with a receipt_id MUST NOT consume the future live receipt!
+    let est_ok = reg.dispatch_scoped(
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        &mut sim_cur,
+        &serde_json::json!({
+            "action": "estimate",
+            "question_id": "q2",
+            "receipt_id": "rcpt-1",
+            "hypothesis_ids": ["hA", "hB"],
+            "prior_probs": [0.5, 0.5],
+            "posterior_probs": [0.95, 0.05],
+            "after_evidence_ids": ["e-ok"],
+        }),
+    );
+    assert_eq!(est_ok.status, CognitiveStatus::Ok);
+    assert_eq!(est_ok.payload["result_kind"], "estimate");
+    assert_eq!(est_ok.payload["authoritative"], false);
+    assert_eq!(est_ok.effects_committed, 0);
+    assert_eq!(est_ok.payload["resolved"], true);
+    // Authoritative resolve is DENIED in ReadOnly mode!
+    let ro_resolve = reg.dispatch_scoped(
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        &mut sim_cur,
+        &serde_json::json!({
+            "action": "resolve",
+            "question_id": "q2",
+            "receipt_id": "rcpt-1",
+            "hypothesis_ids": ["hA", "hB"],
+            "prior_probs": [0.5, 0.5],
+            "posterior_probs": [0.95, 0.05],
+            "after_evidence_ids": ["e-ok"],
+        }),
+    );
+    assert_eq!(ro_resolve.status, CognitiveStatus::Denied);
+    // Rejects mismatched hypothesis order, duplicate evidence, and prior-only evidence!
+    let bad_ord = reg.dispatch_scoped(
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &mut sim_cur,
+        &serde_json::json!({
+            "action": "resolve",
+            "question_id": "q2",
+            "receipt_id": "rcpt-ord",
+            "hypothesis_ids": ["hA", "hB"],
+            "posterior_hypothesis_ids": ["hB", "hA"],
+            "prior_probs": [0.5, 0.5],
+            "posterior_probs": [0.95, 0.05],
+            "after_evidence_ids": ["e-ok"],
+        }),
+    );
+    assert_eq!(bad_ord.status, CognitiveStatus::InvalidInput);
+    let dup_ev = reg.dispatch_scoped(
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &mut sim_cur,
+        &serde_json::json!({
+            "action": "resolve",
+            "question_id": "q2",
+            "receipt_id": "rcpt-dup-ev",
+            "hypothesis_ids": ["hA", "hB"],
+            "prior_probs": [0.5, 0.5],
+            "posterior_probs": [0.95, 0.05],
+            "after_evidence_ids": ["e-ok", "e-ok"],
+        }),
+    );
+    assert_eq!(dup_ev.status, CognitiveStatus::InvalidInput);
+    let no_new_ev = reg.dispatch_scoped(
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &mut sim_cur,
+        &serde_json::json!({
+            "action": "resolve",
+            "question_id": "q2",
+            "receipt_id": "rcpt-old",
+            "hypothesis_ids": ["hA", "hB"],
+            "prior_probs": [0.5, 0.5],
+            "posterior_probs": [0.95, 0.05],
+            "after_evidence_ids": ["e-prior"],
+        }),
+    );
+    assert_eq!(no_new_ev.status, CognitiveStatus::InvalidInput);
+    // Small entropy reduction leaving two plausible hypotheses stays unresolved!
+    let ambig_res = reg.dispatch_scoped(
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &mut sim_cur,
+        &serde_json::json!({
+            "action": "resolve",
+            "question_id": "q2",
+            "receipt_id": "rcpt-ambig",
+            "hypothesis_ids": ["hA", "hB"],
+            "prior_probs": [0.5, 0.5],
+            "posterior_probs": [0.55, 0.45],
+            "after_evidence_ids": ["e-ambig"],
+        }),
+    );
+    assert_eq!(ambig_res.status, CognitiveStatus::Accepted);
+    assert_eq!(ambig_res.payload["resolved"], false);
+    assert_eq!(ambig_res.payload["reason"], "ambiguity_remains");
+    assert_eq!(ambig_res.effects_committed, 1);
+    // Live authoritative resolve succeeds with exact receipt `rcpt-1` (NOT consumed by estimate!).
     let first_ok = reg.dispatch_scoped(
         "multimodal.resolve_curiosity",
         BranchMode::Live,
-        CognitiveMode::ReadOnly,
+        CognitiveMode::Execute,
         &mut sim_cur,
         &serde_json::json!({
+            "action": "resolve",
             "question_id": "q2",
             "receipt_id": "rcpt-1",
+            "hypothesis_ids": ["hA", "hB"],
             "prior_probs": [0.5, 0.5],
             "posterior_probs": [0.95, 0.05],
             "after_evidence_ids": ["e-ok"],
         }),
     );
+    assert_eq!(first_ok.status, CognitiveStatus::Accepted);
     assert_eq!(first_ok.payload["resolved"], true);
+    assert_eq!(first_ok.payload["authoritative"], true);
+    assert_eq!(first_ok.effects_committed, 1);
+    // Identical replay returns duplicate_receipt=true and effects_committed=0.
     let dup_ok = reg.dispatch_scoped(
         "multimodal.resolve_curiosity",
         BranchMode::Live,
-        CognitiveMode::ReadOnly,
+        CognitiveMode::Execute,
         &mut sim_cur,
         &serde_json::json!({
+            "action": "resolve",
             "question_id": "q2",
             "receipt_id": "rcpt-1",
+            "hypothesis_ids": ["hA", "hB"],
             "prior_probs": [0.5, 0.5],
             "posterior_probs": [0.95, 0.05],
             "after_evidence_ids": ["e-ok"],
         }),
     );
+    assert_eq!(dup_ok.status, CognitiveStatus::Ok);
     assert_eq!(dup_ok.payload["duplicate_receipt"], true);
-    assert_eq!(dup_ok.payload["resolved"], false);
-    assert_eq!(dup_ok.payload["information_gain"], 0.0);
+    assert_eq!(dup_ok.effects_committed, 0);
+    // Changed payload with same receipt_id is a Conflict!
+    let conflict_ok = reg.dispatch_scoped(
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &mut sim_cur,
+        &serde_json::json!({
+            "action": "resolve",
+            "question_id": "q2",
+            "receipt_id": "rcpt-1",
+            "hypothesis_ids": ["hA", "hB"],
+            "prior_probs": [0.5, 0.5],
+            "posterior_probs": [0.99, 0.01],
+            "after_evidence_ids": ["e-ok"],
+        }),
+    );
+    assert_eq!(conflict_ok.status, CognitiveStatus::Conflict);
+    // Simulation records duplicates locally without mutating live revision or blocking live commit!
+    let sim_dir = std::env::temp_dir().join(format!(
+        "hbllm_vm_cur_sim_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&sim_dir).unwrap();
+    let host = hbllm_hcir_kernel::Host::new();
+    host.set_access("t_sim", "ws_sim", "alice", true).unwrap();
+    let (sim_rt, _) = hbllm_hcir_kernel::WorkspaceRuntime::open_or_init(
+        host.clone(),
+        "t_sim",
+        "ws_sim",
+        "alice",
+        &sim_dir.join("ws.snap"),
+        vec![],
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    {
+        let mut q_props = std::collections::HashMap::new();
+        q_props.insert("question_revision".to_string(), "1".to_string());
+        sim_rt
+            .workspace()
+            .commit_port()
+            .upsert_node(hbllm_hcir_graph::FastNode {
+                id: "q-sim".to_string(),
+                node_type: "curiosity_question".to_string(),
+                lifecycle: "ACTIVE".to_string(),
+                properties: q_props,
+                created_at: 100.0,
+            })
+            .unwrap();
+        sim_rt
+            .workspace()
+            .commit_port()
+            .upsert_node(hbllm_hcir_graph::FastNode {
+                id: "e-sim".to_string(),
+                node_type: "evidence_item".to_string(),
+                lifecycle: "ACTIVE".to_string(),
+                properties: std::collections::HashMap::new(),
+                created_at: 200.0,
+            })
+            .unwrap();
+    }
+    let rev_before_sim = sim_rt.tx_revision().unwrap();
+    let ws_for_sim = host.open("t_sim", "ws_sim", "alice").unwrap();
+    let mut sim_overlay = hbllm_hcir_vm::InMemoryScopedPort::with_workspace(
+        hbllm_hcir_vm::CapabilityAuthoritySnapshot::stateless(
+            Some("alice"),
+            &cur_scopes,
+            100,
+            10_000,
+        ),
+        ws_for_sim,
+    )
+    .with_simulation(true);
+    let sim_first = reg.dispatch_scoped(
+        "multimodal.resolve_curiosity",
+        BranchMode::Simulation,
+        CognitiveMode::Execute,
+        &mut sim_overlay,
+        &serde_json::json!({
+            "action": "resolve",
+            "question_id": "q-sim",
+            "receipt_id": "rcpt-sim-shared",
+            "hypothesis_ids": ["hA", "hB"],
+            "prior_probs": [0.5, 0.5],
+            "posterior_probs": [0.95, 0.05],
+            "after_evidence_ids": ["e-sim"],
+        }),
+    );
+    assert_eq!(sim_first.status, CognitiveStatus::Accepted);
+    assert_eq!(sim_first.payload["simulated"], true);
+    assert_eq!(sim_first.payload["authoritative"], false);
+    assert_eq!(sim_first.effects_committed, 0);
+    assert_eq!(sim_rt.tx_revision().unwrap(), rev_before_sim);
+    let sim_dup = reg.dispatch_scoped(
+        "multimodal.resolve_curiosity",
+        BranchMode::Simulation,
+        CognitiveMode::Execute,
+        &mut sim_overlay,
+        &serde_json::json!({
+            "action": "resolve",
+            "question_id": "q-sim",
+            "receipt_id": "rcpt-sim-shared",
+            "hypothesis_ids": ["hA", "hB"],
+            "prior_probs": [0.5, 0.5],
+            "posterior_probs": [0.95, 0.05],
+            "after_evidence_ids": ["e-sim"],
+        }),
+    );
+    assert_eq!(sim_dup.status, CognitiveStatus::Ok);
+    assert_eq!(sim_dup.payload["duplicate_receipt"], true);
+    assert_eq!(sim_dup.effects_committed, 0);
+    assert_eq!(sim_rt.tx_revision().unwrap(), rev_before_sim);
+    // Live port with the exact same workspace & receipt_id still commits cleanly (1 effect)!
+    let ws_for_live = host.open("t_sim", "ws_sim", "alice").unwrap();
+    let mut live_ws_port = hbllm_hcir_vm::InMemoryScopedPort::with_workspace(
+        hbllm_hcir_vm::CapabilityAuthoritySnapshot::stateless(
+            Some("alice"),
+            &cur_scopes,
+            100,
+            10_000,
+        ),
+        ws_for_live,
+    );
+    let live_after_sim = reg.dispatch_scoped(
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &mut live_ws_port,
+        &serde_json::json!({
+            "action": "resolve",
+            "question_id": "q-sim",
+            "receipt_id": "rcpt-sim-shared",
+            "hypothesis_ids": ["hA", "hB"],
+            "prior_probs": [0.5, 0.5],
+            "posterior_probs": [0.95, 0.05],
+            "after_evidence_ids": ["e-sim"],
+        }),
+    );
+    assert_eq!(live_after_sim.status, CognitiveStatus::Accepted);
+    assert_eq!(live_after_sim.effects_committed, 1);
+    assert_eq!(
+        sim_rt
+            .workspace()
+            .read_view()
+            .get_node("q-sim")
+            .unwrap()
+            .unwrap()
+            .properties
+            .get("resolution_status")
+            .map(String::as_str),
+        Some("resolved")
+    );
+    let _ = std::fs::remove_dir_all(&sim_dir);
 
     let mut sim_port = hbllm_hcir_vm::InMemoryScopedPort::new(
         hbllm_hcir_vm::CapabilityAuthoritySnapshot::stateless(Some("alice"), &scopes, 100, 10_000),

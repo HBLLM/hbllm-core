@@ -2790,6 +2790,105 @@ impl MultimodalCycleLearner {
                     .map_err(KernelError::Codec)?;
 
                     let mut invalidated = BTreeSet::from([old_cid.clone(), old_edge_id]);
+                    // Also supersede any linked spoken pronunciation (`HAS_PRONUNCIATION`)
+                    // edges belonging to the corrected written form in the same context,
+                    // and move their MFCC prototypes from old_cid -> new_cid so audio queries
+                    // never resurrect the pre-correction binding!
+                    let linked_speech_fids: BTreeSet<String> = next
+                        .edges
+                        .values()
+                        .filter(|e| {
+                            e.edge_type == EDGE_TYPE_HAS_PRONUNCIATION
+                                && e.properties.get("validity_state").map(String::as_str)
+                                    == Some(VALIDITY_ACTIVE)
+                                && e.sources.first().map(String::as_str)
+                                    == Some(matched_form_id.as_str())
+                                && e.properties.get("context_key").map(String::as_str)
+                                    == ctx.as_deref()
+                        })
+                        .filter_map(|e| e.targets.first().cloned())
+                        .collect();
+                    let speech_named_edges: Vec<(String, String)> = next
+                        .edges
+                        .values()
+                        .filter(|e| {
+                            e.edge_type == EDGE_TYPE_NAMED_BY
+                                && e.properties.get("validity_state").map(String::as_str)
+                                    == Some(VALIDITY_ACTIVE)
+                                && e.sources.first().map(String::as_str) == Some(old_cid.as_str())
+                                && e.targets
+                                    .first()
+                                    .is_some_and(|fid| linked_speech_fids.contains(fid))
+                                && e.properties.get("context_key").map(String::as_str)
+                                    == ctx.as_deref()
+                        })
+                        .map(|e| (e.id.clone(), e.targets[0].clone()))
+                        .collect();
+                    let mut moved_mfccs: Vec<Vec<Vec<f32>>> = Vec::new();
+                    for (sp_edge_id, sp_fid) in speech_named_edges {
+                        if let Some(fnode) = next.get_node(&sp_fid) {
+                            if let Ok(frec) = node_to_form(fnode) {
+                                if !frec.mfcc_frames.is_empty() {
+                                    moved_mfccs.push(frec.mfcc_frames);
+                                }
+                            }
+                        }
+                        next = supersede_named_by_edge(
+                            &next,
+                            &sp_edge_id,
+                            &new_cid,
+                            &sp_fid,
+                            ctx.as_deref(),
+                            &reason_s,
+                            &prov_s,
+                            rev,
+                        )
+                        .map_err(KernelError::Codec)?;
+                        invalidated.insert(sp_edge_id);
+                    }
+                    if !moved_mfccs.is_empty() {
+                        if let Some(old_n) = next.get_node(&old_cid) {
+                            if let Ok(mut old_c) = node_to_concept(old_n) {
+                                for m in &moved_mfccs {
+                                    if let Some(pos) =
+                                        old_c.audio_prototypes.iter().position(|p| p == m)
+                                    {
+                                        old_c.audio_prototypes.remove(pos);
+                                        old_c.audio_count = old_c.audio_count.saturating_sub(1);
+                                    }
+                                    if &old_c.audio_prototype == m {
+                                        old_c.audio_prototype = old_c
+                                            .audio_prototypes
+                                            .first()
+                                            .cloned()
+                                            .unwrap_or_default();
+                                    }
+                                }
+                                if let Ok(upd_old) = concept_to_node(&old_c) {
+                                    next = next.with_node_added(upd_old);
+                                }
+                            }
+                        }
+                        if let Some(new_n) = next.get_node(&new_cid) {
+                            if let Ok(mut new_c) = node_to_concept(new_n) {
+                                for m in moved_mfccs {
+                                    if new_c.audio_prototypes.len() < MAX_AUDIO_PROTOTYPES
+                                        && !new_c.audio_prototypes.iter().any(|p| p == &m)
+                                    {
+                                        new_c.audio_prototypes.push(m.clone());
+                                        new_c.audio_count = new_c.audio_count.saturating_add(1);
+                                    }
+                                    if new_c.audio_prototype.is_empty() {
+                                        new_c.audio_prototype = m;
+                                    }
+                                }
+                                if let Ok(upd_new) = concept_to_node(&new_c) {
+                                    next = next.with_node_added(upd_new);
+                                }
+                            }
+                        }
+                    }
+
                     let mut affected_skills = traverse_dependent_skills(&next, &invalidated);
                     if let Some(ref sid) = skill_opt {
                         invalidated.insert(crate::mind_graph::skill_node_id(sid));

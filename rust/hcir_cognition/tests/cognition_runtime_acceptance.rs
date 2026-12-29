@@ -402,7 +402,8 @@ fn m4_integrated_multimodal_turn_language_and_all_6_section7_experiments() {
         symbol_id: "sym:door".into(),
         prior_weight: 1.0,
         ..Default::default()
-    });
+    })
+    .unwrap();
     let mut dlg = DialogueState::new();
     let mws = dlg.ingest_utterance("දොර", None, &lex);
     assert_eq!(mws.ir.language_tag, "si");
@@ -626,7 +627,8 @@ fn transition_kb_pattern_d_habenular_ior_subgoal_stack_construction_grammar_and_
         symbol_id: "motor.interact".into(),
         prior_weight: 1.0,
         ..Default::default()
-    });
+    })
+    .unwrap();
     let ret = EvidenceRetriever::new();
     let wm = WorldModel::new();
     let scopes = BTreeSet::new();

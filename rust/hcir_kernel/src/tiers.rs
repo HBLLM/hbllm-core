@@ -936,11 +936,22 @@ pub struct SplitMergeEvent {
     pub reversed_by: Option<String>,
 }
 
+/// Persisted audit record linking an imported symbol to its authorized caller provenance (§5).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ImportAuditRecord {
+    pub partition: Partition,
+    pub symbol_id: SymbolId,
+    pub import_provenance: String,
+    pub revision: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct OntologyStoreState {
     symbols: BTreeMap<String, SymbolRecord>,
     events: Vec<SplitMergeEvent>,
     next_event_seq: u64,
+    #[serde(default)]
+    import_audits: Vec<ImportAuditRecord>,
 }
 
 /// Detailed outcome for redirect resolution distinguishing missing, ambiguous, and cyclic states (`A06`).
@@ -1164,11 +1175,24 @@ impl NativeOntologyStore {
                 Err(KernelError::Conflict)
             };
         }
+        let rev = record.revision;
+        let sym_id = record.id;
         next.symbols.insert(key, record);
+        next.import_audits.push(ImportAuditRecord {
+            partition: partition.clone(),
+            symbol_id: sym_id,
+            import_provenance: import_provenance.trim().to_string(),
+            revision: rev,
+        });
         write_atomic_json(&self.path, &next)?;
         self.has_persisted_file.store(true, Ordering::Release);
         *self.state.lock() = next;
         Ok(true)
+    }
+
+    /// Return persisted import provenance audit records from live durable state (§5).
+    pub fn import_audits(&self) -> Result<Vec<ImportAuditRecord>, KernelError> {
+        Ok(self.load_fresh_state()?.import_audits)
     }
 
     pub fn get_symbol(

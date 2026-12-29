@@ -17,7 +17,7 @@ use hbllm_hcir_cognition::video_decoder::{
 };
 use hbllm_hcir_cognition::video_motion::{
     get_stream_state, predict_track_suffix, StreamingDecodeOptions, TrackSample2D, VideoClipPacket,
-    VideoFramePixel, VideoStreamConfig, VideoStreamSession, MAX_RETAINED_STREAM_SEQ,
+    VideoError, VideoFramePixel, VideoStreamConfig, VideoStreamSession, MAX_RETAINED_STREAM_SEQ,
 };
 use hbllm_hcir_cognition::video_pattern::evaluate_prefix_forecast;
 use hbllm_hcir_cognition::{
@@ -1024,7 +1024,33 @@ fn section4_timing_limits_255_256_257_long_probe_and_unknown_timing_gate() {
         )
         .unwrap();
         assert_eq!(usage_c.resample_map.len(), pkt_c.frames.len());
-        assert!(pkt_c.frames.len() > 2);
+        assert!(pkt_c.duration_known, "testsrc2 2fps 1s has known duration");
+        assert_eq!(pkt_c.frames.len(), 10, "exact 10 fps CFR timeline expected");
+        assert_eq!(
+            pkt_c.frames.iter().map(|f| f.pts_ms).collect::<Vec<_>>(),
+            vec![0, 100, 200, 300, 400, 500, 600, 700, 800, 900],
+            "CFR presentation timestamps must be distinct 0..=900ms"
+        );
+        assert_eq!(
+            pkt_c
+                .frames
+                .iter()
+                .map(|f| f.source_pts_ms)
+                .collect::<Vec<_>>(),
+            vec![
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(500),
+                Some(500),
+                Some(500),
+                Some(500),
+                Some(500)
+            ],
+            "source_pts_ms must stay bound to the held unique source frame"
+        );
         let uniq_evidence_count = pkt_c
             .frames
             .iter()
@@ -1034,6 +1060,22 @@ fn section4_timing_limits_255_256_257_long_probe_and_unknown_timing_gate() {
             uniq_evidence_count, 2,
             "repeated CFR frames must NOT multiply unique evidence"
         );
+        // Pixel-marker identity: frames 0..5 must have exact bytes of unique frame 0;
+        // frames 5..10 must have exact bytes of unique frame 1!
+        for i in 0..5 {
+            assert_eq!(pkt_c.frames[i].rgba, pkt_u.frames[0].rgba);
+            assert_eq!(pkt_c.frames[i].source_frame_index, Some(0));
+        }
+        for i in 5..10 {
+            assert_eq!(pkt_c.frames[i].rgba, pkt_u.frames[1].rgba);
+            assert_eq!(pkt_c.frames[i].source_frame_index, Some(1));
+        }
+        assert_eq!(
+            usage_c.peak_buffer_bytes,
+            usage_c.scratch_buffer_bytes
+                + usage_c.retained_frame_bytes
+                + usage_c.map_overhead_bytes
+        );
         cfr_pts_by_lim.push(pkt_c.frames.iter().map(|f| f.pts_ms).collect::<Vec<_>>());
     }
     assert_eq!(uniq_pts_by_lim[0], vec![0, 500]);
@@ -1041,6 +1083,101 @@ fn section4_timing_limits_255_256_257_long_probe_and_unknown_timing_gate() {
     assert_eq!(uniq_pts_by_lim[1], uniq_pts_by_lim[2]);
     assert_eq!(cfr_pts_by_lim[0], cfr_pts_by_lim[1]);
     assert_eq!(cfr_pts_by_lim[1], cfr_pts_by_lim[2]);
+
+    // 1b. Shared retained-memory budget rejects CFR expansion before cloning when only 2 unique frames fit!
+    let tight_opts = StreamingDecodeOptions {
+        fps: 10.0,
+        max_frames: 256,
+        width: 16,
+        height: 16,
+        max_decoded_bytes: 16 * 16 * 4 * 4, // fits 2 unique + scratch, NOT 10 expanded frames + scratch
+        timeout_ms: 15_000,
+        pts_offset_ms: 0,
+        stream_id: "tight-cfr".into(),
+        source_clock: "media_pts".into(),
+    };
+    let tight_err = decode_video_streaming_with_mode(
+        &clip_2fps,
+        None,
+        0,
+        VideoSamplingMode::ConstantRatePresentation,
+        &tight_opts,
+        &cancel,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(tight_err, VideoError::LimitExceeded(_)),
+        "expected LimitExceeded on presentation expansion overflow, got {tight_err:?}"
+    );
+
+    // 1c. Frame digest v2 distinguishes identical pixels + rounded pts_ms with differing source metadata!
+    let base_f = VideoFramePixel {
+        pts_ms: 100,
+        frame_seq: 1,
+        keyframe: false,
+        discontinuity: false,
+        width: 2,
+        height: 2,
+        rgba: vec![9u8; 16],
+        source_ordinal: Some(0),
+        source_frame_index: Some(0),
+        source_pts_tick: Some(100),
+        source_pts_ms: Some(0),
+        pts_offset_ms: 0,
+        keyframe_state: KeyframeState::KnownFalse,
+        timing_quality: TimingQuality::ExactRational,
+        duplicate_of_source_index: None,
+    };
+    let mut d_ord = base_f.clone();
+    d_ord.source_ordinal = Some(1);
+    let mut d_idx = base_f.clone();
+    d_idx.source_frame_index = Some(2);
+    let mut d_tick = base_f.clone();
+    d_tick.source_pts_tick = Some(101);
+    let mut d_kf = base_f.clone();
+    d_kf.keyframe_state = KeyframeState::Unknown;
+    let mut d_tq = base_f.clone();
+    d_tq.timing_quality = TimingQuality::Unknown;
+    let mut d_dup = base_f.clone();
+    d_dup.duplicate_of_source_index = Some(0);
+    for other in [d_ord, d_idx, d_tick, d_kf, d_tq, d_dup] {
+        assert_ne!(base_f.digest(), other.digest());
+    }
+
+    // 1d. Nonzero pts_offset_ms shifts both presentation pts_ms and source_pts_ms cleanly,
+    //     and fractional fps (2.5 fps) stays prefix-stable across limits.
+    let off_opts = StreamingDecodeOptions {
+        fps: 2.5,
+        max_frames: 16,
+        width: 16,
+        height: 16,
+        max_decoded_bytes: 16 * 16 * 4 * 64,
+        timeout_ms: 15_000,
+        pts_offset_ms: 1_000,
+        stream_id: "off-25".into(),
+        source_clock: "media_pts".into(),
+    };
+    let (pkt_off, _) = decode_video_streaming_with_mode(
+        &clip_2fps,
+        None,
+        0,
+        VideoSamplingMode::ConstantRatePresentation,
+        &off_opts,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(
+        pkt_off.frames.iter().map(|f| f.pts_ms).collect::<Vec<_>>(),
+        vec![1000, 1400, 1800]
+    );
+    assert_eq!(
+        pkt_off
+            .frames
+            .iter()
+            .map(|f| f.source_pts_ms)
+            .collect::<Vec<_>>(),
+        vec![Some(1000), Some(1000), Some(1500)]
+    );
 
     // 2. 60 fps, 10s @ 0.5 fps limit 5 -> full duration coverage [0, 2000, 4000, 6000, 8000]!
     let clip_10s = dir.join("clip_60fps_10s.mkv");
@@ -1099,6 +1236,166 @@ fn section4_timing_limits_255_256_257_long_probe_and_unknown_timing_gate() {
     // 4. Absent stream 9 reports timing_quality == Unknown (or error) and NEVER fabricates keyframe=true!
     let absent_res = decode_video_streaming_for_stream(&clip_2fps, None, 9, &opts_10s, &cancel);
     assert!(absent_res.is_err());
+
+    // 5. Gap / missing middle PTS: frames at 0ms (red), 1000ms (blue), 1200ms (blue), duration=200ms.
+    //    CFR @ 5fps emits [0,200,400,600,800,1000,1200] holding red across the missing middle and
+    //    switching to blue at 1000ms with exactly 3 unique source observations!
+    let clip_gap = dir.join("gap_0_1000_1200.mkv");
+    let st_gap = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=16x16:r=5:d=1.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=16x16:r=5:d=0.6",
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0,select='eq(n,0)+eq(n,5)+eq(n,6)'[v]",
+            "-map",
+            "[v]",
+            "-vsync",
+            "vfr",
+            "-c:v",
+            "ffv1",
+            &clip_gap.to_string_lossy(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st_gap.success());
+    let gap_opts = StreamingDecodeOptions {
+        fps: 5.0,
+        max_frames: 16,
+        width: 16,
+        height: 16,
+        max_decoded_bytes: 16 * 16 * 4 * 64,
+        timeout_ms: 15_000,
+        pts_offset_ms: 0,
+        stream_id: "gap".into(),
+        source_clock: "media_pts".into(),
+    };
+    let (pkt_gap, _) = decode_video_streaming_with_mode(
+        &clip_gap,
+        None,
+        0,
+        VideoSamplingMode::ConstantRatePresentation,
+        &gap_opts,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(
+        pkt_gap.frames.iter().map(|f| f.pts_ms).collect::<Vec<_>>(),
+        vec![0, 200, 400, 600, 800, 1000, 1200]
+    );
+    assert_eq!(
+        pkt_gap
+            .frames
+            .iter()
+            .map(|f| f.source_pts_ms)
+            .collect::<Vec<_>>(),
+        vec![
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(1000),
+            Some(1200),
+        ]
+    );
+    assert_eq!(
+        pkt_gap
+            .frames
+            .iter()
+            .filter(|f| f.counts_as_unique_evidence())
+            .count(),
+        3
+    );
+    for i in 0..5 {
+        assert!(
+            pkt_gap.frames[i].rgba[0] > pkt_gap.frames[i].rgba[2],
+            "t={} must be red",
+            i * 200
+        );
+    }
+    assert!(
+        pkt_gap.frames[5].rgba[2] > pkt_gap.frames[5].rgba[0],
+        "t=1000 must be blue"
+    );
+    assert!(
+        pkt_gap.frames[6].rgba[2] > pkt_gap.frames[6].rgba[0],
+        "t=1200 must be blue"
+    );
+
+    // 6. Multiple video tracks stay separated by stream index & pixel markers.
+    let clip_multi = dir.join("multi_track.mkv");
+    let st_mt = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=green:s=16x16:r=2:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=16x16:r=2:d=1",
+            "-map",
+            "0:v",
+            "-map",
+            "1:v",
+            "-c:v",
+            "ffv1",
+            &clip_multi.to_string_lossy(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st_mt.success());
+    let mt_opts = StreamingDecodeOptions {
+        fps: 2.0,
+        max_frames: 8,
+        width: 16,
+        height: 16,
+        max_decoded_bytes: 16 * 16 * 4 * 16,
+        timeout_ms: 15_000,
+        pts_offset_ms: 0,
+        stream_id: "mt".into(),
+        source_clock: "media_pts".into(),
+    };
+    let (mt0, _) =
+        decode_video_streaming_for_stream(&clip_multi, None, 0, &mt_opts, &cancel).unwrap();
+    let (mt1, _) =
+        decode_video_streaming_for_stream(&clip_multi, None, 1, &mt_opts, &cancel).unwrap();
+    assert!(
+        mt0.frames[0].rgba[1] > mt0.frames[0].rgba[2],
+        "track 0 must be green"
+    );
+    assert!(
+        mt1.frames[0].rgba[2] > mt1.frames[0].rgba[1],
+        "track 1 must be blue"
+    );
+
+    // 7. Pre-set cancellation fails fast with VideoError::Cancelled.
+    let cancel_now = AtomicBool::new(true);
+    let cancel_err = decode_video_streaming_with_mode(
+        &clip_2fps,
+        None,
+        0,
+        VideoSamplingMode::ConstantRatePresentation,
+        &off_opts,
+        &cancel_now,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(cancel_err, VideoError::Cancelled),
+        "expected Cancelled, got {cancel_err:?}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -74,10 +74,16 @@ fn parse_rational_time_base(raw: &str) -> Option<(u32, u32)> {
     }
 }
 
-type ProbedTiming = (u32, u32, Vec<(Option<i64>, Option<bool>)>);
+type ProbedTiming = (
+    u32,
+    u32,
+    Option<i64>,
+    Vec<(Option<i64>, Option<bool>, Option<i64>)>,
+);
 
-/// Probe explicit video stream `stream_index` rational `time_base` and ordered frame slots
-/// `(Option<pts_tick>, Option<key_frame>)` using `ffprobe` under producer-side frame bounding.
+/// Probe explicit video stream `stream_index` rational `time_base`, optional stream end tick
+/// (from `frame=duration` or stream `duration`), and ordered frame slots
+/// `(Option<pts_tick>, Option<key_frame>, Option<duration_ticks>)` using `ffprobe`.
 /// Never drops missing timestamps (preserving frame-slot alignment) and fails closed if probe
 /// JSON exceeds `MAX_PROBE_JSON_BYTES` instead of silently truncating!
 fn probe_source_timing_slots(
@@ -99,7 +105,7 @@ fn probe_source_timing_slots(
             "-read_intervals",
             &read_iv,
             "-show_entries",
-            "stream=time_base:frame=pts,key_frame",
+            "stream=time_base,duration:frame=pts,key_frame,duration",
             "-of",
             "json",
             &video_path.to_string_lossy(),
@@ -163,7 +169,12 @@ fn probe_source_timing_slots(
     })?;
     let (tb_num, tb_den) = parse_rational_time_base(tb_str)
         .ok_or_else(|| VideoError::InvalidFrame(format!("invalid ffprobe time_base {tb_str:?}")))?;
-    let slots: Vec<(Option<i64>, Option<bool>)> = val["frames"]
+    let stream_dur_s = val["streams"][0]
+        .get("duration")
+        .and_then(|x| x.as_str())
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|d| d.is_finite() && *d > 0.0);
+    let slots: Vec<(Option<i64>, Option<bool>, Option<i64>)> = val["frames"]
         .as_array()
         .map(|arr| {
             arr.iter()
@@ -171,12 +182,43 @@ fn probe_source_timing_slots(
                 .map(|f| {
                     let pts = f.get("pts").and_then(|x| x.as_i64());
                     let kf = f.get("key_frame").and_then(|x| x.as_i64()).map(|v| v == 1);
-                    (pts, kf)
+                    let dur = f
+                        .get("duration")
+                        .and_then(|x| x.as_i64())
+                        .filter(|&d| d > 0);
+                    (pts, kf, dur)
                 })
                 .collect()
         })
         .unwrap_or_default();
-    Ok((tb_num, tb_den, slots))
+    let first_pts = slots.iter().find_map(|s| s.0);
+    let last_valid = slots
+        .iter()
+        .rev()
+        .find_map(|&(p, _, d)| p.map(|pv| (pv, d)));
+    let stream_end_tick = if let Some((last_p, Some(last_d))) = last_valid {
+        Some(last_p.saturating_add(last_d))
+    } else if let (Some(fp), Some(ds)) = (first_pts, stream_dur_s) {
+        Some(fp.saturating_add(((ds * tb_den as f64) / tb_num as f64).round() as i64))
+    } else if slots.len() >= 2 {
+        // Infer terminal frame duration from median/last positive PTS step only when consecutive slots exist.
+        let mut step = None;
+        for w in slots.windows(2).rev() {
+            if let (Some(a), Some(b)) = (w[0].0, w[1].0) {
+                if b > a {
+                    step = Some(b - a);
+                    break;
+                }
+            }
+        }
+        match (last_valid, step) {
+            (Some((last_p, _)), Some(dt)) => Some(last_p.saturating_add(dt)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Ok((tb_num, tb_den, stream_end_tick, slots))
 }
 
 fn sibling_ffprobe_bin(ffmpeg_bin: Option<&str>) -> String {
@@ -220,7 +262,7 @@ pub fn decode_video_vfr_native_stream(
     let probe_bin = ffprobe_bin
         .map(str::to_string)
         .unwrap_or_else(|| sibling_ffprobe_bin(ffmpeg_bin));
-    let (tb_num, tb_den, src_slots) = probe_source_timing_slots(
+    let (tb_num, tb_den, _stream_end_tick, src_slots) = probe_source_timing_slots(
         video_path,
         &probe_bin,
         stream_index,
@@ -353,15 +395,15 @@ pub fn decode_video_vfr_native_stream(
                     break;
                 }
                 let idx = frames.len();
-                let Some(&(Some(raw_pts), kf_opt)) = src_slots.get(idx) else {
+                let Some(&(Some(raw_pts), kf_opt, _)) = src_slots.get(idx) else {
                     err_out = Some(VideoError::InvalidFrame(format!(
                         "missing_source_pts: decoded frame {idx} lacks authoritative source timestamp"
                     )));
                     break;
                 };
-                let pts_ms = opts.pts_offset_ms.saturating_add(
-                    ((raw_pts as f64) * (tb_num as f64) * 1000.0 / (tb_den as f64)).round() as i64,
-                );
+                let src_ms =
+                    ((raw_pts as f64) * (tb_num as f64) * 1000.0 / (tb_den as f64)).round() as i64;
+                let pts_ms = opts.pts_offset_ms.saturating_add(src_ms);
                 frames.push(VideoFramePixel {
                     pts_ms,
                     frame_seq: idx as u64,
@@ -373,6 +415,7 @@ pub fn decode_video_vfr_native_stream(
                     source_ordinal: Some(stream_index),
                     source_frame_index: Some(idx),
                     source_pts_tick: Some(raw_pts),
+                    source_pts_ms: Some(opts.pts_offset_ms.saturating_add(src_ms)),
                     pts_offset_ms: opts.pts_offset_ms,
                     keyframe_state: KeyframeState::from_option(kf_opt),
                     timing_quality: TimingQuality::ExactRational,
@@ -429,8 +472,11 @@ pub fn decode_video_vfr_native_stream(
         .zip(source_pts_ticks.iter())
         .filter_map(|(f, tick)| tick.map(|t| (f.frame_seq, t)))
         .collect();
+    let map_overhead_bytes = resample_map.len() * std::mem::size_of::<(u64, i64)>();
     let usage = ResourceUsage {
-        peak_buffer_bytes: frame_bytes.saturating_add(total_bytes),
+        peak_buffer_bytes: frame_bytes
+            .saturating_add(total_bytes)
+            .saturating_add(map_overhead_bytes),
         scratch_buffer_bytes: frame_bytes,
         retained_frame_bytes: total_bytes,
         total_bytes_read: total_bytes,
@@ -448,6 +494,8 @@ pub fn decode_video_vfr_native_stream(
         probe_windows: 1,
         source_frames_probed: src_slots.len(),
         timing_quality: TimingQuality::ExactRational,
+        duration_known: true,
+        map_overhead_bytes,
     };
     Ok((
         VideoClipPacket {
@@ -469,6 +517,7 @@ pub fn decode_video_vfr_native_stream(
             source_time_base_num: tb_num,
             source_time_base_den: tb_den,
             timing_quality: TimingQuality::ExactRational,
+            duration_known: true,
             ..Default::default()
         },
         usage,
@@ -625,7 +674,8 @@ pub fn decode_video_streaming_with_mode(
         Err(e) => Err(e),
     };
 
-    let mut exact_selected: Vec<(usize, i64, Option<bool>)> = Vec::new();
+    // `(presentation_rel_ms, src_idx, src_pts_tick, src_keyframe)`
+    let mut exact_selected: Vec<(i64, usize, i64, Option<bool>)> = Vec::new();
     let mut src_tb_num = 1u32;
     let mut src_tb_den = 1000u32;
     let mut all_source_pts: Vec<Option<i64>> = Vec::new();
@@ -635,9 +685,10 @@ pub fn decode_video_streaming_with_mode(
     let timing_quality;
     let coverage_complete;
     let coverage_reason: Option<String>;
+    let mut duration_known = false;
 
     match source_timing {
-        Ok((n, d, slots)) => {
+        Ok((n, d, stream_end_tick, slots)) => {
             src_tb_num = n;
             src_tb_den = d;
             source_frames_probed = slots.len();
@@ -647,7 +698,7 @@ pub fn decode_video_streaming_with_mode(
             let indexed_valid: Vec<(usize, i64, Option<bool>)> = slots
                 .iter()
                 .enumerate()
-                .filter_map(|(i, &(pts, kf))| pts.map(|p| (i, p, kf)))
+                .filter_map(|(i, &(pts, kf, _))| pts.map(|p| (i, p, kf)))
                 .collect();
             if indexed_valid.is_empty() {
                 timing_quality = TimingQuality::Unknown;
@@ -657,34 +708,60 @@ pub fn decode_video_streaming_with_mode(
                 timing_quality = TimingQuality::ExactRational;
                 let first_tick = indexed_valid[0].1;
                 let last_tick = indexed_valid[indexed_valid.len() - 1].1;
+                let end_tick_eff = stream_end_tick.unwrap_or(last_tick);
+                duration_known = stream_end_tick.is_some();
                 let mut cursor = 0usize;
                 let mut reached_past_window = false;
                 for out_idx in 0..opts.max_frames {
-                    let target_ms = (out_idx as f64 / eff_fps) * 1000.0;
+                    let target_ms_f = (out_idx as f64 / eff_fps) * 1000.0;
                     let target_tick =
-                        (first_tick as f64) + (target_ms * (d as f64)) / (1000.0 * (n as f64));
-                    if out_idx > 0 && target_tick > (last_tick as f64) + 1e-6 {
+                        (first_tick as f64) + (target_ms_f * (d as f64)) / (1000.0 * (n as f64));
+                    let past_end = match sampling_mode {
+                        VideoSamplingMode::ConstantRatePresentation if duration_known => {
+                            target_tick >= (end_tick_eff as f64) - 1e-6
+                        }
+                        _ => out_idx > 0 && target_tick > (last_tick as f64) + 1e-6,
+                    };
+                    if past_end {
                         reached_past_window = true;
                         break;
                     }
-                    while cursor + 1 < indexed_valid.len()
-                        && (indexed_valid[cursor].1 as f64) < target_tick
-                    {
-                        cursor += 1;
-                    }
-                    let pick = if cursor > 0
-                        && ((indexed_valid[cursor - 1].1 as f64) - target_tick).abs()
-                            <= ((indexed_valid[cursor].1 as f64) - target_tick).abs()
-                    {
-                        indexed_valid[cursor - 1]
-                    } else {
-                        indexed_valid[cursor]
+                    let pick = match sampling_mode {
+                        VideoSamplingMode::ConstantRatePresentation => {
+                            // Hold latest source observation <= target_tick (no future leakage, exact CFR timeline).
+                            while cursor + 1 < indexed_valid.len()
+                                && (indexed_valid[cursor + 1].1 as f64) <= target_tick + 1e-6
+                            {
+                                cursor += 1;
+                            }
+                            indexed_valid[cursor]
+                        }
+                        VideoSamplingMode::UniqueObservations => {
+                            while cursor + 1 < indexed_valid.len()
+                                && (indexed_valid[cursor].1 as f64) < target_tick
+                            {
+                                cursor += 1;
+                            }
+                            if cursor > 0
+                                && ((indexed_valid[cursor - 1].1 as f64) - target_tick).abs()
+                                    <= ((indexed_valid[cursor].1 as f64) - target_tick).abs()
+                            {
+                                indexed_valid[cursor - 1]
+                            } else {
+                                indexed_valid[cursor]
+                            }
+                        }
                     };
-                    exact_selected.push(pick);
+                    exact_selected.push((target_ms_f.round() as i64, pick.0, pick.1, pick.2));
                 }
                 if reached_past_window && hit_probe_budget {
                     coverage_complete = false;
                     coverage_reason = Some("window_budget_exhausted".to_string());
+                } else if !duration_known
+                    && sampling_mode == VideoSamplingMode::ConstantRatePresentation
+                {
+                    coverage_complete = false;
+                    coverage_reason = Some("unknown_stream_duration".to_string());
                 } else if reached_past_window {
                     coverage_complete = true;
                     coverage_reason = Some("eof".to_string());
@@ -707,12 +784,38 @@ pub fn decode_video_streaming_with_mode(
         let mut seen = std::collections::BTreeSet::new();
         exact_selected
             .iter()
-            .copied()
-            .filter(|&(si, _, _)| seen.insert(si))
+            .filter_map(|&(_, si, tick, kf)| {
+                if seen.insert(si) {
+                    Some((si, tick, kf))
+                } else {
+                    None
+                }
+            })
             .collect()
     } else {
         Vec::new()
     };
+
+    // Enforce shared retained memory budget BEFORE spawning / cloning presentation buffers (§4).
+    let map_overhead_bytes = exact_selected
+        .len()
+        .saturating_mul(std::mem::size_of::<(u64, i64)>());
+    if use_exact_select {
+        let planned_count = match sampling_mode {
+            VideoSamplingMode::UniqueObservations => unique_selected.len(),
+            VideoSamplingMode::ConstantRatePresentation => exact_selected.len(),
+        };
+        let planned_retained = planned_count.saturating_mul(frame_bytes);
+        let planned_peak = frame_bytes
+            .saturating_add(planned_retained)
+            .saturating_add(map_overhead_bytes);
+        if planned_peak > opts.max_decoded_bytes {
+            return Err(VideoError::LimitExceeded(format!(
+                "planned retained buffer {planned_peak} bytes exceeds max_decoded_bytes {}",
+                opts.max_decoded_bytes
+            )));
+        }
+    }
 
     let map_spec = format!("0:v:{stream_index}");
     let vf_spec = if use_exact_select {
@@ -935,11 +1038,18 @@ pub fn decode_video_streaming_with_mode(
     }
 
     // Build output packet according to explicit `sampling_mode`, preserving exact source timing
-    // and tri-state keyframe flags on EVERY frame (zero unknown->false fabrication!).
+    // and tri-state keyframe flags on EVERY frame (zero unknown->false fabrication, zero silent zip!).
     let mut frames = Vec::new();
     let mut retained_bytes = 0usize;
     let mut resample_map: Vec<(u64, i64)> = Vec::new();
     if use_exact_select {
+        if raw_unique_frames.len() != unique_selected.len() {
+            return Err(VideoError::InvalidFrame(format!(
+                "decoded frame count mismatch: expected {} unique selected frames, got {}",
+                unique_selected.len(),
+                raw_unique_frames.len()
+            )));
+        }
         let mut by_src_idx: std::collections::BTreeMap<usize, Vec<u8>> =
             std::collections::BTreeMap::new();
         for (&(src_idx, _, _), buf) in unique_selected.iter().zip(raw_unique_frames) {
@@ -948,16 +1058,19 @@ pub fn decode_video_streaming_with_mode(
         match sampling_mode {
             VideoSamplingMode::UniqueObservations => {
                 for &(src_idx, tick, kf_opt) in &unique_selected {
-                    let Some(buf) = by_src_idx.remove(&src_idx) else {
-                        continue;
-                    };
+                    let buf = by_src_idx.remove(&src_idx).ok_or_else(|| {
+                        VideoError::InvalidFrame(format!(
+                            "missing decoded frame for src_idx={src_idx}"
+                        ))
+                    })?;
                     let seq = frames.len() as u64;
-                    let ms = ((tick as f64) * 1000.0 * (src_tb_num as f64) / (src_tb_den as f64))
+                    let src_ms = ((tick as f64) * 1000.0 * (src_tb_num as f64)
+                        / (src_tb_den as f64))
                         .round() as i64;
                     retained_bytes = retained_bytes.saturating_add(buf.len());
                     resample_map.push((seq, tick));
                     frames.push(VideoFramePixel {
-                        pts_ms: opts.pts_offset_ms.saturating_add(ms),
+                        pts_ms: opts.pts_offset_ms.saturating_add(src_ms),
                         frame_seq: seq,
                         keyframe: kf_opt.unwrap_or(false),
                         discontinuity: false,
@@ -967,6 +1080,7 @@ pub fn decode_video_streaming_with_mode(
                         source_ordinal: Some(stream_index),
                         source_frame_index: Some(src_idx),
                         source_pts_tick: Some(tick),
+                        source_pts_ms: Some(opts.pts_offset_ms.saturating_add(src_ms)),
                         pts_offset_ms: opts.pts_offset_ms,
                         keyframe_state: KeyframeState::from_option(kf_opt),
                         timing_quality: TimingQuality::ExactRational,
@@ -976,27 +1090,42 @@ pub fn decode_video_streaming_with_mode(
             }
             VideoSamplingMode::ConstantRatePresentation => {
                 let mut emitted_src = std::collections::BTreeSet::new();
-                for &(src_idx, tick, kf_opt) in &exact_selected {
-                    let Some(buf) = by_src_idx.get(&src_idx).cloned() else {
-                        continue;
-                    };
+                for &(pres_rel_ms, src_idx, tick, kf_opt) in &exact_selected {
+                    let buf = by_src_idx.get(&src_idx).ok_or_else(|| {
+                        VideoError::InvalidFrame(format!(
+                            "missing decoded frame for src_idx={src_idx}"
+                        ))
+                    })?;
+                    let next_peak = frame_bytes
+                        .saturating_add(retained_bytes)
+                        .saturating_add(buf.len())
+                        .saturating_add(map_overhead_bytes);
+                    if next_peak > opts.max_decoded_bytes {
+                        return Err(VideoError::LimitExceeded(format!(
+                            "expanded presentation bytes {next_peak} exceed max_decoded_bytes {}",
+                            opts.max_decoded_bytes
+                        )));
+                    }
+                    let buf_clone = buf.clone();
                     let is_dup = !emitted_src.insert(src_idx);
                     let seq = frames.len() as u64;
-                    let ms = ((tick as f64) * 1000.0 * (src_tb_num as f64) / (src_tb_den as f64))
+                    let src_ms = ((tick as f64) * 1000.0 * (src_tb_num as f64)
+                        / (src_tb_den as f64))
                         .round() as i64;
-                    retained_bytes = retained_bytes.saturating_add(buf.len());
+                    retained_bytes = retained_bytes.saturating_add(buf_clone.len());
                     resample_map.push((seq, tick));
                     frames.push(VideoFramePixel {
-                        pts_ms: opts.pts_offset_ms.saturating_add(ms),
+                        pts_ms: opts.pts_offset_ms.saturating_add(pres_rel_ms),
                         frame_seq: seq,
                         keyframe: kf_opt.unwrap_or(false),
                         discontinuity: false,
                         width: opts.width,
                         height: opts.height,
-                        rgba: buf,
+                        rgba: buf_clone,
                         source_ordinal: Some(stream_index),
                         source_frame_index: Some(src_idx),
                         source_pts_tick: Some(tick),
+                        source_pts_ms: Some(opts.pts_offset_ms.saturating_add(src_ms)),
                         pts_offset_ms: opts.pts_offset_ms,
                         keyframe_state: KeyframeState::from_option(kf_opt),
                         timing_quality: TimingQuality::ExactRational,
@@ -1023,6 +1152,7 @@ pub fn decode_video_streaming_with_mode(
                 source_ordinal: Some(stream_index),
                 source_frame_index: None,
                 source_pts_tick: None,
+                source_pts_ms: None,
                 pts_offset_ms: opts.pts_offset_ms,
                 keyframe_state: KeyframeState::Unknown,
                 timing_quality: TimingQuality::Unknown,
@@ -1032,7 +1162,9 @@ pub fn decode_video_streaming_with_mode(
     }
 
     let usage = ResourceUsage {
-        peak_buffer_bytes: frame_bytes.saturating_add(retained_bytes),
+        peak_buffer_bytes: frame_bytes
+            .saturating_add(retained_bytes)
+            .saturating_add(map_overhead_bytes),
         scratch_buffer_bytes: frame_bytes,
         retained_frame_bytes: retained_bytes,
         total_bytes_read: total_bytes,
@@ -1050,6 +1182,8 @@ pub fn decode_video_streaming_with_mode(
         probe_windows,
         source_frames_probed,
         timing_quality,
+        duration_known,
+        map_overhead_bytes,
     };
     Ok((
         VideoClipPacket {
@@ -1071,6 +1205,7 @@ pub fn decode_video_streaming_with_mode(
             source_time_base_num: src_tb_num,
             source_time_base_den: src_tb_den,
             timing_quality,
+            duration_known,
             ..Default::default()
         },
         usage,

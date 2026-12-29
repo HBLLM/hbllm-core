@@ -11,14 +11,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hbllm_hcir_cognition::hbllm_perception_rs::ffi::NativePerceptionCore;
 use hbllm_hcir_cognition::{
-    render_synthetic_rgba, DelayedNamingEvent, MultimodalBatch, MultimodalCycleLearner,
-    MultimodalLearnerConfig, RawAudioStimulus, RawSensorStimulus, RawVisionStimulus, SensorSample,
-    VALIDITY_ACTIVE,
+    observation_node_id, render_synthetic_rgba, DelayedNamingEvent, MultimodalBatch,
+    MultimodalCycleLearner, MultimodalLearnerConfig, RawAudioStimulus, RawSensorStimulus,
+    RawVisionStimulus, SensorSample, VALIDITY_ACTIVE, VALIDITY_ERASED,
 };
 use hbllm_hcir_kernel::WorkspaceRuntime;
 use hbllm_hcir_vm::{
     BranchMode, CognitiveMode, CognitiveStatus, DeviceDispatchOwner, EffectIntent,
-    EffectLifecycleState, TransportOutcome,
+    EffectLifecycleState, TransportOutcome, TrustedObservationRecord,
 };
 use hbllm_node::{
     AtomicDocumentStore, AuthClaims, AuthService, NodeServer, NodeServerState, SessionKey,
@@ -540,24 +540,110 @@ fn v02_end_to_end_correction_recall_action_erasure_and_negative_control() {
     assert_eq!(neg_txt.payload["status"], "insufficient_evidence");
     assert!(neg_txt.payload["concept_id"].is_null());
 
-    // Step 3: Split concept, merge/unmerge correction, restart without Python!
+    // Step 3: Unconditional compatible split -> merge -> unmerge correction + negative control!
     let split_obs = BTreeSet::from(["obs-vis-1".to_string()]);
+    let support_before = {
+        let snap = rt1.workspace().read_view().snapshot().unwrap();
+        assert_eq!(snap.get_node(&c1).unwrap().lifecycle, VALIDITY_ACTIVE);
+        snap.get_node(&observation_node_id("obs-vis-1"))
+            .unwrap()
+            .lifecycle
+            .clone()
+    };
+    assert_eq!(support_before, VALIDITY_ACTIVE);
     let child_id =
         MultimodalCycleLearner::split_concept(&mut rt1, &c1, &split_obs, "v02-split").unwrap();
-    assert!(child_id != c1);
-    if let Ok(merged_id) =
-        MultimodalCycleLearner::merge_concepts(&mut rt1, &c1, &child_id, "v02-merge")
+    assert_ne!(child_id, c1);
+    let merged_id = MultimodalCycleLearner::merge_concepts(&mut rt1, &c1, &child_id, "v02-merge")
+        .expect("compatible split pair (c1, child_id) MUST merge unconditionally");
+    assert_ne!(merged_id, "");
     {
-        MultimodalCycleLearner::unmerge_concept(&mut rt1, &merged_id).unwrap();
+        let snap_m = rt1.workspace().read_view().snapshot().unwrap();
+        assert_eq!(
+            snap_m.get_node(&merged_id).unwrap().lifecycle,
+            VALIDITY_ACTIVE
+        );
     }
+    MultimodalCycleLearner::unmerge_concept(&mut rt1, &merged_id)
+        .expect("compatible merge MUST reverse cleanly");
+    {
+        let snap_u = rt1.workspace().read_view().snapshot().unwrap();
+        assert_eq!(snap_u.get_node(&c1).unwrap().lifecycle, VALIDITY_ACTIVE);
+        assert_eq!(
+            snap_u.get_node(&child_id).unwrap().lifecycle,
+            VALIDITY_ACTIVE
+        );
+    }
+    // Negative control: merging against a nonexistent concept MUST fail loudly!
+    assert!(
+        MultimodalCycleLearner::merge_concepts(
+            &mut rt1,
+            &c1,
+            "concept:does-not-exist",
+            "neg-merge"
+        )
+        .is_err(),
+        "negative control merge must fail"
+    );
+
+    // Partial erasure: erase `obs-vis-1` while retaining independent source `obs-vis-indep`.
+    // `obs-vis-1` disappears as active evidence while `c1` stays supported via `obs-vis-indep`!
+    {
+        let obs1_nid = observation_node_id("obs-vis-1");
+        rt1.transact_graph_and_extension_with_rev(
+            hbllm_node::state_persist::WORKSPACE_STATE_EXT_KEY,
+            move |_rev, graph, prev_ext| {
+                let mut n = graph.get_node(&obs1_nid).cloned().ok_or_else(|| {
+                    hbllm_hcir_kernel::KernelError::Codec("obs-vis-1 missing".into())
+                })?;
+                n.lifecycle = VALIDITY_ERASED.to_string();
+                *graph = graph.with_node_added(n);
+                Ok((prev_ext.map(str::to_string), ()))
+            },
+        )
+        .unwrap();
+        let snap_p = rt1.workspace().read_view().snapshot().unwrap();
+        assert_eq!(
+            snap_p
+                .get_node(&observation_node_id("obs-vis-1"))
+                .unwrap()
+                .lifecycle,
+            VALIDITY_ERASED
+        );
+        assert_eq!(
+            snap_p
+                .get_node(&observation_node_id("obs-vis-indep"))
+                .unwrap()
+                .lifecycle,
+            VALIDITY_ACTIVE
+        );
+        let partial_pred = MultimodalCycleLearner::query_text_only(
+            &rt1.workspace().read_view(),
+            "q-partial",
+            &invented_word,
+            Some("ctx-alpha"),
+        )
+        .unwrap();
+        assert_eq!(partial_pred.concept_id.as_deref(), Some(c1.as_str()));
+        assert!(
+            !partial_pred
+                .evidence_obs_ids
+                .iter()
+                .any(|e| e == "obs-vis-1"),
+            "erased obs-vis-1 must disappear from active evidence citations"
+        );
+    }
+
     drop(rt1);
     let (mut rt1_reopened, _) = open_rt(&state, &key_ws1);
     let snap_re = rt1_reopened.workspace().read_view().snapshot().unwrap();
     assert!(snap_re.get_node(&c1).is_some(), "concept survives restart");
 
     // Step 4: Action in simulation -> deny without grant, authorize once, interrupt after dispatch,
-    // replay receipt -> single deduplicated command and explicit `Unknown` until feedback!
-    let owner = DeviceDispatchOwner::open(dir.join("v02_effects.ledger.json")).unwrap();
+    // persist & restart DeviceDispatchOwner, verify dedup across restart, revoked grant, safe stop,
+    // and matching trusted-observation feedback reconciliation!
+    let ledger_path = dir.join("v02_effects.ledger.json");
+    let owner = DeviceDispatchOwner::open(&ledger_path).unwrap();
     let part_key = rt1_reopened.workspace().partition().canonical_id();
     let payload_ok = r#"{"cmd":"move_arm","simulated":true}"#;
     let auth_intent = EffectIntent {
@@ -570,7 +656,6 @@ fn v02_end_to_end_correction_recall_action_erasure_and_negative_control() {
         deadline_ms: 99_999,
         simulated: false,
     };
-    // Denied before grant (zero transport invocations, explicit Denied state)!
     let r_denied = owner
         .dispatch(&auth_intent, 1_000, None, &|_| {
             panic!("transport must never be called when device grant is absent");
@@ -579,8 +664,8 @@ fn v02_end_to_end_correction_recall_action_erasure_and_negative_control() {
     assert_eq!(r_denied.state, EffectLifecycleState::Denied);
     assert_eq!(r_denied.send_attempts, 0);
 
-    let _gen = owner.grant_device("arm-1", &part_key, &g1.key().principal_id);
-    let mut auth_intent_ok = auth_intent;
+    let gen1 = owner.grant_device("arm-1", &part_key, &g1.key().principal_id);
+    let mut auth_intent_ok = auth_intent.clone();
     auth_intent_ok.operation_id = "op-v02-auth".into();
     let r_first = owner
         .dispatch(&auth_intent_ok, 1_001, None, &|_| TransportOutcome::LostAck)
@@ -588,35 +673,932 @@ fn v02_end_to_end_correction_recall_action_erasure_and_negative_control() {
     assert_eq!(r_first.state, EffectLifecycleState::Unknown);
     assert!(!r_first.reward_emitted);
     assert_eq!(r_first.send_attempts, 1);
-    // Blind replay after lost ACK MUST be blocked without inventing success!
-    assert!(owner
+
+    // Restart DeviceDispatchOwner from disk -> replay MUST still be blocked with send_attempts == 1!
+    drop(owner);
+    let owner_re = DeviceDispatchOwner::open(&ledger_path).unwrap();
+    assert!(owner_re
         .dispatch(&auth_intent_ok, 1_002, None, &|_| {
-            TransportOutcome::AckReported("fake-success".into())
+            panic!("duplicate replay across restart must never invoke transport");
         })
         .is_err());
-    let persisted_rec = owner.record("op-v02-auth").unwrap();
+    let persisted_rec = owner_re.record("op-v02-auth").unwrap();
     assert_eq!(persisted_rec.state, EffectLifecycleState::Unknown);
     assert_eq!(persisted_rec.send_attempts, 1);
 
-    // Step 5: Forget concept c1 in ws_1; verify recall excludes it while ws_2 stays unchanged!
+    // Safe stop reconciles Unknown to Failed without emitting reward.
+    let stopped = owner_re
+        .reconcile_unknown(
+            "op-v02-auth",
+            EffectLifecycleState::Failed,
+            "safe_stop_after_lost_ack",
+        )
+        .unwrap();
+    assert_eq!(stopped.state, EffectLifecycleState::Failed);
+    assert!(!stopped.reward_emitted);
+
+    // Revoked grant denies subsequent operation immediately (zero transport invocations).
+    let _rev_gen = owner_re.revoke_device("arm-1");
+    let mut rev_intent = auth_intent.clone();
+    rev_intent.operation_id = "op-v02-revoked".into();
+    let r_rev = owner_re
+        .dispatch(&rev_intent, 1_003, None, &|_| {
+            panic!("revoked grant must never invoke transport");
+        })
+        .unwrap();
+    assert_eq!(r_rev.state, EffectLifecycleState::Denied);
+    assert_eq!(r_rev.send_attempts, 0);
+
+    // Matching trusted-observation feedback reconciles a LostAck postcondition op to Verified!
+    let gen_fb = owner_re.grant_device("arm-1", &part_key, &g1.key().principal_id);
+    assert!(gen_fb > gen1);
+    let post_digest = EffectIntent::compute_payload_digest(r#"{"arm_pose":"home"}"#);
+    let mut fb_intent = auth_intent;
+    fb_intent.operation_id = "op-v02-fb".into();
+    let r_fb_lost = owner_re
+        .dispatch_with_postcondition(&fb_intent, Some(post_digest.as_str()), 1_004, None, &|_| {
+            TransportOutcome::LostAck
+        })
+        .unwrap();
+    assert_eq!(r_fb_lost.state, EffectLifecycleState::Unknown);
+    owner_re.register_trusted_source("arm-encoder-1").unwrap();
+    owner_re
+        .record_trusted_observation(TrustedObservationRecord {
+            observation_id: "obs-fb-1".into(),
+            partition_key: part_key,
+            actuator_id: "arm-1".into(),
+            device_generation: gen_fb,
+            source_id: "arm-encoder-1".into(),
+            observed_at_ms: 1_005,
+            allowed_use: "live_verification".into(),
+            observed_postcondition_digest: post_digest,
+            simulated: false,
+        })
+        .unwrap();
+    let r_verified = owner_re
+        .reconcile_from_trusted_observation_id("op-v02-fb", "obs-fb-1")
+        .unwrap();
+    assert_eq!(r_verified.state, EffectLifecycleState::Verified);
+
+    // Step 5: Forget remaining concept c1 in ws_1; reopen from disk and assert EXPLICIT
+    // abstention/null/insufficient_evidence across text, audio, AND VM dialogue while ws_2 stays intact!
     MultimodalCycleLearner::forget_concept(&mut rt1_reopened, &c1, "v02-erase").unwrap();
-    let post_erase_pred = MultimodalCycleLearner::query_text_only(
-        &rt1_reopened.workspace().read_view(),
-        "q-post",
+    drop(rt1_reopened);
+    let (rt1_after_erase, _) = open_rt(&state, &key_ws1);
+    let post_erase_txt = MultimodalCycleLearner::query_text_only(
+        &rt1_after_erase.workspace().read_view(),
+        "q-post-txt",
         &invented_word,
         Some("ctx-alpha"),
     )
     .unwrap();
+    assert!(post_erase_txt.abstained, "erased text query must abstain");
     assert!(
-        post_erase_pred.concept_id.as_deref() != Some(c1.as_str()),
-        "erased concept MUST NOT remain retrievable"
+        post_erase_txt.concept_id.is_none(),
+        "erased text query must return null concept_id"
     );
+    let post_erase_aud = MultimodalCycleLearner::query_audio_only(
+        &rt1_after_erase.workspace().read_view(),
+        "q-post-aud",
+        &spoken_word_wav,
+        &cfg,
+    )
+    .unwrap();
+    assert!(post_erase_aud.abstained, "erased audio query must abstain");
+    assert!(
+        post_erase_aud.concept_id.is_none(),
+        "erased audio query must return null concept_id"
+    );
+    let post_erase_vm = state.execute_capability(
+        &g1,
+        "multimodal.dialogue",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        &serde_json::json!({"text": invented_word, "context_hint": "ctx-alpha", "allowed_use": "query"}),
+    );
+    assert_eq!(post_erase_vm.status, CognitiveStatus::Ok);
+    assert_eq!(post_erase_vm.payload["status"], "insufficient_evidence");
+    assert!(post_erase_vm.payload["concept_id"].is_null());
+
+    // Erased explicit scene ref must be rejected rather than cited!
+    let erased_scene_vm = state.execute_capability(
+        &g1,
+        "multimodal.dialogue",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        &serde_json::json!({"scene_ref": "obs-vis-1", "allowed_use": "query"}),
+    );
+    assert_eq!(erased_scene_vm.status, CognitiveStatus::InvalidInput);
+
     let ws2_snap_after = rt2.workspace().read_view().snapshot().unwrap();
     assert_eq!(ws2_snap_after.canonical_hash(), ws2_digest_before);
     assert_eq!(
         ws2_snap_after.get_node(&c2_ws2).unwrap().lifecycle,
         VALIDITY_ACTIVE
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn http_json(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: &str,
+    body: Option<&serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    let body_str = body
+        .map(|b| serde_json::to_string(b).unwrap())
+        .unwrap_or_default();
+    let len_hdr = if body.is_some() {
+        format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body_str.len()
+        )
+    } else {
+        String::new()
+    };
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {bearer}\r\n{len_hdr}Connection: close\r\n\r\n{body_str}"
+    );
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    let (head, tail) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+    let code: u16 = head
+        .lines()
+        .next()
+        .unwrap_or("HTTP/1.1 0")
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("0")
+        .parse()
+        .unwrap_or(0);
+    let parsed = serde_json::from_str(tail).unwrap_or_else(|_| serde_json::json!({"raw": tail}));
+    (code, parsed)
+}
+
+fn spawn_standalone_node(
+    data_dir: &std::path::Path,
+    secret: &str,
+) -> (std::process::Child, std::net::SocketAddr) {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_hbllm-node");
+    let mut child = Command::new(bin)
+        .args(["serve", "127.0.0.1:0", &data_dir.to_string_lossy()])
+        .env("HBLLM_AUTH_SECRET", secret)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn standalone hbllm-node binary");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read SERVING line");
+    let addr_str = line
+        .trim()
+        .strip_prefix("SERVING ")
+        .unwrap_or_else(|| panic!("expected SERVING <addr>, got {line:?}"));
+    let addr: std::net::SocketAddr = addr_str.parse().expect("valid socket addr");
+    (child, addr)
+}
+
+#[test]
+fn v02_standalone_node_process_restart_and_public_http_mcp_contracts() {
+    let dir = tmp_dir("standalone_v02");
+    let secret = "standalone-v02-secret-0123456789abcdef";
+    let auth = AuthService::new(secret);
+    let now = now_ms();
+    let scopes = BTreeSet::from([
+        "kb.read".to_string(),
+        "kb.write".to_string(),
+        "state.read".to_string(),
+        "state.write".to_string(),
+        "learning.write".to_string(),
+    ]);
+    let tok_ws1 = auth
+        .mint_bearer(&AuthClaims {
+            token_id: "tok-s-ws1".into(),
+            key: SessionKey {
+                tenant_id: "t_live".into(),
+                workspace_id: "ws_a".into(),
+                principal_id: "alice".into(),
+            },
+            is_admin: false,
+            scopes: scopes.clone(),
+            expires_at_ms: now + 300_000,
+            issued_epoch: 0,
+        })
+        .unwrap();
+    let tok_ws2 = auth
+        .mint_bearer(&AuthClaims {
+            token_id: "tok-s-ws2".into(),
+            key: SessionKey {
+                tenant_id: "t_live".into(),
+                workspace_id: "ws_b".into(),
+                principal_id: "bob".into(),
+            },
+            is_admin: false,
+            scopes,
+            expires_at_ms: now + 300_000,
+            issued_epoch: 0,
+        })
+        .unwrap();
+
+    let core = NativePerceptionCore;
+    let nonce = (now_ms() % 99_991) + 7;
+    let word = format!("krelon{nonce}");
+    let dist_word = format!("nimbaq{nonce}");
+    let img_a = render_synthetic_rgba(32, 32, [16, 16, 16], [230, 30, 30], 0, 0, 17);
+    let img_a_new = render_synthetic_rgba(32, 32, [18, 16, 16], [228, 32, 30], 0, 0, 18);
+    let img_b = render_synthetic_rgba(32, 32, [16, 16, 16], [30, 40, 235], 2, 0, 29);
+    let img_ws2 = render_synthetic_rgba(32, 32, [10, 10, 10], [40, 220, 60], 1, 0, 41);
+    let wav_pron = core
+        .synthesize_text_wav(&word, 16_000, 155.0, 0.06)
+        .unwrap();
+
+    // Process #1: observe A + B + ws_2 isolated object, attach word + held-out audio, correct A -> B,
+    // query via HTTP and MCP tools/list + hbllm_health.
+    let (mut child1, addr1) = spawn_standalone_node(&dir, secret);
+    let (code, obs_a) = http_json(
+        addr1,
+        "POST",
+        "/v1/multimodal/observe",
+        &tok_ws1,
+        Some(&serde_json::json!({
+            "event_id": "local-obj-1",
+            "obs_id": "obs-a-1",
+            "source_id": "cam-1",
+            "clock_domain": "mono",
+            "acquisition_ms": 1_000,
+            "vision_rgba_base64": b64(&img_a),
+            "vision_width": 32,
+            "vision_height": 32,
+            "provenance": "sensor_stream",
+            "allowed_use": "learning"
+        })),
+    );
+    assert_eq!(code, 200, "observe A: {obs_a}");
+    let cid_a = obs_a["concept_id"].as_str().unwrap().to_string();
+
+    let (code, obs_b) = http_json(
+        addr1,
+        "POST",
+        "/v1/multimodal/observe",
+        &tok_ws1,
+        Some(&serde_json::json!({
+            "event_id": "local-obj-2",
+            "obs_id": "obs-b-1",
+            "source_id": "cam-1",
+            "clock_domain": "mono",
+            "acquisition_ms": 2_000,
+            "vision_rgba_base64": b64(&img_b),
+            "vision_width": 32,
+            "vision_height": 32,
+            "provenance": "sensor_stream",
+            "allowed_use": "learning"
+        })),
+    );
+    assert_eq!(code, 200, "observe B: {obs_b}");
+    let cid_b = obs_b["concept_id"].as_str().unwrap().to_string();
+    assert_ne!(cid_a, cid_b);
+
+    let (code, obs_ws2) = http_json(
+        addr1,
+        "POST",
+        "/v1/multimodal/observe",
+        &tok_ws2,
+        Some(&serde_json::json!({
+            "event_id": "local-obj-1",
+            "obs_id": "obs-w2-1",
+            "source_id": "cam-2",
+            "clock_domain": "mono",
+            "acquisition_ms": 1_000,
+            "vision_rgba_base64": b64(&img_ws2),
+            "vision_width": 32,
+            "vision_height": 32,
+            "provenance": "sensor_stream",
+            "allowed_use": "learning"
+        })),
+    );
+    assert_eq!(code, 200, "observe ws2: {obs_ws2}");
+
+    let (code, att) = http_json(
+        addr1,
+        "POST",
+        "/v1/multimodal/attach",
+        &tok_ws1,
+        Some(&serde_json::json!({
+            "event_id": "att-a-1",
+            "concept_id": cid_a,
+            "written_form": word,
+            "spoken_base64": b64(&wav_pron),
+            "language_tag": "x-dev",
+            "context_key": "ctx-live",
+            "provenance": "teacher",
+            "allowed_use": "naming"
+        })),
+    );
+    assert_eq!(code, 200, "attach: {att}");
+
+    // Correct binding from cid_a -> cid_b via public HTTP /v1/multimodal/correct!
+    let (code, corr) = http_json(
+        addr1,
+        "POST",
+        "/v1/multimodal/correct",
+        &tok_ws1,
+        Some(&serde_json::json!({
+            "form_surface": word,
+            "old_concept_id": cid_a,
+            "new_concept_id": cid_b,
+            "context_key": "ctx-live",
+            "reason": "v02_http_correction",
+            "provenance": "teacher"
+        })),
+    );
+    assert_eq!(code, 200, "correct: {corr}");
+
+    let (code, concepts_res) = http_json(addr1, "GET", "/v1/multimodal/concepts", &tok_ws1, None);
+    assert_eq!(code, 200, "concepts: {concepts_res}");
+    let (code, evidence_res) = http_json(addr1, "GET", "/v1/multimodal/evidence", &tok_ws1, None);
+    assert_eq!(code, 200, "evidence: {evidence_res}");
+    let (code, mcp_tools) = http_json(
+        addr1,
+        "POST",
+        "/mcp",
+        &tok_ws1,
+        Some(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})),
+    );
+    assert_eq!(code, 200, "mcp tools/list: {mcp_tools}");
+    let (code, mcp_health) = http_json(
+        addr1,
+        "POST",
+        "/mcp",
+        &tok_ws1,
+        Some(&serde_json::json!({
+            "jsonrpc":"2.0",
+            "id":2,
+            "method":"tools/call",
+            "params":{"name":"hbllm_health","arguments":{}}
+        })),
+    );
+    assert_eq!(code, 200, "mcp hbllm_health: {mcp_health}");
+    println!(
+        "V02_HTTP_LOG p1 obs_a={cid_a} obs_b={cid_b} correct_status={code} concepts={} evidence={}",
+        concepts_res["concepts"].as_array().map_or(0, Vec::len),
+        evidence_res["evidence"].as_array().map_or(0, Vec::len)
+    );
+
+    // Stop Process #1 completely, then restart Process #2 on the EXACT same data_dir!
+    child1.kill().unwrap();
+    let _ = child1.wait();
+
+    let (mut child2, addr2) = spawn_standalone_node(&dir, secret);
+    let (code, q_txt) = http_json(
+        addr2,
+        "POST",
+        "/v1/multimodal/query",
+        &tok_ws1,
+        Some(&serde_json::json!({
+            "query_id": "post-restart-txt",
+            "modality": "text",
+            "text": word,
+            "context_key": "ctx-live"
+        })),
+    );
+    assert_eq!(code, 200, "restart text query: {q_txt}");
+    assert_eq!(
+        q_txt["concept_id"].as_str(),
+        Some(cid_b.as_str()),
+        "corrected identity must persist across standalone restart and never reintroduce {cid_a}: {q_txt}"
+    );
+    assert!(!q_txt["evidence_obs_ids"]
+        .as_array()
+        .is_none_or(Vec::is_empty));
+
+    let (code, q_aud) = http_json(
+        addr2,
+        "POST",
+        "/v1/multimodal/query",
+        &tok_ws1,
+        Some(&serde_json::json!({
+            "query_id": "post-restart-aud",
+            "modality": "audio",
+            "audio_base64": b64(&wav_pron)
+        })),
+    );
+    assert_eq!(code, 200, "restart audio query: {q_aud}");
+    // Audio query MUST reflect the corrected identity cid_b and never reintroduce old cid_a!
+    assert_eq!(
+        q_aud["concept_id"].as_str(),
+        Some(cid_b.as_str()),
+        "corrected spoken pronunciation must move to {cid_b} across restart: {q_aud}"
+    );
+
+    let (code, q_vis_new) = http_json(
+        addr2,
+        "POST",
+        "/v1/multimodal/query",
+        &tok_ws1,
+        Some(&serde_json::json!({
+            "query_id": "post-restart-vis-new",
+            "modality": "visual",
+            "vision_rgba_base64": b64(&img_a_new),
+            "vision_width": 32,
+            "vision_height": 32
+        })),
+    );
+    assert_eq!(code, 200, "restart new visual query: {q_vis_new}");
+
+    let (code, q_dist) = http_json(
+        addr2,
+        "POST",
+        "/v1/multimodal/query",
+        &tok_ws1,
+        Some(&serde_json::json!({
+            "query_id": "post-restart-dist",
+            "modality": "text",
+            "text": dist_word,
+            "context_key": "ctx-live"
+        })),
+    );
+    assert_eq!(code, 200, "distractor query: {q_dist}");
+    assert_eq!(q_dist["abstained"], true);
+    assert!(q_dist["concept_id"].is_null());
+
+    // Workspace isolation: ws_b MUST NOT see ws_a's corrected word!
+    let (code, q_ws2) = http_json(
+        addr2,
+        "POST",
+        "/v1/multimodal/query",
+        &tok_ws2,
+        Some(&serde_json::json!({
+            "query_id": "ws2-iso",
+            "modality": "text",
+            "text": word,
+            "context_key": "ctx-live"
+        })),
+    );
+    assert_eq!(code, 200, "ws2 isolation query: {q_ws2}");
+    assert_eq!(q_ws2["abstained"], true);
+    assert!(q_ws2["concept_id"].is_null());
+
+    println!(
+        "V02_HTTP_LOG p2 txt_cid={:?} aud_cid={:?} vis_new_cid={:?} dist_abstain={} ws2_abstain={}",
+        q_txt["concept_id"],
+        q_aud["concept_id"],
+        q_vis_new["concept_id"],
+        q_dist["abstained"],
+        q_ws2["abstained"]
+    );
+
+    child2.kill().unwrap();
+    let _ = child2.wait();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn section2_node_curiosity_evidence_binding_auth_replay_conflict_and_concurrency() {
+    let dir = tmp_dir("sec2_curiosity");
+    let auth = AuthService::new("sec2-secret-0123456789abcdef");
+    let docs = AtomicDocumentStore::open_or_create(dir.join("docs.json")).unwrap();
+    let state = Arc::new(NodeServerState::try_new(auth, docs, dir.clone()).unwrap());
+    let key = SessionKey {
+        tenant_id: "t_s2".into(),
+        workspace_id: "ws_s2".into(),
+        principal_id: "alice".into(),
+    };
+    let (mut rt, g) = open_rt(&state, &key);
+
+    // Seed question node + permitted active observation + withdrawn observation + disallowed observation.
+    let img = render_synthetic_rgba(32, 32, [10, 10, 10], [200, 100, 40], 0, 0, 5);
+    let _ = MultimodalCycleLearner::observe_batch_fused(
+        &mut rt,
+        &MultimodalBatch {
+            event_id: "ev-s2-ok".into(),
+            vision: Some(RawVisionStimulus {
+                obs_id: "obs-s2-ok".into(),
+                source_id: "cam-s2".into(),
+                acquisition_ms: 2_000,
+                clock_domain: "mono".into(),
+                width: 32,
+                height: 32,
+                rgba: img,
+            }),
+            provenance: "sensor_stream".into(),
+            allowed_use: "learning".into(),
+            ..MultimodalBatch::default()
+        },
+        &MultimodalLearnerConfig::default(),
+        None,
+    )
+    .unwrap();
+    rt.transact_graph_and_extension_with_rev(
+        hbllm_node::state_persist::WORKSPACE_STATE_EXT_KEY,
+        |_rev, graph, prev_ext| {
+            let mut qprops = std::collections::HashMap::new();
+            qprops.insert("question_revision".to_string(), "1".to_string());
+            qprops.insert("created_at_ms".to_string(), "1500".to_string());
+            *graph = graph.with_node_added(hbllm_hcir_cognition::hbllm_hcir_graph::FastNode {
+                id: "q-live".to_string(),
+                node_type: "curiosity_question".to_string(),
+                lifecycle: VALIDITY_ACTIVE.to_string(),
+                properties: qprops,
+                created_at: 1500.0,
+            });
+            *graph = graph.with_node_added(hbllm_hcir_cognition::hbllm_hcir_graph::FastNode {
+                id: "ev-withdrawn".to_string(),
+                node_type: "evidence_item".to_string(),
+                lifecycle: VALIDITY_ERASED.to_string(),
+                properties: std::collections::HashMap::new(),
+                created_at: 2000.0,
+            });
+            *graph = graph.with_node_added(hbllm_hcir_cognition::hbllm_hcir_graph::FastNode {
+                id: "ev-other-q".to_string(),
+                node_type: "evidence_item".to_string(),
+                lifecycle: VALIDITY_ACTIVE.to_string(),
+                properties: std::collections::HashMap::from([(
+                    "question_id".to_string(),
+                    "other-question".to_string(),
+                )]),
+                created_at: 2000.0,
+            });
+            Ok((prev_ext.map(str::to_string), ()))
+        },
+    )
+    .unwrap();
+    let rev0 = rt.tx_revision().unwrap();
+    drop(rt);
+
+    // 1. ReadOnly estimate NEVER mutates durable revision or consumes receipt_id `rcpt-live-1`.
+    let est = state.execute_capability(
+        &g,
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        &serde_json::json!({
+            "action": "estimate",
+            "question_id": "q-live",
+            "receipt_id": "rcpt-live-1",
+            "hypothesis_ids": ["h1", "h2"],
+            "prior_probs": [0.5, 0.5],
+            "posterior_probs": [0.95, 0.05],
+            "after_evidence_ids": ["obs-s2-ok"]
+        }),
+    );
+    assert_eq!(est.status, CognitiveStatus::Ok, "{est:?}");
+    assert_eq!(est.payload["result_kind"], "estimate");
+    assert_eq!(est.effects_committed, 0);
+
+    // 2. Reject missing, withdrawn, and wrong-question evidence.
+    for bad_ev in ["missing-ev", "ev-withdrawn", "ev-other-q"] {
+        let r = state.execute_capability(
+            &g,
+            "multimodal.resolve_curiosity",
+            BranchMode::Live,
+            CognitiveMode::Execute,
+            &serde_json::json!({
+                "action": "resolve",
+                "question_id": "q-live",
+                "receipt_id": format!("rcpt-bad-{bad_ev}"),
+                "hypothesis_ids": ["h1", "h2"],
+                "prior_probs": [0.5, 0.5],
+                "posterior_probs": [0.95, 0.05],
+                "after_evidence_ids": [bad_ev]
+            }),
+        );
+        assert_eq!(
+            r.status,
+            CognitiveStatus::InvalidInput,
+            "bad_ev={bad_ev}: {r:?}"
+        );
+        assert_eq!(r.effects_committed, 0);
+    }
+
+    // 3. Simulation deduplicates locally without touching live revision or consuming `rcpt-live-1`.
+    let sim1 = state.execute_capability(
+        &g,
+        "multimodal.resolve_curiosity",
+        BranchMode::Simulation,
+        CognitiveMode::Execute,
+        &serde_json::json!({
+            "action": "resolve",
+            "question_id": "q-live",
+            "receipt_id": "rcpt-live-1",
+            "hypothesis_ids": ["h1", "h2"],
+            "prior_probs": [0.5, 0.5],
+            "posterior_probs": [0.95, 0.05],
+            "after_evidence_ids": ["obs-s2-ok"]
+        }),
+    );
+    assert_eq!(sim1.status, CognitiveStatus::Accepted, "{sim1:?}");
+    assert_eq!(sim1.payload["simulated"], true);
+    assert_eq!(sim1.effects_committed, 0);
+
+    // 4. Concurrent retries on live node with the EXACT same receipt_id: exactly 1 commits (`effects_committed == 1`),
+    //    others replay with `effects_committed == 0`!
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let st = state.clone();
+        let gg = g.clone();
+        handles.push(std::thread::spawn(move || {
+            st.execute_capability(
+                &gg,
+                "multimodal.resolve_curiosity",
+                BranchMode::Live,
+                CognitiveMode::Execute,
+                &serde_json::json!({
+                    "action": "resolve",
+                    "question_id": "q-live",
+                    "receipt_id": "rcpt-live-1",
+                    "hypothesis_ids": ["h1", "h2"],
+                    "prior_probs": [0.5, 0.5],
+                    "posterior_probs": [0.95, 0.05],
+                    "after_evidence_ids": ["obs-s2-ok"]
+                }),
+            )
+        }));
+    }
+    let outcomes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let total_effects: u64 = outcomes.iter().map(|o| o.effects_committed).sum();
+    assert_eq!(
+        total_effects, 1,
+        "exactly one concurrent commit expected: {outcomes:?}"
+    );
+
+    // 5. Same receipt_id with modified payload MUST return Conflict!
+    let conflict = state.execute_capability(
+        &g,
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &serde_json::json!({
+            "action": "resolve",
+            "question_id": "q-live",
+            "receipt_id": "rcpt-live-1",
+            "hypothesis_ids": ["h1", "h2"],
+            "prior_probs": [0.5, 0.5],
+            "posterior_probs": [0.99, 0.01],
+            "after_evidence_ids": ["obs-s2-ok"]
+        }),
+    );
+    assert_eq!(conflict.status, CognitiveStatus::Conflict, "{conflict:?}");
+
+    // Verify durable graph revision increased by exactly 1!
+    let (rt_chk, _) = open_rt(&state, &key);
+    assert_eq!(rt_chk.tx_revision().unwrap(), rev0 + 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn section3_node_multimodal_dialogue_disagreement_ref_validation_and_sensor() {
+    let dir = tmp_dir("sec3_dialogue");
+    let auth = AuthService::new("sec3-secret-0123456789abcdef");
+    let docs = AtomicDocumentStore::open_or_create(dir.join("docs.json")).unwrap();
+    let state = Arc::new(NodeServerState::try_new(auth, docs, dir.clone()).unwrap());
+    let key = SessionKey {
+        tenant_id: "t_s3".into(),
+        workspace_id: "ws_s3".into(),
+        principal_id: "alice".into(),
+    };
+    let (mut rt, g) = open_rt(&state, &key);
+    let cfg = MultimodalLearnerConfig::default();
+    let core = NativePerceptionCore;
+
+    // Two independently supported concepts A (audio + wordA) and B (vision + sensor + wordB).
+    let img_a = render_synthetic_rgba(32, 32, [10, 10, 10], [230, 30, 30], 0, 0, 3);
+    let img_b = render_synthetic_rgba(32, 32, [10, 10, 10], [30, 40, 235], 2, 0, 7);
+    let wav_a = core
+        .synthesize_text_wav("alphanote", 16_000, 140.0, 0.06)
+        .unwrap();
+    let word_a = "alphatoken".to_string();
+    let word_b = "betatoken".to_string();
+
+    let c_a = MultimodalCycleLearner::observe_batch_fused(
+        &mut rt,
+        &MultimodalBatch {
+            event_id: "ev-a".into(),
+            vision: Some(RawVisionStimulus {
+                obs_id: "obs-s3-vis-a".into(),
+                source_id: "sess-1".into(),
+                acquisition_ms: 1_000,
+                clock_domain: "mono".into(),
+                width: 32,
+                height: 32,
+                rgba: img_a.clone(),
+            }),
+            provenance: "sensor_stream".into(),
+            allowed_use: "learning".into(),
+            ..MultimodalBatch::default()
+        },
+        &cfg,
+        None,
+    )
+    .unwrap()
+    .concept_id;
+    MultimodalCycleLearner::bind_delayed_name(
+        &mut rt,
+        &DelayedNamingEvent {
+            event_id: "nm-a".into(),
+            vision: RawVisionStimulus {
+                obs_id: "obs-s3-nva".into(),
+                source_id: "sess-1".into(),
+                acquisition_ms: 1_100,
+                clock_domain: "mono".into(),
+                width: 32,
+                height: 32,
+                rgba: img_a,
+            },
+            written_form: Some(word_a),
+            spoken_wav: Some(RawAudioStimulus {
+                obs_id: "obs-s3-spka".into(),
+                source_id: "sess-1".into(),
+                acquisition_ms: 1_100,
+                clock_domain: "mono".into(),
+                wav_bytes: wav_a.clone(),
+            }),
+            language_tag: "x-dev".into(),
+            context_key: Some("ctx-s3".into()),
+            provenance: "teacher".into(),
+        },
+        &cfg,
+    )
+    .unwrap();
+
+    let c_b = MultimodalCycleLearner::observe_batch_fused(
+        &mut rt,
+        &MultimodalBatch {
+            event_id: "ev-b".into(),
+            vision: Some(RawVisionStimulus {
+                obs_id: "obs-s3-vis-b".into(),
+                source_id: "sess-2".into(),
+                acquisition_ms: 2_000,
+                clock_domain: "mono".into(),
+                width: 32,
+                height: 32,
+                rgba: img_b.clone(),
+            }),
+            sensor: Some(RawSensorStimulus {
+                sample: SensorSample {
+                    sample_id: "obs-s3-sen-b".into(),
+                    sensor_id: "thermo-1".into(),
+                    value: Some(42.5),
+                    timestamp_ms: 2_000,
+                    unit: "degC".into(),
+                    reference_frame: "room".into(),
+                    calibration_rev: 1,
+                    uncertainty: 0.2,
+                },
+                clock_domain: "mono".into(),
+            }),
+            provenance: "sensor_stream".into(),
+            allowed_use: "learning".into(),
+            ..MultimodalBatch::default()
+        },
+        &cfg,
+        None,
+    )
+    .unwrap()
+    .concept_id;
+    MultimodalCycleLearner::bind_delayed_name(
+        &mut rt,
+        &DelayedNamingEvent {
+            event_id: "nm-b".into(),
+            vision: RawVisionStimulus {
+                obs_id: "obs-s3-nvb".into(),
+                source_id: "sess-2".into(),
+                acquisition_ms: 2_100,
+                clock_domain: "mono".into(),
+                width: 32,
+                height: 32,
+                rgba: img_b,
+            },
+            written_form: Some(word_b.clone()),
+            spoken_wav: None,
+            language_tag: "x-dev".into(),
+            context_key: Some("ctx-s3".into()),
+            provenance: "teacher".into(),
+        },
+        &cfg,
+    )
+    .unwrap();
+    assert_ne!(c_a, c_b);
+
+    // Random non-observation active node (must NEVER be accepted as scene_ref!).
+    rt.transact_graph_and_extension_with_rev(
+        hbllm_node::state_persist::WORKSPACE_STATE_EXT_KEY,
+        |_rev, graph, prev_ext| {
+            *graph = graph.with_node_added(hbllm_hcir_cognition::hbllm_hcir_graph::FastNode {
+                id: "random-active-node".to_string(),
+                node_type: "capability_memory".to_string(),
+                lifecycle: VALIDITY_ACTIVE.to_string(),
+                properties: std::collections::HashMap::new(),
+                created_at: 100.0,
+            });
+            Ok((prev_ext.map(str::to_string), ()))
+        },
+    )
+    .unwrap();
+    drop(rt);
+
+    // 1. Single-referent audio=A vs text=B -> clarification_required (invariant to JSON key order)!
+    let d1 = state.execute_capability(
+        &g,
+        "multimodal.dialogue",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        &serde_json::json!({
+            "audio_base64": b64(&wav_a),
+            "text": word_b,
+            "context_hint": "ctx-s3",
+            "proposed_action_intent": {"kind": "reach", "target": "unknown"},
+            "allowed_use": "query"
+        }),
+    );
+    assert_eq!(d1.status, CognitiveStatus::Ok, "{d1:?}");
+    assert_eq!(d1.payload["status"], "clarification_required", "{d1:?}");
+    assert!(d1.payload["concept_id"].is_null());
+    assert_eq!(
+        d1.payload["clarification"]["reason"],
+        "modality_disagreement"
+    );
+    assert_eq!(d1.payload["uncertainty"], 1.0);
+    assert!(d1.payload["approved_motor_command"].is_null());
+    assert_eq!(d1.payload["proposed_action_intent"]["kind"], "reach");
+
+    // 2. multi_object=true returns separate bindings and independent citations!
+    let dm = state.execute_capability(
+        &g,
+        "multimodal.dialogue",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        &serde_json::json!({
+            "text": word_b,
+            "audio_base64": b64(&wav_a),
+            "context_hint": "ctx-s3",
+            "multi_object": true,
+            "allowed_use": "query"
+        }),
+    );
+    assert_eq!(dm.status, CognitiveStatus::Ok, "{dm:?}");
+    assert_eq!(dm.payload["status"], "answered");
+    assert!(dm.payload["concept_id"].is_null());
+    assert_eq!(dm.payload["bindings"].as_array().unwrap().len(), 2);
+
+    // 3. Wrong ref node type, wrong session, malformed audio, explicit silence, and valid sensor-only!
+    let bad_type = state.execute_capability(
+        &g,
+        "multimodal.dialogue",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        &serde_json::json!({"scene_ref": "random-active-node", "allowed_use": "query"}),
+    );
+    assert_eq!(bad_type.status, CognitiveStatus::InvalidInput);
+    let bad_sess = state.execute_capability(
+        &g,
+        "multimodal.dialogue",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        &serde_json::json!({"scene_ref": "obs-s3-vis-a", "session_ref": "wrong-sess", "allowed_use": "query"}),
+    );
+    assert_eq!(bad_sess.status, CognitiveStatus::Denied);
+    let bad_wav = state.execute_capability(
+        &g,
+        "multimodal.dialogue",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        &serde_json::json!({"audio_base64": b64(b"NOT_A_WAV_PAYLOAD"), "allowed_use": "query"}),
+    );
+    assert_eq!(bad_wav.status, CognitiveStatus::InvalidInput);
+    let silence = state.execute_capability(
+        &g,
+        "multimodal.dialogue",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        &serde_json::json!({"audio_silence": true, "allowed_use": "query"}),
+    );
+    assert_eq!(silence.status, CognitiveStatus::Ok);
+    assert_eq!(silence.payload["status"], "insufficient_evidence");
+    assert_eq!(
+        silence.payload["clarification"]["reason"],
+        "audio_silence_no_other_modality"
+    );
+    let sensor_q = state.execute_capability(
+        &g,
+        "multimodal.dialogue",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        &serde_json::json!({
+            "sensor": {"unit": "degC", "value": 42.5, "uncertainty": 0.2},
+            "allowed_use": "query"
+        }),
+    );
+    assert_eq!(sensor_q.status, CognitiveStatus::Ok, "{sensor_q:?}");
+    assert_eq!(sensor_q.payload["status"], "answered");
+    assert_eq!(sensor_q.payload["concept_id"].as_str(), Some(c_b.as_str()));
 
     let _ = fs::remove_dir_all(&dir);
 }

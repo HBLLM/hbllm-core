@@ -12,7 +12,7 @@ use hbllm_hcir_codec::{verify_stream, Instruction, InstructionStream, Opcode, St
 use hbllm_hcir_graph::{FastEdge, FastNode};
 use hbllm_hcir_kernel::WorkspaceHandle;
 
-use crate::abi::{CapabilityClass, CognitiveStatus};
+use crate::abi::{CapabilityClass, CognitiveMode, CognitiveStatus};
 use crate::capability_context::{
     capability_payload_digest, extract_idem_key, validate_capability_key,
     validate_capability_node_type, ScopedCapabilityPort, CAP_KB_PREFIX, CAP_MEM_PREFIX,
@@ -46,6 +46,28 @@ fn blake3_hex(bytes: &[u8]) -> String {
 pub fn execute_non_math_handler(
     name: &str,
     class: CapabilityClass,
+    principal: Option<&str>,
+    args: &serde_json::Value,
+    port: Option<&mut dyn ScopedCapabilityPort>,
+    ws: Option<&WorkspaceHandle>,
+) -> HandlerResult {
+    execute_non_math_handler_with_mode(
+        name,
+        class,
+        CognitiveMode::ReadOnly,
+        principal,
+        args,
+        port,
+        ws,
+    )
+}
+
+/// Mode-aware dispatch entrypoint so handlers such as `multimodal.resolve_curiosity`
+/// can enforce read-only separation between pure estimation and authoritative commits (§2).
+pub fn execute_non_math_handler_with_mode(
+    name: &str,
+    class: CapabilityClass,
+    mode: CognitiveMode,
     _principal: Option<&str>,
     args: &serde_json::Value,
     port: Option<&mut dyn ScopedCapabilityPort>,
@@ -86,7 +108,7 @@ pub fn execute_non_math_handler(
         "multimodal.learn_visual" | "multimodal.learn_speech" => {
             return handle_mm_learn_proto(name, args, port);
         }
-        "multimodal.resolve_curiosity" => return handle_mm_resolve_curiosity(args, port),
+        "multimodal.resolve_curiosity" => return handle_mm_resolve_curiosity(mode, args, port),
         "multimodal.dialogue" => return handle_mm_dialogue(args, port),
         "multimodal.synthesize_speech" => return handle_mm_synthesize_speech(args, port),
         // ── Discourse & Routing ──────────────────────────────────────────────
@@ -1093,7 +1115,31 @@ fn handle_mm_learn_proto(
     p.prototype_store(name, label, args)
 }
 
+fn parse_unique_str_list(
+    args: &serde_json::Value,
+    key: &str,
+) -> Result<Vec<String>, (CognitiveStatus, String)> {
+    let Some(arr) = args.get(key).and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen = BTreeSet::new();
+    for item in arr {
+        let s = item
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| inv(format!("{key} entries must be non-empty strings")))?;
+        if !seen.insert(s.to_string()) {
+            return Err(inv(format!("duplicate entry {s:?} in {key}")));
+        }
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
 fn handle_mm_resolve_curiosity(
+    mode: CognitiveMode,
     args: &serde_json::Value,
     port: Option<&mut dyn ScopedCapabilityPort>,
 ) -> HandlerResult {
@@ -1104,26 +1150,41 @@ fn handle_mm_resolve_curiosity(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| inv("multimodal.resolve_curiosity requires non-empty question_id"))?;
 
-    let after_evidence: Vec<String> = args
-        .get("after_evidence_ids")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| {
-                    x.as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let action = args
+        .get("action")
+        .or_else(|| args.get("resolution_mode"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("estimate");
+    let authoritative_req = match action {
+        "estimate" => false,
+        "resolve" => true,
+        other => {
+            return Err(inv(format!(
+                "multimodal.resolve_curiosity action must be \"estimate\" or \"resolve\" (got {other:?})"
+            )));
+        }
+    };
+    if authoritative_req && mode == CognitiveMode::ReadOnly {
+        return Err(denied(
+            "authoritative curiosity resolution is forbidden in ReadOnly mode; use action=\"estimate\"",
+        ));
+    }
+
+    let after_evidence = parse_unique_str_list(args, "after_evidence_ids")?;
     if after_evidence.is_empty() {
+        if authoritative_req {
+            return Err(inv(
+                "authoritative curiosity resolution requires non-empty after_evidence_ids",
+            ));
+        }
         return Ok((
             CognitiveStatus::Ok,
             0,
             serde_json::json!({
                 "question_id": question_id,
+                "result_kind": "estimate",
+                "authoritative": false,
+                "effects_committed": 0,
                 "information_gain": 0.0,
                 "entropy_delta": 0.0,
                 "uncertainty_increased": false,
@@ -1134,7 +1195,21 @@ fn handle_mm_resolve_curiosity(
         ));
     }
 
-    let (prior, posterior) = if args.get("prior_probs").is_some()
+    let mut hypothesis_ids = parse_unique_str_list(args, "hypothesis_ids")?;
+    let posterior_hypothesis_ids = parse_unique_str_list(args, "posterior_hypothesis_ids")?;
+    if !posterior_hypothesis_ids.is_empty()
+        && !hypothesis_ids.is_empty()
+        && posterior_hypothesis_ids != hypothesis_ids
+    {
+        return Err(inv(
+            "posterior_hypothesis_ids must match hypothesis_ids identities and exact order",
+        ));
+    }
+    if hypothesis_ids.is_empty() && !posterior_hypothesis_ids.is_empty() {
+        hypothesis_ids = posterior_hypothesis_ids;
+    }
+
+    let (prior, posterior, posterior_probs_opt) = if args.get("prior_probs").is_some()
         || args.get("posterior_probs").is_some()
     {
         let pp = validate_prob_dist(args, "prior_probs")?;
@@ -1144,8 +1219,27 @@ fn handle_mm_resolve_curiosity(
                 "prior_probs and posterior_probs must share identical support length",
             ));
         }
-        (shannon_entropy_bits(&pp), shannon_entropy_bits(&qp))
+        if authoritative_req && hypothesis_ids.len() != pp.len() {
+            return Err(inv(
+                "authoritative curiosity resolution with probability vectors requires hypothesis_ids matching support length",
+            ));
+        }
+        if !hypothesis_ids.is_empty() && hypothesis_ids.len() != pp.len() {
+            return Err(inv(
+                "hypothesis_ids length must match prior_probs/posterior_probs length",
+            ));
+        }
+        (
+            shannon_entropy_bits(&pp),
+            shannon_entropy_bits(&qp),
+            Some(qp),
+        )
     } else {
+        if authoritative_req {
+            return Err(inv(
+                "authoritative curiosity resolution requires explicit prior_probs, posterior_probs, and hypothesis_ids",
+            ));
+        }
         let prior = args
             .get("prior_entropy")
             .and_then(|v| v.as_f64())
@@ -1160,60 +1254,114 @@ fn handle_mm_resolve_curiosity(
             .ok_or_else(|| {
                 inv("multimodal.resolve_curiosity requires explicit finite non-negative posterior_entropy or posterior_probs (no defaults)")
             })?;
-        (prior, posterior)
+        (prior, posterior, None)
     };
 
-    if let Some(receipt_id) = args
-        .get("receipt_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let min_confidence = args
+        .get("min_confidence")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.70);
+    let min_margin = args
+        .get("min_margin")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.25);
+    if !min_confidence.is_finite()
+        || !(0.0..=1.0).contains(&min_confidence)
+        || !min_margin.is_finite()
+        || !(0.0..=1.0).contains(&min_margin)
     {
-        if let Some(p) = port {
-            if !p.record_curiosity_receipt(question_id, receipt_id)? {
-                return Ok((
-                    CognitiveStatus::Ok,
-                    0,
-                    serde_json::json!({
-                        "question_id": question_id,
-                        "receipt_id": receipt_id,
-                        "duplicate_receipt": true,
-                        "information_gain": 0.0,
-                        "entropy_delta": 0.0,
-                        "uncertainty_increased": false,
-                        "resolved": false,
-                        "status": "duplicate_receipt_ignored",
-                    }),
-                ));
-            }
-        }
+        return Err(inv(
+            "min_confidence and min_margin must be finite values in [0, 1]",
+        ));
     }
 
     let entropy_delta = posterior - prior;
     let uncertainty_increased = posterior > prior + 1e-12;
     let gain = (prior - posterior).max(0.0);
-    let resolved = gain > 1e-9;
-    Ok((
-        CognitiveStatus::Ok,
-        0,
-        serde_json::json!({
-            "question_id": question_id,
-            "prior_entropy": prior,
-            "posterior_entropy": posterior,
-            "entropy_delta": entropy_delta,
-            "information_gain": gain,
-            "uncertainty_increased": uncertainty_increased,
-            "duplicate_receipt": false,
-            "resolved": resolved,
-            "status": if resolved {
-                "resolved"
-            } else if uncertainty_increased {
-                "uncertainty_increased"
-            } else {
-                "unresolved"
-            },
-        }),
-    ))
+    let mut decision_ok = gain > 1e-9;
+    let mut ambiguity_remains = false;
+    let mut top_hypothesis: Option<String> = None;
+    let mut top_confidence = None;
+    let mut decision_margin = None;
+    if let Some(ref qp) = posterior_probs_opt {
+        let mut ranked: Vec<(usize, f64)> = qp.iter().copied().enumerate().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let top_p = ranked[0].1;
+        let second_p = ranked.get(1).map_or(0.0, |x| x.1);
+        let margin = top_p - second_p;
+        top_confidence = Some(top_p);
+        decision_margin = Some(margin);
+        if !hypothesis_ids.is_empty() {
+            top_hypothesis = Some(hypothesis_ids[ranked[0].0].clone());
+        }
+        if gain > 1e-9 && (top_p < min_confidence || margin < min_margin) {
+            decision_ok = false;
+            ambiguity_remains = true;
+        }
+    }
+    let resolved = decision_ok && !uncertainty_increased;
+    let reason = if resolved {
+        "resolved"
+    } else if uncertainty_increased {
+        "uncertainty_increased"
+    } else if ambiguity_remains {
+        "ambiguity_remains"
+    } else {
+        "insufficient_information_gain"
+    };
+
+    if !authoritative_req {
+        // Pure read-only estimate: NEVER touches port, durable state, or receipt ledgers!
+        return Ok((
+            CognitiveStatus::Ok,
+            0,
+            serde_json::json!({
+                "question_id": question_id,
+                "result_kind": "estimate",
+                "authoritative": false,
+                "effects_committed": 0,
+                "prior_entropy": prior,
+                "posterior_entropy": posterior,
+                "entropy_delta": entropy_delta,
+                "information_gain": gain,
+                "uncertainty_increased": uncertainty_increased,
+                "duplicate_receipt": false,
+                "top_hypothesis": top_hypothesis,
+                "top_confidence": top_confidence,
+                "decision_margin": decision_margin,
+                "resolved": resolved,
+                "status": if resolved {
+                    "estimated_resolved"
+                } else if uncertainty_increased {
+                    "uncertainty_increased"
+                } else {
+                    "unresolved"
+                },
+                "reason": reason,
+            }),
+        ));
+    }
+
+    let p = port.ok_or_else(|| {
+        unavail("authoritative multimodal.resolve_curiosity requires a live scoped workspace port")
+    })?;
+    let mut enriched = args.clone();
+    if let Some(obj) = enriched.as_object_mut() {
+        obj.insert("prior_entropy".into(), serde_json::json!(prior));
+        obj.insert("posterior_entropy".into(), serde_json::json!(posterior));
+        obj.insert("entropy_delta".into(), serde_json::json!(entropy_delta));
+        obj.insert("information_gain".into(), serde_json::json!(gain));
+        obj.insert(
+            "uncertainty_increased".into(),
+            serde_json::json!(uncertainty_increased),
+        );
+        obj.insert("top_hypothesis".into(), serde_json::json!(top_hypothesis));
+        obj.insert("top_confidence".into(), serde_json::json!(top_confidence));
+        obj.insert("decision_margin".into(), serde_json::json!(decision_margin));
+        obj.insert("resolved".into(), serde_json::json!(resolved));
+        obj.insert("reason".into(), serde_json::json!(reason));
+    }
+    p.resolve_curiosity_authoritative(&enriched)
 }
 
 fn handle_mm_dialogue(
@@ -1231,7 +1379,8 @@ fn handle_mm_dialogue(
             .is_some_and(|s| !s.is_empty())
         || args.get("audio_silence").and_then(|v| v.as_bool()) == Some(true);
     let has_scene = args.get("scene_ref").is_some_and(|v| !v.is_null());
-    let has_sensor = args.get("sensor_ref").is_some_and(|v| !v.is_null());
+    let has_sensor = args.get("sensor_ref").is_some_and(|v| !v.is_null())
+        || args.get("sensor").is_some_and(|v| !v.is_null());
     let has_session = args
         .get("session_ref")
         .or_else(|| args.get("session_id"))

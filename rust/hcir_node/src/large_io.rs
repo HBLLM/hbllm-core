@@ -1743,7 +1743,12 @@ mod tests {
         assert_eq!(store.query_spans("t2", "exclusive", 5, None).len(), 1);
 
         // Corrupt index.<seq>.hbhs snapshot -> reopen rebuilds cleanly from disk.
-        let idx_file = index_seq_file(store.store_dir(), store.manifest.index_generation_seq);
+        let seq = store
+            .refresh_and_lock()
+            .unwrap()
+            .manifest
+            .index_generation_seq;
+        let idx_file = index_seq_file(store.store_dir(), seq);
         fs::write(&idx_file, b"corrupt").unwrap();
         drop(store);
         let mut reopened = AtomicDocumentStore::open_or_create(&manifest).unwrap();
@@ -1963,8 +1968,11 @@ mod tests {
         });
         fs::write(&man_u, serde_json::to_vec(&unsealed_v3).unwrap()).unwrap();
         let reopened_u = AtomicDocumentStore::open_or_create(&man_u).unwrap();
-        assert!(reopened_u.manifest.sealed);
-        assert!(!reopened_u.manifest.manifest_digest.is_empty());
+        {
+            let live_u = reopened_u.refresh_and_lock().unwrap();
+            assert!(live_u.manifest.sealed);
+            assert!(!live_u.manifest.manifest_digest.is_empty());
+        }
         assert!(backup_manifest_path(&man_u).exists());
         let _ = fs::remove_dir_all(&dir_u);
 
@@ -2306,7 +2314,7 @@ mod tests {
 
         // Open upgrades & seals while verifying original 7-field digest and all active gens.
         let mut st = AtomicDocumentStore::open_or_create(&manifest).unwrap();
-        assert!(st.manifest.sealed);
+        assert!(st.refresh_and_lock().unwrap().manifest.sealed);
         assert_eq!(
             st.pin_active("doc-a", "t1/w1/alice").unwrap().spans,
             vec!["alpha v2"]

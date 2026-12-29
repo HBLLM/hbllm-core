@@ -391,24 +391,26 @@ fn eval_exp2_arm(arm: &str, seed: u64) -> Vec<TrialRecord> {
     let mut grammar = ConstructionGrammar::new();
     if arm != "frozen" {
         for (i, &g) in glyphs.iter().enumerate() {
-            lex.insert_sense(LexicalSenseEntry {
+            lex.try_insert_sense(LexicalSenseEntry {
                 language_tag: "x-synth".into(),
                 surface_normalized: g.into(),
                 sense_id: format!("s-{i}-primary"),
                 symbol_id: train_syms[i].clone(),
                 prior_weight: 1.0,
                 ..Default::default()
-            });
+            })
+            .expect("experiment primary lexical sense must be valid");
             // Preserve secondary homonym sense on first glyph.
             if i == 0 {
-                lex.insert_sense(LexicalSenseEntry {
+                lex.try_insert_sense(LexicalSenseEntry {
                     language_tag: "x-synth".into(),
                     surface_normalized: g.into(),
                     sense_id: "s-0-secondary".into(),
                     symbol_id: format!("alt_{}", train_syms[i]),
                     prior_weight: 0.4,
                     ..Default::default()
-                });
+                })
+                .expect("experiment secondary lexical sense must be valid");
             }
         }
         grammar.learn(ConstructionTemplate {

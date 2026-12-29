@@ -424,8 +424,12 @@ fn v07_streaming_decoder_bounds_timeout_cancel_and_missing_bin() {
         assert!(usage.total_bytes_read <= base_opts.max_decoded_bytes);
         assert_eq!(usage.scratch_buffer_bytes, 64 * 48 * 4);
         assert_eq!(
+            usage.map_overhead_bytes,
+            usage.resample_map.len() * std::mem::size_of::<(u64, i64)>()
+        );
+        assert_eq!(
             usage.peak_buffer_bytes,
-            usage.scratch_buffer_bytes + usage.retained_frame_bytes
+            usage.scratch_buffer_bytes + usage.retained_frame_bytes + usage.map_overhead_bytes
         );
 
         // Pre-set cancellation aborts cleanly.
