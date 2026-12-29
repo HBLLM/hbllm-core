@@ -919,6 +919,23 @@ fn v02_standalone_node_process_restart_and_public_http_mcp_contracts() {
     let wav_pron = core
         .synthesize_text_wav(&word, 16_000, 155.0, 0.06)
         .unwrap();
+    // Separate unseen utterance (different pitch and duration) — assert input bytes differ!
+    let wav_unseen = core
+        .synthesize_text_wav(&word, 16_000, 185.0, 0.068)
+        .unwrap();
+    assert_ne!(
+        wav_unseen, wav_pron,
+        "unseen evaluation utterance must differ in raw bytes from training utterance"
+    );
+    let wav_dist = core
+        .synthesize_text_wav(&dist_word, 16_000, 210.0, 0.05)
+        .unwrap();
+    // Distinct unnamed audio belonging exclusively to A (so text=word->B vs audio=wav_a_only->A
+    // creates a real cross-modal disagreement over deployed POST /mcp!).
+    let wav_a_only = core
+        .synthesize_text_wav("kalimta", 16_000, 130.0, 0.055)
+        .unwrap();
+    let word_a_alt = format!("mirenza{nonce}");
 
     // Process #1: observe A + B + ws_2 isolated object, attach word + held-out audio, correct A -> B,
     // query via HTTP and MCP tools/list + hbllm_health.
@@ -1004,6 +1021,77 @@ fn v02_standalone_node_process_restart_and_public_http_mcp_contracts() {
     );
     assert_eq!(code, 200, "attach: {att}");
 
+    // Attach a second independent spoken label exclusively to A for deployed MCP disagreement test.
+    let (code, att_a2) = http_json(
+        addr1,
+        "POST",
+        "/v1/multimodal/attach",
+        &tok_ws1,
+        Some(&serde_json::json!({
+            "event_id": "att-a-2",
+            "concept_id": cid_a,
+            "written_form": word_a_alt,
+            "spoken_base64": b64(&wav_a_only),
+            "language_tag": "x-dev",
+            "context_key": "ctx-live",
+            "provenance": "teacher",
+            "allowed_use": "naming"
+        })),
+    );
+    assert_eq!(code, 200, "attach A alt: {att_a2}");
+
+    // Also run 2 additional randomized words/scenes to measure multi-case generalization & retention.
+    let mut trial_summary = Vec::new();
+    for trial in 0..2u8 {
+        let t_word = format!("tword{nonce}_{trial}");
+        let t_img = render_synthetic_rgba(
+            32,
+            32,
+            [12, 12, 12],
+            [40 + trial * 60, 180 - trial * 40, 210],
+            trial,
+            0,
+            70 + u64::from(trial),
+        );
+        let (tc, tobs) = http_json(
+            addr1,
+            "POST",
+            "/v1/multimodal/observe",
+            &tok_ws1,
+            Some(&serde_json::json!({
+                "event_id": format!("trial-obj-{trial}"),
+                "obs_id": format!("trial-obs-{trial}"),
+                "source_id": "cam-trial",
+                "clock_domain": "mono",
+                "acquisition_ms": 3_000 + i64::from(trial) * 100,
+                "vision_rgba_base64": b64(&t_img),
+                "vision_width": 32,
+                "vision_height": 32,
+                "provenance": "sensor_stream",
+                "allowed_use": "learning"
+            })),
+        );
+        assert_eq!(tc, 200);
+        let t_cid = tobs["concept_id"].as_str().unwrap().to_string();
+        let (ac, _) = http_json(
+            addr1,
+            "POST",
+            "/v1/multimodal/attach",
+            &tok_ws1,
+            Some(&serde_json::json!({
+                "event_id": format!("trial-att-{trial}"),
+                "concept_id": t_cid,
+                "written_form": t_word,
+                "language_tag": "x-dev",
+                "context_key": "ctx-trial",
+                "provenance": "teacher",
+                "allowed_use": "naming"
+            })),
+        );
+        assert_eq!(ac, 200);
+        trial_summary.push((t_word, t_cid));
+    }
+
     // Correct binding from cid_a -> cid_b via public HTTP /v1/multimodal/correct!
     let (code, corr) = http_json(
         addr1,
@@ -1079,25 +1167,59 @@ fn v02_standalone_node_process_restart_and_public_http_mcp_contracts() {
         .as_array()
         .is_none_or(Vec::is_empty));
 
+    // Exact recall control (same bytes as attached audio).
     let (code, q_aud) = http_json(
         addr2,
         "POST",
         "/v1/multimodal/query",
         &tok_ws1,
         Some(&serde_json::json!({
-            "query_id": "post-restart-aud",
+            "query_id": "post-restart-aud-exact",
             "modality": "audio",
             "audio_base64": b64(&wav_pron)
         })),
     );
-    assert_eq!(code, 200, "restart audio query: {q_aud}");
-    // Audio query MUST reflect the corrected identity cid_b and never reintroduce old cid_a!
+    assert_eq!(code, 200, "restart exact audio query: {q_aud}");
     assert_eq!(
         q_aud["concept_id"].as_str(),
         Some(cid_b.as_str()),
-        "corrected spoken pronunciation must move to {cid_b} across restart: {q_aud}"
+        "exact control spoken pronunciation must move to {cid_b} across restart: {q_aud}"
     );
 
+    // Unseen utterance (different pitch/rate bytes) reported separately from exact recall!
+    let (code, q_aud_unseen) = http_json(
+        addr2,
+        "POST",
+        "/v1/multimodal/query",
+        &tok_ws1,
+        Some(&serde_json::json!({
+            "query_id": "post-restart-aud-unseen",
+            "modality": "audio",
+            "audio_base64": b64(&wav_unseen)
+        })),
+    );
+    assert_eq!(code, 200, "restart unseen audio query: {q_aud_unseen}");
+    let unseen_cid = q_aud_unseen["concept_id"].as_str().map(str::to_string);
+    // Unseen pronunciation must NEVER resurrect obsolete cid_a!
+    assert_ne!(unseen_cid.as_deref(), Some(cid_a.as_str()));
+
+    // Similar-sounding distractor audio + silence control.
+    let (code, q_aud_dist) = http_json(
+        addr2,
+        "POST",
+        "/v1/multimodal/query",
+        &tok_ws1,
+        Some(&serde_json::json!({
+            "query_id": "post-restart-aud-dist",
+            "modality": "audio",
+            "audio_base64": b64(&wav_dist)
+        })),
+    );
+    assert_eq!(code, 200);
+    assert_ne!(q_aud_dist["concept_id"].as_str(), Some(cid_b.as_str()));
+
+    // Visual correction contract (R3): only the name moved from A -> B, so a held-out view
+    // of A MUST retain visual identity cid_a with abstained=false and non-empty evidence!
     let (code, q_vis_new) = http_json(
         addr2,
         "POST",
@@ -1112,9 +1234,178 @@ fn v02_standalone_node_process_restart_and_public_http_mcp_contracts() {
         })),
     );
     assert_eq!(code, 200, "restart new visual query: {q_vis_new}");
+    assert_eq!(q_vis_new["abstained"], false, "{q_vis_new}");
+    assert_eq!(
+        q_vis_new["concept_id"].as_str(),
+        Some(cid_a.as_str()),
+        "held-out view of A must retain A's visual identity when only the name moved: {q_vis_new}"
+    );
+    assert!(!q_vis_new["evidence_obs_ids"]
+        .as_array()
+        .is_none_or(Vec::is_empty));
 
-    let (code, q_dist) = http_json(
+    // Deployed POST /mcp multimodal.dialogue single-referent disagreement in BOTH orders + multi_object!
+    let (mc1, md1) = http_json(
         addr2,
+        "POST",
+        "/mcp",
+        &tok_ws1,
+        Some(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "multimodal.dialogue",
+                "mode": "read_only",
+                "arguments": {
+                    "text": word,
+                    "audio_base64": b64(&wav_a_only),
+                    "context_hint": "ctx-live",
+                    "allowed_use": "query"
+                }
+            }
+        })),
+    );
+    assert_eq!(mc1, 200);
+    let mp1 = &md1["result"]["payload"];
+    assert_eq!(mp1["status"], "clarification_required", "{md1}");
+    assert!(mp1["concept_id"].is_null());
+    assert!(mp1["approved_motor_command"].is_null());
+
+    let (mc2, md2) = http_json(
+        addr2,
+        "POST",
+        "/mcp",
+        &tok_ws1,
+        Some(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "multimodal.dialogue",
+                "mode": "read_only",
+                "arguments": {
+                    "audio_base64": b64(&wav_a_only),
+                    "text": word,
+                    "context_hint": "ctx-live",
+                    "allowed_use": "query"
+                }
+            }
+        })),
+    );
+    assert_eq!(mc2, 200);
+    assert_eq!(
+        md2["result"]["payload"]["clarification"],
+        mp1["clarification"]
+    );
+
+    let (mc3, md3) = http_json(
+        addr2,
+        "POST",
+        "/mcp",
+        &tok_ws1,
+        Some(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "multimodal.dialogue",
+                "mode": "read_only",
+                "arguments": {
+                    "text": word,
+                    "audio_base64": b64(&wav_a_only),
+                    "context_hint": "ctx-live",
+                    "multi_object": true,
+                    "allowed_use": "query"
+                }
+            }
+        })),
+    );
+    assert_eq!(mc3, 200);
+    assert_eq!(md3["result"]["payload"]["status"], "answered", "{md3}");
+    assert_eq!(
+        md3["result"]["payload"]["bindings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Silence via deployed MCP abstains cleanly.
+    let (mc_sil, md_sil) = http_json(
+        addr2,
+        "POST",
+        "/mcp",
+        &tok_ws1,
+        Some(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "multimodal.dialogue",
+                "mode": "read_only",
+                "arguments": {"audio_silence": true, "allowed_use": "query"}
+            }
+        })),
+    );
+    assert_eq!(mc_sil, 200);
+    assert_eq!(
+        md_sil["result"]["payload"]["status"],
+        "insufficient_evidence"
+    );
+
+    // Verify both extra randomized trials retained exact recall across restart!
+    let mut trial_ok = 0usize;
+    for (tw, tc) in &trial_summary {
+        let (qc, qr) = http_json(
+            addr2,
+            "POST",
+            "/v1/multimodal/query",
+            &tok_ws1,
+            Some(&serde_json::json!({
+                "query_id": format!("trial-q-{tw}"),
+                "modality": "text",
+                "text": tw,
+                "context_key": "ctx-trial"
+            })),
+        );
+        assert_eq!(qc, 200);
+        if qr["concept_id"].as_str() == Some(tc.as_str()) {
+            trial_ok += 1;
+        }
+    }
+    assert_eq!(trial_ok, trial_summary.len());
+
+    // Stop Process #2 and start Process #3 (second restart!) confirming persistence & isolation.
+    child2.kill().unwrap();
+    let _ = child2.wait();
+    let (mut child3, addr3) = spawn_standalone_node(&dir, secret);
+    let (c3t, q3t) = http_json(
+        addr3,
+        "POST",
+        "/v1/multimodal/query",
+        &tok_ws1,
+        Some(&serde_json::json!({
+            "query_id": "p3-txt",
+            "modality": "text",
+            "text": word,
+            "context_key": "ctx-live"
+        })),
+    );
+    assert_eq!(c3t, 200);
+    assert_eq!(q3t["concept_id"].as_str(), Some(cid_b.as_str()));
+    println!(
+        "R3_EVAL_LOG exact_aud_match={} unseen_aud_cid={:?} unseen_aud_abstain={} dist_aud_abstain={} vis_a_retained={} trials={}/{}",
+        q_aud["concept_id"].as_str() == Some(cid_b.as_str()),
+        unseen_cid,
+        q_aud_unseen["abstained"],
+        q_aud_dist["abstained"],
+        q_vis_new["concept_id"].as_str() == Some(cid_a.as_str()),
+        trial_ok,
+        trial_summary.len()
+    );
+    let (code, q_dist) = http_json(
+        addr3,
         "POST",
         "/v1/multimodal/query",
         &tok_ws1,
@@ -1129,9 +1420,9 @@ fn v02_standalone_node_process_restart_and_public_http_mcp_contracts() {
     assert_eq!(q_dist["abstained"], true);
     assert!(q_dist["concept_id"].is_null());
 
-    // Workspace isolation: ws_b MUST NOT see ws_a's corrected word!
+    // Workspace isolation: ws_b MUST NOT see ws_a's corrected word even after 2nd restart!
     let (code, q_ws2) = http_json(
-        addr2,
+        addr3,
         "POST",
         "/v1/multimodal/query",
         &tok_ws2,
@@ -1155,15 +1446,16 @@ fn v02_standalone_node_process_restart_and_public_http_mcp_contracts() {
         q_ws2["abstained"]
     );
 
-    child2.kill().unwrap();
-    let _ = child2.wait();
+    child3.kill().unwrap();
+    let _ = child3.wait();
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn section2_node_curiosity_evidence_binding_auth_replay_conflict_and_concurrency() {
     let dir = tmp_dir("sec2_curiosity");
-    let auth = AuthService::new("sec2-secret-0123456789abcdef");
+    let secret = "sec2-secret-0123456789abcdef";
+    let auth = AuthService::new(secret);
     let docs = AtomicDocumentStore::open_or_create(dir.join("docs.json")).unwrap();
     let state = Arc::new(NodeServerState::try_new(auth, docs, dir.clone()).unwrap());
     let key = SessionKey {
@@ -1173,7 +1465,8 @@ fn section2_node_curiosity_evidence_binding_auth_replay_conflict_and_concurrency
     };
     let (mut rt, g) = open_rt(&state, &key);
 
-    // Seed question node + permitted active observation + withdrawn observation + disallowed observation.
+    // Seed typed curiosity_question + positively linked obs-s2-ok + edge-linked evidence
+    // + withdrawn/wrong-q/unlinked-same-ts/contradictory/ambiguous/tied evidence (R1 + R2)!
     let img = render_synthetic_rgba(32, 32, [10, 10, 10], [200, 100, 40], 0, 0, 5);
     let _ = MultimodalCycleLearner::observe_batch_fused(
         &mut rt,
@@ -1199,33 +1492,130 @@ fn section2_node_curiosity_evidence_binding_auth_replay_conflict_and_concurrency
     rt.transact_graph_and_extension_with_rev(
         hbllm_node::state_persist::WORKSPACE_STATE_EXT_KEY,
         |_rev, graph, prev_ext| {
-            let mut qprops = std::collections::HashMap::new();
-            qprops.insert("question_revision".to_string(), "1".to_string());
-            qprops.insert("created_at_ms".to_string(), "1500".to_string());
-            *graph = graph.with_node_added(hbllm_hcir_cognition::hbllm_hcir_graph::FastNode {
-                id: "q-live".to_string(),
+            // Attach positive link + likelihoods onto obs-s2-ok.
+            let obs_nid = observation_node_id("obs-s2-ok");
+            let mut obs_n = graph.get_node(&obs_nid).cloned().unwrap();
+            obs_n
+                .properties
+                .insert("question_id".to_string(), "q-live".to_string());
+            obs_n
+                .properties
+                .insert("likelihoods_json".to_string(), "[0.95,0.05]".to_string());
+            *graph = graph.with_node_added(obs_n);
+
+            let mk_q = |id: &str, prior: &str| hbllm_hcir_cognition::hbllm_hcir_graph::FastNode {
+                id: id.to_string(),
                 node_type: "curiosity_question".to_string(),
                 lifecycle: VALIDITY_ACTIVE.to_string(),
-                properties: qprops,
+                properties: std::collections::HashMap::from([
+                    ("question_revision".to_string(), "1".to_string()),
+                    ("created_at_ms".to_string(), "1500".to_string()),
+                    (
+                        "hypothesis_ids_json".to_string(),
+                        r#"["h1","h2"]"#.to_string(),
+                    ),
+                    ("prior_probs_json".to_string(), prior.to_string()),
+                ]),
                 created_at: 1500.0,
-            });
-            *graph = graph.with_node_added(hbllm_hcir_cognition::hbllm_hcir_graph::FastNode {
-                id: "ev-withdrawn".to_string(),
-                node_type: "evidence_item".to_string(),
-                lifecycle: VALIDITY_ERASED.to_string(),
+            };
+            let mk_ev = |id: &str, qid: Option<&str>, lik: &str, life: &str, ts: i64| {
+                let mut props = std::collections::HashMap::from([
+                    ("likelihoods_json".to_string(), lik.to_string()),
+                    ("acquisition_ms".to_string(), ts.to_string()),
+                ]);
+                if let Some(q) = qid {
+                    props.insert("question_id".to_string(), q.to_string());
+                }
+                hbllm_hcir_cognition::hbllm_hcir_graph::FastNode {
+                    id: id.to_string(),
+                    node_type: "evidence_item".to_string(),
+                    lifecycle: life.to_string(),
+                    properties: props,
+                    created_at: ts as f64,
+                }
+            };
+            *graph = graph.with_node_added(mk_q("q-live", "[0.5,0.5]"));
+            *graph = graph.with_node_added(mk_ev(
+                "ev-withdrawn",
+                Some("q-live"),
+                "[0.9,0.1]",
+                VALIDITY_ERASED,
+                2000,
+            ));
+            *graph = graph.with_node_added(mk_ev(
+                "ev-other-q",
+                Some("other-question"),
+                "[0.9,0.1]",
+                VALIDITY_ACTIVE,
+                2000,
+            ));
+            // Same instant as obs-s2-ok (ts=2000), active, NO positive link!
+            *graph = graph.with_node_added(mk_ev(
+                "ev-unlinked-same-ts",
+                None,
+                "[0.99,0.01]",
+                VALIDITY_ACTIVE,
+                2000,
+            ));
+            // Edge-linked (no question_id property) evidence item.
+            *graph = graph.with_node_added(mk_ev(
+                "ev-edge-ok",
+                None,
+                "[0.6,0.4]",
+                VALIDITY_ACTIVE,
+                2000,
+            ));
+            *graph = graph.with_edge_added(hbllm_hcir_cognition::hbllm_hcir_graph::FastEdge {
+                id: "edge:ev-edge-ok:q-live".to_string(),
+                edge_type: "EVIDENCE_FOR".to_string(),
+                sources: vec!["ev-edge-ok".to_string()],
+                targets: vec!["q-live".to_string()],
+                weight: 1.0,
                 properties: std::collections::HashMap::new(),
                 created_at: 2000.0,
             });
-            *graph = graph.with_node_added(hbllm_hcir_cognition::hbllm_hcir_graph::FastNode {
-                id: "ev-other-q".to_string(),
-                node_type: "evidence_item".to_string(),
-                lifecycle: VALIDITY_ACTIVE.to_string(),
-                properties: std::collections::HashMap::from([(
-                    "question_id".to_string(),
-                    "other-question".to_string(),
-                )]),
-                created_at: 2000.0,
-            });
+            // Paired control: identical questions + identical evidence, differing caller claims!
+            *graph = graph.with_node_added(mk_q("q-pair-1", "[0.5,0.5]"));
+            *graph = graph.with_node_added(mk_q("q-pair-2", "[0.5,0.5]"));
+            *graph = graph.with_node_added(mk_ev(
+                "ev-p1",
+                Some("q-pair-1"),
+                "[0.85,0.15]",
+                VALIDITY_ACTIVE,
+                2000,
+            ));
+            *graph = graph.with_node_added(mk_ev(
+                "ev-p2",
+                Some("q-pair-2"),
+                "[0.85,0.15]",
+                VALIDITY_ACTIVE,
+                2000,
+            ));
+            // Edge cases: contradictory [0,0], high-conf wrong prior, tied [0.5,0.5], tiny gain.
+            *graph = graph.with_node_added(mk_q("q-contra", "[0.5,0.5]"));
+            *graph = graph.with_node_added(mk_ev(
+                "ev-contra",
+                Some("q-contra"),
+                "[0.0,0.0]",
+                VALIDITY_ACTIVE,
+                2000,
+            ));
+            *graph = graph.with_node_added(mk_q("q-wrong-prior", "[0.95,0.05]"));
+            *graph = graph.with_node_added(mk_ev(
+                "ev-flip",
+                Some("q-wrong-prior"),
+                "[0.05,0.95]",
+                VALIDITY_ACTIVE,
+                2000,
+            ));
+            *graph = graph.with_node_added(mk_q("q-tied", "[0.5,0.5]"));
+            *graph = graph.with_node_added(mk_ev(
+                "ev-tie",
+                Some("q-tied"),
+                "[0.5,0.5]",
+                VALIDITY_ACTIVE,
+                2000,
+            ));
             Ok((prev_ext.map(str::to_string), ()))
         },
     )
@@ -1253,8 +1643,13 @@ fn section2_node_curiosity_evidence_binding_auth_replay_conflict_and_concurrency
     assert_eq!(est.payload["result_kind"], "estimate");
     assert_eq!(est.effects_committed, 0);
 
-    // 2. Reject missing, withdrawn, and wrong-question evidence.
-    for bad_ev in ["missing-ev", "ev-withdrawn", "ev-other-q"] {
+    // 2. Reject missing, withdrawn, wrong-question, and unlinked same-timestamp evidence.
+    for bad_ev in [
+        "missing-ev",
+        "ev-withdrawn",
+        "ev-other-q",
+        "ev-unlinked-same-ts",
+    ] {
         let r = state.execute_capability(
             &g,
             "multimodal.resolve_curiosity",
@@ -1265,8 +1660,6 @@ fn section2_node_curiosity_evidence_binding_auth_replay_conflict_and_concurrency
                 "question_id": "q-live",
                 "receipt_id": format!("rcpt-bad-{bad_ev}"),
                 "hypothesis_ids": ["h1", "h2"],
-                "prior_probs": [0.5, 0.5],
-                "posterior_probs": [0.95, 0.05],
                 "after_evidence_ids": [bad_ev]
             }),
         );
@@ -1278,7 +1671,66 @@ fn section2_node_curiosity_evidence_binding_auth_replay_conflict_and_concurrency
         assert_eq!(r.effects_committed, 0);
     }
 
-    // 3. Simulation deduplicates locally without touching live revision or consuming `rcpt-live-1`.
+    // 3. R1 serial retry with expected_revision=1: 1st Accepted (1 effect), 2nd Ok replay (0 effects,
+    //    same revision_after and decision!).
+    let s1 = state.execute_capability(
+        &g,
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &serde_json::json!({
+            "action": "resolve",
+            "question_id": "q-live",
+            "receipt_id": "rcpt-serial-1",
+            "expected_revision": 1,
+            "hypothesis_ids": ["h1", "h2"],
+            "after_evidence_ids": ["ev-edge-ok"]
+        }),
+    );
+    assert_eq!(s1.status, CognitiveStatus::Accepted, "{s1:?}");
+    assert_eq!(s1.effects_committed, 1);
+    assert_eq!(s1.payload["pre_commit_revision"], 1);
+    assert_eq!(s1.payload["revision_after"], rev0 + 1);
+    let s2 = state.execute_capability(
+        &g,
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &serde_json::json!({
+            "action": "resolve",
+            "question_id": "q-live",
+            "receipt_id": "rcpt-serial-1",
+            "expected_revision": 1,
+            "hypothesis_ids": ["h1", "h2"],
+            "after_evidence_ids": ["ev-edge-ok"]
+        }),
+    );
+    assert_eq!(s2.status, CognitiveStatus::Ok, "{s2:?}");
+    assert_eq!(s2.payload["duplicate_receipt"], true);
+    assert_eq!(s2.payload["replayed"], true);
+    assert_eq!(s2.effects_committed, 0);
+    assert_eq!(s2.payload["revision_after"], s1.payload["revision_after"]);
+    assert_eq!(s2.payload["posterior_probs"], s1.payload["posterior_probs"]);
+
+    // 3b. Re-submitting identical evidence under a DIFFERENT receipt -> no_new_evidence, 0 effects!
+    let r_nonew = state.execute_capability(
+        &g,
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &serde_json::json!({
+            "action": "resolve",
+            "question_id": "q-live",
+            "receipt_id": "rcpt-diff-no-new",
+            "hypothesis_ids": ["h1", "h2"],
+            "after_evidence_ids": ["ev-edge-ok"]
+        }),
+    );
+    assert_eq!(r_nonew.status, CognitiveStatus::Ok, "{r_nonew:?}");
+    assert_eq!(r_nonew.payload["status"], "no_new_evidence");
+    assert_eq!(r_nonew.effects_committed, 0);
+
+    // 4. Simulation deduplicates locally without touching live revision or consuming `rcpt-live-1`.
     let sim1 = state.execute_capability(
         &g,
         "multimodal.resolve_curiosity",
@@ -1288,9 +1740,8 @@ fn section2_node_curiosity_evidence_binding_auth_replay_conflict_and_concurrency
             "action": "resolve",
             "question_id": "q-live",
             "receipt_id": "rcpt-live-1",
+            "expected_revision": 2,
             "hypothesis_ids": ["h1", "h2"],
-            "prior_probs": [0.5, 0.5],
-            "posterior_probs": [0.95, 0.05],
             "after_evidence_ids": ["obs-s2-ok"]
         }),
     );
@@ -1298,13 +1749,16 @@ fn section2_node_curiosity_evidence_binding_auth_replay_conflict_and_concurrency
     assert_eq!(sim1.payload["simulated"], true);
     assert_eq!(sim1.effects_committed, 0);
 
-    // 4. Concurrent retries on live node with the EXACT same receipt_id: exactly 1 commits (`effects_committed == 1`),
-    //    others replay with `effects_committed == 0`!
+    // 5. R1 Barrier-synchronized 4-way concurrent retry: EXACTLY 1 Accepted (effects=1) and
+    //    EXACTLY 3 Ok duplicate replays (effects=0, identical decision & revision_after), 0 errors!
+    let barrier = Arc::new(std::sync::Barrier::new(4));
     let mut handles = Vec::new();
     for _ in 0..4 {
         let st = state.clone();
         let gg = g.clone();
+        let bar = barrier.clone();
         handles.push(std::thread::spawn(move || {
+            bar.wait();
             st.execute_capability(
                 &gg,
                 "multimodal.resolve_curiosity",
@@ -1314,22 +1768,117 @@ fn section2_node_curiosity_evidence_binding_auth_replay_conflict_and_concurrency
                     "action": "resolve",
                     "question_id": "q-live",
                     "receipt_id": "rcpt-live-1",
+                    "expected_revision": 2,
                     "hypothesis_ids": ["h1", "h2"],
-                    "prior_probs": [0.5, 0.5],
-                    "posterior_probs": [0.95, 0.05],
                     "after_evidence_ids": ["obs-s2-ok"]
                 }),
             )
         }));
     }
     let outcomes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    let total_effects: u64 = outcomes.iter().map(|o| o.effects_committed).sum();
-    assert_eq!(
-        total_effects, 1,
-        "exactly one concurrent commit expected: {outcomes:?}"
-    );
+    for (i, o) in outcomes.iter().enumerate() {
+        println!(
+            "R1_RETRY_{i} status={:?} effects={} dup={} replayed={} pre_rev={} rev_after={} post={}",
+            o.status,
+            o.effects_committed,
+            o.payload["duplicate_receipt"],
+            o.payload["replayed"],
+            o.payload["pre_commit_revision"],
+            o.payload["revision_after"],
+            o.payload["posterior_probs"]
+        );
+    }
+    let accepted: Vec<_> = outcomes
+        .iter()
+        .filter(|o| o.status == CognitiveStatus::Accepted)
+        .collect();
+    let replays: Vec<_> = outcomes
+        .iter()
+        .filter(|o| o.status == CognitiveStatus::Ok)
+        .collect();
+    assert_eq!(accepted.len(), 1, "expected 1 Accepted: {outcomes:?}");
+    assert_eq!(replays.len(), 3, "expected 3 Ok replays: {outcomes:?}");
+    assert_eq!(accepted[0].effects_committed, 1);
+    for rp in &replays {
+        assert_eq!(rp.effects_committed, 0);
+        assert_eq!(rp.payload["duplicate_receipt"], true);
+        assert_eq!(rp.payload["replayed"], true);
+        assert_eq!(
+            rp.payload["revision_after"],
+            accepted[0].payload["revision_after"]
+        );
+        assert_eq!(
+            rp.payload["posterior_probs"],
+            accepted[0].payload["posterior_probs"]
+        );
+    }
 
-    // 5. Same receipt_id with modified payload MUST return Conflict!
+    // 6. R2 Paired control: identical evidence + different caller-claimed probabilities ->
+    //    EXACT same authoritative posterior/decision!
+    let p1 = state.execute_capability(
+        &g,
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &serde_json::json!({
+            "action": "resolve",
+            "question_id": "q-pair-1",
+            "receipt_id": "rcpt-p1",
+            "prior_probs": [0.99, 0.01],
+            "posterior_probs": [0.01, 0.99],
+            "after_evidence_ids": ["ev-p1"]
+        }),
+    );
+    let p2 = state.execute_capability(
+        &g,
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &serde_json::json!({
+            "action": "resolve",
+            "question_id": "q-pair-2",
+            "receipt_id": "rcpt-p2",
+            "prior_probs": [0.1, 0.9],
+            "posterior_probs": [0.99, 0.01],
+            "after_evidence_ids": ["ev-p2"]
+        }),
+    );
+    assert_eq!(p1.status, CognitiveStatus::Accepted, "{p1:?}");
+    assert_eq!(p2.status, CognitiveStatus::Accepted, "{p2:?}");
+    assert_eq!(p1.payload["posterior_probs"], p2.payload["posterior_probs"]);
+    assert_eq!(p1.payload["top_hypothesis"], p2.payload["top_hypothesis"]);
+    assert_eq!(p1.payload["resolved"], p2.payload["resolved"]);
+
+    // 7. R2 Edge cases: contradictory [0,0], high-conf wrong prior, tied [0.5,0.5].
+    let contra = state.execute_capability(
+        &g,
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &serde_json::json!({"action": "resolve", "question_id": "q-contra", "receipt_id": "r-c", "after_evidence_ids": ["ev-contra"]}),
+    );
+    assert_eq!(contra.payload["contradictory"], true);
+    assert_eq!(contra.payload["resolved"], false);
+    let flip = state.execute_capability(
+        &g,
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &serde_json::json!({"action": "resolve", "question_id": "q-wrong-prior", "receipt_id": "r-f", "after_evidence_ids": ["ev-flip"]}),
+    );
+    assert_eq!(flip.payload["uncertainty_increased"], true);
+    assert_eq!(flip.payload["resolved"], false);
+    let tie = state.execute_capability(
+        &g,
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &serde_json::json!({"action": "resolve", "question_id": "q-tied", "receipt_id": "r-t", "after_evidence_ids": ["ev-tie"]}),
+    );
+    assert_eq!(tie.payload["resolved"], false);
+    assert_eq!(tie.payload["reason"], "insufficient_information_gain");
+
+    // 8. Changed payload with same receipt_id MUST return Conflict!
     let conflict = state.execute_capability(
         &g,
         "multimodal.resolve_curiosity",
@@ -1339,17 +1888,66 @@ fn section2_node_curiosity_evidence_binding_auth_replay_conflict_and_concurrency
             "action": "resolve",
             "question_id": "q-live",
             "receipt_id": "rcpt-live-1",
+            "expected_revision": 2,
             "hypothesis_ids": ["h1", "h2"],
-            "prior_probs": [0.5, 0.5],
             "posterior_probs": [0.99, 0.01],
             "after_evidence_ids": ["obs-s2-ok"]
         }),
     );
     assert_eq!(conflict.status, CognitiveStatus::Conflict, "{conflict:?}");
 
-    // Verify durable graph revision increased by exactly 1!
-    let (rt_chk, _) = open_rt(&state, &key);
-    assert_eq!(rt_chk.tx_revision().unwrap(), rev0 + 1);
+    // 9. Replay survives NodeServerState reopen from disk (simulated restart)!
+    let prev_rev_after = accepted[0].payload["revision_after"].clone();
+    drop(state);
+    let docs2 = AtomicDocumentStore::open_or_create(dir.join("docs.json")).unwrap();
+    let state2 =
+        Arc::new(NodeServerState::try_new(AuthService::new(secret), docs2, dir.clone()).unwrap());
+    let g2 = state2
+        .issue_local_grant(key.clone(), g.scopes().clone(), false, 300_000)
+        .unwrap();
+    let post_restart_replay = state2.execute_capability(
+        &g2,
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &serde_json::json!({
+            "action": "resolve",
+            "question_id": "q-live",
+            "receipt_id": "rcpt-live-1",
+            "expected_revision": 2,
+            "hypothesis_ids": ["h1", "h2"],
+            "after_evidence_ids": ["obs-s2-ok"]
+        }),
+    );
+    assert_eq!(
+        post_restart_replay.status,
+        CognitiveStatus::Ok,
+        "{post_restart_replay:?}"
+    );
+    assert_eq!(post_restart_replay.payload["duplicate_receipt"], true);
+    assert_eq!(post_restart_replay.effects_committed, 0);
+    assert_eq!(
+        post_restart_replay.payload["revision_after"],
+        prev_rev_after
+    );
+
+    // 10. Revocation denies even replay!
+    state2.auth.lock().unwrap().revoke_principal(key);
+    let rev_replay = state2.execute_capability(
+        &g2,
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &serde_json::json!({
+            "action": "resolve",
+            "question_id": "q-live",
+            "receipt_id": "rcpt-live-1",
+            "expected_revision": 2,
+            "hypothesis_ids": ["h1", "h2"],
+            "after_evidence_ids": ["obs-s2-ok"]
+        }),
+    );
+    assert_eq!(rev_replay.status, CognitiveStatus::Denied, "{rev_replay:?}");
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -726,34 +726,49 @@ fn non_math_active_capabilities_sandbox_workspace_world_multimodal_agents_and_mo
             10_000,
         ),
     );
-    // Register question + evidence nodes in the in-memory scoped workspace.
+    // Register typed question + positively linked evidence nodes with likelihoods (R2).
     reg.dispatch_scoped(
         "memory.store",
         BranchMode::Live,
         CognitiveMode::Execute,
         &mut sim_cur,
-        &serde_json::json!({"id": "q2", "value": {"question_revision": 1, "prior_evidence_ids": ["e-prior"]}}),
+        &serde_json::json!({
+            "id": "q2",
+            "value": {
+                "question_revision": 1,
+                "hypothesis_ids": ["hA", "hB"],
+                "prior_probs": [0.5, 0.5],
+                "prior_evidence_ids": ["e-prior"]
+            }
+        }),
     );
     reg.dispatch_scoped(
         "memory.store",
         BranchMode::Live,
         CognitiveMode::Execute,
         &mut sim_cur,
-        &serde_json::json!({"id": "e-ok", "value": {"source": "sensor"}}),
+        &serde_json::json!({"id": "e-ok", "value": {"question_id": "q2", "likelihoods": [0.95, 0.05]}}),
     );
     reg.dispatch_scoped(
         "memory.store",
         BranchMode::Live,
         CognitiveMode::Execute,
         &mut sim_cur,
-        &serde_json::json!({"id": "e-prior", "value": {"source": "sensor"}}),
+        &serde_json::json!({"id": "e-prior", "value": {"question_id": "q2", "likelihoods": [0.5, 0.5]}}),
     );
     reg.dispatch_scoped(
         "memory.store",
         BranchMode::Live,
         CognitiveMode::Execute,
         &mut sim_cur,
-        &serde_json::json!({"id": "e-ambig", "value": {"source": "sensor"}}),
+        &serde_json::json!({"id": "e-ambig", "value": {"question_id": "q2", "likelihoods": [0.55, 0.45]}}),
+    );
+    reg.dispatch_scoped(
+        "memory.store",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &mut sim_cur,
+        &serde_json::json!({"id": "e-unlinked", "value": {"likelihoods": [0.99, 0.01]}}),
     );
     let bad_cur = reg.dispatch_scoped(
         "multimodal.resolve_curiosity",
@@ -884,12 +899,26 @@ fn non_math_active_capabilities_sandbox_workspace_world_multimodal_agents_and_mo
             "question_id": "q2",
             "receipt_id": "rcpt-old",
             "hypothesis_ids": ["hA", "hB"],
-            "prior_probs": [0.5, 0.5],
-            "posterior_probs": [0.95, 0.05],
             "after_evidence_ids": ["e-prior"],
         }),
     );
-    assert_eq!(no_new_ev.status, CognitiveStatus::InvalidInput);
+    assert_eq!(no_new_ev.status, CognitiveStatus::Ok);
+    assert_eq!(no_new_ev.payload["status"], "no_new_evidence");
+    assert_eq!(no_new_ev.effects_committed, 0);
+    // Unlinked evidence (missing question_id) MUST fail even with valid likelihoods!
+    let unlinked_ev = reg.dispatch_scoped(
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::Execute,
+        &mut sim_cur,
+        &serde_json::json!({
+            "action": "resolve",
+            "question_id": "q2",
+            "receipt_id": "rcpt-unlinked",
+            "after_evidence_ids": ["e-unlinked"],
+        }),
+    );
+    assert_eq!(unlinked_ev.status, CognitiveStatus::InvalidInput);
     // Small entropy reduction leaving two plausible hypotheses stays unresolved!
     let ambig_res = reg.dispatch_scoped(
         "multimodal.resolve_curiosity",
@@ -901,8 +930,6 @@ fn non_math_active_capabilities_sandbox_workspace_world_multimodal_agents_and_mo
             "question_id": "q2",
             "receipt_id": "rcpt-ambig",
             "hypothesis_ids": ["hA", "hB"],
-            "prior_probs": [0.5, 0.5],
-            "posterior_probs": [0.55, 0.45],
             "after_evidence_ids": ["e-ambig"],
         }),
     );
@@ -921,8 +948,6 @@ fn non_math_active_capabilities_sandbox_workspace_world_multimodal_agents_and_mo
             "question_id": "q2",
             "receipt_id": "rcpt-1",
             "hypothesis_ids": ["hA", "hB"],
-            "prior_probs": [0.5, 0.5],
-            "posterior_probs": [0.95, 0.05],
             "after_evidence_ids": ["e-ok"],
         }),
     );
@@ -930,7 +955,8 @@ fn non_math_active_capabilities_sandbox_workspace_world_multimodal_agents_and_mo
     assert_eq!(first_ok.payload["resolved"], true);
     assert_eq!(first_ok.payload["authoritative"], true);
     assert_eq!(first_ok.effects_committed, 1);
-    // Identical replay returns duplicate_receipt=true and effects_committed=0.
+    let orig_rev = first_ok.payload["revision_after"].clone();
+    // Identical replay returns duplicate_receipt=true, status=Ok, effects_committed=0, SAME revision_after (R1)!
     let dup_ok = reg.dispatch_scoped(
         "multimodal.resolve_curiosity",
         BranchMode::Live,
@@ -941,13 +967,12 @@ fn non_math_active_capabilities_sandbox_workspace_world_multimodal_agents_and_mo
             "question_id": "q2",
             "receipt_id": "rcpt-1",
             "hypothesis_ids": ["hA", "hB"],
-            "prior_probs": [0.5, 0.5],
-            "posterior_probs": [0.95, 0.05],
             "after_evidence_ids": ["e-ok"],
         }),
     );
-    assert_eq!(dup_ok.status, CognitiveStatus::Ok);
+    assert_eq!(dup_ok.status, CognitiveStatus::Ok, "{dup_ok:?}");
     assert_eq!(dup_ok.payload["duplicate_receipt"], true);
+    assert_eq!(dup_ok.payload["revision_after"], orig_rev);
     assert_eq!(dup_ok.effects_committed, 0);
     // Changed payload with same receipt_id is a Conflict!
     let conflict_ok = reg.dispatch_scoped(
@@ -960,7 +985,6 @@ fn non_math_active_capabilities_sandbox_workspace_world_multimodal_agents_and_mo
             "question_id": "q2",
             "receipt_id": "rcpt-1",
             "hypothesis_ids": ["hA", "hB"],
-            "prior_probs": [0.5, 0.5],
             "posterior_probs": [0.99, 0.01],
             "after_evidence_ids": ["e-ok"],
         }),
@@ -991,6 +1015,11 @@ fn non_math_active_capabilities_sandbox_workspace_world_multimodal_agents_and_mo
     {
         let mut q_props = std::collections::HashMap::new();
         q_props.insert("question_revision".to_string(), "1".to_string());
+        q_props.insert(
+            "hypothesis_ids_json".to_string(),
+            r#"["hA","hB"]"#.to_string(),
+        );
+        q_props.insert("prior_probs_json".to_string(), "[0.5,0.5]".to_string());
         sim_rt
             .workspace()
             .commit_port()
@@ -1002,6 +1031,9 @@ fn non_math_active_capabilities_sandbox_workspace_world_multimodal_agents_and_mo
                 created_at: 100.0,
             })
             .unwrap();
+        let mut e_props = std::collections::HashMap::new();
+        e_props.insert("question_id".to_string(), "q-sim".to_string());
+        e_props.insert("likelihoods_json".to_string(), "[0.95,0.05]".to_string());
         sim_rt
             .workspace()
             .commit_port()
@@ -1009,7 +1041,7 @@ fn non_math_active_capabilities_sandbox_workspace_world_multimodal_agents_and_mo
                 id: "e-sim".to_string(),
                 node_type: "evidence_item".to_string(),
                 lifecycle: "ACTIVE".to_string(),
-                properties: std::collections::HashMap::new(),
+                properties: e_props,
                 created_at: 200.0,
             })
             .unwrap();

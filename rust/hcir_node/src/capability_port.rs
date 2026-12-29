@@ -2998,34 +2998,275 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
             }
         }
         let sorted_ev: Vec<String> = uniq_ev.into_iter().collect();
+        let expected_rev = args.get("expected_revision").and_then(|v| v.as_u64());
+        let req_hyps: Option<Vec<String>> = args
+            .get("hypothesis_ids")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            });
+        let min_conf = args
+            .get("min_confidence")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.70);
+        let min_margin = args
+            .get("min_margin")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.25);
         let idem_key = format!("curiosity::{qid}::{receipt_id}");
         let q_raw = qid.to_string();
         let q_mem = format!("{CAP_MEM_PREFIX}{qid}");
         let q_kb = format!("{CAP_KB_PREFIX}{qid}");
-        let resolved_flag = args
-            .get("resolved")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let reason_str = args
-            .get("reason")
-            .and_then(|v| v.as_str())
-            .unwrap_or(if resolved_flag {
-                "resolved"
-            } else {
-                "unresolved"
-            })
-            .to_string();
         let now_ms = self.now_ms;
+        let grant = self.port.grant().clone();
+        let verifier = self.port.auth_verifier();
+        let scope_key = format!(
+            "{}::{}::multimodal.resolve_curiosity",
+            grant.key().tenant_id,
+            grant.key().workspace_id
+        );
+        // R1: Stable request identity EXCLUDES mutable current question_revision!
+        let digest = hbllm_hcir_vm::capability_context::curiosity_request_identity_digest(
+            &scope_key,
+            qid,
+            receipt_id,
+            expected_rev,
+            req_hyps.as_deref(),
+            &sorted_ev,
+            args,
+        );
+
+        type ValidatedCuriosityState = (
+            hbllm_hcir_cognition::hbllm_hcir_graph::FastNode,
+            u64,
+            Vec<String>,
+            Vec<f64>,
+            BTreeSet<String>,
+            BTreeMap<String, Vec<f64>>,
+        );
+        let validate_q_and_ev = |graph: &hbllm_hcir_cognition::hbllm_hcir_graph::GraphState,
+                                 qid_s: &str,
+                                 qr: &str,
+                                 qm: &str,
+                                 qk: &str,
+                                 ev_list: &[String]|
+         -> Result<ValidatedCuriosityState, KernelError> {
+            let qnode = graph
+                .get_node(qr)
+                .or_else(|| graph.get_node(qm))
+                .or_else(|| graph.get_node(qk))
+                .cloned()
+                .ok_or_else(|| {
+                    KernelError::Codec(format!(
+                        "invalid_input: question_id {qid_s:?} not found in scoped workspace"
+                    ))
+                })?;
+            if qnode.lifecycle != hbllm_hcir_cognition::VALIDITY_ACTIVE {
+                return Err(KernelError::Codec(format!(
+                    "invalid_input: question_id {qid_s:?} is not active"
+                )));
+            }
+            if qnode.node_type != "curiosity_question" {
+                return Err(KernelError::Codec(format!(
+                        "invalid_input: node {qid_s:?} must have node_type \"curiosity_question\" (got {:?})",
+                        qnode.node_type
+                    )));
+            }
+            let q_rev = qnode
+                .properties
+                .get("question_revision")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(1);
+            let q_created_ms = qnode
+                .properties
+                .get("created_at_ms")
+                .and_then(|s| s.parse::<i64>().ok());
+            let q_scope = qnode
+                .properties
+                .get("session_id")
+                .or_else(|| qnode.properties.get("source_scope"))
+                .map(String::as_str);
+            let q_mod = qnode
+                .properties
+                .get("expected_modality")
+                .map(String::as_str);
+            let q_hyps: Vec<String> = qnode
+                .properties
+                .get("hypothesis_ids_json")
+                .and_then(|s| serde_json::from_str(s).ok())
+                .ok_or_else(|| {
+                    KernelError::Codec(
+                        "invalid_input: question record missing hypothesis_ids_json".into(),
+                    )
+                })?;
+            let q_prior: Vec<f64> = qnode
+                .properties
+                .get("prior_probs_json")
+                .and_then(|s| serde_json::from_str(s).ok())
+                .ok_or_else(|| {
+                    KernelError::Codec(
+                        "invalid_input: question record missing prior_probs_json".into(),
+                    )
+                })?;
+            let mut accepted_ev: BTreeSet<String> = qnode
+                .properties
+                .get("prior_evidence_ids_json")
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            if let Some(prev_acc) = qnode
+                .properties
+                .get("accepted_evidence_ids_json")
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+            {
+                accepted_ev.extend(prev_acc);
+            }
+
+            let mut ev_liks: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+            for eid in ev_list {
+                let obs_nid = hbllm_hcir_cognition::observation_node_id(eid);
+                let enode = graph
+                    .get_node(eid)
+                    .or_else(|| graph.get_node(&obs_nid))
+                    .or_else(|| graph.get_node(&format!("{CAP_MEM_PREFIX}{eid}")))
+                    .ok_or_else(|| {
+                        KernelError::Codec(format!(
+                            "invalid_input: evidence_id {eid:?} not found in scoped workspace"
+                        ))
+                    })?;
+                if enode.lifecycle != hbllm_hcir_cognition::VALIDITY_ACTIVE {
+                    return Err(KernelError::Codec(format!(
+                        "invalid_input: evidence_id {eid:?} is inactive or withdrawn"
+                    )));
+                }
+                // R2: Require POSITIVE link from observation to question (property OR active edge).
+                let prop_linked =
+                    enode.properties.get("question_id").map(String::as_str) == Some(qid_s);
+                let edge_linked = graph.edges.values().any(|e| {
+                    matches!(
+                        e.edge_type.as_str(),
+                        "EVIDENCE_FOR" | "OBSERVED_FOR" | "SUPPORTS"
+                    ) && !matches!(
+                        e.properties.get("validity_state").map(String::as_str),
+                        Some("ERASED" | "SUPERSEDED" | "RETRACTED")
+                    ) && ((e.sources.iter().any(|s| s == &enode.id)
+                        && e.targets.iter().any(|t| t == &qnode.id))
+                        || (e.sources.iter().any(|s| s == &qnode.id)
+                            && e.targets.iter().any(|t| t == &enode.id)))
+                });
+                if !prop_linked && !edge_linked {
+                    return Err(KernelError::Codec(format!(
+                            "invalid_input: unlinked_evidence {eid:?} has no positive link to question {qid_s:?}"
+                        )));
+                }
+                if enode.node_type == hbllm_hcir_cognition::NODE_TYPE_OBSERVATION {
+                    let rec = hbllm_hcir_cognition::node_to_observation(enode)
+                        .map_err(KernelError::Codec)?;
+                    if !hbllm_hcir_cognition::is_permitted_for_learning(
+                        &rec.allowed_use,
+                        &rec.source_id,
+                    ) {
+                        return Err(KernelError::Denied);
+                    }
+                    if let Some(m) = q_mod {
+                        if rec.modality != m {
+                            return Err(KernelError::Codec(format!(
+                                    "invalid_input: evidence_id {eid:?} modality {:?} != expected {m:?}",
+                                    rec.modality
+                                )));
+                        }
+                    }
+                    if let Some(qms) = q_created_ms {
+                        if rec.acquisition_ms < qms {
+                            return Err(KernelError::Codec(format!(
+                                "invalid_input: evidence_id {eid:?} predates question creation"
+                            )));
+                        }
+                    }
+                    if let Some(sc) = q_scope {
+                        let es = enode
+                            .properties
+                            .get("session_id")
+                            .map(String::as_str)
+                            .unwrap_or(rec.source_id.as_str());
+                        if es != sc {
+                            return Err(KernelError::Denied);
+                        }
+                    }
+                } else {
+                    if let Some(au) = enode.properties.get("allowed_use") {
+                        let src = enode
+                            .properties
+                            .get("source_id")
+                            .map(String::as_str)
+                            .unwrap_or("workspace");
+                        if !hbllm_hcir_cognition::is_permitted_for_learning(au, src) {
+                            return Err(KernelError::Denied);
+                        }
+                    }
+                    if let (Some(qm), Some(em)) = (q_mod, enode.properties.get("modality")) {
+                        if em != qm {
+                            return Err(KernelError::Codec(format!(
+                                    "invalid_input: evidence_id {eid:?} modality {em:?} != expected {qm:?}"
+                                )));
+                        }
+                    }
+                    if let (Some(qms), Some(ems)) = (
+                        q_created_ms,
+                        enode
+                            .properties
+                            .get("acquisition_ms")
+                            .and_then(|s| s.parse::<i64>().ok()),
+                    ) {
+                        if ems < qms {
+                            return Err(KernelError::Codec(format!(
+                                "invalid_input: evidence_id {eid:?} predates question creation"
+                            )));
+                        }
+                    }
+                    if let Some(sc) = q_scope {
+                        if let Some(es) = enode.properties.get("session_id") {
+                            if es != sc {
+                                return Err(KernelError::Denied);
+                            }
+                        } else {
+                            return Err(KernelError::Denied);
+                        }
+                    }
+                }
+                let lik: Vec<f64> = enode
+                    .properties
+                    .get("likelihoods_json")
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .ok_or_else(|| {
+                        KernelError::Codec(format!(
+                            "invalid_input: evidence_id {eid:?} missing likelihoods_json"
+                        ))
+                    })?;
+                ev_liks.insert(eid.clone(), lik);
+            }
+            Ok((qnode, q_rev, q_hyps, q_prior, accepted_ev, ev_liks))
+        };
 
         if self.simulation {
-            let digest = hbllm_hcir_vm::capability_payload_digest(
-                "multimodal.resolve_curiosity",
-                &serde_json::json!({
-                    "question_id": qid,
-                    "evidence_ids": sorted_ev,
-                    "args": args,
-                }),
-            );
+            let snap = self
+                .port
+                .read_view()
+                .snapshot()
+                .map_err(Self::map_kernel_err)?;
+            let (_qnode, q_rev, q_hyps, q_prior, accepted_ev, ev_liks) =
+                validate_q_and_ev(&snap, qid, &q_raw, &q_mem, &q_kb, &sorted_ev).map_err(|e| {
+                    match e {
+                        KernelError::Codec(ref m) if m.starts_with("invalid_input:") => (
+                            CognitiveStatus::InvalidInput,
+                            m.trim_start_matches("invalid_input:").trim().to_string(),
+                        ),
+                        other => Self::map_kernel_err(other),
+                    }
+                })?;
             if let Some(prev) = self.sim_mem.get(&idem_key) {
                 if prev["payload_digest"].as_str() != Some(digest.as_str()) {
                     return Err((
@@ -3036,64 +3277,77 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
                 let mut v = prev["result"].clone();
                 if let Some(obj) = v.as_object_mut() {
                     obj.insert("duplicate_receipt".into(), serde_json::json!(true));
+                    obj.insert("replayed".into(), serde_json::json!(true));
                     obj.insert("effects_committed".into(), serde_json::json!(0));
                 }
                 return Ok((CognitiveStatus::Ok, 0, v));
             }
-            // Still validate question + active evidence against snapshot without mutating live state!
-            let snap = self
-                .port
-                .read_view()
-                .snapshot()
-                .map_err(Self::map_kernel_err)?;
-            let _qnode = snap
-                .get_node(&q_raw)
-                .or_else(|| snap.get_node(&q_mem))
-                .or_else(|| snap.get_node(&q_kb))
-                .filter(|n| n.lifecycle == hbllm_hcir_cognition::VALIDITY_ACTIVE)
-                .ok_or_else(|| {
-                    (
+            if let Some(ref rh) = req_hyps {
+                if rh != &q_hyps {
+                    return Err((
                         CognitiveStatus::InvalidInput,
-                        format!("question_id {qid:?} missing or inactive in scoped workspace"),
-                    )
-                })?;
-            for eid in &sorted_ev {
-                let obs_nid = hbllm_hcir_cognition::observation_node_id(eid);
-                let enode = snap
-                    .get_node(eid)
-                    .or_else(|| snap.get_node(&obs_nid))
-                    .or_else(|| snap.get_node(&format!("{CAP_MEM_PREFIX}{eid}")))
-                    .filter(|n| n.lifecycle == hbllm_hcir_cognition::VALIDITY_ACTIVE)
-                    .ok_or_else(|| {
-                        (
-                            CognitiveStatus::InvalidInput,
-                            format!("evidence_id {eid:?} missing or inactive in scoped workspace"),
-                        )
-                    })?;
-                if enode.node_type == hbllm_hcir_cognition::NODE_TYPE_OBSERVATION {
-                    let rec = hbllm_hcir_cognition::node_to_observation(enode)
-                        .map_err(|e| (CognitiveStatus::Failed, e))?;
-                    if !hbllm_hcir_cognition::is_permitted_for_learning(
-                        &rec.allowed_use,
-                        &rec.source_id,
-                    ) {
-                        return Err((
-                            CognitiveStatus::Denied,
-                            format!("evidence_id {eid:?} disallowed for belief resolution"),
-                        ));
-                    }
+                        "hypothesis_ids do not match question record identities and exact order"
+                            .into(),
+                    ));
                 }
             }
+            let new_ev: Vec<String> = sorted_ev
+                .iter()
+                .filter(|e| !accepted_ev.contains(*e))
+                .cloned()
+                .collect();
+            if new_ev.is_empty() {
+                return Ok((
+                    CognitiveStatus::Ok,
+                    0,
+                    serde_json::json!({
+                        "question_id": qid,
+                        "question_revision": q_rev,
+                        "receipt_id": receipt_id,
+                        "result_kind": "authoritative_resolution",
+                        "authoritative": false,
+                        "simulated": true,
+                        "duplicate_receipt": false,
+                        "resolved": false,
+                        "status": "no_new_evidence",
+                        "reason": "no_new_evidence",
+                        "new_evidence_count": 0,
+                        "effects_committed": 0,
+                        "evidence_verified": sorted_ev,
+                    }),
+                ));
+            }
+            let liks: Vec<Vec<f64>> = new_ev.iter().map(|e| ev_liks[e].clone()).collect();
+            let outcome = hbllm_hcir_vm::capability_context::compute_curiosity_bayesian(
+                &q_hyps, &q_prior, &liks, min_conf, min_margin,
+            )?;
             let res = serde_json::json!({
                 "question_id": qid,
+                "pre_commit_revision": q_rev,
+                "question_revision": q_rev,
                 "receipt_id": receipt_id,
                 "result_kind": "authoritative_resolution",
                 "authoritative": false,
                 "simulated": true,
                 "duplicate_receipt": false,
-                "resolved": resolved_flag,
-                "status": if resolved_flag { "resolved" } else { "unresolved" },
-                "reason": reason_str,
+                "replayed": false,
+                "resolved": outcome.resolved,
+                "status": if outcome.resolved { "resolved" } else if outcome.contradictory { "contradictory_evidence" } else { "unresolved" },
+                "reason": outcome.reason,
+                "hypothesis_ids": q_hyps,
+                "prior_probs": outcome.prior_probs,
+                "posterior_probs": outcome.posterior_probs,
+                "prior_entropy": outcome.prior_entropy,
+                "posterior_entropy": outcome.posterior_entropy,
+                "entropy_delta": outcome.entropy_delta,
+                "information_gain": outcome.information_gain,
+                "uncertainty_increased": outcome.uncertainty_increased,
+                "contradictory": outcome.contradictory,
+                "top_hypothesis": outcome.top_hypothesis,
+                "top_confidence": outcome.top_confidence,
+                "decision_margin": outcome.decision_margin,
+                "new_evidence_ids": new_ev,
+                "new_evidence_count": new_ev.len(),
                 "effects_committed": 0,
                 "evidence_verified": sorted_ev,
                 "payload_digest": digest,
@@ -3108,144 +3362,95 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
             return Ok((CognitiveStatus::Accepted, 0, res));
         }
 
-        let grant = self.port.grant().clone();
-        let verifier = self.port.auth_verifier();
-        let scope_key = format!(
-            "{}::{}::multimodal.resolve_curiosity",
-            grant.key().tenant_id,
-            grant.key().workspace_id
-        );
         let qid_owned = qid.to_string();
         let rcpt_owned = receipt_id.to_string();
-        let args_owned = args.clone();
         let required_perm = if grant.scopes().contains("learning.write") {
             OperationPermission::LearningWrite
         } else {
             OperationPermission::GraphWrite
         };
-        let (replayed, payload) = self
+        let (tx_status, payload) = self
             .port
             .runtime_mut()
             .transact_graph_and_extension_or_noop(
                 WORKSPACE_STATE_EXT_KEY,
                 move |base_rev, graph, prev_ext| {
+                    // 1. Live authorization check inside TX (revoked principal fails closed even on replay).
                     verifier(&grant, required_perm)?;
-                    let qnode = graph
-                        .get_node(&q_raw)
-                        .or_else(|| graph.get_node(&q_mem))
-                        .or_else(|| graph.get_node(&q_kb))
-                        .cloned()
-                        .ok_or_else(|| {
-                            KernelError::Codec(format!(
-                                "invalid_input: question_id {qid_owned:?} not found in scoped workspace"
-                            ))
-                        })?;
-                    if qnode.lifecycle != hbllm_hcir_cognition::VALIDITY_ACTIVE {
-                        return Err(KernelError::Codec(format!(
-                            "invalid_input: question_id {qid_owned:?} is not active"
-                        )));
-                    }
-                    let q_rev = qnode
-                        .properties
-                        .get("question_revision")
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(1);
-                    let q_created_ms = qnode
-                        .properties
-                        .get("created_at_ms")
-                        .and_then(|s| s.parse::<i64>().ok());
-                    let q_scope = qnode
-                        .properties
-                        .get("session_id")
-                        .or_else(|| qnode.properties.get("source_scope"))
-                        .map(String::as_str);
-                    let prior_ev: BTreeSet<String> = qnode
-                        .properties
-                        .get("prior_evidence_ids_json")
-                        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
-                        .unwrap_or_default()
-                        .into_iter()
-                        .collect();
-
-                    for eid in &sorted_ev {
-                        let obs_nid = hbllm_hcir_cognition::observation_node_id(eid);
-                        let enode = graph
-                            .get_node(eid)
-                            .or_else(|| graph.get_node(&obs_nid))
-                            .or_else(|| graph.get_node(&format!("{CAP_MEM_PREFIX}{eid}")))
-                            .ok_or_else(|| {
-                                KernelError::Codec(format!(
-                                    "invalid_input: evidence_id {eid:?} not found in scoped workspace"
-                                ))
-                            })?;
-                        if enode.lifecycle != hbllm_hcir_cognition::VALIDITY_ACTIVE {
-                            return Err(KernelError::Codec(format!(
-                                "invalid_input: evidence_id {eid:?} is inactive or withdrawn"
-                            )));
-                        }
-                        if let Some(rq) = enode.properties.get("question_id") {
-                            if rq != &qid_owned {
-                                return Err(KernelError::Codec(format!(
-                                    "invalid_input: evidence_id {eid:?} belongs to different question {rq:?}"
-                                )));
-                            }
-                        }
-                        if enode.node_type == hbllm_hcir_cognition::NODE_TYPE_OBSERVATION {
-                            let rec = hbllm_hcir_cognition::node_to_observation(enode)
-                                .map_err(KernelError::Codec)?;
-                            if !hbllm_hcir_cognition::is_permitted_for_learning(
-                                &rec.allowed_use,
-                                &rec.source_id,
-                            ) {
-                                return Err(KernelError::Denied);
-                            }
-                            if let Some(qms) = q_created_ms {
-                                if rec.acquisition_ms < qms {
-                                    return Err(KernelError::Codec(format!(
-                                        "invalid_input: evidence_id {eid:?} predates question creation"
-                                    )));
-                                }
-                            }
-                            if let Some(sc) = q_scope {
-                                let es = enode
-                                    .properties
-                                    .get("session_id")
-                                    .map(String::as_str)
-                                    .unwrap_or(rec.source_id.as_str());
-                                if es != sc {
-                                    return Err(KernelError::Denied);
-                                }
-                            }
-                        }
-                    }
-                    if !prior_ev.is_empty() && sorted_ev.iter().all(|e| prior_ev.contains(e)) {
-                        return Err(KernelError::Codec(
-                            "invalid_input: after_evidence_ids adds no new evidence beyond prior_evidence_ids".into(),
-                        ));
-                    }
-
-                    let digest = hbllm_hcir_vm::capability_payload_digest(
-                        "multimodal.resolve_curiosity",
-                        &serde_json::json!({
-                            "question_id": qid_owned,
-                            "question_revision": q_rev,
-                            "evidence_ids": sorted_ev,
-                            "args": args_owned,
-                        }),
-                    );
+                    // 2. Validate current question + evidence access/erasure/permitted-use/links.
+                    let (qnode, q_rev, q_hyps, q_prior, mut accepted_ev, ev_liks) =
+                        validate_q_and_ev(graph, &qid_owned, &q_raw, &q_mem, &q_kb, &sorted_ev)?;
+                    // 3. Check idempotency BEFORE optimistic concurrency & new_ev checks (R1).
                     let mut ops = Self::decode_ops(prev_ext)?;
                     if let Some(mut prev_res) =
                         Self::check_idem(&ops, Some(&idem_key), &scope_key, &digest, now_ms)?
                     {
                         if let Some(obj) = prev_res.as_object_mut() {
                             obj.insert("duplicate_receipt".into(), serde_json::json!(true));
+                            obj.insert("replayed".into(), serde_json::json!(true));
                             obj.insert("effects_committed".into(), serde_json::json!(0));
                         }
                         return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit((
                             None,
-                            (true, prev_res),
+                            (CognitiveStatus::Ok, prev_res),
                         )));
                     }
+                    // 4. Optimistic concurrency applies ONLY to genuinely new submissions (R1).
+                    if let Some(exp) = expected_rev {
+                        if exp != q_rev {
+                            return Err(KernelError::StaleRevision);
+                        }
+                    }
+                    if let Some(ref rh) = req_hyps {
+                        if rh != &q_hyps {
+                            return Err(KernelError::Codec(
+                                "invalid_input: hypothesis_ids do not match question record identities and exact order".into(),
+                            ));
+                        }
+                    }
+                    // 5. Filter to genuinely new observations only (R2).
+                    let new_ev: Vec<String> = sorted_ev
+                        .iter()
+                        .filter(|e| !accepted_ev.contains(*e))
+                        .cloned()
+                        .collect();
+                    let already_ev: Vec<String> = sorted_ev
+                        .iter()
+                        .filter(|e| accepted_ev.contains(*e))
+                        .cloned()
+                        .collect();
+                    if new_ev.is_empty() {
+                        let no_new = serde_json::json!({
+                            "question_id": qid_owned,
+                            "pre_commit_revision": q_rev,
+                            "question_revision": q_rev,
+                            "receipt_id": rcpt_owned,
+                            "result_kind": "authoritative_resolution",
+                            "authoritative": true,
+                            "simulated": false,
+                            "duplicate_receipt": false,
+                            "replayed": false,
+                            "resolved": false,
+                            "status": "no_new_evidence",
+                            "reason": "no_new_evidence",
+                            "new_evidence_ids": [],
+                            "already_accepted_evidence_ids": already_ev,
+                            "new_evidence_count": 0,
+                            "effects_committed": 0,
+                            "evidence_verified": sorted_ev,
+                            "revision_after": base_rev,
+                        });
+                        return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit((
+                            None,
+                            (CognitiveStatus::Ok, no_new),
+                        )));
+                    }
+                    // 6. Authoritative Bayesian belief update strictly from workspace records (R2).
+                    let liks: Vec<Vec<f64>> = new_ev.iter().map(|e| ev_liks[e].clone()).collect();
+                    let outcome = hbllm_hcir_vm::capability_context::compute_curiosity_bayesian(
+                        &q_hyps, &q_prior, &liks, min_conf, min_margin,
+                    )
+                    .map_err(|(_st, msg)| KernelError::Codec(format!("invalid_input: {msg}")))?;
 
                     let rev_after = base_rev.saturating_add(1);
                     let mut q_updated = qnode;
@@ -3253,10 +3458,26 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
                         "question_revision".to_string(),
                         q_rev.saturating_add(1).to_string(),
                     );
+                    if !outcome.contradictory {
+                        q_updated.properties.insert(
+                            "prior_probs_json".to_string(),
+                            serde_json::to_string(&outcome.posterior_probs)
+                                .map_err(|e| KernelError::Codec(e.to_string()))?,
+                        );
+                    }
+                    accepted_ev.extend(new_ev.iter().cloned());
+                    let acc_list: Vec<String> = accepted_ev.into_iter().collect();
+                    q_updated.properties.insert(
+                        "accepted_evidence_ids_json".to_string(),
+                        serde_json::to_string(&acc_list)
+                            .map_err(|e| KernelError::Codec(e.to_string()))?,
+                    );
                     q_updated.properties.insert(
                         "resolution_status".to_string(),
-                        if resolved_flag {
+                        if outcome.resolved {
                             "resolved"
+                        } else if outcome.contradictory {
+                            "contradictory_evidence"
                         } else {
                             "unresolved"
                         }
@@ -3264,41 +3485,50 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
                     );
                     q_updated
                         .properties
-                        .insert("resolution_reason".to_string(), reason_str.clone());
+                        .insert("resolution_reason".to_string(), outcome.reason.clone());
                     q_updated
                         .properties
                         .insert("last_receipt_id".to_string(), rcpt_owned.clone());
                     q_updated.properties.insert(
-                        "resolved_evidence_ids_json".to_string(),
-                        serde_json::to_string(&sorted_ev)
-                            .map_err(|e| KernelError::Codec(e.to_string()))?,
+                        "posterior_entropy".to_string(),
+                        outcome.posterior_entropy.to_string(),
                     );
-                    if let Some(post_h) = args_owned.get("posterior_entropy") {
-                        q_updated
-                            .properties
-                            .insert("posterior_entropy".to_string(), post_h.to_string());
-                    }
                     *graph = graph.with_node_added(q_updated);
 
                     let res = serde_json::json!({
                         "question_id": qid_owned,
+                        "pre_commit_revision": q_rev,
                         "question_revision": q_rev,
                         "receipt_id": rcpt_owned,
                         "result_kind": "authoritative_resolution",
                         "authoritative": true,
                         "simulated": false,
                         "duplicate_receipt": false,
-                        "resolved": resolved_flag,
-                        "status": if resolved_flag { "resolved" } else { "unresolved" },
-                        "reason": reason_str,
-                        "prior_entropy": args_owned.get("prior_entropy"),
-                        "posterior_entropy": args_owned.get("posterior_entropy"),
-                        "entropy_delta": args_owned.get("entropy_delta"),
-                        "information_gain": args_owned.get("information_gain"),
-                        "uncertainty_increased": args_owned.get("uncertainty_increased"),
-                        "top_hypothesis": args_owned.get("top_hypothesis"),
-                        "top_confidence": args_owned.get("top_confidence"),
-                        "decision_margin": args_owned.get("decision_margin"),
+                        "replayed": false,
+                        "resolved": outcome.resolved,
+                        "status": if outcome.resolved {
+                            "resolved"
+                        } else if outcome.contradictory {
+                            "contradictory_evidence"
+                        } else {
+                            "unresolved"
+                        },
+                        "reason": outcome.reason,
+                        "hypothesis_ids": q_hyps,
+                        "prior_probs": outcome.prior_probs,
+                        "posterior_probs": outcome.posterior_probs,
+                        "prior_entropy": outcome.prior_entropy,
+                        "posterior_entropy": outcome.posterior_entropy,
+                        "entropy_delta": outcome.entropy_delta,
+                        "information_gain": outcome.information_gain,
+                        "uncertainty_increased": outcome.uncertainty_increased,
+                        "contradictory": outcome.contradictory,
+                        "top_hypothesis": outcome.top_hypothesis,
+                        "top_confidence": outcome.top_confidence,
+                        "decision_margin": outcome.decision_margin,
+                        "new_evidence_ids": new_ev,
+                        "already_accepted_evidence_ids": already_ev,
+                        "new_evidence_count": new_ev.len(),
                         "effects_committed": 1,
                         "evidence_verified": sorted_ev,
                         "revision_after": rev_after,
@@ -3317,7 +3547,7 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
                         .map_err(|e| KernelError::Codec(e.to_string()))?;
                     Ok(hbllm_hcir_kernel::TxOutcome::Commit((
                         Some(encoded),
-                        (false, res),
+                        (CognitiveStatus::Accepted, res),
                     )))
                 },
             )
@@ -3328,11 +3558,12 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
                 ),
                 other => Self::map_kernel_err(other),
             })?;
-        if replayed {
-            Ok((CognitiveStatus::Ok, 0, payload))
+        let effects = if tx_status == CognitiveStatus::Accepted {
+            1
         } else {
-            Ok((CognitiveStatus::Accepted, 1, payload))
-        }
+            0
+        };
+        Ok((tx_status, effects, payload))
     }
 
     fn workspace_observations(&self) -> Result<Vec<serde_json::Value>, (CognitiveStatus, String)> {

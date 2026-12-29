@@ -1013,17 +1013,119 @@ fn section3_lexical_index_lifecycle_determinism_relations_cycles_and_scripts() {
         .revise_sense("sense:wave.b", None, None, Some(SenseStatus::Active), None)
         .is_err());
     assert!(l1
-        .reactivate_sense_authorized("sense:wave.b", "", "why", None)
+        .reactivate_sense_authorized("sense:wave.b", "", "why", "aud-1", None)
+        .is_err());
+    assert!(l1
+        .reactivate_sense_authorized("sense:wave.b", "teacher-admin", "why", "", None)
         .is_err());
     assert_eq!(
         l1.reactivate_sense_authorized(
             "sense:wave.b",
             "teacher-admin",
             "verified-restore",
+            "aud-restore-1",
             Some(0.65)
         ),
         Ok(true)
     );
+    assert_eq!(l1.audit_log().len(), 1);
+    assert_eq!(l1.audit_log()[0].audit_ref, "aud-restore-1");
+    assert_eq!(l1.audit_log()[0].principal, "teacher-admin");
+
+    // 8. R4: Centralized transition table blocks ALL inactive->Active and indirect escapes;
+    //    multi-alias atomic pre-validation; equal-rev conflict; strict JSON deserialize checks!
+    let mut tr = LexicalIndex::new();
+    tr.try_insert_sense(mk("en", "alias1", "s:multi", "sym:m", 0.8, 1.0, &["e1"]))
+        .unwrap();
+    tr.try_insert_sense(mk("en", "alias2", "s:multi", "sym:m", 0.8, 1.0, &["e1"]))
+        .unwrap();
+    // Equal-revision conflicting replacement rejected cleanly without bumping revision.
+    let mut eq_conf = mk("en", "alias1", "s:multi", "sym:other", 0.8, 1.0, &["e1"]);
+    eq_conf.revision = 1;
+    assert!(tr.try_insert_sense(eq_conf).is_err());
+    assert_eq!(tr.lookup_senses("en", "alias1")[0].revision, 1);
+    // Retiring both aliases succeeds atomically, then direct & indirect escapes MUST fail.
+    assert_eq!(tr.retire_sense("s:multi", Some("retire")), Ok(true));
+    for st in [
+        SenseStatus::Active,
+        SenseStatus::Deprecated,
+        SenseStatus::Superseded,
+    ] {
+        assert!(
+            tr.revise_sense("s:multi", None, None, Some(st), None)
+                .is_err(),
+            "Retired -> {st:?} must be rejected"
+        );
+    }
+    // Deprecated -> Active and Superseded -> Active also rejected.
+    tr.try_insert_sense(mk("en", "dep", "s:dep", "sym:d", 0.7, 1.0, &[]))
+        .unwrap();
+    tr.revise_sense("s:dep", None, None, Some(SenseStatus::Deprecated), None)
+        .unwrap();
+    assert!(tr
+        .revise_sense("s:dep", None, None, Some(SenseStatus::Active), None)
+        .is_err());
+    tr.try_insert_sense(mk("en", "sup", "s:sup", "sym:s", 0.7, 1.0, &[]))
+        .unwrap();
+    tr.revise_sense("s:sup", None, None, Some(SenseStatus::Superseded), None)
+        .unwrap();
+    assert!(tr
+        .revise_sense("s:sup", None, None, Some(SenseStatus::Active), None)
+        .is_err());
+    assert!(tr
+        .revise_sense("s:sup", None, None, Some(SenseStatus::Deprecated), None)
+        .is_err());
+    // Atomic batch insert: if second entry conflicts, first valid entry MUST NOT mutate self!
+    let mut bad_batch_item = mk("en", "dep", "s:dep", "sym:tamper", 0.99, 1.0, &[]);
+    bad_batch_item.status = SenseStatus::Active;
+    assert!(tr
+        .try_insert_senses_atomic(vec![
+            mk("en", "goodnew", "s:goodnew", "sym:g", 0.8, 1.0, &[]),
+            bad_batch_item,
+        ])
+        .is_err());
+    assert!(tr.lookup_senses("en", "goodnew").is_empty());
+
+    // Deserialization rejects duplicate normalized buckets, bucket mismatch, bad evidence count,
+    // and hypernym cycles!
+    let dup_bucket_json = serde_json::json!({
+        "entries": [
+            {"language_tag": "EN", "surface_normalized": "Cat", "senses": [mk("en", "cat", "s:1", "y", 0.8, 1.0, &[])]},
+            {"language_tag": "en", "surface_normalized": "cat", "senses": [mk("en", "cat", "s:2", "y", 0.9, 1.0, &[])]}
+        ],
+        "profiles": {}
+    })
+    .to_string();
+    assert!(serde_json::from_str::<LexicalIndex>(&dup_bucket_json).is_err());
+    let mismatch_json = serde_json::json!({
+        "entries": [
+            {"language_tag": "en", "surface_normalized": "cat", "senses": [mk("si", "cat", "s:1", "y", 0.8, 1.0, &[])]}
+        ],
+        "profiles": {}
+    })
+    .to_string();
+    assert!(serde_json::from_str::<LexicalIndex>(&mismatch_json).is_err());
+    let mut bad_ev = mk("en", "cat", "s:1", "y", 0.8, 1.0, &["e1", "e2"]);
+    bad_ev.support_count = 1;
+    let bad_ev_json = serde_json::json!({
+        "entries": [{"language_tag": "en", "surface_normalized": "cat", "senses": [bad_ev]}],
+        "profiles": {}
+    })
+    .to_string();
+    assert!(serde_json::from_str::<LexicalIndex>(&bad_ev_json).is_err());
+    let mut cyc1 = mk("en", "a", "s:a", "y", 0.8, 1.0, &[]);
+    cyc1.hypernyms = vec!["s:b".into()];
+    let mut cyc2 = mk("en", "b", "s:b", "y", 0.8, 1.0, &[]);
+    cyc2.hypernyms = vec!["s:a".into()];
+    let cyc_json = serde_json::json!({
+        "entries": [
+            {"language_tag": "en", "surface_normalized": "a", "senses": [cyc1]},
+            {"language_tag": "en", "surface_normalized": "b", "senses": [cyc2]}
+        ],
+        "profiles": {}
+    })
+    .to_string();
+    assert!(serde_json::from_str::<LexicalIndex>(&cyc_json).is_err());
     assert!(l1
         .lookup_senses("EN", "wave")
         .iter()

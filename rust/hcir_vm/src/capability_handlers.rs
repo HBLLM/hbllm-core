@@ -1209,54 +1209,6 @@ fn handle_mm_resolve_curiosity(
         hypothesis_ids = posterior_hypothesis_ids;
     }
 
-    let (prior, posterior, posterior_probs_opt) = if args.get("prior_probs").is_some()
-        || args.get("posterior_probs").is_some()
-    {
-        let pp = validate_prob_dist(args, "prior_probs")?;
-        let qp = validate_prob_dist(args, "posterior_probs")?;
-        if pp.len() != qp.len() {
-            return Err(inv(
-                "prior_probs and posterior_probs must share identical support length",
-            ));
-        }
-        if authoritative_req && hypothesis_ids.len() != pp.len() {
-            return Err(inv(
-                "authoritative curiosity resolution with probability vectors requires hypothesis_ids matching support length",
-            ));
-        }
-        if !hypothesis_ids.is_empty() && hypothesis_ids.len() != pp.len() {
-            return Err(inv(
-                "hypothesis_ids length must match prior_probs/posterior_probs length",
-            ));
-        }
-        (
-            shannon_entropy_bits(&pp),
-            shannon_entropy_bits(&qp),
-            Some(qp),
-        )
-    } else {
-        if authoritative_req {
-            return Err(inv(
-                "authoritative curiosity resolution requires explicit prior_probs, posterior_probs, and hypothesis_ids",
-            ));
-        }
-        let prior = args
-            .get("prior_entropy")
-            .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .ok_or_else(|| {
-                inv("multimodal.resolve_curiosity requires explicit finite non-negative prior_entropy or prior_probs (no defaults)")
-            })?;
-        let posterior = args
-            .get("posterior_entropy")
-            .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .ok_or_else(|| {
-                inv("multimodal.resolve_curiosity requires explicit finite non-negative posterior_entropy or posterior_probs (no defaults)")
-            })?;
-        (prior, posterior, None)
-    };
-
     let min_confidence = args
         .get("min_confidence")
         .and_then(|v| v.as_f64())
@@ -1274,6 +1226,55 @@ fn handle_mm_resolve_curiosity(
             "min_confidence and min_margin must be finite values in [0, 1]",
         ));
     }
+
+    // R2: Authoritative resolution derives prior/posterior STRICTLY from workspace records!
+    // Caller-supplied distributions are NEVER trusted for authoritative decisions.
+    if authoritative_req {
+        let p = port.ok_or_else(|| {
+            unavail(
+                "authoritative multimodal.resolve_curiosity requires a live scoped workspace port",
+            )
+        })?;
+        return p.resolve_curiosity_authoritative(args);
+    }
+
+    let (prior, posterior, posterior_probs_opt) = if args.get("prior_probs").is_some()
+        || args.get("posterior_probs").is_some()
+    {
+        let pp = validate_prob_dist(args, "prior_probs")?;
+        let qp = validate_prob_dist(args, "posterior_probs")?;
+        if pp.len() != qp.len() {
+            return Err(inv(
+                "prior_probs and posterior_probs must share identical support length",
+            ));
+        }
+        if !hypothesis_ids.is_empty() && hypothesis_ids.len() != pp.len() {
+            return Err(inv(
+                "hypothesis_ids length must match prior_probs/posterior_probs length",
+            ));
+        }
+        (
+            shannon_entropy_bits(&pp),
+            shannon_entropy_bits(&qp),
+            Some(qp),
+        )
+    } else {
+        let prior = args
+            .get("prior_entropy")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .ok_or_else(|| {
+                inv("multimodal.resolve_curiosity requires explicit finite non-negative prior_entropy or prior_probs (no defaults)")
+            })?;
+        let posterior = args
+            .get("posterior_entropy")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .ok_or_else(|| {
+                inv("multimodal.resolve_curiosity requires explicit finite non-negative posterior_entropy or posterior_probs (no defaults)")
+            })?;
+        (prior, posterior, None)
+    };
 
     let entropy_delta = posterior - prior;
     let uncertainty_increased = posterior > prior + 1e-12;
@@ -1310,58 +1311,35 @@ fn handle_mm_resolve_curiosity(
         "insufficient_information_gain"
     };
 
-    if !authoritative_req {
-        // Pure read-only estimate: NEVER touches port, durable state, or receipt ledgers!
-        return Ok((
-            CognitiveStatus::Ok,
-            0,
-            serde_json::json!({
-                "question_id": question_id,
-                "result_kind": "estimate",
-                "authoritative": false,
-                "effects_committed": 0,
-                "prior_entropy": prior,
-                "posterior_entropy": posterior,
-                "entropy_delta": entropy_delta,
-                "information_gain": gain,
-                "uncertainty_increased": uncertainty_increased,
-                "duplicate_receipt": false,
-                "top_hypothesis": top_hypothesis,
-                "top_confidence": top_confidence,
-                "decision_margin": decision_margin,
-                "resolved": resolved,
-                "status": if resolved {
-                    "estimated_resolved"
-                } else if uncertainty_increased {
-                    "uncertainty_increased"
-                } else {
-                    "unresolved"
-                },
-                "reason": reason,
-            }),
-        ));
-    }
-
-    let p = port.ok_or_else(|| {
-        unavail("authoritative multimodal.resolve_curiosity requires a live scoped workspace port")
-    })?;
-    let mut enriched = args.clone();
-    if let Some(obj) = enriched.as_object_mut() {
-        obj.insert("prior_entropy".into(), serde_json::json!(prior));
-        obj.insert("posterior_entropy".into(), serde_json::json!(posterior));
-        obj.insert("entropy_delta".into(), serde_json::json!(entropy_delta));
-        obj.insert("information_gain".into(), serde_json::json!(gain));
-        obj.insert(
-            "uncertainty_increased".into(),
-            serde_json::json!(uncertainty_increased),
-        );
-        obj.insert("top_hypothesis".into(), serde_json::json!(top_hypothesis));
-        obj.insert("top_confidence".into(), serde_json::json!(top_confidence));
-        obj.insert("decision_margin".into(), serde_json::json!(decision_margin));
-        obj.insert("resolved".into(), serde_json::json!(resolved));
-        obj.insert("reason".into(), serde_json::json!(reason));
-    }
-    p.resolve_curiosity_authoritative(&enriched)
+    // Pure read-only estimate: NEVER touches port, durable state, or receipt ledgers!
+    Ok((
+        CognitiveStatus::Ok,
+        0,
+        serde_json::json!({
+            "question_id": question_id,
+            "result_kind": "estimate",
+            "authoritative": false,
+            "effects_committed": 0,
+            "prior_entropy": prior,
+            "posterior_entropy": posterior,
+            "entropy_delta": entropy_delta,
+            "information_gain": gain,
+            "uncertainty_increased": uncertainty_increased,
+            "duplicate_receipt": false,
+            "top_hypothesis": top_hypothesis,
+            "top_confidence": top_confidence,
+            "decision_margin": decision_margin,
+            "resolved": resolved,
+            "status": if resolved {
+                "estimated_resolved"
+            } else if uncertainty_increased {
+                "uncertainty_increased"
+            } else {
+                "unresolved"
+            },
+            "reason": reason,
+        }),
+    ))
 }
 
 fn handle_mm_dialogue(

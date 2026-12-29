@@ -209,6 +209,169 @@ pub fn extract_idem_key(
     Ok(Some(s.to_string()))
 }
 
+/// Outcome of an authoritative Bayesian curiosity update derived solely from workspace state (`R2`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CuriosityBayesOutcome {
+    pub prior_probs: Vec<f64>,
+    pub posterior_probs: Vec<f64>,
+    pub prior_entropy: f64,
+    pub posterior_entropy: f64,
+    pub entropy_delta: f64,
+    pub information_gain: f64,
+    pub uncertainty_increased: bool,
+    pub contradictory: bool,
+    pub top_hypothesis: String,
+    pub top_confidence: f64,
+    pub decision_margin: f64,
+    pub resolved: bool,
+    pub reason: String,
+}
+
+fn shannon_bits(probs: &[f64]) -> f64 {
+    probs
+        .iter()
+        .filter(|&&p| p > 0.0)
+        .map(|&p| -p * p.log2())
+        .sum()
+}
+
+/// Stable request identity digest for `multimodal.resolve_curiosity` (`R1`).
+/// Deliberately EXCLUDES mutable graph state such as current `question_revision` so unchanged
+/// retries after a winning commit match identically instead of returning `Conflict`.
+pub fn curiosity_request_identity_digest(
+    scope_key: &str,
+    question_id: &str,
+    receipt_id: &str,
+    expected_revision: Option<u64>,
+    req_hypothesis_ids: Option<&[String]>,
+    sorted_evidence_ids: &[String],
+    args: &serde_json::Value,
+) -> String {
+    capability_payload_digest(
+        "multimodal.resolve_curiosity",
+        &serde_json::json!({
+            "scope_key": scope_key,
+            "question_id": question_id,
+            "receipt_id": receipt_id,
+            "expected_revision": expected_revision,
+            "hypothesis_ids": req_hypothesis_ids,
+            "evidence_ids": sorted_evidence_ids,
+            "claimed_prior_probs": args.get("prior_probs"),
+            "claimed_posterior_probs": args.get("posterior_probs"),
+            "min_confidence": args.get("min_confidence").and_then(|v| v.as_f64()).unwrap_or(0.70),
+            "min_margin": args.get("min_margin").and_then(|v| v.as_f64()).unwrap_or(0.25),
+        }),
+    )
+}
+
+/// Compute authoritative Bayesian belief update from workspace-owned prior and per-evidence
+/// likelihood vectors (`R2`). Caller-supplied probabilities are NEVER passed into this function.
+pub fn compute_curiosity_bayesian(
+    hypothesis_ids: &[String],
+    prior_probs: &[f64],
+    evidence_likelihoods: &[Vec<f64>],
+    min_confidence: f64,
+    min_margin: f64,
+) -> Result<CuriosityBayesOutcome, (CognitiveStatus, String)> {
+    if hypothesis_ids.len() < 2 || prior_probs.len() != hypothesis_ids.len() {
+        return Err((
+            CognitiveStatus::InvalidInput,
+            "question record requires >=2 hypothesis_ids matching prior_probs length".into(),
+        ));
+    }
+    let mut psum = 0.0;
+    for &p in prior_probs {
+        if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+            return Err((
+                CognitiveStatus::InvalidInput,
+                "question prior_probs must be finite values in [0, 1]".into(),
+            ));
+        }
+        psum += p;
+    }
+    if (psum - 1.0).abs() > 1e-3 {
+        return Err((
+            CognitiveStatus::InvalidInput,
+            format!("question prior_probs must sum to 1.0 (got {psum})"),
+        ));
+    }
+    let prior_norm: Vec<f64> = prior_probs.iter().map(|p| p / psum).collect();
+    let mut unnorm = prior_norm.clone();
+    for lik in evidence_likelihoods {
+        if lik.len() != hypothesis_ids.len() {
+            return Err((
+                CognitiveStatus::InvalidInput,
+                "evidence likelihoods length must match question hypothesis_ids length".into(),
+            ));
+        }
+        for (i, &l) in lik.iter().enumerate() {
+            if !l.is_finite() || l < 0.0 {
+                return Err((
+                    CognitiveStatus::InvalidInput,
+                    "evidence likelihoods must be finite and >= 0".into(),
+                ));
+            }
+            unnorm[i] *= l;
+        }
+    }
+    let post_sum: f64 = unnorm.iter().sum();
+    let prior_h = shannon_bits(&prior_norm);
+    if post_sum <= 1e-15 {
+        let mut ranked: Vec<(usize, f64)> = prior_norm.iter().copied().enumerate().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        return Ok(CuriosityBayesOutcome {
+            prior_probs: prior_norm,
+            posterior_probs: prior_probs.iter().map(|p| p / psum).collect(),
+            prior_entropy: prior_h,
+            posterior_entropy: prior_h,
+            entropy_delta: 0.0,
+            information_gain: 0.0,
+            uncertainty_increased: false,
+            contradictory: true,
+            top_hypothesis: hypothesis_ids[ranked[0].0].clone(),
+            top_confidence: ranked[0].1,
+            decision_margin: ranked[0].1 - ranked.get(1).map_or(0.0, |x| x.1),
+            resolved: false,
+            reason: "contradictory_evidence".into(),
+        });
+    }
+    let posterior: Vec<f64> = unnorm.iter().map(|x| x / post_sum).collect();
+    let post_h = shannon_bits(&posterior);
+    let entropy_delta = post_h - prior_h;
+    let uncertainty_increased = post_h > prior_h + 1e-12;
+    let information_gain = (prior_h - post_h).max(0.0);
+    let mut ranked: Vec<(usize, f64)> = posterior.iter().copied().enumerate().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let top_p = ranked[0].1;
+    let second_p = ranked.get(1).map_or(0.0, |x| x.1);
+    let margin = top_p - second_p;
+    let top_hyp = hypothesis_ids[ranked[0].0].clone();
+    let (resolved, reason) = if uncertainty_increased {
+        (false, "uncertainty_increased")
+    } else if information_gain <= 1e-9 {
+        (false, "insufficient_information_gain")
+    } else if top_p < min_confidence || margin < min_margin {
+        (false, "ambiguity_remains")
+    } else {
+        (true, "resolved")
+    };
+    Ok(CuriosityBayesOutcome {
+        prior_probs: prior_norm,
+        posterior_probs: posterior,
+        prior_entropy: prior_h,
+        posterior_entropy: post_h,
+        entropy_delta,
+        information_gain,
+        uncertainty_increased,
+        contradictory: false,
+        top_hypothesis: top_hyp,
+        top_confidence: top_p,
+        decision_margin: margin,
+        resolved,
+        reason: reason.into(),
+    })
+}
+
 /// Canonical BLAKE3 digest of `(capability_id, args)` for idempotency conflict detection.
 pub fn capability_payload_digest(capability_id: &str, args: &serde_json::Value) -> String {
     let canonical = canonical_json(args);
@@ -1126,12 +1289,7 @@ impl ScopedCapabilityPort for InMemoryScopedPort {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                (
-                    CognitiveStatus::InvalidInput,
-                    "missing question_id".to_string(),
-                )
-            })?;
+            .ok_or_else(|| (CognitiveStatus::InvalidInput, "missing question_id".into()))?;
         let receipt_id = args
             .get("receipt_id")
             .and_then(|v| v.as_str())
@@ -1140,7 +1298,7 @@ impl ScopedCapabilityPort for InMemoryScopedPort {
             .ok_or_else(|| {
                 (
                     CognitiveStatus::InvalidInput,
-                    "authoritative resolve requires receipt_id".to_string(),
+                    "authoritative resolve requires receipt_id".into(),
                 )
             })?;
         let ev_ids: Vec<String> = args
@@ -1160,18 +1318,47 @@ impl ScopedCapabilityPort for InMemoryScopedPort {
         if ev_ids.is_empty() {
             return Err((
                 CognitiveStatus::InvalidInput,
-                "authoritative resolve requires non-empty after_evidence_ids".to_string(),
+                "authoritative resolve requires non-empty after_evidence_ids".into(),
             ));
         }
         let mut uniq_ev = BTreeSet::new();
         for eid in &ev_ids {
-            if !uniq_ev.insert(eid.as_str()) {
+            if !uniq_ev.insert(eid.clone()) {
                 return Err((
                     CognitiveStatus::InvalidInput,
                     format!("duplicate evidence_id {eid:?} in after_evidence_ids"),
                 ));
             }
         }
+        let sorted_ev: Vec<String> = uniq_ev.into_iter().collect();
+        let expected_rev = args.get("expected_revision").and_then(|v| v.as_u64());
+        let req_hyps: Option<Vec<String>> = args
+            .get("hypothesis_ids")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            });
+        let min_conf = args
+            .get("min_confidence")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.70);
+        let min_margin = args
+            .get("min_margin")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.25);
+        let scope_key = "in_memory::curiosity";
+        // R1: stable request identity excludes mutable current question_revision!
+        let digest = curiosity_request_identity_digest(
+            scope_key,
+            qid,
+            receipt_id,
+            expected_rev,
+            req_hyps.as_deref(),
+            &sorted_ev,
+            args,
+        );
         let lookup_key = |id: &str| -> (String, String, String) {
             (
                 id.to_string(),
@@ -1180,7 +1367,10 @@ impl ScopedCapabilityPort for InMemoryScopedPort {
             )
         };
         let (q_raw, q_mem, q_kb) = lookup_key(qid);
-        let q_rev: u64 = if let Some(handle) = &self.ws {
+        let key = format!("curiosity::{qid}::{receipt_id}");
+
+        // Check active status of question and evidence BEFORE returning replay (R1).
+        let (q_rev, q_hyps, q_prior, mut accepted_ev, ev_lik_map) = if let Some(handle) = &self.ws {
             let view = handle.read_view();
             let qnode = view
                 .get_node(&q_raw)
@@ -1199,7 +1389,48 @@ impl ScopedCapabilityPort for InMemoryScopedPort {
                     format!("question_id {qid:?} is not active"),
                 ));
             }
-            for eid in &ev_ids {
+            if qnode.node_type != "curiosity_question" {
+                return Err((
+                    CognitiveStatus::InvalidInput,
+                    format!("node {qid:?} must have node_type \"curiosity_question\""),
+                ));
+            }
+            let hyps: Vec<String> = qnode
+                .properties
+                .get("hypothesis_ids_json")
+                .and_then(|s| serde_json::from_str(s).ok())
+                .ok_or_else(|| {
+                    (
+                        CognitiveStatus::InvalidInput,
+                        "question missing hypothesis_ids_json".into(),
+                    )
+                })?;
+            let prior: Vec<f64> = qnode
+                .properties
+                .get("prior_probs_json")
+                .and_then(|s| serde_json::from_str(s).ok())
+                .ok_or_else(|| {
+                    (
+                        CognitiveStatus::InvalidInput,
+                        "question missing prior_probs_json".into(),
+                    )
+                })?;
+            let mut acc: BTreeSet<String> = qnode
+                .properties
+                .get("prior_evidence_ids_json")
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            if let Some(prev_acc) = qnode
+                .properties
+                .get("accepted_evidence_ids_json")
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+            {
+                acc.extend(prev_acc);
+            }
+            let mut lmap: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+            for eid in &sorted_ev {
                 let (e_raw, e_mem, e_kb) = lookup_key(eid);
                 let enode = view
                     .get_node(&e_raw)
@@ -1218,12 +1449,30 @@ impl ScopedCapabilityPort for InMemoryScopedPort {
                         format!("evidence_id {eid:?} is not active"),
                     ));
                 }
+                if enode.properties.get("question_id").map(String::as_str) != Some(qid) {
+                    return Err((
+                        CognitiveStatus::InvalidInput,
+                        format!("unlinked_evidence: {eid:?} lacks positive link to {qid:?}"),
+                    ));
+                }
+                let lik: Vec<f64> = enode
+                    .properties
+                    .get("likelihoods_json")
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .ok_or_else(|| {
+                        (
+                            CognitiveStatus::InvalidInput,
+                            format!("evidence_id {eid:?} missing likelihoods_json"),
+                        )
+                    })?;
+                lmap.insert(eid.clone(), lik);
             }
-            qnode
+            let rev = qnode
                 .properties
                 .get("question_revision")
                 .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(1)
+                .unwrap_or(1);
+            (rev, hyps, prior, acc, lmap)
         } else {
             let mem = self.memory.lock();
             let kb = self.knowledge.lock();
@@ -1238,54 +1487,77 @@ impl ScopedCapabilityPort for InMemoryScopedPort {
                         format!("question_id {qid:?} not found in scoped workspace"),
                     )
                 })?;
-            let prior_ev: BTreeSet<String> = qrec
-                .get("value")
-                .and_then(|v| v.get("prior_evidence_ids"))
-                .or_else(|| qrec.get("prior_evidence_ids"))
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            for eid in &ev_ids {
+            let qval = qrec.get("value").unwrap_or(qrec);
+            let hyps: Vec<String> = qval
+                .get("hypothesis_ids")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .ok_or_else(|| {
+                    (
+                        CognitiveStatus::InvalidInput,
+                        "question record missing hypothesis_ids".into(),
+                    )
+                })?;
+            let prior: Vec<f64> = qval
+                .get("prior_probs")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .ok_or_else(|| {
+                    (
+                        CognitiveStatus::InvalidInput,
+                        "question record missing prior_probs".into(),
+                    )
+                })?;
+            let mut acc: BTreeSet<String> = qval
+                .get("prior_evidence_ids")
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            if let Some(prev_acc) = qval
+                .get("accepted_evidence_ids")
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+            {
+                acc.extend(prev_acc);
+            }
+            let mut lmap: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+            for eid in &sorted_ev {
                 let (e_raw, e_mem, e_kb) = lookup_key(eid);
-                if !mem.contains_key(&e_raw)
-                    && !mem.contains_key(&e_mem)
-                    && !kb.contains_key(&e_raw)
-                    && !kb.contains_key(&e_kb)
-                {
+                let erec = mem
+                    .get(&e_raw)
+                    .or_else(|| mem.get(&e_mem))
+                    .or_else(|| kb.get(&e_raw))
+                    .or_else(|| kb.get(&e_kb))
+                    .ok_or_else(|| {
+                        (
+                            CognitiveStatus::InvalidInput,
+                            format!("evidence_id {eid:?} not found in scoped workspace"),
+                        )
+                    })?;
+                let eval = erec.get("value").unwrap_or(erec);
+                if eval.get("question_id").and_then(|v| v.as_str()) != Some(qid) {
                     return Err((
                         CognitiveStatus::InvalidInput,
-                        format!("evidence_id {eid:?} not found in scoped workspace"),
+                        format!("unlinked_evidence: {eid:?} lacks positive link to {qid:?}"),
                     ));
                 }
+                let lik: Vec<f64> = eval
+                    .get("likelihoods")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .ok_or_else(|| {
+                        (
+                            CognitiveStatus::InvalidInput,
+                            format!("evidence_id {eid:?} missing likelihoods"),
+                        )
+                    })?;
+                lmap.insert(eid.clone(), lik);
             }
-            if !prior_ev.is_empty() && ev_ids.iter().all(|e| prior_ev.contains(e)) {
-                return Err((
-                    CognitiveStatus::InvalidInput,
-                    "after_evidence_ids contains no new evidence beyond prior_evidence_ids".into(),
-                ));
-            }
-            qrec.get("value")
-                .and_then(|v| v.get("question_revision"))
-                .or_else(|| qrec.get("question_revision"))
+            let rev = qval
+                .get("question_revision")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(1)
+                .unwrap_or(1);
+            (rev, hyps, prior, acc, lmap)
         };
 
-        let sorted_ev: Vec<String> = uniq_ev.into_iter().map(str::to_string).collect();
-        let digest = capability_payload_digest(
-            "multimodal.resolve_curiosity",
-            &serde_json::json!({
-                "question_id": qid,
-                "question_revision": q_rev,
-                "evidence_ids": sorted_ev,
-                "args": args,
-            }),
-        );
-        let key = format!("curiosity::{qid}::{receipt_id}");
+        // Check existing receipt BEFORE optimistic concurrency or new_ev checks (R1).
         if let Some(prev) = self.idem.lock().get(&key) {
             if prev.payload_digest != digest {
                 return Err((
@@ -1296,22 +1568,57 @@ impl ScopedCapabilityPort for InMemoryScopedPort {
             let mut v = prev.result.clone();
             if let Some(obj) = v.as_object_mut() {
                 obj.insert("duplicate_receipt".into(), serde_json::json!(true));
+                obj.insert("replayed".into(), serde_json::json!(true));
                 obj.insert("effects_committed".into(), serde_json::json!(0));
             }
             return Ok((CognitiveStatus::Ok, 0, v));
         }
-        let resolved_flag = args
-            .get("resolved")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let reason_str = args
-            .get("reason")
-            .and_then(|v| v.as_str())
-            .unwrap_or(if resolved_flag {
-                "resolved"
-            } else {
-                "unresolved"
-            });
+
+        if let Some(exp) = expected_rev {
+            if exp != q_rev {
+                return Err((
+                    CognitiveStatus::StaleRevision,
+                    format!("expected question_revision {exp}, found {q_rev}"),
+                ));
+            }
+        }
+        if let Some(ref rh) = req_hyps {
+            if rh != &q_hyps {
+                return Err((
+                    CognitiveStatus::InvalidInput,
+                    "hypothesis_ids do not match question record identities and exact order".into(),
+                ));
+            }
+        }
+        let new_ev: Vec<String> = sorted_ev
+            .iter()
+            .filter(|e| !accepted_ev.contains(*e))
+            .cloned()
+            .collect();
+        if new_ev.is_empty() {
+            return Ok((
+                CognitiveStatus::Ok,
+                0,
+                serde_json::json!({
+                    "question_id": qid,
+                    "question_revision": q_rev,
+                    "receipt_id": receipt_id,
+                    "result_kind": "authoritative_resolution",
+                    "authoritative": !self.simulation,
+                    "simulated": self.simulation,
+                    "duplicate_receipt": false,
+                    "resolved": false,
+                    "status": "no_new_evidence",
+                    "reason": "no_new_evidence",
+                    "new_evidence_count": 0,
+                    "effects_committed": 0,
+                    "evidence_verified": sorted_ev,
+                }),
+            ));
+        }
+        let liks: Vec<Vec<f64>> = new_ev.iter().map(|e| ev_lik_map[e].clone()).collect();
+        let outcome = compute_curiosity_bayesian(&q_hyps, &q_prior, &liks, min_conf, min_margin)?;
+
         let rev_after = if self.simulation {
             self.revision()
         } else {
@@ -1320,6 +1627,8 @@ impl ScopedCapabilityPort for InMemoryScopedPort {
             *r
         };
         if !self.simulation {
+            accepted_ev.extend(new_ev.iter().cloned());
+            let acc_list: Vec<String> = accepted_ev.into_iter().collect();
             if let Some(handle) = &self.ws {
                 let view = handle.read_view();
                 if let Some(mut qnode) = view
@@ -1332,9 +1641,19 @@ impl ScopedCapabilityPort for InMemoryScopedPort {
                         "question_revision".to_string(),
                         q_rev.saturating_add(1).to_string(),
                     );
+                    if !outcome.contradictory {
+                        qnode.properties.insert(
+                            "prior_probs_json".to_string(),
+                            serde_json::to_string(&outcome.posterior_probs).unwrap_or_default(),
+                        );
+                    }
+                    qnode.properties.insert(
+                        "accepted_evidence_ids_json".to_string(),
+                        serde_json::to_string(&acc_list).unwrap_or_default(),
+                    );
                     qnode.properties.insert(
                         "resolution_status".to_string(),
-                        if resolved_flag {
+                        if outcome.resolved {
                             "resolved"
                         } else {
                             "unresolved"
@@ -1349,30 +1668,66 @@ impl ScopedCapabilityPort for InMemoryScopedPort {
                         .upsert_node(qnode)
                         .map_err(|e| (CognitiveStatus::Failed, format!("{e:?}")))?;
                 }
+            } else {
+                let mut mem = self.memory.lock();
+                for cand in [&q_raw, &q_mem] {
+                    if let Some(entry) = mem.get_mut(cand) {
+                        if let Some(vobj) = entry
+                            .get_mut("value")
+                            .and_then(serde_json::Value::as_object_mut)
+                        {
+                            vobj.insert(
+                                "question_revision".into(),
+                                serde_json::json!(q_rev.saturating_add(1)),
+                            );
+                            if !outcome.contradictory {
+                                vobj.insert(
+                                    "prior_probs".into(),
+                                    serde_json::json!(outcome.posterior_probs),
+                                );
+                            }
+                            vobj.insert(
+                                "accepted_evidence_ids".into(),
+                                serde_json::json!(acc_list),
+                            );
+                        }
+                        break;
+                    }
+                }
             }
         }
         let res = serde_json::json!({
             "question_id": qid,
+            "pre_commit_revision": q_rev,
             "question_revision": q_rev,
             "receipt_id": receipt_id,
             "result_kind": "authoritative_resolution",
             "authoritative": !self.simulation,
             "simulated": self.simulation,
             "duplicate_receipt": false,
-            "resolved": resolved_flag,
-            "status": if resolved_flag { "resolved" } else { "unresolved" },
-            "reason": reason_str,
-            "prior_entropy": args.get("prior_entropy"),
-            "posterior_entropy": args.get("posterior_entropy"),
-            "entropy_delta": args.get("entropy_delta"),
-            "information_gain": args.get("information_gain"),
-            "uncertainty_increased": args.get("uncertainty_increased"),
+            "replayed": false,
+            "resolved": outcome.resolved,
+            "status": if outcome.resolved { "resolved" } else if outcome.contradictory { "contradictory_evidence" } else { "unresolved" },
+            "reason": outcome.reason,
+            "hypothesis_ids": q_hyps,
+            "prior_probs": outcome.prior_probs,
+            "posterior_probs": outcome.posterior_probs,
+            "prior_entropy": outcome.prior_entropy,
+            "posterior_entropy": outcome.posterior_entropy,
+            "entropy_delta": outcome.entropy_delta,
+            "information_gain": outcome.information_gain,
+            "uncertainty_increased": outcome.uncertainty_increased,
+            "contradictory": outcome.contradictory,
+            "top_hypothesis": outcome.top_hypothesis,
+            "top_confidence": outcome.top_confidence,
+            "decision_margin": outcome.decision_margin,
+            "new_evidence_ids": new_ev,
+            "new_evidence_count": new_ev.len(),
             "effects_committed": u64::from(!self.simulation),
             "evidence_verified": sorted_ev,
             "revision_after": rev_after,
             "payload_digest": digest,
         });
-        // Record locally in BOTH live and simulation modes so simulated retries deduplicate!
         self.idem.lock().insert(
             key,
             CapabilityIdemRecord {
@@ -1381,7 +1736,7 @@ impl ScopedCapabilityPort for InMemoryScopedPort {
                 result: res.clone(),
                 recorded_seq: rev_after,
                 recorded_at_ms: self.authority.now_ms,
-                scope_key: "in_memory::curiosity".into(),
+                scope_key: scope_key.into(),
             },
         );
         Ok((CognitiveStatus::Accepted, u64::from(!self.simulation), res))

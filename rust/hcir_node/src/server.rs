@@ -1254,34 +1254,60 @@ impl NodeServerState {
                 detail: Some(format!("grant validation failed: {e:?}")),
             };
         }
-        let mut ws_port = match self.open_workspace_for_grant(grant) {
-            Ok(p) => p,
-            Err(e) => {
-                return CapabilityOutcome {
-                    capability_id: capability_id.to_string(),
-                    status: CognitiveStatus::Denied,
-                    class: None,
-                    failed_stage: Some(hbllm_hcir_vm::VerificationStageKind::ScopeVerifier),
-                    effects_committed: 0,
-                    payload: serde_json::json!({"error": e}),
-                    detail: Some(format!("workspace open failed: {e}")),
-                };
-            }
-        };
         let transport_opt = self
             .device_transport
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let mut cap_port = crate::capability_port::NodeScopedCapabilityPort::new(
-            &mut ws_port,
-            now,
-            self.policy_allows_turns,
-            branch == BranchMode::Simulation,
-        )
-        .with_device_dispatch(Arc::clone(&self.device_owner), transport_opt);
-        self.capabilities
-            .dispatch_scoped(capability_id, branch, mode, &mut cap_port, args)
+        // R1: When concurrent writers share this Host + snapshot file, a losing handle hits
+        // `DirtyLocalState` strictly BEFORE committing because the winning thread already
+        // advanced `Host::live_rev` past the loser's `last_disk_revision`. Re-opening the
+        // workspace handle picks up the fresh committed state so idempotency checks return
+        // the clean `Ok` duplicate replay (never retrying external actions!).
+        let mut last_outcome = None;
+        for attempt in 0..8 {
+            let mut ws_port = match self.open_workspace_for_grant(grant) {
+                Ok(p) => p,
+                Err(e) => {
+                    return CapabilityOutcome {
+                        capability_id: capability_id.to_string(),
+                        status: CognitiveStatus::Denied,
+                        class: None,
+                        failed_stage: Some(hbllm_hcir_vm::VerificationStageKind::ScopeVerifier),
+                        effects_committed: 0,
+                        payload: serde_json::json!({"error": e}),
+                        detail: Some(format!("workspace open failed: {e}")),
+                    };
+                }
+            };
+            let mut cap_port = crate::capability_port::NodeScopedCapabilityPort::new(
+                &mut ws_port,
+                now,
+                self.policy_allows_turns,
+                branch == BranchMode::Simulation,
+            )
+            .with_device_dispatch(Arc::clone(&self.device_owner), transport_opt.clone());
+            let out =
+                self.capabilities
+                    .dispatch_scoped(capability_id, branch, mode, &mut cap_port, args);
+            let retryable_stale_handle = attempt < 7
+                && out.status == CognitiveStatus::Failed
+                && out.effects_committed == 0
+                && !matches!(
+                    out.class,
+                    Some(hbllm_hcir_vm::CapabilityClass::ExternalAction)
+                )
+                && out
+                    .detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("DirtyLocalState"));
+            if !retryable_stale_handle {
+                return out;
+            }
+            last_outcome = Some(out);
+            std::thread::yield_now();
+        }
+        last_outcome.expect("retry loop executes at least once")
     }
 
     /// Single trusted reward consumer (`S4`): derives reward amount, policy version,
