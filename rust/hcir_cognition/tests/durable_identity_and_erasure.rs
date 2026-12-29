@@ -102,6 +102,7 @@ fn build_contact_clip(stream_id: &str, source_id: &str, y_offset: i32) -> VideoC
             width: w as u32,
             height: h as u32,
             rgba,
+            ..Default::default()
         });
     }
     VideoClipPacket {

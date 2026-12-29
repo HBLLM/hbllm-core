@@ -121,6 +121,7 @@ fn build_contact_clip(stream_id: &str, y_offset: i32, step_ms: i64) -> VideoClip
             width: w as u32,
             height: h as u32,
             rgba,
+            ..Default::default()
         });
     }
     VideoClipPacket {
@@ -314,6 +315,7 @@ fn v06_scene_cut_resets_state_and_preserves_history() {
             width: w as u32,
             height: h as u32,
             rgba,
+            ..Default::default()
         });
     }
     // Scene 1: completely different bright background (triggers confirmed scene cut!)
@@ -338,6 +340,7 @@ fn v06_scene_cut_resets_state_and_preserves_history() {
             width: w as u32,
             height: h as u32,
             rgba,
+            ..Default::default()
         });
     }
     let sess = VideoStreamSession::new(VideoStreamConfig::default());
@@ -995,6 +998,7 @@ fn v23_camera_only_pan_negative_control() {
             width: w as u32,
             height: h as u32,
             rgba: render_bg(w, h, fi as i32, 0, 0),
+            ..Default::default()
         })
         .collect();
     let sess = VideoStreamSession::new(VideoStreamConfig::default());
@@ -1291,6 +1295,7 @@ fn phase6_evaluation_conditions_and_adversarial_pairs() {
                 width: w as u32,
                 height: h as u32,
                 rgba,
+                ..Default::default()
             }
         })
         .collect();
@@ -1341,6 +1346,7 @@ fn p1_4_video_retention_bounds_and_replay_too_old() {
         rgba: vec![(seq % 250) as u8; 8 * 8 * 4],
         discontinuity: false,
         keyframe: seq.is_multiple_of(30),
+        ..Default::default()
     };
     let batch_size = 50usize;
     let total_frames = MAX_RETAINED_STREAM_SEQ + 120;

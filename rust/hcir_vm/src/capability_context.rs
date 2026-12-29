@@ -443,6 +443,33 @@ pub trait ScopedCapabilityPort {
             "symbolic planner backend unavailable on this port".to_string(),
         ))
     }
+
+    /// Grounded multimodal dialogue routed through the shared runtime below both VM and HTTP adapters (§3).
+    /// Defaults to fail-closed `UnavailableProvider` (never echoes utterance digest/length as dialogue).
+    fn multimodal_dialogue(
+        &mut self,
+        _args: &serde_json::Value,
+    ) -> Result<(CognitiveStatus, u64, serde_json::Value), (CognitiveStatus, String)> {
+        Err((
+            CognitiveStatus::UnavailableProvider,
+            "multimodal dialogue service unavailable on this port".to_string(),
+        ))
+    }
+
+    /// Check and durably record a curiosity evidence receipt so repeated receipts cannot add new support (§3).
+    /// Returns `Ok(true)` if fresh (recorded now), `Ok(false)` if already seen.
+    fn record_curiosity_receipt(
+        &mut self,
+        _question_id: &str,
+        _receipt_id: &str,
+    ) -> Result<bool, (CognitiveStatus, String)> {
+        Ok(true)
+    }
+
+    /// Query workspace observations matching physical corroboration checks for `multimodal.verify_book_beliefs` (§3).
+    fn workspace_observations(&self) -> Result<Vec<serde_json::Value>, (CognitiveStatus, String)> {
+        Ok(Vec::new())
+    }
 }
 
 /// Explicit single-workspace in-memory simulator for unit tests and contract harnesses.
@@ -458,6 +485,7 @@ pub struct InMemoryScopedPort {
     modality_buffers: Mutex<BTreeMap<String, Vec<serde_json::Value>>>,
     prototypes: Mutex<BTreeMap<String, serde_json::Value>>,
     twin: Mutex<BTreeMap<String, serde_json::Value>>,
+    curiosity_receipts: Mutex<BTreeSet<(String, String)>>,
     rev: Mutex<u64>,
 }
 
@@ -474,6 +502,7 @@ impl InMemoryScopedPort {
             modality_buffers: Mutex::new(BTreeMap::new()),
             prototypes: Mutex::new(BTreeMap::new()),
             twin: Mutex::new(BTreeMap::new()),
+            curiosity_receipts: Mutex::new(BTreeSet::new()),
             rev: Mutex::new(0),
         }
     }
@@ -1083,5 +1112,22 @@ impl ScopedCapabilityPort for InMemoryScopedPort {
             u64::from(!self.simulation),
             serde_json::json!({"capability": capability, "synced": !self.simulation, "twin_digest": digest}),
         ))
+    }
+
+    fn record_curiosity_receipt(
+        &mut self,
+        question_id: &str,
+        receipt_id: &str,
+    ) -> Result<bool, (CognitiveStatus, String)> {
+        if self.simulation {
+            return Ok(!self
+                .curiosity_receipts
+                .lock()
+                .contains(&(question_id.to_string(), receipt_id.to_string())));
+        }
+        Ok(self
+            .curiosity_receipts
+            .lock()
+            .insert((question_id.to_string(), receipt_id.to_string())))
     }
 }

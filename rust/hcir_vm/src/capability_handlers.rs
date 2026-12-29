@@ -82,12 +82,12 @@ pub fn execute_non_math_handler(
         // ── Multimodal ───────────────────────────────────────────────────────
         "multimodal.correlate_scene" => return handle_mm_correlate_scene(args),
         "multimodal.bind_book_knowledge" => return handle_mm_bind_book(name, args, port, ws),
-        "multimodal.verify_book_beliefs" => return handle_mm_verify_book(args),
+        "multimodal.verify_book_beliefs" => return handle_mm_verify_book(args, port.as_deref()),
         "multimodal.learn_visual" | "multimodal.learn_speech" => {
             return handle_mm_learn_proto(name, args, port);
         }
-        "multimodal.resolve_curiosity" => return handle_mm_resolve_curiosity(args),
-        "multimodal.dialogue" => return handle_mm_dialogue(args),
+        "multimodal.resolve_curiosity" => return handle_mm_resolve_curiosity(args, port),
+        "multimodal.dialogue" => return handle_mm_dialogue(args, port),
         "multimodal.synthesize_speech" => return handle_mm_synthesize_speech(args, port),
         // ── Discourse & Routing ──────────────────────────────────────────────
         "discourse.compose" => return handle_discourse_compose(args),
@@ -819,31 +819,150 @@ fn handle_world_query_state(
 
 // ── Multimodal Handlers ─────────────────────────────────────────────────────
 
-fn handle_mm_correlate_scene(args: &serde_json::Value) -> HandlerResult {
-    let parse_vec = |k: &str| -> Vec<f64> {
-        args.get(k)
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_f64()).collect())
-            .unwrap_or_default()
-    };
-    let a = parse_vec("visual_vec");
-    let b = parse_vec("audio_vec");
-    let score = if !a.is_empty() && a.len() == b.len() {
-        let dot: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
-        let na: f64 = a.iter().map(|x| x * x).sum::<f64>().sqrt();
-        let nb: f64 = b.iter().map(|y| y * y).sum::<f64>().sqrt();
-        if na > 1e-12 && nb > 1e-12 {
-            (dot / (na * nb)).clamp(-1.0, 1.0)
-        } else {
-            0.0
+fn parse_finite_vec(
+    args: &serde_json::Value,
+    key: &str,
+) -> Result<Vec<f64>, (CognitiveStatus, String)> {
+    let arr = args
+        .get(key)
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| inv(format!("missing array field {key:?}")))?;
+    if arr.is_empty() {
+        return Err(inv(format!("array field {key:?} must be non-empty")));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let x = item
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| inv(format!("{key:?} entries must be finite numbers")))?;
+        out.push(x);
+    }
+    Ok(out)
+}
+
+fn validate_prob_dist(
+    args: &serde_json::Value,
+    key: &str,
+) -> Result<Vec<f64>, (CognitiveStatus, String)> {
+    let vals = parse_finite_vec(args, key)?;
+    if vals.len() < 2 {
+        return Err(inv(format!("{key:?} must contain at least 2 outcomes")));
+    }
+    let mut sum = 0.0;
+    for &p in &vals {
+        if p < 0.0 || p > 1.0 {
+            return Err(inv(format!("{key:?} probabilities must lie in [0, 1]")));
         }
+        sum += p;
+    }
+    if (sum - 1.0).abs() > 1e-3 {
+        return Err(inv(format!(
+            "{key:?} probabilities must sum to 1.0 (got {sum})"
+        )));
+    }
+    Ok(vals)
+}
+
+fn shannon_entropy_bits(probs: &[f64]) -> f64 {
+    probs
+        .iter()
+        .filter(|&&p| p > 0.0)
+        .map(|&p| -p * p.log2())
+        .sum()
+}
+
+fn handle_mm_correlate_scene(args: &serde_json::Value) -> HandlerResult {
+    let a = parse_finite_vec(args, "visual_vec")?;
+    let b = parse_finite_vec(args, "audio_vec")?;
+    if a.len() != b.len() {
+        return Err(inv("visual_vec and audio_vec must have identical lengths"));
+    }
+    let dot: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+    let na: f64 = a.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let nb: f64 = b.iter().map(|y| y * y).sum::<f64>().sqrt();
+    let cosine = if na > 1e-12 && nb > 1e-12 {
+        (dot / (na * nb)).clamp(-1.0, 1.0)
     } else {
         0.0
     };
+
+    let v_ent = args
+        .get("visual_entity_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let a_ent = args
+        .get("audio_entity_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let v_ev = args
+        .get("visual_event_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let a_ev = args
+        .get("audio_event_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let v_clk = args
+        .get("visual_clock_domain")
+        .or_else(|| args.get("clock_domain"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let a_clk = args
+        .get("audio_clock_domain")
+        .or_else(|| args.get("clock_domain"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let v_ts = args.get("visual_ts_ms").and_then(|v| v.as_i64());
+    let a_ts = args.get("audio_ts_ms").and_then(|v| v.as_i64());
+    let sync_window_ms = args
+        .get("sync_window_ms")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(1_500);
+    if sync_window_ms < 0 {
+        return Err(inv("sync_window_ms must be >= 0"));
+    }
+
+    let entity_conflict = matches!((v_ent, a_ent), (Some(x), Some(y)) if x != y);
+    let event_conflict = matches!((v_ev, a_ev), (Some(x), Some(y)) if x != y);
+    let mut link_basis: Vec<&str> = Vec::new();
+    if let (Some(x), Some(y)) = (v_ent, a_ent) {
+        if x == y {
+            link_basis.push("shared_entity");
+        }
+    }
+    if let (Some(x), Some(y)) = (v_ev, a_ev) {
+        if x == y {
+            link_basis.push("shared_event");
+        }
+    }
+    let time_linked = match (v_clk, a_clk, v_ts, a_ts) {
+        (Some(c1), Some(c2), Some(t1), Some(t2)) if c1 == c2 => {
+            t1.abs_diff(t2) <= sync_window_ms as u64
+        }
+        _ => false,
+    };
+    if time_linked && !entity_conflict && !event_conflict {
+        link_basis.push("shared_time");
+    }
+
+    let (corroborated, reason) = if entity_conflict || event_conflict {
+        (false, "conflicting_entity_or_event")
+    } else if link_basis.is_empty() {
+        (false, "no_shared_time_entity_or_event")
+    } else {
+        (true, "evidence_linked")
+    };
+
     Ok((
         CognitiveStatus::Ok,
         0,
-        serde_json::json!({"cosine_correlation": score}),
+        serde_json::json!({
+            "cosine_correlation": cosine,
+            "corroborated": corroborated,
+            "link_basis": link_basis,
+            "reason": reason,
+        }),
     ))
 }
 
@@ -864,19 +983,48 @@ fn handle_mm_bind_book(
     Ok(res)
 }
 
-fn handle_mm_verify_book(args: &serde_json::Value) -> HandlerResult {
+fn handle_mm_verify_book(
+    args: &serde_json::Value,
+    port: Option<&dyn ScopedCapabilityPort>,
+) -> HandlerResult {
     let claims = args
         .get("claims")
         .and_then(|v| v.as_array())
+        .ok_or_else(|| inv("multimodal.verify_book_beliefs requires array field 'claims'"))?;
+    let mut obs_list: Vec<serde_json::Value> = args
+        .get("observations")
+        .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    if let Some(p) = port {
+        if let Ok(ws_obs) = p.workspace_observations() {
+            obs_list.extend(ws_obs);
+        }
+    }
+
     let mut seen: BTreeMap<(String, String, String), bool> = BTreeMap::new();
     let mut contradictions = 0usize;
-    for c in &claims {
+    let mut corroborated_claims = 0usize;
+    let mut uncorroborated_claims = 0usize;
+    for c in claims {
         let s = c.get("subject").and_then(|v| v.as_str()).unwrap_or("");
         let p = c.get("predicate").and_then(|v| v.as_str()).unwrap_or("");
         let o = c.get("object").and_then(|v| v.as_str()).unwrap_or("");
         let neg = c.get("negated").and_then(|v| v.as_bool()).unwrap_or(false);
+        let c_ent = c
+            .get("entity_id")
+            .and_then(|v| v.as_str())
+            .filter(|x| !x.is_empty());
+        let c_ev = c
+            .get("event_id")
+            .and_then(|v| v.as_str())
+            .filter(|x| !x.is_empty());
+        let c_ts = c.get("timestamp_ms").and_then(|v| v.as_i64());
+        let c_clk = c
+            .get("clock_domain")
+            .and_then(|v| v.as_str())
+            .filter(|x| !x.is_empty());
+
         let key = (s.to_string(), p.to_string(), o.to_string());
         if let Some(&prev) = seen.get(&key) {
             if prev != neg {
@@ -885,11 +1033,50 @@ fn handle_mm_verify_book(args: &serde_json::Value) -> HandlerResult {
         } else {
             seen.insert(key, neg);
         }
+
+        // Physical corroboration requires shared entity/event OR same-clock timestamp window
+        // AND matching claim polarity/content — zero conflicts alone NEVER corroborates!
+        let backed = obs_list.iter().any(|ob| {
+            let ob_ent = ob.get("entity_id").and_then(|v| v.as_str()).filter(|x| !x.is_empty());
+            let ob_ev = ob.get("event_id").and_then(|v| v.as_str()).filter(|x| !x.is_empty());
+            let ob_ts = ob.get("timestamp_ms").and_then(|v| v.as_i64());
+            let ob_clk = ob.get("clock_domain").and_then(|v| v.as_str()).filter(|x| !x.is_empty());
+            let ob_s = ob.get("subject").and_then(|v| v.as_str()).unwrap_or("");
+            let ob_p = ob.get("predicate").and_then(|v| v.as_str()).unwrap_or("");
+            let ob_o = ob.get("object").and_then(|v| v.as_str()).unwrap_or("");
+            let ob_neg = ob.get("negated").and_then(|v| v.as_bool()).unwrap_or(false);
+            let shared_link = (c_ent.is_some() && c_ent == ob_ent)
+                || (c_ev.is_some() && c_ev == ob_ev)
+                || matches!((c_clk, ob_clk, c_ts, ob_ts), (Some(k1), Some(k2), Some(t1), Some(t2)) if k1 == k2 && t1.abs_diff(t2) <= 1_500);
+            shared_link && ob_neg == neg && (ob_s.is_empty() || ob_s == s) && (ob_p.is_empty() || ob_p == p) && (ob_o.is_empty() || ob_o == o)
+        });
+        if backed {
+            corroborated_claims += 1;
+        } else {
+            uncorroborated_claims += 1;
+        }
     }
+    let physical_corroboration =
+        !claims.is_empty() && corroborated_claims > 0 && contradictions == 0;
     Ok((
         CognitiveStatus::Ok,
         0,
-        serde_json::json!({"claims_checked": claims.len(), "contradictions": contradictions}),
+        serde_json::json!({
+            "claims_checked": claims.len(),
+            "contradictions": contradictions,
+            "corroborated_claims": corroborated_claims,
+            "uncorroborated_claims": uncorroborated_claims,
+            "physical_corroboration": physical_corroboration,
+            "reason": if claims.is_empty() {
+                "no_claims"
+            } else if contradictions > 0 {
+                "contradiction_present"
+            } else if corroborated_claims == 0 {
+                "no_shared_physical_evidence"
+            } else {
+                "corroborated_by_shared_evidence"
+            }
+        }),
     ))
 }
 
@@ -906,24 +1093,173 @@ fn handle_mm_learn_proto(
     p.prototype_store(name, label, args)
 }
 
-fn handle_mm_resolve_curiosity(args: &serde_json::Value) -> HandlerResult {
-    let prior = num(args, "prior_entropy", 1.0)?.max(0.0);
-    let posterior = num(args, "posterior_entropy", 0.5)?.max(0.0);
+fn handle_mm_resolve_curiosity(
+    args: &serde_json::Value,
+    port: Option<&mut dyn ScopedCapabilityPort>,
+) -> HandlerResult {
+    let question_id = args
+        .get("question_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| inv("multimodal.resolve_curiosity requires non-empty question_id"))?;
+
+    let after_evidence: Vec<String> = args
+        .get("after_evidence_ids")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| {
+                    x.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if after_evidence.is_empty() {
+        return Ok((
+            CognitiveStatus::Ok,
+            0,
+            serde_json::json!({
+                "question_id": question_id,
+                "information_gain": 0.0,
+                "entropy_delta": 0.0,
+                "uncertainty_increased": false,
+                "resolved": false,
+                "status": "unresolved",
+                "reason": "missing_evidence",
+            }),
+        ));
+    }
+
+    let (prior, posterior) = if args.get("prior_probs").is_some()
+        || args.get("posterior_probs").is_some()
+    {
+        let pp = validate_prob_dist(args, "prior_probs")?;
+        let qp = validate_prob_dist(args, "posterior_probs")?;
+        if pp.len() != qp.len() {
+            return Err(inv(
+                "prior_probs and posterior_probs must share identical support length",
+            ));
+        }
+        (shannon_entropy_bits(&pp), shannon_entropy_bits(&qp))
+    } else {
+        let prior = args
+            .get("prior_entropy")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .ok_or_else(|| {
+                inv("multimodal.resolve_curiosity requires explicit finite non-negative prior_entropy or prior_probs (no defaults)")
+            })?;
+        let posterior = args
+            .get("posterior_entropy")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .ok_or_else(|| {
+                inv("multimodal.resolve_curiosity requires explicit finite non-negative posterior_entropy or posterior_probs (no defaults)")
+            })?;
+        (prior, posterior)
+    };
+
+    if let Some(receipt_id) = args
+        .get("receipt_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(p) = port {
+            if !p.record_curiosity_receipt(question_id, receipt_id)? {
+                return Ok((
+                    CognitiveStatus::Ok,
+                    0,
+                    serde_json::json!({
+                        "question_id": question_id,
+                        "receipt_id": receipt_id,
+                        "duplicate_receipt": true,
+                        "information_gain": 0.0,
+                        "entropy_delta": 0.0,
+                        "uncertainty_increased": false,
+                        "resolved": false,
+                        "status": "duplicate_receipt_ignored",
+                    }),
+                ));
+            }
+        }
+    }
+
+    let entropy_delta = posterior - prior;
+    let uncertainty_increased = posterior > prior + 1e-12;
     let gain = (prior - posterior).max(0.0);
+    let resolved = gain > 1e-9;
     Ok((
         CognitiveStatus::Ok,
         0,
-        serde_json::json!({"information_gain": gain, "resolved": gain > 0.0}),
+        serde_json::json!({
+            "question_id": question_id,
+            "prior_entropy": prior,
+            "posterior_entropy": posterior,
+            "entropy_delta": entropy_delta,
+            "information_gain": gain,
+            "uncertainty_increased": uncertainty_increased,
+            "duplicate_receipt": false,
+            "resolved": resolved,
+            "status": if resolved {
+                "resolved"
+            } else if uncertainty_increased {
+                "uncertainty_increased"
+            } else {
+                "unresolved"
+            },
+        }),
     ))
 }
 
-fn handle_mm_dialogue(args: &serde_json::Value) -> HandlerResult {
-    let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
-    Ok((
-        CognitiveStatus::Ok,
-        0,
-        serde_json::json!({"utterance_digest": blake3_hex(text.as_bytes()), "length": text.len()}),
-    ))
+fn handle_mm_dialogue(
+    args: &serde_json::Value,
+    port: Option<&mut dyn ScopedCapabilityPort>,
+) -> HandlerResult {
+    let text_present = args
+        .get("text")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_audio = args.get("audio_ref").is_some_and(|v| !v.is_null())
+        || args
+            .get("audio_base64")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty())
+        || args.get("audio_silence").and_then(|v| v.as_bool()) == Some(true);
+    let has_scene = args.get("scene_ref").is_some_and(|v| !v.is_null());
+    let has_sensor = args.get("sensor_ref").is_some_and(|v| !v.is_null());
+    let has_session = args
+        .get("session_ref")
+        .or_else(|| args.get("session_id"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    if !(text_present || has_audio || has_scene || has_sensor || has_session) {
+        return Err(inv(
+            "multimodal.dialogue rejects empty request: supply text, audio, scene_ref, sensor_ref, or session_ref",
+        ));
+    }
+    if let Some(ts) = args.get("timestamp_ms") {
+        if ts.as_i64().is_none() {
+            return Err(inv("timestamp_ms must be an integer"));
+        }
+    }
+    if let Some(au) = args.get("allowed_use").and_then(|v| v.as_str()) {
+        if !matches!(
+            au,
+            "query" | "learning" | "observation" | "naming" | "live_verification"
+        ) {
+            return Err(denied(format!(
+                "disallowed allowed_use={au:?} for multimodal.dialogue"
+            )));
+        }
+    }
+    let p =
+        port.ok_or_else(|| unavail("multimodal.dialogue requires a live scoped workspace port"))?;
+    p.multimodal_dialogue(args)
 }
 
 fn handle_mm_synthesize_speech(

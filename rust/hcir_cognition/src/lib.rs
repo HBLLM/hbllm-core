@@ -94,16 +94,17 @@ pub use planning::{
     EvaluatedPlan, InterruptionPolicy, OutputCompiler, PlanError, PlanStep, SubgoalDecomposer,
     SubgoalSpec,
 };
-pub use video_decoder::decode_video_streaming_for_stream;
+pub use video_decoder::{decode_video_streaming_for_stream, decode_video_streaming_with_mode};
 pub use video_motion::{
     cancel_stream_job, decode_video_streaming, demux_video_with_ffmpeg, erase_stream_evidence,
     get_stream_state, list_active_motion_events, list_active_motion_patterns,
     plan_simulated_from_pattern, predict_track_suffix, query_motion_pattern,
-    reconstruct_track_with_evidence, validate_clip_packet, MotionEventRecord, MotionIntervalRecord,
-    MotionTrackRecord, ReconstructedTrack, ResourceUsage, StreamingDecodeOptions, TrackSample2D,
-    VideoClipPacket, VideoError, VideoFramePixel, VideoIngestReport, VideoJobState,
-    VideoStreamConfig, VideoStreamSession, VideoStreamState, MAX_DEFAULT_DECODED_BYTES,
-    MAX_DEFAULT_DIM, MAX_DEFAULT_FRAMES, NODE_TYPE_MOTION_EVENT, NODE_TYPE_MOTION_INTERVAL,
+    reconstruct_track_with_evidence, validate_clip_packet, KeyframeState, MotionEventRecord,
+    MotionIntervalRecord, MotionTrackRecord, ReconstructedTrack, ResourceUsage,
+    StreamingDecodeOptions, TimingQuality, TrackSample2D, VideoClipPacket, VideoError,
+    VideoFramePixel, VideoIngestReport, VideoJobState, VideoSamplingMode, VideoStreamConfig,
+    VideoStreamSession, VideoStreamState, MAX_DEFAULT_DECODED_BYTES, MAX_DEFAULT_DIM,
+    MAX_DEFAULT_FRAMES, NODE_TYPE_MOTION_EVENT, NODE_TYPE_MOTION_INTERVAL,
     NODE_TYPE_MOTION_PATTERN, NODE_TYPE_MOTION_TRACK, VIDEO_DEDUP_EXT_KEY, VIDEO_SCHEMA_VERSION,
     VIDEO_STATE_EXT_KEY,
 };

@@ -2245,11 +2245,13 @@ impl MultimodalCycleLearner {
                         )));
                     }
 
+                    // A teacher's spoken *word* (`ev.spoken_wav`) is a linguistic label stored as a
+                    // `speech` FormRecord via `NAMED_BY`, NOT an environmental sound of the object
+                    // itself (Phase 6 separation). Scoring a spoken word against the object's
+                    // environmental `audio_prototype` falsely splits named objects in V02.
                     let ev_admitted = AdmittedEvidence {
                         visual: Some((visual_desc.as_slice(), 0, ev.vision.source_id.as_str())),
-                        audio: spoken_extracted
-                            .as_ref()
-                            .map(|(a, m, _)| (m.as_slice(), 0, a.source_id.as_str())),
+                        audio: None,
                         sensors: Vec::new(),
                         text: None,
                     };

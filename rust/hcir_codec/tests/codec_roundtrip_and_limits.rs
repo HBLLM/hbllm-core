@@ -458,6 +458,7 @@ fn m2_multilingual_lexicon_preserves_homonyms_without_english_pivot() {
         sense_id: "sense:bank.river".into(),
         symbol_id: "sym:riverbank".into(),
         prior_weight: 0.4,
+        ..Default::default()
     });
     lex.insert_sense(LexicalSenseEntry {
         language_tag: "en".into(),
@@ -465,6 +466,7 @@ fn m2_multilingual_lexicon_preserves_homonyms_without_english_pivot() {
         sense_id: "sense:bank.finance".into(),
         symbol_id: "sym:bank_inst".into(),
         prior_weight: 0.6,
+        ..Default::default()
     });
     // Direct Sinhala & Tamil entries (zero English pivot).
     lex.insert_sense(LexicalSenseEntry {
@@ -473,6 +475,7 @@ fn m2_multilingual_lexicon_preserves_homonyms_without_english_pivot() {
         sense_id: "sense:door.entry".into(),
         symbol_id: "sym:door".into(),
         prior_weight: 1.0,
+        ..Default::default()
     });
     lex.insert_sense(LexicalSenseEntry {
         language_tag: "ta".into(),
@@ -480,6 +483,7 @@ fn m2_multilingual_lexicon_preserves_homonyms_without_english_pivot() {
         sense_id: "sense:door.entry".into(),
         symbol_id: "sym:door".into(),
         prior_weight: 1.0,
+        ..Default::default()
     });
 
     let en = lower_with_lexicon("bank", Some("en"), &lex);
@@ -827,4 +831,153 @@ fn appendix_d1_d2_uscr_value_kind_and_package_ownership_export_undo() {
     );
     store.undo_import(&u_a).unwrap();
     assert!(store.undo_import(&u_a).is_err());
+}
+
+#[test]
+fn section3_lexical_index_lifecycle_determinism_relations_cycles_and_scripts() {
+    use hbllm_hcir_codec::SenseStatus;
+    use std::collections::BTreeSet;
+
+    let mk = |lang: &str, surf: &str, sid: &str, sym: &str, conf: f64, prior: f64, ev: &[&str]| {
+        LexicalSenseEntry {
+            language_tag: lang.into(),
+            surface_normalized: surf.into(),
+            sense_id: sid.into(),
+            symbol_id: sym.into(),
+            confidence: conf,
+            prior_weight: prior,
+            source: "exp-src".into(),
+            seen_evidence_ids: ev.iter().map(|s| (*s).to_string()).collect::<BTreeSet<_>>(),
+            ..Default::default()
+        }
+    };
+
+    // 1. Insertion-order independence & stable tie-break (confidence DESC, prior DESC, sense_id ASC).
+    let e_b = mk("en", "wave", "sense:wave.b", "sym:b", 0.7, 0.2, &["ev1"]);
+    let e_a = mk("en", "wave", "sense:wave.a", "sym:a", 0.7, 0.2, &["ev2"]);
+    let e_hi_conf = mk("en", "wave", "sense:wave.z", "sym:z", 0.9, 0.1, &["ev3"]);
+    let e_lo_conf = mk("en", "wave", "sense:wave.c", "sym:c", 0.5, 9.0, &["ev4"]);
+
+    let mut l1 = LexicalIndex::new();
+    for e in [&e_lo_conf, &e_b, &e_a, &e_hi_conf] {
+        assert_eq!(l1.try_insert_sense(e.clone()), Ok(true));
+    }
+    let mut l2 = LexicalIndex::new();
+    for e in [&e_hi_conf, &e_a, &e_lo_conf, &e_b] {
+        assert_eq!(l2.try_insert_sense(e.clone()), Ok(true));
+    }
+    let ids1: Vec<String> = l1
+        .lookup_senses("en", "wave")
+        .into_iter()
+        .map(|s| s.sense_id)
+        .collect();
+    let ids2: Vec<String> = l2
+        .lookup_senses("en", "wave")
+        .into_iter()
+        .map(|s| s.sense_id)
+        .collect();
+    assert_eq!(
+        ids1,
+        vec![
+            "sense:wave.z", // conf 0.9 > 0.7 even with lower prior 0.1
+            "sense:wave.a", // tie conf 0.7 prior 0.2, sense_id ASC
+            "sense:wave.b",
+            "sense:wave.c", // conf 0.5 < 0.7 even with prior 9.0
+        ]
+    );
+    assert_eq!(ids1, ids2);
+
+    // 2. Duplicate ingestion does NOT inflate support_count or bump revision.
+    let rev_before = l1
+        .lookup_senses("en", "wave")
+        .into_iter()
+        .find(|s| s.sense_id == "sense:wave.a")
+        .unwrap()
+        .revision;
+    assert_eq!(l1.try_insert_sense(e_a.clone()), Ok(false));
+    let after_dup = l1
+        .lookup_senses("en", "wave")
+        .into_iter()
+        .find(|s| s.sense_id == "sense:wave.a")
+        .unwrap();
+    assert_eq!(after_dup.support_count, 1);
+    assert_eq!(after_dup.revision, rev_before);
+
+    // 3. Confidence decrease & retirement: default active-only excludes retired; historical includes it.
+    assert_eq!(
+        l1.revise_sense("sense:wave.z", Some(0.4), None, None, Some("correction")),
+        Ok(true)
+    );
+    assert_eq!(l1.lookup_senses("en", "wave")[0].sense_id, "sense:wave.a");
+    assert_eq!(l1.retire_sense("sense:wave.b", Some("obsolete")), Ok(true));
+    assert!(!l1
+        .lookup_senses("en", "wave")
+        .iter()
+        .any(|s| s.sense_id == "sense:wave.b"));
+    let hist = l1.lookup_senses_with_options("en", "wave", true);
+    assert!(hist
+        .iter()
+        .any(|s| s.sense_id == "sense:wave.b" && s.status == SenseStatus::Retired));
+
+    // 4. Hypernym cycle rejection (self-loop + 2-hop cycle).
+    l1.add_hypernym("sense:wave.a", "sense:wave.c").unwrap();
+    assert!(l1.add_hypernym("sense:wave.a", "sense:wave.a").is_err());
+    assert!(l1.add_hypernym("sense:wave.c", "sense:wave.a").is_err());
+
+    // 5. Invalid weights/confidence rejected.
+    assert!(l1
+        .try_insert_sense(mk("en", "bad", "s:bad", "y", 1.5, 1.0, &[]))
+        .is_err());
+    assert!(l1
+        .try_insert_sense(mk("en", "bad2", "s:bad2", "y", 0.5, f64::NAN, &[]))
+        .is_err());
+
+    // 6. Sinhala, Tamil, unfamiliar script, byte spans, pronunciations, alignments, inflection,
+    //    transliteration, synonyms, antonyms, and thematic frames without English pivot.
+    let mut multi = LexicalIndex::new();
+    let si_text = "දොර විවෘත";
+    let si_toks = hbllm_hcir_codec::tokenize_with_spans(si_text);
+    assert_eq!(&si_text[si_toks[0].byte_start..si_toks[0].byte_end], "දොර");
+    let mut si_entry = mk("si", "දොර", "s:si.door", "sym:door", 0.9, 1.0, &["e-si"]);
+    si_entry.pronunciations = vec!["dora".into(), "d̪orə".into()];
+    si_entry.aligned_sense_ids = vec!["s:ta.door".into(), "s:x.door".into()];
+    si_entry.synonyms = vec!["ද්වාරය".into()];
+    si_entry.antonyms = vec!["බිත්තිය".into()];
+    si_entry.thematic_frames = vec!["patient:portal".into()];
+    si_entry.byte_spans = vec![(si_toks[0].byte_start, si_toks[0].byte_end)];
+    multi.try_insert_sense(si_entry).unwrap();
+
+    let mut ta_entry = mk("ta", "கதவு", "s:ta.door", "sym:door", 0.9, 1.0, &["e-ta"]);
+    ta_entry.aligned_sense_ids = vec!["s:si.door".into()];
+    ta_entry.transliteration_of = Some("கதவு".into());
+    multi.try_insert_sense(ta_entry).unwrap();
+
+    let mut si_inflect = mk(
+        "si",
+        "දොරවල්",
+        "s:si.doors",
+        "sym:door",
+        0.8,
+        0.8,
+        &["e-inf"],
+    );
+    si_inflect.inflection_of = Some("දොර".into());
+    multi.try_insert_sense(si_inflect).unwrap();
+
+    let x_entry = mk("x-dev", "𐐀𐐁", "s:x.door", "sym:door", 0.85, 1.0, &["e-x"]);
+    multi.try_insert_sense(x_entry).unwrap();
+
+    assert_eq!(
+        multi.lookup_by_pronunciation("si", "d̪orə", false)[0].sense_id,
+        "s:si.door"
+    );
+    assert_eq!(
+        multi.lookup_aligned("s:ta.door", false)[0].sense_id,
+        "s:si.door"
+    );
+    assert_eq!(
+        multi.lookup_inflections("si", "දොර", false)[0].sense_id,
+        "s:si.doors"
+    );
+    assert_eq!(multi.lookup_senses("x-dev", "𐐀𐐁")[0].sense_id, "s:x.door");
 }

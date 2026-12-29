@@ -397,6 +397,7 @@ fn eval_exp2_arm(arm: &str, seed: u64) -> Vec<TrialRecord> {
                 sense_id: format!("s-{i}-primary"),
                 symbol_id: train_syms[i].clone(),
                 prior_weight: 1.0,
+                ..Default::default()
             });
             // Preserve secondary homonym sense on first glyph.
             if i == 0 {
@@ -406,6 +407,7 @@ fn eval_exp2_arm(arm: &str, seed: u64) -> Vec<TrialRecord> {
                     sense_id: "s-0-secondary".into(),
                     symbol_id: format!("alt_{}", train_syms[i]),
                     prior_weight: 0.4,
+                    ..Default::default()
                 });
             }
         }

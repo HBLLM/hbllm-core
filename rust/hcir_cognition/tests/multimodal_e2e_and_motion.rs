@@ -682,6 +682,7 @@ fn s8_ten_times_replay_window_concurrent_long_stream() {
         rgba: vec![(seq % 250) as u8; 4 * 4 * 4],
         discontinuity: false,
         keyframe: seq.is_multiple_of(30),
+        ..Default::default()
     };
     let total = MAX_RETAINED_STREAM_SEQ * 10;
     let t0 = Instant::now();
@@ -929,6 +930,175 @@ fn a10_a11_a12_resampled_decode_exact_pts_stream_and_keyframes() {
         "stream 1 must be blue, got {:?}",
         &pkt1.frames[0].rgba[..4]
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn section4_timing_limits_255_256_257_long_probe_and_unknown_timing_gate() {
+    use hbllm_hcir_cognition::{
+        decode_video_streaming_with_mode, KeyframeState, TimingQuality, VideoSamplingMode,
+    };
+
+    if !Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        if std::env::var("HBLLM_REQUIRE_FFMPEG_DECODER").as_deref() == Ok("1") {
+            panic!("ffmpeg required when HBLLM_REQUIRE_FFMPEG_DECODER=1");
+        }
+        return;
+    }
+
+    let dir = temp_dir("sec4_timing");
+    let cancel = AtomicBool::new(false);
+
+    // 1. FFmpeg lavfi testsrc2 16x16 FFV1 Matroska @ 2 fps, 1s -> 10 fps across limits 255, 256, 257.
+    let clip_2fps = dir.join("testsrc2_2fps.mkv");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=16x16:rate=2:duration=1",
+            "-c:v",
+            "ffv1",
+            &clip_2fps.to_string_lossy(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let mut uniq_pts_by_lim = Vec::new();
+    let mut cfr_pts_by_lim = Vec::new();
+    for lim in [255usize, 256, 257] {
+        let opts = StreamingDecodeOptions {
+            fps: 10.0,
+            max_frames: lim,
+            width: 16,
+            height: 16,
+            max_decoded_bytes: 16 * 16 * 4 * 64,
+            timeout_ms: 15_000,
+            pts_offset_ms: 0,
+            stream_id: format!("u-{lim}"),
+            source_clock: "media_pts".into(),
+        };
+        let (pkt_u, usage_u) = decode_video_streaming_with_mode(
+            &clip_2fps,
+            None,
+            0,
+            VideoSamplingMode::UniqueObservations,
+            &opts,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(pkt_u.timing_quality, TimingQuality::ExactRational);
+        assert!(pkt_u.coverage_complete);
+        assert_eq!(pkt_u.frames.len(), 2);
+        assert_eq!(usage_u.resample_map.len(), 2);
+        assert!(pkt_u
+            .frames
+            .iter()
+            .all(|f| f.duplicate_of_source_index.is_none()));
+        assert!(pkt_u.frames.iter().all(|f| f.source_frame_index.is_some()));
+        assert!(pkt_u.frames.iter().all(|f| f.source_pts_tick.is_some()));
+        assert!(pkt_u
+            .frames
+            .iter()
+            .all(|f| f.keyframe_state != KeyframeState::Unknown));
+        uniq_pts_by_lim.push(pkt_u.frames.iter().map(|f| f.pts_ms).collect::<Vec<_>>());
+
+        let (pkt_c, usage_c) = decode_video_streaming_with_mode(
+            &clip_2fps,
+            None,
+            0,
+            VideoSamplingMode::ConstantRatePresentation,
+            &opts,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(usage_c.resample_map.len(), pkt_c.frames.len());
+        assert!(pkt_c.frames.len() > 2);
+        let uniq_evidence_count = pkt_c
+            .frames
+            .iter()
+            .filter(|f| f.counts_as_unique_evidence())
+            .count();
+        assert_eq!(
+            uniq_evidence_count, 2,
+            "repeated CFR frames must NOT multiply unique evidence"
+        );
+        cfr_pts_by_lim.push(pkt_c.frames.iter().map(|f| f.pts_ms).collect::<Vec<_>>());
+    }
+    assert_eq!(uniq_pts_by_lim[0], vec![0, 500]);
+    assert_eq!(uniq_pts_by_lim[0], uniq_pts_by_lim[1]);
+    assert_eq!(uniq_pts_by_lim[1], uniq_pts_by_lim[2]);
+    assert_eq!(cfr_pts_by_lim[0], cfr_pts_by_lim[1]);
+    assert_eq!(cfr_pts_by_lim[1], cfr_pts_by_lim[2]);
+
+    // 2. 60 fps, 10s @ 0.5 fps limit 5 -> full duration coverage [0, 2000, 4000, 6000, 8000]!
+    let clip_10s = dir.join("clip_60fps_10s.mkv");
+    let st_10 = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=16x16:rate=60:duration=10",
+            "-c:v",
+            "ffv1",
+            "-g",
+            "30",
+            &clip_10s.to_string_lossy(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st_10.success());
+    let opts_10s = StreamingDecodeOptions {
+        fps: 0.5,
+        max_frames: 5,
+        width: 16,
+        height: 16,
+        max_decoded_bytes: 16 * 16 * 4 * 16,
+        timeout_ms: 20_000,
+        pts_offset_ms: 0,
+        stream_id: "long-10s".into(),
+        source_clock: "media_pts".into(),
+    };
+    let (pkt_10s, usage_10s) =
+        decode_video_streaming_for_stream(&clip_10s, None, 0, &opts_10s, &cancel).unwrap();
+    assert!(pkt_10s.coverage_complete);
+    assert_eq!(usage_10s.resample_map.len(), 5);
+    assert_eq!(
+        pkt_10s.frames.iter().map(|f| f.pts_ms).collect::<Vec<_>>(),
+        vec![0, 2000, 4000, 6000, 8000]
+    );
+
+    // 3. Unknown timing blocks precision motion fusion in ingest_clip!
+    let mut rt = open_rt(&dir.join("rt_unk"), "t_sec4", "ws_sec4");
+    let sess = VideoStreamSession::new(VideoStreamConfig::default());
+    let mut unk_pkt = pkt_10s.clone();
+    unk_pkt.stream_id = "unk-stream".into();
+    unk_pkt.timing_quality = TimingQuality::Unknown;
+    unk_pkt.frames[0].timing_quality = TimingQuality::Unknown;
+    unk_pkt.frames[0].keyframe_state = KeyframeState::Unknown;
+    let err = sess.ingest_clip(&mut rt, &unk_pkt, None).unwrap_err();
+    assert!(
+        format!("{err:?}").contains("timing_unknown"),
+        "expected timing_unknown block, got {err:?}"
+    );
+
+    // 4. Absent stream 9 reports timing_quality == Unknown (or error) and NEVER fabricates keyframe=true!
+    let absent_res = decode_video_streaming_for_stream(&clip_2fps, None, 9, &opts_10s, &cancel);
+    assert!(absent_res.is_err());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -2380,4 +2380,283 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
             serde_json::json!({"valid": true, "cost": cost}),
         ))
     }
+
+    fn multimodal_dialogue(
+        &mut self,
+        args: &serde_json::Value,
+    ) -> Result<(CognitiveStatus, u64, serde_json::Value), (CognitiveStatus, String)> {
+        let rv = self.port.read_view();
+        let text_raw = args.get("text").and_then(|v| v.as_str()).map(str::trim);
+        let text_present = text_raw.is_some_and(|s| !s.is_empty());
+        let audio_silence = args.get("audio_silence").and_then(|v| v.as_bool()) == Some(true);
+        let audio_b64 = args
+            .get("audio_base64")
+            .or_else(|| args.get("wav_base64"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        let audio_ref = args
+            .get("audio_ref")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        let scene_ref = args
+            .get("scene_ref")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        let sensor_ref = args
+            .get("sensor_ref")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        let session_ref = args
+            .get("session_ref")
+            .or_else(|| args.get("session_id"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        let context_hint = args.get("context_hint").and_then(|v| v.as_str());
+        let action_intent = args.get("action_intent").cloned();
+
+        let audio_present = audio_b64.is_some() || audio_ref.is_some() || audio_silence;
+        let scene_present = scene_ref.is_some();
+        let sensor_present = sensor_ref.is_some();
+        let session_present = session_ref.is_some();
+        if !(text_present || audio_present || scene_present || sensor_present || session_present) {
+            return Err((
+                CognitiveStatus::InvalidInput,
+                "multimodal.dialogue requires at least one non-empty modality or session reference"
+                    .into(),
+            ));
+        }
+        let cfg = MultimodalLearnerConfig::default();
+        let mut supporting_obs: BTreeSet<String> = BTreeSet::new();
+        let mut matched_concepts: Vec<String> = Vec::new();
+        let mut ambiguities: Vec<String> = Vec::new();
+        let mut answers: Vec<String> = Vec::new();
+        let mut best_uncertainty = 1.0_f64;
+
+        // 1. Audio waveform grounding (distinguish explicit silence from absent modality!).
+        if let Some(b64) = audio_b64 {
+            let wav = base64_decode(b64).map_err(|e| (CognitiveStatus::InvalidInput, e))?;
+            if let Ok(pred) =
+                MultimodalCycleLearner::query_audio_only(&rv, "vm-mm-audio", &wav, &cfg)
+            {
+                if let Some(cid) = pred.concept_id {
+                    let unc = (1.0 - pred.confidence).clamp(0.0, 1.0);
+                    best_uncertainty = best_uncertainty.min(unc);
+                    supporting_obs.extend(pred.evidence_obs_ids);
+                    let label = if pred.names.is_empty() {
+                        cid.clone()
+                    } else {
+                        pred.names.join(", ")
+                    };
+                    answers.push(format!("{cid} ({label})"));
+                    matched_concepts.push(cid);
+                } else if !pred.ambiguous_candidates.is_empty() {
+                    ambiguities.extend(pred.ambiguous_candidates);
+                }
+            }
+        }
+
+        // 2. Text grounding via the exact same Unicode + active-concept + claim path as HTTP.
+        if let Some(txt) = text_raw.filter(|s| !s.is_empty()) {
+            let ir = hbllm_hcir_codec::lower_to_meaning_ir(txt, None);
+            let mut toks: BTreeSet<String> = ir
+                .tokens
+                .iter()
+                .filter(|t| t.is_word)
+                .map(|t| t.normalized.clone())
+                .collect();
+            // Also try whole trimmed surface for multi-token/exact names.
+            toks.insert(txt.to_string());
+            if let Ok(re) = hbllm_hcir_cognition::hydrate_reasoning_engine(&rv) {
+                let contras = re.detect_contradictions();
+                for clm in re.claims().values() {
+                    let hit = [
+                        clm.subject.as_str(),
+                        clm.predicate.as_str(),
+                        clm.object.as_str(),
+                    ]
+                    .iter()
+                    .any(|f| {
+                        f.split(|c: char| !c.is_alphanumeric())
+                            .filter(|t| !t.is_empty())
+                            .any(|t| toks.contains(&t.to_lowercase()))
+                    });
+                    if hit {
+                        let is_contra = contras.iter().any(|p| {
+                            p.positive_claim_id == clm.claim_id
+                                || p.negative_claim_id == clm.claim_id
+                        });
+                        let unc = if is_contra {
+                            1.0
+                        } else {
+                            (1.0 - clm.epistemic_confidence).clamp(0.0, 1.0)
+                        };
+                        best_uncertainty = best_uncertainty.min(unc);
+                        supporting_obs.insert(clm.source_id.clone());
+                        answers.push(format!("{} {} {}", clm.subject, clm.predicate, clm.object));
+                    }
+                }
+            }
+            for tok in &toks {
+                if let Ok(pred) =
+                    MultimodalCycleLearner::query_text_only(&rv, "vm-mm-text", tok, context_hint)
+                {
+                    if let Some(cid) = pred.concept_id {
+                        let unc = (1.0 - pred.confidence).clamp(0.0, 1.0);
+                        best_uncertainty = best_uncertainty.min(unc);
+                        supporting_obs.extend(pred.evidence_obs_ids);
+                        let label = if pred.names.is_empty() {
+                            tok.clone()
+                        } else {
+                            pred.names.join(", ")
+                        };
+                        answers.push(format!("{cid} ({label})"));
+                        if !matched_concepts.contains(&cid) {
+                            matched_concepts.push(cid);
+                        }
+                    } else if !pred.ambiguous_candidates.is_empty() {
+                        ambiguities.extend(pred.ambiguous_candidates);
+                    }
+                }
+            }
+        }
+
+        // 3. Explicit scene / sensor observation references must resolve to active observations.
+        if let Ok(snap) = rv.snapshot() {
+            for r in [audio_ref, scene_ref, sensor_ref].into_iter().flatten() {
+                if let Some(n) = snap.get_node(r) {
+                    if n.lifecycle == hbllm_hcir_cognition::VALIDITY_ACTIVE {
+                        supporting_obs.insert(r.to_string());
+                    }
+                }
+            }
+        }
+
+        let (status, answer, clarification) = if !answers.is_empty() && ambiguities.is_empty() {
+            ("answered", answers.join("; "), serde_json::Value::Null)
+        } else if !ambiguities.is_empty() {
+            ambiguities.sort();
+            ambiguities.dedup();
+            (
+                "clarification_required",
+                "Ambiguous reference; clarification required.".to_string(),
+                serde_json::json!({
+                    "reason": "ambiguous_candidates",
+                    "candidates": ambiguities,
+                }),
+            )
+        } else {
+            (
+                "insufficient_evidence",
+                "Insufficient grounded evidence to answer.".to_string(),
+                serde_json::json!({
+                    "reason": "no_active_matching_observation_or_claim",
+                }),
+            )
+        };
+
+        Ok((
+            CognitiveStatus::Ok,
+            0,
+            serde_json::json!({
+                "status": status,
+                "answer": answer,
+                "clarification": clarification,
+                "concept_id": matched_concepts.first().cloned(),
+                "matched_concepts": matched_concepts,
+                "supporting_observations": supporting_obs.into_iter().collect::<Vec<_>>(),
+                "uncertainty": best_uncertainty,
+                "action_intent": action_intent.unwrap_or(serde_json::Value::Null),
+                "committed_effects": 0,
+                "modalities_present": {
+                    "text": text_present,
+                    "audio": audio_present,
+                    "scene": scene_present,
+                    "sensor": sensor_present,
+                    "session": session_present,
+                },
+                "audio_silence": audio_silence,
+                "diagnostics": {
+                    "service": "shared_multimodal_grounding",
+                    "simulation": self.simulation,
+                    "utterance_digest": text_raw.map(|t| blake3::hash(t.as_bytes()).to_hex().to_string()),
+                }
+            }),
+        ))
+    }
+
+    fn record_curiosity_receipt(
+        &mut self,
+        question_id: &str,
+        receipt_id: &str,
+    ) -> Result<bool, (CognitiveStatus, String)> {
+        let idem_key = format!("curiosity::{question_id}::{receipt_id}");
+        if self.simulation {
+            return Ok(!self.sim_mem.contains_key(&idem_key));
+        }
+        let grant = self.port.grant().clone();
+        let verifier = self.port.auth_verifier();
+        let scope_key = format!(
+            "{}::{}::multimodal.resolve_curiosity",
+            grant.key().tenant_id,
+            grant.key().workspace_id
+        );
+        let digest = blake3::hash(idem_key.as_bytes()).to_hex().to_string();
+        let now_ms = self.now_ms;
+        let fresh = self
+            .port
+            .runtime_mut()
+            .transact_graph_and_extension_or_noop(
+                WORKSPACE_STATE_EXT_KEY,
+                move |base_rev, _graph, prev_ext| {
+                    verifier(&grant, OperationPermission::GraphRead)?;
+                    let mut ops = Self::decode_ops(prev_ext)?;
+                    if ops.capability_idem.contains_key(&idem_key) {
+                        return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit((
+                            None, false,
+                        )));
+                    }
+                    let res = serde_json::json!({"recorded": true});
+                    Self::record_idem(
+                        &mut ops,
+                        Some(&idem_key),
+                        &scope_key,
+                        &digest,
+                        base_rev.saturating_add(1),
+                        now_ms,
+                        &res,
+                    );
+                    let encoded = serde_json::to_string(&ops)
+                        .map_err(|e| KernelError::Codec(e.to_string()))?;
+                    Ok(hbllm_hcir_kernel::TxOutcome::Commit((Some(encoded), true)))
+                },
+            )
+            .map_err(Self::map_kernel_err)?;
+        Ok(fresh)
+    }
+
+    fn workspace_observations(&self) -> Result<Vec<serde_json::Value>, (CognitiveStatus, String)> {
+        let snap = self
+            .port
+            .read_view()
+            .snapshot()
+            .map_err(Self::map_kernel_err)?;
+        let mut out = Vec::new();
+        for node in snap.nodes.values() {
+            if node.node_type == hbllm_hcir_cognition::NODE_TYPE_OBSERVATION
+                && node.lifecycle == hbllm_hcir_cognition::VALIDITY_ACTIVE
+            {
+                if let Ok(rec) = hbllm_hcir_cognition::node_to_observation(node) {
+                    out.push(serde_json::json!({
+                        "obs_id": rec.obs_id,
+                        "source_id": rec.source_id,
+                        "modality": rec.modality,
+                        "timestamp_ms": rec.acquisition_ms,
+                        "clock_domain": rec.clock_domain,
+                        "allowed_use": rec.allowed_use,
+                    }));
+                }
+            }
+        }
+        Ok(out)
+    }
 }

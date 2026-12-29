@@ -96,6 +96,53 @@ pub enum VideoJobState {
     Erased,
 }
 
+/// Tri-state keyframe flag so unknown source metadata is NEVER silently reported as `false` (§4).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyframeState {
+    #[default]
+    Unknown,
+    KnownTrue,
+    KnownFalse,
+}
+
+impl KeyframeState {
+    pub fn from_option(opt: Option<bool>) -> Self {
+        match opt {
+            Some(true) => Self::KnownTrue,
+            Some(false) => Self::KnownFalse,
+            None => Self::Unknown,
+        }
+    }
+
+    pub fn as_option(self) -> Option<bool> {
+        match self {
+            Self::KnownTrue => Some(true),
+            Self::KnownFalse => Some(false),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// Authoritative timing provenance carried directly on packets and frames (§4).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimingQuality {
+    #[default]
+    Unknown,
+    ExactRational,
+    EstimatedFps,
+}
+
+/// Explicit sampling contract distinguishing unique observations from CFR presentation (§4).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoSamplingMode {
+    #[default]
+    UniqueObservations,
+    ConstantRatePresentation,
+}
+
 /// Measured resource usage emitted by bounded streaming decoding (`Phase 1 #5`, `P0.6`).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ResourceUsage {
@@ -121,6 +168,16 @@ pub struct ResourceUsage {
     pub source_pts_ticks: Vec<Option<i64>>,
     #[serde(default)]
     pub keyframe_flags: Vec<Option<bool>>,
+    #[serde(default)]
+    pub coverage_complete: bool,
+    #[serde(default)]
+    pub coverage_reason: Option<String>,
+    #[serde(default)]
+    pub probe_windows: usize,
+    #[serde(default)]
+    pub source_frames_probed: usize,
+    #[serde(default)]
+    pub timing_quality: TimingQuality,
 }
 
 /// Options for bounded streaming `ffmpeg` decoding (`Phase 1 #5`, `V07`).
@@ -137,7 +194,9 @@ pub struct StreamingDecodeOptions {
     pub source_clock: String,
 }
 
-/// Single bounded timed RGBA video frame (`MT01`).
+/// Single bounded timed RGBA video frame (`MT01`, §4).
+/// Carries full source timing provenance directly on the frame so retention and fusion
+/// never have to rely exclusively on optional `ResourceUsage`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VideoFramePixel {
     pub pts_ms: i64,
@@ -147,6 +206,45 @@ pub struct VideoFramePixel {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    #[serde(default)]
+    pub source_ordinal: Option<usize>,
+    #[serde(default)]
+    pub source_frame_index: Option<usize>,
+    #[serde(default)]
+    pub source_pts_tick: Option<i64>,
+    #[serde(default)]
+    pub pts_offset_ms: i64,
+    #[serde(default)]
+    pub keyframe_state: KeyframeState,
+    #[serde(default = "default_exact_timing")]
+    pub timing_quality: TimingQuality,
+    #[serde(default)]
+    pub duplicate_of_source_index: Option<usize>,
+}
+
+fn default_exact_timing() -> TimingQuality {
+    TimingQuality::ExactRational
+}
+
+impl Default for VideoFramePixel {
+    fn default() -> Self {
+        Self {
+            pts_ms: 0,
+            frame_seq: 0,
+            keyframe: false,
+            discontinuity: false,
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+            source_ordinal: None,
+            source_frame_index: None,
+            source_pts_tick: None,
+            pts_offset_ms: 0,
+            keyframe_state: KeyframeState::Unknown,
+            timing_quality: TimingQuality::ExactRational,
+            duplicate_of_source_index: None,
+        }
+    }
 }
 
 impl VideoFramePixel {
@@ -160,6 +258,12 @@ impl VideoFramePixel {
         h.update(&self.height.to_le_bytes());
         h.update(&self.rgba);
         h.finalize().to_hex().to_string()
+    }
+
+    /// True only when this frame carries unique, authoritative timing evidence suitable for fusion.
+    pub fn counts_as_unique_evidence(&self) -> bool {
+        self.duplicate_of_source_index.is_none()
+            && self.timing_quality == TimingQuality::ExactRational
     }
 }
 
@@ -192,6 +296,18 @@ pub struct VideoClipPacket {
     pub finalize_stream: bool,
     #[serde(default)]
     pub retention_policy: String,
+    #[serde(default)]
+    pub sampling_mode: VideoSamplingMode,
+    #[serde(default = "default_finalize_true")]
+    pub coverage_complete: bool,
+    #[serde(default)]
+    pub coverage_reason: Option<String>,
+    #[serde(default)]
+    pub source_time_base_num: u32,
+    #[serde(default)]
+    pub source_time_base_den: u32,
+    #[serde(default = "default_exact_timing")]
+    pub timing_quality: TimingQuality,
 }
 
 fn default_finalize_true() -> bool {
@@ -219,6 +335,12 @@ impl Default for VideoClipPacket {
             sensor_obs_refs: Vec::new(),
             finalize_stream: true,
             retention_policy: "retain_until_erased".to_string(),
+            sampling_mode: VideoSamplingMode::UniqueObservations,
+            coverage_complete: true,
+            coverage_reason: None,
+            source_time_base_num: 1,
+            source_time_base_den: 1000,
+            timing_quality: TimingQuality::ExactRational,
         }
     }
 }
@@ -1128,6 +1250,17 @@ impl VideoStreamSession {
         pre_commit_guard: Option<&dyn Fn() -> Result<(), KernelError>>,
     ) -> Result<VideoIngestReport, VideoError> {
         validate_clip_packet(packet)?;
+        if packet.timing_quality == TimingQuality::Unknown
+            || packet
+                .frames
+                .iter()
+                .any(|f| f.timing_quality == TimingQuality::Unknown)
+        {
+            return Err(VideoError::InvalidFrame(
+                "timing_unknown: precision motion fusion blocked when source timing metadata is unknown"
+                    .to_string(),
+            ));
+        }
         if packet.frames.len() > self.cfg.max_buffered_frames {
             return Err(VideoError::Backpressure(format!(
                 "buffer {} exceeds max_buffered_frames {}",
@@ -1212,6 +1345,10 @@ impl VideoStreamSession {
         let mut frames_deduplicated = 0usize;
 
         for f in &packet.frames {
+            if f.duplicate_of_source_index.is_some() {
+                frames_deduplicated += 1;
+                continue;
+            }
             if f.width as usize != w || f.height as usize != h {
                 return Err(VideoError::InvalidFrame(format!(
                     "resolution mismatch {}x{} != stream {}x{}",

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use hbllm_hcir_graph::{FastNode, GraphState};
 use parking_lot::Mutex;
@@ -57,17 +57,6 @@ fn write_atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<(), KernelE
         }
     }
     Ok(())
-}
-
-fn load_json_or_default<T: for<'de> Deserialize<'de> + Default>(
-    path: &Path,
-) -> Result<T, KernelError> {
-    if path.exists() {
-        let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
-        serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))
-    } else {
-        Ok(T::default())
-    }
 }
 
 // ── STATE-001..004 · Tiered workspace views ─────────────────────────────────
@@ -568,22 +557,53 @@ struct SpanStoreState {
 }
 
 /// Durable, partition-scoped span store enforcing ACL filtering before lookup,
-/// revision immutability, atomic tombstones, and erasure-fence restoration blocks.
+/// revision immutability, atomic tombstones, erasure-fence restoration blocks,
+/// and generation-fresh locked reads across handles and OS processes (`M1`).
 pub struct NativeSpanStore {
     path: PathBuf,
-    state: SpanStoreState,
+    state: Mutex<SpanStoreState>,
+    has_persisted_file: AtomicBool,
 }
 
 impl NativeSpanStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, KernelError> {
         let path = path.into();
-        let state = if path.exists() {
+        let (state, persisted) = if path.exists() {
             let bytes = fs::read(&path).map_err(|e| KernelError::Io(e.to_string()))?;
-            serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?
+            let decoded: SpanStoreState =
+                serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
+            (decoded, true)
         } else {
-            SpanStoreState::default()
+            (SpanStoreState::default(), false)
         };
-        Ok(Self { path, state })
+        Ok(Self {
+            path,
+            state: Mutex::new(state),
+            has_persisted_file: AtomicBool::new(persisted),
+        })
+    }
+
+    fn load_fresh_state(&self) -> Result<SpanStoreState, KernelError> {
+        let _lock = crate::store::acquire_file_lock(&self.path)?;
+        self.load_fresh_state_locked()
+    }
+
+    fn load_fresh_state_locked(&self) -> Result<SpanStoreState, KernelError> {
+        if self.path.exists() {
+            let bytes = fs::read(&self.path).map_err(|e| KernelError::Io(e.to_string()))?;
+            let decoded: SpanStoreState =
+                serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
+            self.has_persisted_file.store(true, Ordering::Release);
+            *self.state.lock() = decoded.clone();
+            Ok(decoded)
+        } else if self.has_persisted_file.load(Ordering::Acquire) {
+            Err(KernelError::Io(format!(
+                "span store file vanished after persistence: {}",
+                self.path.display()
+            )))
+        } else {
+            Ok(SpanStoreState::default())
+        }
     }
 
     fn scoped_key(partition: &Partition, doc_id: &str) -> String {
@@ -701,16 +721,17 @@ impl NativeSpanStore {
             Self::validate_document_candidate(partition, doc_id, revision, raw_spans)?;
         let key = Self::scoped_key(partition, doc_id);
         let _lock = crate::store::acquire_file_lock(&self.path)?;
-        let mut next: SpanStoreState = load_json_or_default(&self.path)?;
+        let mut next = self.load_fresh_state_locked()?;
         if Self::stage_validated_document(&mut next, partition, &key, &manifest, new_spans)? {
             write_atomic_json(&self.path, &next)?;
+            self.has_persisted_file.store(true, Ordering::Release);
         }
-        self.state = next;
+        *self.state.lock() = next;
         Ok(manifest)
     }
 
     /// Atomically tombstone `doc_id` and record it in the durable [`ErasureFence`].
-    /// Acquires lock, reloads latest state, and persists + dir-syncs BEFORE mutating `self.state`.
+    /// Acquires lock, reloads latest state, and persists + dir-syncs BEFORE mutating live cache.
     pub fn tombstone_document(
         &mut self,
         partition: &Partition,
@@ -719,7 +740,7 @@ impl NativeSpanStore {
     ) -> Result<(), KernelError> {
         let key = Self::scoped_key(partition, doc_id);
         let _lock = crate::store::acquire_file_lock(&self.path)?;
-        let mut next: SpanStoreState = load_json_or_default(&self.path)?;
+        let mut next = self.load_fresh_state_locked()?;
         let manifest = next.manifests.get_mut(&key).ok_or(KernelError::Denied)?;
         if manifest.owner_partition != *partition {
             return Err(KernelError::Denied);
@@ -734,14 +755,21 @@ impl NativeSpanStore {
         next.spans
             .retain(|_, sp| !(sp.owner_partition == *partition && sp.doc_id == doc_id));
         write_atomic_json(&self.path, &next)?;
-        self.state = next;
+        self.has_persisted_file.store(true, Ordering::Release);
+        *self.state.lock() = next;
         Ok(())
     }
 
-    /// Fetch active-revision spans matching `needle`, checking exact manifest membership.
-    pub fn search_spans(&self, partition: &Partition, needle: &str) -> Vec<VerbatimSpan> {
-        let active_membership: BTreeMap<&str, BTreeSet<&str>> = self
-            .state
+    /// Fetch active-revision spans matching `needle`, reloading live durable state under lock
+    /// so erasures and updates committed by other handles or OS processes take effect immediately.
+    /// Fails closed with `Err` if the durable file is corrupt or vanished (never returns empty).
+    pub fn search_spans(
+        &self,
+        partition: &Partition,
+        needle: &str,
+    ) -> Result<Vec<VerbatimSpan>, KernelError> {
+        let state = self.load_fresh_state()?;
+        let active_membership: BTreeMap<&str, BTreeSet<&str>> = state
             .manifests
             .iter()
             .filter_map(|(k, m)| {
@@ -758,7 +786,7 @@ impl NativeSpanStore {
                 }
             })
             .collect();
-        self.state
+        Ok(state
             .spans
             .values()
             .filter(|span| {
@@ -770,18 +798,24 @@ impl NativeSpanStore {
                     return false;
                 };
                 if !members.contains(span.span_id.as_str())
-                    || !self.state.erasure_fence.allow_restore(&doc_key)
+                    || !state.erasure_fence.allow_restore(&doc_key)
                 {
                     return false;
                 }
                 span.text.contains(needle)
             })
             .cloned()
-            .collect()
+            .collect())
     }
 
     /// Attempt to restore a backed-up manifest using full revision, membership, digest,
     /// erasure, and cross-handle lock validation (`A03`–`A05`).
+    ///
+    /// Canonicalization contract (`M1`): unordered input `spans` are canonicalized strictly
+    /// into `manifest.span_ids` order before recomputing `content_digest`. Duplicate span IDs,
+    /// missing/extra spans, reversed byte ranges, tampered span digests, and reordered
+    /// `manifest.span_ids` (whose digest diverges from `manifest.content_digest`) are rejected
+    /// before any durable write occurs.
     pub fn restore_manifest_checked(
         &mut self,
         partition: &Partition,
@@ -810,7 +844,7 @@ impl NativeSpanStore {
                 return Err(KernelError::InvalidRoles);
             }
         }
-        // Require exact ordered membership matching `manifest.span_ids` (no missing/extra/reordered).
+        // Canonicalize input spans by exact `manifest.span_ids` order (reject missing/extra/reordered manifest).
         let mut ordered_raw = Vec::with_capacity(manifest.span_ids.len());
         for sid in &manifest.span_ids {
             let sp = by_id.remove(sid).ok_or(KernelError::Conflict)?;
@@ -831,20 +865,27 @@ impl NativeSpanStore {
 
         let key = Self::scoped_key(partition, &manifest.doc_id);
         let _lock = crate::store::acquire_file_lock(&self.path)?;
-        let mut next: SpanStoreState = load_json_or_default(&self.path)?;
+        let mut next = self.load_fresh_state_locked()?;
         if Self::stage_validated_document(&mut next, partition, &key, &validated, new_spans)? {
             write_atomic_json(&self.path, &next)?;
+            self.has_persisted_file.store(true, Ordering::Release);
         }
-        self.state = next;
+        *self.state.lock() = next;
         Ok(())
     }
 
-    pub fn get_manifest(&self, partition: &Partition, doc_id: &str) -> Option<&DocumentManifest> {
+    pub fn get_manifest(
+        &self,
+        partition: &Partition,
+        doc_id: &str,
+    ) -> Result<Option<DocumentManifest>, KernelError> {
+        let state = self.load_fresh_state()?;
         let key = Self::scoped_key(partition, doc_id);
-        self.state
+        Ok(state
             .manifests
             .get(&key)
             .filter(|m| m.owner_partition == *partition)
+            .cloned())
     }
 }
 
@@ -911,18 +952,64 @@ pub enum RedirectResolution {
     Cycle,
 }
 
-/// Durable, partition-scoped ontology store supporting R20A support snapshots and
-/// reversible G21 symbol split/merge operations with scoped redirects.
+/// Durable, partition-scoped ontology store supporting R20A support snapshots,
+/// reversible G21 symbol split/merge operations with scoped redirects, generation-fresh
+/// locked reads across handles/processes (`M1`), and strict mutation validation (`M2`).
 pub struct NativeOntologyStore {
     path: PathBuf,
-    state: OntologyStoreState,
+    state: Mutex<OntologyStoreState>,
+    has_persisted_file: AtomicBool,
 }
 
 impl NativeOntologyStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, KernelError> {
         let path = path.into();
-        let state = load_json_or_default(&path)?;
-        Ok(Self { path, state })
+        let (state, persisted) = if path.exists() {
+            let bytes = fs::read(&path).map_err(|e| KernelError::Io(e.to_string()))?;
+            let decoded: OntologyStoreState =
+                serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
+            (decoded, true)
+        } else {
+            (OntologyStoreState::default(), false)
+        };
+        Ok(Self {
+            path,
+            state: Mutex::new(state),
+            has_persisted_file: AtomicBool::new(persisted),
+        })
+    }
+
+    fn load_fresh_state(&self) -> Result<OntologyStoreState, KernelError> {
+        let _lock = crate::store::acquire_file_lock(&self.path)?;
+        self.load_fresh_state_locked()
+    }
+
+    fn load_fresh_state_locked(&self) -> Result<OntologyStoreState, KernelError> {
+        if self.path.exists() {
+            let bytes = fs::read(&self.path).map_err(|e| KernelError::Io(e.to_string()))?;
+            let decoded: OntologyStoreState =
+                serde_json::from_slice(&bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
+            self.has_persisted_file.store(true, Ordering::Release);
+            *self.state.lock() = decoded.clone();
+            Ok(decoded)
+        } else if self.has_persisted_file.load(Ordering::Acquire) {
+            Err(KernelError::Io(format!(
+                "ontology store file vanished after persistence: {}",
+                self.path.display()
+            )))
+        } else {
+            Ok(OntologyStoreState::default())
+        }
+    }
+
+    fn active_evidence_in_use(
+        events: &[SplitMergeEvent],
+        partition: &Partition,
+        evidence: &EvidenceId,
+    ) -> bool {
+        events.iter().any(|e| {
+            e.partition == *partition && e.reversed_by.is_none() && e.evidence == *evidence
+        })
     }
 
     fn sym_key(partition: &Partition, id: SymbolId) -> String {
@@ -987,26 +1074,115 @@ impl NativeOntologyStore {
         }
     }
 
+    /// Normal validated symbol update (`M2`). Rejects stale revisions, equal-revision
+    /// divergence, namespace/kind mutation, direct redirect tampering, and bypassing
+    /// split/merge/reverse lifecycle transitions. Use [`Self::import_symbol_record`]
+    /// for initial migration/import authority.
     pub fn upsert_symbol(
         &mut self,
         partition: &Partition,
         record: SymbolRecord,
     ) -> Result<(), KernelError> {
+        if record.namespace.is_empty() || record.kind.is_empty() {
+            return Err(KernelError::InvalidRoles);
+        }
         let _lock = crate::store::acquire_file_lock(&self.path)?;
-        let mut next: OntologyStoreState = load_json_or_default(&self.path)?;
+        let mut next = self.load_fresh_state_locked()?;
         let key = Self::sym_key(partition, record.id);
+        if let Some(existing) = next.symbols.get(&key) {
+            if record.revision < existing.revision {
+                return Err(KernelError::StaleRevision);
+            }
+            if record.revision == existing.revision {
+                return if *existing == record {
+                    Ok(())
+                } else {
+                    Err(KernelError::Conflict)
+                };
+            }
+            if record.namespace != existing.namespace
+                || record.kind != existing.kind
+                || record.redirects != existing.redirects
+            {
+                return Err(KernelError::Conflict);
+            }
+            if record.lifecycle != existing.lifecycle
+                && (matches!(
+                    record.lifecycle,
+                    SymbolLifecycle::Split | SymbolLifecycle::Merged
+                ) || matches!(
+                    existing.lifecycle,
+                    SymbolLifecycle::Split | SymbolLifecycle::Merged
+                ))
+            {
+                return Err(KernelError::Conflict);
+            }
+        } else if !record.redirects.is_empty()
+            || matches!(
+                record.lifecycle,
+                SymbolLifecycle::Split | SymbolLifecycle::Merged
+            )
+        {
+            return Err(KernelError::Conflict);
+        }
         next.symbols.insert(key, record);
         write_atomic_json(&self.path, &next)?;
-        self.state = next;
+        self.has_persisted_file.store(true, Ordering::Release);
+        *self.state.lock() = next;
         Ok(())
     }
 
-    pub fn get_symbol(&self, partition: &Partition, id: SymbolId) -> Option<&SymbolRecord> {
-        self.state.symbols.get(&Self::sym_key(partition, id))
+    /// Separate import authority for initial seeding/migration (`M2`).
+    /// Never overwrites an existing divergent symbol record and forbids unvalidated redirects.
+    pub fn import_symbol_record(
+        &mut self,
+        partition: &Partition,
+        record: SymbolRecord,
+        import_provenance: &str,
+    ) -> Result<bool, KernelError> {
+        if import_provenance.trim().is_empty()
+            || record.namespace.is_empty()
+            || record.kind.is_empty()
+        {
+            return Err(KernelError::InvalidRoles);
+        }
+        if !record.redirects.is_empty()
+            || matches!(
+                record.lifecycle,
+                SymbolLifecycle::Split | SymbolLifecycle::Merged
+            )
+        {
+            return Err(KernelError::Conflict);
+        }
+        let _lock = crate::store::acquire_file_lock(&self.path)?;
+        let mut next = self.load_fresh_state_locked()?;
+        let key = Self::sym_key(partition, record.id);
+        if let Some(existing) = next.symbols.get(&key) {
+            return if *existing == record {
+                Ok(false)
+            } else {
+                Err(KernelError::Conflict)
+            };
+        }
+        next.symbols.insert(key, record);
+        write_atomic_json(&self.path, &next)?;
+        self.has_persisted_file.store(true, Ordering::Release);
+        *self.state.lock() = next;
+        Ok(true)
+    }
+
+    pub fn get_symbol(
+        &self,
+        partition: &Partition,
+        id: SymbolId,
+    ) -> Result<Option<SymbolRecord>, KernelError> {
+        let state = self.load_fresh_state()?;
+        Ok(state.symbols.get(&Self::sym_key(partition, id)).cloned())
     }
 
     /// Split `source` into distinct successor symbols, staging + persisting atomically
-    /// under lock and verifying compatibility of any reused successor records (`A05`, `A07`).
+    /// under lock and enforcing retired-source, reused-evidence, compatibility, duplicate,
+    /// and reachability cycle checks BEFORE allocating an event ID (`A05`, `A07`, `M2`).
     pub fn split_symbol(
         &mut self,
         partition: &Partition,
@@ -1024,16 +1200,26 @@ impl NativeOntologyStore {
             }
         }
         let _lock = crate::store::acquire_file_lock(&self.path)?;
-        let mut next: OntologyStoreState = load_json_or_default(&self.path)?;
+        let mut next = self.load_fresh_state_locked()?;
+        if Self::active_evidence_in_use(&next.events, partition, &evidence) {
+            return Err(KernelError::Conflict);
+        }
         let src_key = Self::sym_key(partition, source);
-        let src_ns = next
-            .symbols
-            .get(&src_key)
-            .ok_or(KernelError::Denied)?
-            .namespace
-            .clone();
-        // A07: Validate compatibility of every reused successor BEFORE mutating state.
+        let src_rec = next.symbols.get(&src_key).ok_or(KernelError::Denied)?;
+        if src_rec.lifecycle == SymbolLifecycle::Retired {
+            return Err(KernelError::Conflict);
+        }
+        let src_ns = src_rec.namespace.clone();
+        let src_targets: BTreeSet<SymbolId> = BTreeSet::from([source]);
+        // M2/A07: Validate compatibility, duplicate redirects, and cycle reachability BEFORE allocating event seq.
         for (succ_id, kind) in &successors {
+            if src_rec
+                .redirects
+                .iter()
+                .any(|r| r.active && r.partition == *partition && r.target == *succ_id)
+            {
+                return Err(KernelError::Conflict);
+            }
             let succ_key = Self::sym_key(partition, *succ_id);
             if let Some(existing) = next.symbols.get(&succ_key) {
                 if existing.namespace != src_ns
@@ -1042,6 +1228,9 @@ impl NativeOntologyStore {
                 {
                     return Err(KernelError::Conflict);
                 }
+            }
+            if Self::can_reach(&next.symbols, partition, *succ_id, &src_targets) {
+                return Err(KernelError::Conflict);
             }
         }
         next.next_event_seq = next
@@ -1086,12 +1275,14 @@ impl NativeOntologyStore {
         };
         next.events.push(ev.clone());
         write_atomic_json(&self.path, &next)?;
-        self.state = next;
+        self.has_persisted_file.store(true, Ordering::Release);
+        *self.state.lock() = next;
         Ok(ev)
     }
 
-    /// Merge distinct `sources` into `target`, rejecting redirect cycles and duplicate
-    /// active redirects atomically under lock (`A05`, `A06`).
+    /// Merge distinct `sources` into `target`, rejecting retired endpoints, incompatible
+    /// namespace/kind targets, reused evidence, redirect cycles, and duplicate active
+    /// redirects atomically under lock BEFORE allocating an event ID (`A05`, `A06`, `M2`).
     pub fn merge_symbols(
         &mut self,
         partition: &Partition,
@@ -1109,16 +1300,28 @@ impl NativeOntologyStore {
             }
         }
         let _lock = crate::store::acquire_file_lock(&self.path)?;
-        let mut next: OntologyStoreState = load_json_or_default(&self.path)?;
-        let target_key = Self::sym_key(partition, target);
-        if !next.symbols.contains_key(&target_key) {
-            return Err(KernelError::Denied);
+        let mut next = self.load_fresh_state_locked()?;
+        if Self::active_evidence_in_use(&next.events, partition, &evidence) {
+            return Err(KernelError::Conflict);
         }
+        let target_key = Self::sym_key(partition, target);
+        let target_rec = next.symbols.get(&target_key).ok_or(KernelError::Denied)?;
+        if target_rec.lifecycle == SymbolLifecycle::Retired {
+            return Err(KernelError::Conflict);
+        }
+        let target_ns = target_rec.namespace.clone();
+        let target_kind = target_rec.kind.clone();
         for &src in &sources {
             let rec = next
                 .symbols
                 .get(&Self::sym_key(partition, src))
                 .ok_or(KernelError::Denied)?;
+            if rec.lifecycle == SymbolLifecycle::Retired
+                || rec.namespace != target_ns
+                || rec.kind != target_kind
+            {
+                return Err(KernelError::Conflict);
+            }
             // A06: reject duplicate active redirect to the exact same target.
             if rec
                 .redirects
@@ -1128,7 +1331,7 @@ impl NativeOntologyStore {
                 return Err(KernelError::Conflict);
             }
         }
-        // A06: reject cycles of any hop length before writing.
+        // A06: reject cycles of any hop length before allocating event sequence.
         if Self::can_reach(&next.symbols, partition, target, &seen) {
             return Err(KernelError::Conflict);
         }
@@ -1160,21 +1363,24 @@ impl NativeOntologyStore {
         };
         next.events.push(ev.clone());
         write_atomic_json(&self.path, &next)?;
-        self.state = next;
+        self.has_persisted_file.store(true, Ordering::Release);
+        *self.state.lock() = next;
         Ok(ev)
     }
 
-    /// Resolve a symbol through active scoped redirects distinguishing missing, ambiguous, and cycles (`A06`).
+    /// Resolve a symbol through active scoped redirects from live durable state,
+    /// distinguishing missing, ambiguous, and cyclic states (`A06`, `M1`).
     pub fn resolve_redirect_detailed(
         &self,
         partition: &Partition,
         id: SymbolId,
-    ) -> RedirectResolution {
+    ) -> Result<RedirectResolution, KernelError> {
+        let state = self.load_fresh_state()?;
         let mut current = id;
         let mut visited = BTreeSet::new();
         while visited.insert(current) {
-            let Some(rec) = self.get_symbol(partition, current) else {
-                return RedirectResolution::Missing;
+            let Some(rec) = state.symbols.get(&Self::sym_key(partition, current)) else {
+                return Ok(RedirectResolution::Missing);
             };
             let active_targets: Vec<SymbolId> = rec
                 .redirects
@@ -1183,22 +1389,26 @@ impl NativeOntologyStore {
                 .map(|r| r.target)
                 .collect();
             match active_targets.as_slice() {
-                [] => return RedirectResolution::Resolved(current),
+                [] => return Ok(RedirectResolution::Resolved(current)),
                 [single] => current = *single,
-                many => return RedirectResolution::Ambiguous(many.to_vec()),
+                many => return Ok(RedirectResolution::Ambiguous(many.to_vec())),
             }
         }
-        RedirectResolution::Cycle
+        Ok(RedirectResolution::Cycle)
     }
 
-    /// Resolve a symbol through active scoped redirects. Returns `None` when missing,
+    /// Resolve a symbol through active scoped redirects. Returns `Ok(None)` when missing,
     /// ambiguous (split), or cyclic (use [`Self::resolve_redirect_detailed`] to distinguish).
-    pub fn resolve_redirect(&self, partition: &Partition, id: SymbolId) -> Option<SymbolId> {
-        match self.resolve_redirect_detailed(partition, id) {
-            RedirectResolution::Resolved(sym) => Some(sym),
+    pub fn resolve_redirect(
+        &self,
+        partition: &Partition,
+        id: SymbolId,
+    ) -> Result<Option<SymbolId>, KernelError> {
+        match self.resolve_redirect_detailed(partition, id)? {
+            RedirectResolution::Resolved(sym) => Ok(Some(sym)),
             RedirectResolution::Missing
             | RedirectResolution::Ambiguous(_)
-            | RedirectResolution::Cycle => None,
+            | RedirectResolution::Cycle => Ok(None),
         }
     }
 
@@ -1211,7 +1421,7 @@ impl NativeOntologyStore {
         evidence: EvidenceId,
     ) -> Result<SplitMergeEvent, KernelError> {
         let _lock = crate::store::acquire_file_lock(&self.path)?;
-        let mut next: OntologyStoreState = load_json_or_default(&self.path)?;
+        let mut next = self.load_fresh_state_locked()?;
         let idx = next
             .events
             .iter()
@@ -1220,6 +1430,9 @@ impl NativeOntologyStore {
         if next.events[idx].reversed_by.is_some()
             || next.events[idx].kind == SplitMergeKind::Reverse
         {
+            return Err(KernelError::Conflict);
+        }
+        if Self::active_evidence_in_use(&next.events, partition, &evidence) {
             return Err(KernelError::Conflict);
         }
         next.next_event_seq = next
@@ -1255,12 +1468,13 @@ impl NativeOntologyStore {
         };
         next.events.push(rev_ev.clone());
         write_atomic_json(&self.path, &next)?;
-        self.state = next;
+        self.has_persisted_file.store(true, Ordering::Release);
+        *self.state.lock() = next;
         Ok(rev_ev)
     }
 
-    pub fn events(&self) -> &[SplitMergeEvent] {
-        &self.state.events
+    pub fn events(&self) -> Result<Vec<SplitMergeEvent>, KernelError> {
+        Ok(self.load_fresh_state()?.events)
     }
 }
 

@@ -292,10 +292,11 @@ impl<'a> ScopedDocumentReader<'a> {
 
     pub fn active_generation(&self, doc_id: &str) -> Option<u64> {
         let skey = scoped_doc_key(&self.scope_id, doc_id);
-        if !self.store.manifest.erasure_fence.allow_restore(&skey) {
+        let live = self.store.refresh_and_lock().ok()?;
+        if !live.manifest.erasure_fence.allow_restore(&skey) {
             return None;
         }
-        self.store.manifest.active_generations.get(&skey).copied()
+        live.manifest.active_generations.get(&skey).copied()
     }
 
     pub fn expected_doc_digest(
@@ -314,7 +315,11 @@ impl<'a> ScopedDocumentReader<'a> {
 
     pub fn is_forgotten(&self, doc_id: &str) -> bool {
         let skey = scoped_doc_key(&self.scope_id, doc_id);
-        !self.store.manifest.erasure_fence.allow_restore(&skey)
+        let Ok(live) = self.store.refresh_and_lock() else {
+            // Fail closed on corrupt/unavailable manifest: never claim an unverified doc is live.
+            return true;
+        };
+        !live.manifest.erasure_fence.allow_restore(&skey)
     }
 
     pub fn query_spans(
@@ -332,13 +337,15 @@ impl<'a> ScopedDocumentReader<'a> {
     }
 
     pub fn doc_count(&self) -> usize {
+        let Ok(live) = self.store.refresh_and_lock() else {
+            return 0;
+        };
         let prefix = format!("{}:{}:", self.scope_id.len(), self.scope_id);
-        self.store
-            .manifest
+        live.manifest
             .active_generations
             .keys()
             .filter(|skey| {
-                skey.starts_with(&prefix) && self.store.manifest.erasure_fence.allow_restore(skey)
+                skey.starts_with(&prefix) && live.manifest.erasure_fence.allow_restore(skey)
             })
             .count()
     }
@@ -380,10 +387,11 @@ impl<'a> ScopedDocumentPort<'a> {
 
     pub fn active_generation(&self, doc_id: &str) -> Option<u64> {
         let skey = scoped_doc_key(&self.scope_id, doc_id);
-        if !self.store.manifest.erasure_fence.allow_restore(&skey) {
+        let live = self.store.refresh_and_lock().ok()?;
+        if !live.manifest.erasure_fence.allow_restore(&skey) {
             return None;
         }
-        self.store.manifest.active_generations.get(&skey).copied()
+        live.manifest.active_generations.get(&skey).copied()
     }
 
     pub fn expected_doc_digest(
@@ -402,7 +410,10 @@ impl<'a> ScopedDocumentPort<'a> {
 
     pub fn is_forgotten(&self, doc_id: &str) -> bool {
         let skey = scoped_doc_key(&self.scope_id, doc_id);
-        !self.store.manifest.erasure_fence.allow_restore(&skey)
+        let Ok(live) = self.store.refresh_and_lock() else {
+            return true;
+        };
+        !live.manifest.erasure_fence.allow_restore(&skey)
     }
 
     pub fn query_spans(
@@ -421,11 +432,16 @@ impl<'a> ScopedDocumentPort<'a> {
 }
 
 /// Out-of-core atomic LargeIO document publisher backed by `NativeHybridSpanIndex` + `ErasureFence`.
+struct AtomicDocLiveState {
+    manifest: ManifestV3,
+    index: NativeHybridSpanIndex,
+    has_persisted_file: bool,
+}
+
 pub struct AtomicDocumentStore {
     manifest_path: PathBuf,
     store_dir: PathBuf,
-    manifest: ManifestV3,
-    index: NativeHybridSpanIndex,
+    live: std::sync::Mutex<AtomicDocLiveState>,
 }
 
 impl AtomicDocumentStore {
@@ -600,11 +616,14 @@ impl AtomicDocumentStore {
     }
 
     pub fn quarantined_legacy_count(&self) -> usize {
-        self.manifest.quarantined_legacy.len()
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        live.manifest.quarantined_legacy.len()
     }
 
     pub fn store_revision(&self) -> u64 {
-        self.manifest.store_revision
+        self.refresh_and_lock()
+            .map(|live| live.manifest.store_revision)
+            .unwrap_or(0)
     }
 
     fn open_internal(
@@ -715,22 +734,44 @@ impl AtomicDocumentStore {
             rebuild_and_save_index(&store_dir, &manifest)?
         };
 
+        let has_persisted_file = manifest_path.exists();
         Ok(Self {
             manifest_path,
             store_dir,
-            manifest,
-            index,
+            live: std::sync::Mutex::new(AtomicDocLiveState {
+                manifest,
+                index,
+                has_persisted_file,
+            }),
         })
     }
 
-    fn reload_if_disk_newer_locked(&mut self) -> Result<(), String> {
+    fn reload_if_disk_newer_under_os_lock(
+        &self,
+        live: &mut AtomicDocLiveState,
+    ) -> Result<(), String> {
         if !self.manifest_path.exists() {
+            if live.has_persisted_file {
+                return Err(format!(
+                    "manifest file vanished after persistence: {}",
+                    self.manifest_path.display()
+                ));
+            }
             return Ok(());
         }
         let raw = fs::read_to_string(&self.manifest_path).map_err(|e| e.to_string())?;
         let disk_m: ManifestV3 = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
         disk_m.verify_digest()?;
-        if disk_m.store_revision > self.manifest.store_revision {
+        live.has_persisted_file = true;
+        if disk_m.store_revision == live.manifest.store_revision
+            && disk_m.manifest_digest != live.manifest.manifest_digest
+            && !live.manifest.manifest_digest.is_empty()
+        {
+            return Err("equal store_revision with divergent manifest_digest".into());
+        }
+        if disk_m.store_revision > live.manifest.store_revision
+            || disk_m.manifest_digest != live.manifest.manifest_digest
+        {
             let idx_file = index_seq_file(&self.store_dir, disk_m.index_generation_seq);
             let idx = if idx_file.exists() {
                 NativeHybridSpanIndex::load_from_snapshot(path_to_str(&idx_file)?)
@@ -738,10 +779,24 @@ impl AtomicDocumentStore {
             } else {
                 rebuild_and_save_index(&self.store_dir, &disk_m)?
             };
-            self.manifest = disk_m;
-            self.index = idx;
+            live.manifest = disk_m;
+            live.index = idx;
         }
         Ok(())
+    }
+
+    fn refresh_and_lock(&self) -> Result<std::sync::MutexGuard<'_, AtomicDocLiveState>, String> {
+        let _os_lock = hbllm_hcir_kernel::acquire_file_lock(&self.manifest_path)
+            .map_err(|e| format!("lock manifest: {e:?}"))?;
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_if_disk_newer_under_os_lock(&mut live)?;
+        Ok(live)
+    }
+
+    /// Explicitly refresh manifest and hybrid index from disk (fails closed on corruption/removal).
+    pub fn refresh_from_disk(&self) -> Result<u64, String> {
+        let live = self.refresh_and_lock()?;
+        Ok(live.manifest.store_revision)
     }
 
     /// Obtain a zero-`tenant_id` read-only view bound to a verified kernel [`ReadView`]'s
@@ -773,21 +828,25 @@ impl AtomicDocumentStore {
     }
 
     pub fn has_fresh_index_snapshot(&self) -> bool {
-        index_seq_file(&self.store_dir, self.manifest.index_generation_seq).exists()
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        index_seq_file(&self.store_dir, live.manifest.index_generation_seq).exists()
     }
 
     pub fn index_doc_count(&self) -> usize {
-        self.manifest
+        let Ok(live) = self.refresh_and_lock() else {
+            return 0;
+        };
+        live.manifest
             .active_generations
             .keys()
-            .filter(|skey| self.manifest.erasure_fence.allow_restore(skey))
+            .filter(|skey| live.manifest.erasure_fence.allow_restore(skey))
             .count()
     }
 
     /// Atomically stage and publish a new immutable document generation (`G03`, `G15`).
     /// Writes and fsyncs `index.<next_seq>.hbhs` BEFORE the manifest pointer swap so crashes
     /// never expose a manifest pointing to a missing/stale index; rolls back the single
-    /// modified document in `self.index` on any write failure.
+    /// modified document in `live.index` on any write failure.
     pub fn publish_generation(
         &mut self,
         doc_id: &str,
@@ -799,15 +858,16 @@ impl AtomicDocumentStore {
     ) -> Result<u64, String> {
         let _lock = hbllm_hcir_kernel::acquire_file_lock(&self.manifest_path)
             .map_err(|e| format!("lock manifest: {e:?}"))?;
-        self.reload_if_disk_newer_locked()?;
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_if_disk_newer_under_os_lock(&mut live)?;
 
         let skey = scoped_doc_key(tenant_id, doc_id);
-        if !self.manifest.erasure_fence.allow_restore(&skey) {
+        if !live.manifest.erasure_fence.allow_restore(&skey) {
             return Err(format!(
                 "document {doc_id:?} is forgotten (tombstone active)"
             ));
         }
-        let current_gen = self.manifest.active_generations.get(&skey).copied();
+        let current_gen = live.manifest.active_generations.get(&skey).copied();
         if current_gen != expected_active_gen {
             return Err(format!(
                 "CAS mismatch for {doc_id:?}: expected {expected_active_gen:?}, active {current_gen:?}"
@@ -836,11 +896,11 @@ impl AtomicDocumentStore {
             ));
         }
 
-        // 2. Stage delta into a PRIVATE candidate index (live `self.index` stays untouched
+        // 2. Stage delta into a PRIVATE candidate index (live `live.index` stays untouched
         //    until durable manifest commit succeeds — zero partial reader visibility; `B4`).
-        let prev_seq = self.manifest.index_generation_seq;
+        let prev_seq = live.manifest.index_generation_seq;
         let next_seq = prev_seq.saturating_add(1);
-        let mut candidate_index = self.stage_candidate_index(prev_seq)?;
+        let mut candidate_index = self.stage_candidate_index(&live.manifest, prev_seq)?;
         candidate_index.remove_document(tenant_id, doc_id);
         index_doc_spans(&mut candidate_index, &staged);
         let next_idx_path = index_seq_file(&self.store_dir, next_seq);
@@ -852,7 +912,7 @@ impl AtomicDocumentStore {
         }
 
         // 3. Atomically swap sealed compact manifest pointer referencing `next_seq`.
-        let mut next_manifest = self.manifest.clone();
+        let mut next_manifest = live.manifest.clone();
         next_manifest
             .generation_meta
             .entry(skey.clone())
@@ -892,27 +952,31 @@ impl AtomicDocumentStore {
         }
 
         // 4. Publish into live memory ONLY after durable manifest swap + dir-sync succeeded.
-        self.index = candidate_index;
-        self.manifest = next_manifest;
+        live.index = candidate_index;
+        live.manifest = next_manifest;
+        live.has_persisted_file = true;
         if prev_seq != next_seq {
             let _ = fs::remove_file(index_seq_file(&self.store_dir, prev_seq));
         }
         Ok(next_gen)
     }
 
-    fn stage_candidate_index(&self, prev_seq: u64) -> Result<NativeHybridSpanIndex, String> {
+    fn stage_candidate_index(
+        &self,
+        manifest: &ManifestV3,
+        prev_seq: u64,
+    ) -> Result<NativeHybridSpanIndex, String> {
         let prev_path = index_seq_file(&self.store_dir, prev_seq);
         if prev_seq > 0 && prev_path.exists() {
             NativeHybridSpanIndex::load_from_snapshot(path_to_str(&prev_path)?)
                 .map_err(|e| format!("failed to load prior index snapshot: {e}"))
         } else {
             let mut rebuilt = NativeHybridSpanIndex::new();
-            for (skey, &gen) in &self.manifest.active_generations {
-                if !self.manifest.erasure_fence.allow_restore(skey) {
+            for (skey, &gen) in &manifest.active_generations {
+                if !manifest.erasure_fence.allow_restore(skey) {
                     continue;
                 }
-                let meta = self
-                    .manifest
+                let meta = manifest
                     .generation_meta
                     .get(skey)
                     .and_then(|m| m.get(&gen))
@@ -924,32 +988,52 @@ impl AtomicDocumentStore {
         }
     }
 
-    /// Pin a reader to the currently active immutable generation (returns `None` if forgotten).
+    /// Pin a reader to the currently active immutable generation after refreshing from disk
+    /// (returns `None` if forgotten, absent, or disk verification fails).
     pub fn pin_active(&self, doc_id: &str, tenant_id: &str) -> Option<PinnedRead> {
+        let live = self.refresh_and_lock().ok()?;
         let skey = scoped_doc_key(tenant_id, doc_id);
-        if !self.manifest.erasure_fence.allow_restore(&skey) {
+        if !live.manifest.erasure_fence.allow_restore(&skey) {
             return None;
         }
-        let gen = *self.manifest.active_generations.get(&skey)?;
-        self.read_pinned(doc_id, tenant_id, gen)
+        let gen = *live.manifest.active_generations.get(&skey)?;
+        Self::read_pinned_from_manifest(&self.store_dir, &live.manifest, doc_id, tenant_id, gen)
     }
 
-    /// Read a previously pinned immutable generation directly from disk.
+    /// Read a previously pinned immutable generation directly from disk after refreshing
+    /// live erasure fences (never exposes a forgotten document through a stale handle).
     pub fn read_pinned(
         &self,
         doc_id: &str,
         tenant_id: &str,
         generation: u64,
     ) -> Option<PinnedRead> {
+        let live = self.refresh_and_lock().ok()?;
+        Self::read_pinned_from_manifest(
+            &self.store_dir,
+            &live.manifest,
+            doc_id,
+            tenant_id,
+            generation,
+        )
+    }
+
+    fn read_pinned_from_manifest(
+        store_dir: &Path,
+        manifest: &ManifestV3,
+        doc_id: &str,
+        tenant_id: &str,
+        generation: u64,
+    ) -> Option<PinnedRead> {
         let skey = scoped_doc_key(tenant_id, doc_id);
-        if !self.manifest.erasure_fence.allow_restore(&skey) {
+        if !manifest.erasure_fence.allow_restore(&skey) {
             return None;
         }
-        let meta = self.manifest.generation_meta.get(&skey)?.get(&generation)?;
+        let meta = manifest.generation_meta.get(&skey)?.get(&generation)?;
         if meta.tenant_id != tenant_id {
             return None;
         }
-        let doc = load_generation_verified(&self.store_dir, meta, tenant_id, generation).ok()?;
+        let doc = load_generation_verified(store_dir, meta, tenant_id, generation).ok()?;
         Some(PinnedRead {
             doc_id: doc.doc_id,
             tenant_id: doc.tenant_id,
@@ -965,28 +1049,30 @@ impl AtomicDocumentStore {
     pub fn forget_document(&mut self, doc_id: &str, tenant_id: &str) -> Result<bool, String> {
         let _lock = hbllm_hcir_kernel::acquire_file_lock(&self.manifest_path)
             .map_err(|e| format!("lock manifest: {e:?}"))?;
-        self.reload_if_disk_newer_locked()?;
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_if_disk_newer_under_os_lock(&mut live)?;
         let skey = scoped_doc_key(tenant_id, doc_id);
-        let Some(&_gen) = self.manifest.active_generations.get(&skey) else {
-            let mut next = self.manifest.clone();
+        let Some(&_gen) = live.manifest.active_generations.get(&skey) else {
+            let mut next = live.manifest.clone();
             next.erasure_fence.forget(&skey);
             next.forgotten_doc_ids_any_tenant.insert(doc_id.to_string());
             next.store_revision = next.store_revision.saturating_add(1);
             next.seal_digest();
             write_json_atomic(&self.manifest_path, &next)?;
-            self.manifest = next;
+            live.manifest = next;
+            live.has_persisted_file = true;
             return Ok(false);
         };
 
         // Stage removal in a PRIVATE candidate index BEFORE durable manifest swap (`B4`).
-        let prev_seq = self.manifest.index_generation_seq;
+        let prev_seq = live.manifest.index_generation_seq;
         let next_seq = prev_seq.saturating_add(1);
-        let mut candidate_index = self.stage_candidate_index(prev_seq)?;
+        let mut candidate_index = self.stage_candidate_index(&live.manifest, prev_seq)?;
         candidate_index.remove_document(tenant_id, doc_id);
         let next_idx_path = index_seq_file(&self.store_dir, next_seq);
         persist_index_snapshot_file(&self.store_dir, &candidate_index, &next_idx_path)?;
 
-        let mut next = self.manifest.clone();
+        let mut next = live.manifest.clone();
         next.erasure_fence.forget(&skey);
         next.forgotten_doc_ids_any_tenant.insert(doc_id.to_string());
         next.active_generations.remove(&skey);
@@ -1007,8 +1093,9 @@ impl AtomicDocumentStore {
                 }
             }
         }
-        self.index = candidate_index;
-        self.manifest = next;
+        live.index = candidate_index;
+        live.manifest = next;
+        live.has_persisted_file = true;
         if prev_seq != next_seq {
             let _ = fs::remove_file(index_seq_file(&self.store_dir, prev_seq));
         }
@@ -1024,11 +1111,14 @@ impl AtomicDocumentStore {
     /// Legacy diagnostic check across any tenant. Production callers MUST use
     /// `ScopedDocumentReader::is_forgotten` / `ScopedDocumentPort::is_forgotten`.
     pub fn is_forgotten(&self, doc_id: &str) -> bool {
-        self.manifest.forgotten_doc_ids_any_tenant.contains(doc_id)
+        let Ok(live) = self.refresh_and_lock() else {
+            return true;
+        };
+        live.manifest.forgotten_doc_ids_any_tenant.contains(doc_id)
     }
 
     /// Hybrid BM25 + dense span query scoped strictly to `tenant_id` over active,
-    /// non-forgotten document generations. Loads only the matched documents from disk.
+    /// non-forgotten document generations after refreshing live manifest/erasure state.
     pub fn query_spans(
         &self,
         tenant_id: &str,
@@ -1039,20 +1129,23 @@ impl AtomicDocumentStore {
         if query_text.trim().is_empty() || top_k == 0 {
             return Vec::new();
         }
-        let hits = self
+        let Ok(live) = self.refresh_and_lock() else {
+            return Vec::new();
+        };
+        let hits = live
             .index
             .query(tenant_id, query_text, top_k, None, None, doc_ids);
         let mut loaded: BTreeMap<(String, u64), StagedDocument> = BTreeMap::new();
         let mut out = Vec::with_capacity(hits.len());
         for (span_id, doc_id, ordinal, score, _, _, _, _, _, _) in hits {
             let skey = scoped_doc_key(tenant_id, &doc_id);
-            if !self.manifest.erasure_fence.allow_restore(&skey) {
+            if !live.manifest.erasure_fence.allow_restore(&skey) {
                 continue;
             }
-            let Some(&gen) = self.manifest.active_generations.get(&skey) else {
+            let Some(&gen) = live.manifest.active_generations.get(&skey) else {
                 continue;
             };
-            let Some(meta) = self
+            let Some(meta) = live
                 .manifest
                 .generation_meta
                 .get(&skey)
@@ -1090,13 +1183,16 @@ impl AtomicDocumentStore {
 
     /// List all active, non-forgotten document generations owned by `tenant_id`.
     pub fn list_tenant_docs(&self, tenant_id: &str) -> Vec<StagedDocument> {
+        let Ok(live) = self.refresh_and_lock() else {
+            return Vec::new();
+        };
         let prefix = format!("{}:{}:", tenant_id.len(), tenant_id);
         let mut out = Vec::new();
-        for (skey, &gen) in &self.manifest.active_generations {
-            if !skey.starts_with(&prefix) || !self.manifest.erasure_fence.allow_restore(skey) {
+        for (skey, &gen) in &live.manifest.active_generations {
+            if !skey.starts_with(&prefix) || !live.manifest.erasure_fence.allow_restore(skey) {
                 continue;
             }
-            if let Some(meta) = self
+            if let Some(meta) = live
                 .manifest
                 .generation_meta
                 .get(skey)

@@ -76,6 +76,7 @@ fn frame_seq_clip(sid: &str, n: usize) -> VideoClipPacket {
             width: w as u32,
             height: h as u32,
             rgba,
+            ..Default::default()
         });
     }
     VideoClipPacket {

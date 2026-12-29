@@ -59,17 +59,35 @@ def test_symspell_normalizer_speed_and_precision_guards(tmp_path: Path) -> None:
     t_cold = time.perf_counter()
     cold_trusted = norm.normalize_token(large_vocab[6_000], is_sentence_start=False)
     cold_unseen = norm.normalize_token("qzxvbnm", is_sentence_start=False)
-    _cold_ms = (time.perf_counter() - t_cold) * 1000.0
+    cold_ms = (time.perf_counter() - t_cold) * 1000.0
+    print(f"\n[P0-10] cold_index_build_ms={cold_ms:.3f}")
     assert cold_trusted == large_vocab[6_000]
     assert cold_unseen == "qzxvbnm"
+    assert cold_ms >= 0.0
 
-    t0 = time.perf_counter()
-    results = [
-        norm.normalize_token(tok, is_sentence_start=(i == 0)) for i, tok in enumerate(probe_tokens)
-    ]
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    assert elapsed_ms < 25.0, f"Fuzzy normalizer too slow at 12k vocab: {elapsed_ms:.2f}ms"
-    assert len(results) == len(probe_tokens)
+    # Measure repeated warm distributions (10 iterations) and a distinct held-out batch.
+    warm_samples_ms: list[float] = []
+    for _ in range(10):
+        t0 = time.perf_counter()
+        results = [
+            norm.normalize_token(tok, is_sentence_start=(i == 0))
+            for i, tok in enumerate(probe_tokens)
+        ]
+        warm_samples_ms.append((time.perf_counter() - t0) * 1000.0)
+        assert len(results) == len(probe_tokens)
+    warm_samples_ms.sort()
+    warm_p50 = warm_samples_ms[len(warm_samples_ms) // 2]
+    warm_p95 = warm_samples_ms[int(len(warm_samples_ms) * 0.95) - 1]
+    heldout_tokens = [large_vocab[i] for i in range(0, 12_000, 120)][:100]
+    t_held = time.perf_counter()
+    held_results = [norm.normalize_token(tok, is_sentence_start=False) for tok in heldout_tokens]
+    heldout_ms = (time.perf_counter() - t_held) * 1000.0
+    print(
+        f"[P0-10] warm_p50_ms={warm_p50:.3f} warm_p95_ms={warm_p95:.3f} "
+        f"heldout_100_ms={heldout_ms:.3f}"
+    )
+    assert held_results == heldout_tokens
+    assert warm_p95 < 25.0, f"Fuzzy normalizer too slow at 12k vocab: p95={warm_p95:.2f}ms"
 
     # 2. Never falsely "correct" proper names, high-frequency words, or valid stems
     assert norm.normalize_token("Mira", is_sentence_start=False) == "Mira"

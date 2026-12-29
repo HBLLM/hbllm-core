@@ -397,41 +397,47 @@ fn g21_symbol_split_merge_scoped_redirects_and_reversible_history() {
         )
         .unwrap();
     assert_eq!(
-        store.get_symbol(&p, sym(10)).unwrap().lifecycle,
+        store.get_symbol(&p, sym(10)).unwrap().unwrap().lifecycle,
         SymbolLifecycle::Split
     );
-    assert_eq!(store.resolve_redirect(&p, sym(10)), None);
+    assert_eq!(store.resolve_redirect(&p, sym(10)).unwrap(), None);
     // Foreign partition sees zero records.
-    assert!(store.get_symbol(&other_p, sym(10)).is_none());
+    assert!(store.get_symbol(&other_p, sym(10)).unwrap().is_none());
 
     // Merge sym(11) -> sym(12): single active redirect resolves cleanly.
     let merge_ev = store
         .merge_symbols(&p, vec![sym(11)], sym(12), ev(2))
         .unwrap();
-    assert_eq!(store.resolve_redirect(&p, sym(11)), Some(sym(12)));
+    assert_eq!(store.resolve_redirect(&p, sym(11)).unwrap(), Some(sym(12)));
 
     // Reverse merge: compensating event appended without rewriting prior history!
     let rev_merge = store.reverse_event(&p, &merge_ev.event_id, ev(3)).unwrap();
     assert_eq!(rev_merge.kind, SplitMergeKind::Reverse);
-    assert_eq!(store.resolve_redirect(&p, sym(11)), Some(sym(11)));
+    assert_eq!(store.resolve_redirect(&p, sym(11)).unwrap(), Some(sym(11)));
     assert_eq!(
-        store.get_symbol(&p, sym(11)).unwrap().lifecycle,
+        store.get_symbol(&p, sym(11)).unwrap().unwrap().lifecycle,
         SymbolLifecycle::Active
     );
 
     // Reverse split restores sym(10) Active while keeping all 4 events in audit log.
     store.reverse_event(&p, &split_ev.event_id, ev(4)).unwrap();
-    assert_eq!(store.resolve_redirect(&p, sym(10)), Some(sym(10)));
+    assert_eq!(store.resolve_redirect(&p, sym(10)).unwrap(), Some(sym(10)));
     assert_eq!(
-        store.get_symbol(&p, sym(10)).unwrap().lifecycle,
+        store.get_symbol(&p, sym(10)).unwrap().unwrap().lifecycle,
         SymbolLifecycle::Active
     );
 
     // Reopen from disk and confirm full reversible event log survived restart.
     let reopened = NativeOntologyStore::open(&path).unwrap();
-    assert_eq!(reopened.events().len(), 4);
-    assert_eq!(reopened.resolve_redirect(&p, sym(10)), Some(sym(10)));
-    assert_eq!(reopened.resolve_redirect(&p, sym(11)), Some(sym(11)));
+    assert_eq!(reopened.events().unwrap().len(), 4);
+    assert_eq!(
+        reopened.resolve_redirect(&p, sym(10)).unwrap(),
+        Some(sym(10))
+    );
+    assert_eq!(
+        reopened.resolve_redirect(&p, sym(11)).unwrap(),
+        Some(sym(11))
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -643,14 +649,14 @@ fn state_001_to_006_tiered_views_event_journal_span_store_and_ontology_store_per
             Some(KernelError::Conflict)
         );
         // Cross-partition search returns zero hits.
-        assert_eq!(ss.search_spans(&p1, "sunflower").len(), 1);
-        assert!(ss.search_spans(&p2, "sunflower").is_empty());
+        assert_eq!(ss.search_spans(&p1, "sunflower").unwrap().len(), 1);
+        assert!(ss.search_spans(&p2, "sunflower").unwrap().is_empty());
 
-        backup_span = ss.search_spans(&p1, "sunflower")[0].clone();
+        backup_span = ss.search_spans(&p1, "sunflower").unwrap()[0].clone();
         backup_manifest = m;
 
         ss.tombstone_document(&p1, "doc-1", 2).unwrap();
-        assert!(ss.search_spans(&p1, "sunflower").is_empty());
+        assert!(ss.search_spans(&p1, "sunflower").unwrap().is_empty());
     }
     // Reopen and prove ErasureFence blocks both backup restore & re-ingestion.
     let mut ss2 = NativeSpanStore::open(&spath).unwrap();
@@ -887,8 +893,8 @@ fn appendix_b1_b5_durable_tiers_span_retirement_journal_lock_nonces_and_replay_d
         .unwrap();
     drop(ss);
     let ss2 = NativeSpanStore::open(&sp).unwrap();
-    assert!(ss2.search_spans(&part, "alpha").is_empty());
-    assert_eq!(ss2.search_spans(&part, "gamma").len(), 1);
+    assert!(ss2.search_spans(&part, "alpha").unwrap().is_empty());
+    assert_eq!(ss2.search_spans(&part, "gamma").unwrap().len(), 1);
 
     // B4: Two independent DurableEventJournal handles serialize cleanly without duplicate seq.
     let jp = dir.join("journal.jsonl");
@@ -984,14 +990,14 @@ fn a03_a04_a05_span_store_restore_validation_and_multi_handle_locking() {
         .put_document(&p, "doc-e", 1, &[("e1".into(), 0, 4, "beta".into())])
         .unwrap();
     let r = NativeSpanStore::open(&path).unwrap();
-    assert_eq!(r.search_spans(&p, "alpha").len(), 1);
-    assert_eq!(r.search_spans(&p, "beta").len(), 1);
+    assert_eq!(r.search_spans(&p, "alpha").unwrap().len(), 1);
+    assert_eq!(r.search_spans(&p, "beta").unwrap().len(), 1);
 
     // Advance doc-d to revision 2 with new span s2 (s1 retired).
     let m2 = a
         .put_document(&p, "doc-d", 2, &[("s2".into(), 0, 5, "gamma".into())])
         .unwrap();
-    let valid_s2 = a.search_spans(&p, "gamma");
+    let valid_s2 = a.search_spans(&p, "gamma").unwrap();
     assert_eq!(valid_s2.len(), 1);
 
     // A03: Restore rev 1 over rev 2 -> StaleRevision; identical rev 2 -> Ok no-op; divergent rev 2 -> Conflict.
@@ -1093,18 +1099,18 @@ fn a03_a04_a05_span_store_restore_validation_and_multi_handle_locking() {
     // Valid rev 3 restore replaces rev 2 atomically and retires gamma.
     assert!(a.restore_manifest_checked(&p, m3, vec![s3a, s3b]).is_ok());
     let r2 = NativeSpanStore::open(&path).unwrap();
-    assert_eq!(r2.search_spans(&p, "gamma").len(), 0);
-    assert_eq!(r2.search_spans(&p, "one").len(), 1);
-    assert_eq!(r2.search_spans(&p, "two").len(), 1);
+    assert_eq!(r2.search_spans(&p, "gamma").unwrap().len(), 0);
+    assert_eq!(r2.search_spans(&p, "one").unwrap().len(), 1);
+    assert_eq!(r2.search_spans(&p, "two").unwrap().len(), 1);
 
     // A05: Handle A erases doc-d; stale handle B updates only doc-e -> doc-d MUST stay erased!
     a.tombstone_document(&p, "doc-d", 4).unwrap();
     b.put_document(&p, "doc-e", 2, &[("e2".into(), 0, 5, "delta".into())])
         .unwrap();
     let r3 = NativeSpanStore::open(&path).unwrap();
-    assert_eq!(r3.search_spans(&p, "one").len(), 0);
-    assert!(r3.get_manifest(&p, "doc-d").unwrap().tombstoned);
-    assert_eq!(r3.search_spans(&p, "delta").len(), 1);
+    assert_eq!(r3.search_spans(&p, "one").unwrap().len(), 0);
+    assert!(r3.get_manifest(&p, "doc-d").unwrap().unwrap().tombstoned);
+    assert_eq!(r3.search_spans(&p, "delta").unwrap().len(), 1);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1132,9 +1138,9 @@ fn a05_a06_a07_ontology_cycles_duplicates_lifecycle_and_multi_handle() {
 
     // A05: both independent handle writes survived.
     let r = NativeOntologyStore::open(&path).unwrap();
-    assert!(r.get_symbol(&p, sym(1)).is_some());
-    assert!(r.get_symbol(&p, sym(2)).is_some());
-    assert!(r.get_symbol(&p, sym(3)).is_some());
+    assert!(r.get_symbol(&p, sym(1)).unwrap().is_some());
+    assert!(r.get_symbol(&p, sym(2)).unwrap().is_some());
+    assert!(r.get_symbol(&p, sym(3)).unwrap().is_some());
 
     // A06: 2-hop and 3-hop cycle prevention + duplicate merge rejection.
     let ev12 = a.merge_symbols(&p, vec![sym(1)], sym(2), ev(12)).unwrap();
@@ -1152,11 +1158,11 @@ fn a05_a06_a07_ontology_cycles_duplicates_lifecycle_and_multi_handle() {
         Some(KernelError::Conflict)
     );
     assert_eq!(
-        a.resolve_redirect_detailed(&p, sym(1)),
+        a.resolve_redirect_detailed(&p, sym(1)).unwrap(),
         RedirectResolution::Resolved(sym(3))
     );
     assert_eq!(
-        a.resolve_redirect_detailed(&p, sym(99)),
+        a.resolve_redirect_detailed(&p, sym(99)).unwrap(),
         RedirectResolution::Missing
     );
     let _ = ev12;
@@ -1175,7 +1181,7 @@ fn a05_a06_a07_ontology_cycles_duplicates_lifecycle_and_multi_handle() {
         Some(KernelError::Conflict)
     );
     assert_eq!(
-        a.get_symbol(&p, sym(10)).unwrap().lifecycle,
+        a.get_symbol(&p, sym(10)).unwrap().unwrap().lifecycle,
         SymbolLifecycle::Active
     );
 
@@ -1188,19 +1194,19 @@ fn a05_a06_a07_ontology_cycles_duplicates_lifecycle_and_multi_handle() {
         )
         .unwrap();
     assert!(matches!(
-        a.resolve_redirect_detailed(&p, sym(10)),
+        a.resolve_redirect_detailed(&p, sym(10)).unwrap(),
         RedirectResolution::Ambiguous(_)
     ));
     a.upsert_symbol(&p, mk_sym(sym(30), "concept")).unwrap();
     let mg = a.merge_symbols(&p, vec![sym(10)], sym(30), ev(42)).unwrap();
     assert_eq!(
-        a.get_symbol(&p, sym(10)).unwrap().lifecycle,
+        a.get_symbol(&p, sym(10)).unwrap().unwrap().lifecycle,
         SymbolLifecycle::Merged
     );
     a.reverse_event(&p, &mg.event_id, ev(43)).unwrap();
     // Reversing the merge MUST restore Split lifecycle (not leave Merged!).
     assert_eq!(
-        a.get_symbol(&p, sym(10)).unwrap().lifecycle,
+        a.get_symbol(&p, sym(10)).unwrap().unwrap().lifecycle,
         SymbolLifecycle::Split
     );
     // Repeated reversal rejected!
@@ -1211,9 +1217,371 @@ fn a05_a06_a07_ontology_cycles_duplicates_lifecycle_and_multi_handle() {
     a.reverse_event(&p, &sp.event_id, ev(45)).unwrap();
     let r2 = NativeOntologyStore::open(&path).unwrap();
     assert_eq!(
-        r2.get_symbol(&p, sym(10)).unwrap().lifecycle,
+        r2.get_symbol(&p, sym(10)).unwrap().unwrap().lifecycle,
         SymbolLifecycle::Active
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m1_fresh_reads_after_erasure_correction_corrupt_store_and_unordered_restore() {
+    let dir = fresh_dir("m1_fresh_reads");
+    let spath = dir.join("spans.json");
+    let opath = dir.join("ont.json");
+    let p1 = Partition::from_legacy_delimited("t1::w1::alice").unwrap();
+    let p2 = Partition::from_legacy_delimited("t2::w2::bob").unwrap();
+
+    // Unrelated partitions share identical doc_id "doc-shared".
+    let mut a = NativeSpanStore::open(&spath).unwrap();
+    let m1 = a
+        .put_document(
+            &p1,
+            "doc-shared",
+            1,
+            &[
+                ("s1".into(), 0, 5, "alpha".into()),
+                ("s2".into(), 6, 10, "beta".into()),
+            ],
+        )
+        .unwrap();
+    a.put_document(&p2, "doc-shared", 1, &[("s1".into(), 0, 5, "alpha".into())])
+        .unwrap();
+
+    // Long-lived reader B opened BEFORE A erases doc-shared in p1.
+    let b = NativeSpanStore::open(&spath).unwrap();
+    assert_eq!(b.search_spans(&p1, "alpha").unwrap().len(), 1);
+    assert_eq!(b.search_spans(&p2, "alpha").unwrap().len(), 1);
+
+    a.tombstone_document(&p1, "doc-shared", 2).unwrap();
+    // WITHOUT reopening B, B immediately sees erasure in p1 while p2 remains intact!
+    assert!(b.search_spans(&p1, "alpha").unwrap().is_empty());
+    assert!(
+        b.get_manifest(&p1, "doc-shared")
+            .unwrap()
+            .unwrap()
+            .tombstoned
+    );
+    assert_eq!(b.search_spans(&p2, "alpha").unwrap().len(), 1);
+    assert!(
+        !b.get_manifest(&p2, "doc-shared")
+            .unwrap()
+            .unwrap()
+            .tombstoned
+    );
+
+    // Unordered input spans are canonicalized strictly by manifest.span_ids order.
+    let mut c = NativeSpanStore::open(&dir.join("spans_ord.json")).unwrap();
+    let m_ord = c
+        .put_document(
+            &p1,
+            "doc-ord",
+            1,
+            &[
+                ("k1".into(), 0, 3, "one".into()),
+                ("k2".into(), 3, 6, "two".into()),
+            ],
+        )
+        .unwrap();
+    let mut rev_spans = c.search_spans(&p1, "").unwrap();
+    rev_spans.sort_by(|a, b| b.span_id.cmp(&a.span_id));
+    assert_eq!(rev_spans[0].span_id, "k2");
+    assert!(c
+        .restore_manifest_checked(&p1, m_ord.clone(), rev_spans)
+        .is_ok());
+
+    // Long-lived ontology reader sees correction/merge immediately without reopening.
+    let mk_sym = |id: SymbolId, kind: &str| SymbolRecord {
+        id,
+        namespace: "core".into(),
+        kind: kind.into(),
+        revision: 1,
+        lifecycle: SymbolLifecycle::Active,
+        redirects: Vec::new(),
+        support: SupportSnapshot::default(),
+    };
+    let mut oa = NativeOntologyStore::open(&opath).unwrap();
+    oa.upsert_symbol(&p1, mk_sym(sym(1), "concept")).unwrap();
+    oa.upsert_symbol(&p1, mk_sym(sym(2), "concept")).unwrap();
+    let ob = NativeOntologyStore::open(&opath).unwrap();
+    assert_eq!(ob.resolve_redirect(&p1, sym(1)).unwrap(), Some(sym(1)));
+    oa.merge_symbols(&p1, vec![sym(1)], sym(2), ev(100))
+        .unwrap();
+    assert_eq!(ob.resolve_redirect(&p1, sym(1)).unwrap(), Some(sym(2)));
+    assert_eq!(
+        ob.get_symbol(&p1, sym(1)).unwrap().unwrap().lifecycle,
+        SymbolLifecycle::Merged
+    );
+
+    // Failed restore against tombstoned doc leaves readback, revision, and fence unchanged across 2 restarts.
+    let _ = m1;
+    let bad_restore = a.restore_manifest_checked(
+        &p1,
+        DocumentManifest {
+            doc_id: "doc-shared".into(),
+            owner_partition: p1.clone(),
+            revision: 3,
+            content_digest: "deadbeef".into(),
+            span_ids: vec!["s1".into()],
+            tombstoned: false,
+        },
+        vec![VerbatimSpan {
+            span_id: "s1".into(),
+            doc_id: "doc-shared".into(),
+            owner_partition: p1.clone(),
+            byte_start: 0,
+            byte_end: 5,
+            text: "alpha".into(),
+            span_digest: blake3::hash(b"alpha").to_hex().to_string(),
+        }],
+    );
+    assert!(bad_restore.is_err());
+    for _ in 0..2 {
+        let reopened = NativeSpanStore::open(&spath).unwrap();
+        assert!(reopened.search_spans(&p1, "alpha").unwrap().is_empty());
+        assert_eq!(
+            reopened
+                .get_manifest(&p1, "doc-shared")
+                .unwrap()
+                .unwrap()
+                .revision,
+            2
+        );
+        assert!(
+            reopened
+                .get_manifest(&p1, "doc-shared")
+                .unwrap()
+                .unwrap()
+                .tombstoned
+        );
+    }
+
+    // Corrupt and vanished-after-persistence stores MUST fail closed (never return empty!).
+    std::fs::write(&spath, b"{corrupt json").unwrap();
+    assert!(matches!(
+        b.search_spans(&p2, "alpha"),
+        Err(KernelError::Codec(_))
+    ));
+    assert!(matches!(
+        b.get_manifest(&p2, "doc-shared"),
+        Err(KernelError::Codec(_))
+    ));
+    std::fs::remove_file(&spath).unwrap();
+    assert!(matches!(
+        b.search_spans(&p2, "alpha"),
+        Err(KernelError::Io(_))
+    ));
+    std::fs::write(&opath, b"not-json").unwrap();
+    assert!(matches!(
+        ob.get_symbol(&p1, sym(1)),
+        Err(KernelError::Codec(_))
+    ));
+    std::fs::remove_file(&opath).unwrap();
+    assert!(matches!(ob.events(), Err(KernelError::Io(_))));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m2_split_cycle_guard_upsert_protection_import_authority_and_overlap_reverse_orders() {
+    let dir = fresh_dir("m2_symbol_mutations");
+    let path = dir.join("ont.json");
+    let p = Partition::from_legacy_delimited("t1::w1::alice").unwrap();
+    let mk_sym = |id: SymbolId, kind: &str, ns: &str| SymbolRecord {
+        id,
+        namespace: ns.into(),
+        kind: kind.into(),
+        revision: 1,
+        lifecycle: SymbolLifecycle::Active,
+        redirects: Vec::new(),
+        support: SupportSnapshot::default(),
+    };
+
+    let mut store = NativeOntologyStore::open(&path).unwrap();
+    // Separate import authority rejects empty provenance & rejects redirects; allows idempotent re-import.
+    assert_eq!(
+        store
+            .import_symbol_record(&p, mk_sym(sym(1), "concept", "core"), "")
+            .err(),
+        Some(KernelError::InvalidRoles)
+    );
+    assert_eq!(
+        store
+            .import_symbol_record(&p, mk_sym(sym(1), "concept", "core"), "seed-v1")
+            .unwrap(),
+        true
+    );
+    assert_eq!(
+        store
+            .import_symbol_record(&p, mk_sym(sym(1), "concept", "core"), "seed-v1")
+            .unwrap(),
+        false
+    );
+    assert_eq!(
+        store
+            .import_symbol_record(&p, mk_sym(sym(1), "other", "core"), "seed-v1")
+            .err(),
+        Some(KernelError::Conflict)
+    );
+    store
+        .upsert_symbol(&p, mk_sym(sym(2), "concept", "core"))
+        .unwrap();
+    store
+        .upsert_symbol(&p, mk_sym(sym(3), "concept", "core"))
+        .unwrap();
+    store
+        .upsert_symbol(&p, mk_sym(sym(4), "concept", "core"))
+        .unwrap();
+    store
+        .upsert_symbol(&p, mk_sym(sym(5), "other_kind", "core"))
+        .unwrap();
+    store
+        .upsert_symbol(&p, mk_sym(sym(6), "concept", "other_ns"))
+        .unwrap();
+    let mut retired = mk_sym(sym(7), "concept", "core");
+    retired.lifecycle = SymbolLifecycle::Retired;
+    store.upsert_symbol(&p, retired).unwrap();
+
+    // Save old active record BEFORE merging A(1) -> B(2).
+    let old_a = store.get_symbol(&p, sym(1)).unwrap().unwrap();
+    let ev_ab = store
+        .merge_symbols(&p, vec![sym(1)], sym(2), ev(10))
+        .unwrap();
+    let ev_count_before = store.events().unwrap().len();
+
+    // M2 cycle guard: merge A -> B, then split B -> (A, C) MUST fail BEFORE allocating event!
+    assert_eq!(
+        store
+            .split_symbol(
+                &p,
+                sym(2),
+                vec![(sym(1), "concept".into()), (sym(3), "concept".into())],
+                ev(11),
+            )
+            .err(),
+        Some(KernelError::Conflict)
+    );
+    assert_eq!(store.events().unwrap().len(), ev_count_before);
+
+    // Longer hop cycle: A -> B -> C, then split C -> (A, D) MUST fail BEFORE allocating event!
+    store
+        .merge_symbols(&p, vec![sym(2)], sym(3), ev(12))
+        .unwrap();
+    let ev_count_chain = store.events().unwrap().len();
+    assert_eq!(
+        store
+            .split_symbol(
+                &p,
+                sym(3),
+                vec![(sym(1), "concept".into()), (sym(4), "concept".into())],
+                ev(13),
+            )
+            .err(),
+        Some(KernelError::Conflict)
+    );
+    assert_eq!(store.events().unwrap().len(), ev_count_chain);
+
+    // Retired source, incompatible merge target, and reused active evidence rejected before event alloc!
+    assert_eq!(
+        store
+            .split_symbol(&p, sym(7), vec![(sym(8), "concept".into())], ev(14))
+            .err(),
+        Some(KernelError::Conflict)
+    );
+    assert_eq!(
+        store.merge_symbols(&p, vec![sym(4)], sym(5), ev(15)).err(),
+        Some(KernelError::Conflict)
+    );
+    assert_eq!(
+        store.merge_symbols(&p, vec![sym(4)], sym(6), ev(16)).err(),
+        Some(KernelError::Conflict)
+    );
+    assert_eq!(
+        store.merge_symbols(&p, vec![sym(4)], sym(7), ev(17)).err(),
+        Some(KernelError::Conflict)
+    );
+    assert_eq!(
+        store.merge_symbols(&p, vec![sym(4)], sym(3), ev(10)).err(), // reused active ev(10)
+        Some(KernelError::Conflict)
+    );
+    assert_eq!(store.events().unwrap().len(), ev_count_chain);
+
+    // Stale upsert with saved old_a MUST return StaleRevision and preserve redirects!
+    assert_eq!(
+        store.upsert_symbol(&p, old_a.clone()).err(),
+        Some(KernelError::StaleRevision)
+    );
+    let current_a = store.get_symbol(&p, sym(1)).unwrap().unwrap();
+    assert_eq!(current_a.redirects.len(), 1);
+    assert!(current_a.redirects[0].active);
+
+    // Bumped-revision upsert trying to clear redirects or resurrect Merged -> Active MUST return Conflict!
+    let mut tamper_a = current_a.clone();
+    tamper_a.revision += 1;
+    tamper_a.redirects.clear();
+    assert_eq!(
+        store.upsert_symbol(&p, tamper_a).err(),
+        Some(KernelError::Conflict)
+    );
+    let mut resurrect_a = current_a.clone();
+    resurrect_a.revision += 1;
+    resurrect_a.lifecycle = SymbolLifecycle::Active;
+    assert_eq!(
+        store.upsert_symbol(&p, resurrect_a).err(),
+        Some(KernelError::Conflict)
+    );
+    assert_eq!(
+        store.resolve_redirect_detailed(&p, sym(1)).unwrap(),
+        RedirectResolution::Resolved(sym(3))
+    );
+
+    // Overlapping split + merge reversed in BOTH valid orders restore Active lifecycle cleanly across restart!
+    store.reverse_event(&p, &ev_ab.event_id, ev(20)).unwrap();
+    let _ = ev_ab;
+    for (idx, reverse_split_first) in [true, false].iter().enumerate() {
+        let od = dir.join(format!("overlap_{idx}.json"));
+        let mut os = NativeOntologyStore::open(&od).unwrap();
+        os.upsert_symbol(&p, mk_sym(sym(10), "concept", "core"))
+            .unwrap();
+        os.upsert_symbol(&p, mk_sym(sym(30), "concept", "core"))
+            .unwrap();
+        let sp_ev = os
+            .split_symbol(
+                &p,
+                sym(10),
+                vec![(sym(20), "concept".into()), (sym(21), "concept".into())],
+                ev(50),
+            )
+            .unwrap();
+        let mg_ev = os
+            .merge_symbols(&p, vec![sym(10)], sym(30), ev(51))
+            .unwrap();
+        if *reverse_split_first {
+            os.reverse_event(&p, &sp_ev.event_id, ev(52)).unwrap();
+            assert_eq!(
+                os.get_symbol(&p, sym(10)).unwrap().unwrap().lifecycle,
+                SymbolLifecycle::Merged
+            );
+            os.reverse_event(&p, &mg_ev.event_id, ev(53)).unwrap();
+        } else {
+            os.reverse_event(&p, &mg_ev.event_id, ev(52)).unwrap();
+            assert_eq!(
+                os.get_symbol(&p, sym(10)).unwrap().unwrap().lifecycle,
+                SymbolLifecycle::Split
+            );
+            os.reverse_event(&p, &sp_ev.event_id, ev(53)).unwrap();
+        }
+        let reopened = NativeOntologyStore::open(&od).unwrap();
+        assert_eq!(
+            reopened.get_symbol(&p, sym(10)).unwrap().unwrap().lifecycle,
+            SymbolLifecycle::Active
+        );
+        assert_eq!(
+            reopened.resolve_redirect_detailed(&p, sym(10)).unwrap(),
+            RedirectResolution::Resolved(sym(10))
+        );
+        assert_eq!(reopened.events().unwrap().len(), 4);
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

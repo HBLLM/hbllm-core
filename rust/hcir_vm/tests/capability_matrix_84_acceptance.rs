@@ -616,9 +616,179 @@ fn non_math_active_capabilities_sandbox_workspace_world_multimodal_agents_and_mo
         CognitiveMode::ReadOnly,
         Some("alice"),
         &scopes,
-        &serde_json::json!({"visual_vec": [1.0, 0.0], "audio_vec": [1.0, 0.0]}),
+        &serde_json::json!({
+            "visual_vec": [1.0, 0.0],
+            "audio_vec": [1.0, 0.0],
+            "visual_event_id": "ev-1",
+            "audio_event_id": "ev-1",
+        }),
     );
     assert!((corr.payload["cosine_correlation"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    assert_eq!(corr.payload["corroborated"], true);
+
+    // Negative controls (§3):
+    // (a) Simultaneous unrelated entities MUST NOT corroborate.
+    let unrelated = reg.dispatch(
+        "multimodal.correlate_scene",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({
+            "visual_vec": [1.0, 0.0],
+            "audio_vec": [1.0, 0.0],
+            "clock_domain": "mono",
+            "visual_ts_ms": 1000,
+            "audio_ts_ms": 1000,
+            "visual_entity_id": "obj-a",
+            "audio_entity_id": "obj-b",
+        }),
+    );
+    assert_eq!(unrelated.payload["corroborated"], false);
+    assert_eq!(unrelated.payload["reason"], "conflicting_entity_or_event");
+
+    // (b) Missing shared time/entity/event MUST NOT corroborate.
+    let no_link = reg.dispatch(
+        "multimodal.correlate_scene",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({"visual_vec": [1.0, 0.0], "audio_vec": [1.0, 0.0]}),
+    );
+    assert_eq!(no_link.payload["corroborated"], false);
+
+    // (c) Delayed matching entity DOES corroborate.
+    let delayed = reg.dispatch(
+        "multimodal.correlate_scene",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({
+            "visual_vec": [0.8, 0.6],
+            "audio_vec": [0.8, 0.6],
+            "visual_entity_id": "obj-x",
+            "audio_entity_id": "obj-x",
+            "visual_ts_ms": 1000,
+            "audio_ts_ms": 99_000,
+        }),
+    );
+    assert_eq!(delayed.payload["corroborated"], true);
+
+    // (d) Book verification: zero conflicts alone NEVER establishes physical corroboration.
+    let book_uncorrob = reg.dispatch(
+        "multimodal.verify_book_beliefs",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({
+            "claims": [{"subject": "x", "predicate": "is", "object": "y", "entity_id": "obj-1"}]
+        }),
+    );
+    assert_eq!(book_uncorrob.payload["contradictions"], 0);
+    assert_eq!(book_uncorrob.payload["physical_corroboration"], false);
+
+    // (e) Empty multimodal.dialogue rejected; bare port fails closed (never echoes digest/length!).
+    let empty_dlg = reg.dispatch(
+        "multimodal.dialogue",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({"text": "   "}),
+    );
+    assert_eq!(empty_dlg.status, CognitiveStatus::InvalidInput);
+    let bare_dlg = reg.dispatch(
+        "multimodal.dialogue",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        Some("alice"),
+        &scopes,
+        &serde_json::json!({"text": "hello"}),
+    );
+    assert_eq!(bare_dlg.status, CognitiveStatus::UnavailableProvider);
+
+    // (f) Curiosity rejects missing entropy/probs (no 1.0/0.5 default!), invalid dists, missing evidence,
+    //     handles contradictory entropy increase, and deduplicates repeated receipts!
+    let mut sim_cur = hbllm_hcir_vm::InMemoryScopedPort::new(
+        hbllm_hcir_vm::CapabilityAuthoritySnapshot::stateless(Some("alice"), &scopes, 100, 10_000),
+    );
+    let bad_cur = reg.dispatch_scoped(
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        &mut sim_cur,
+        &serde_json::json!({"question_id": "q1", "after_evidence_ids": ["e1"]}),
+    );
+    assert_eq!(bad_cur.status, CognitiveStatus::InvalidInput);
+    let bad_dist = reg.dispatch_scoped(
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        &mut sim_cur,
+        &serde_json::json!({
+            "question_id": "q1",
+            "prior_probs": [0.9, 0.9],
+            "posterior_probs": [0.5, 0.5],
+            "after_evidence_ids": ["e1"],
+        }),
+    );
+    assert_eq!(bad_dist.status, CognitiveStatus::InvalidInput);
+    let no_ev = reg.dispatch_scoped(
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        &mut sim_cur,
+        &serde_json::json!({"question_id": "q1"}),
+    );
+    assert_eq!(no_ev.payload["resolved"], false);
+    assert_eq!(no_ev.payload["reason"], "missing_evidence");
+    let contra_cur = reg.dispatch_scoped(
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        &mut sim_cur,
+        &serde_json::json!({
+            "question_id": "q1",
+            "prior_probs": [0.9, 0.1],
+            "posterior_probs": [0.5, 0.5],
+            "after_evidence_ids": ["e-contra"],
+        }),
+    );
+    assert_eq!(contra_cur.payload["uncertainty_increased"], true);
+    assert_eq!(contra_cur.payload["resolved"], false);
+    let first_ok = reg.dispatch_scoped(
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        &mut sim_cur,
+        &serde_json::json!({
+            "question_id": "q2",
+            "receipt_id": "rcpt-1",
+            "prior_probs": [0.5, 0.5],
+            "posterior_probs": [0.95, 0.05],
+            "after_evidence_ids": ["e-ok"],
+        }),
+    );
+    assert_eq!(first_ok.payload["resolved"], true);
+    let dup_ok = reg.dispatch_scoped(
+        "multimodal.resolve_curiosity",
+        BranchMode::Live,
+        CognitiveMode::ReadOnly,
+        &mut sim_cur,
+        &serde_json::json!({
+            "question_id": "q2",
+            "receipt_id": "rcpt-1",
+            "prior_probs": [0.5, 0.5],
+            "posterior_probs": [0.95, 0.05],
+            "after_evidence_ids": ["e-ok"],
+        }),
+    );
+    assert_eq!(dup_ok.payload["duplicate_receipt"], true);
+    assert_eq!(dup_ok.payload["resolved"], false);
+    assert_eq!(dup_ok.payload["information_gain"], 0.0);
 
     let mut sim_port = hbllm_hcir_vm::InMemoryScopedPort::new(
         hbllm_hcir_vm::CapabilityAuthoritySnapshot::stateless(Some("alice"), &scopes, 100, 10_000),

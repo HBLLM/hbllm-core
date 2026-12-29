@@ -3639,13 +3639,11 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                         )
                     }
                 };
+                let kf_opt = fv.get("keyframe").and_then(|x| x.as_bool());
                 frames.push(hbllm_hcir_cognition::VideoFramePixel {
                     pts_ms,
                     frame_seq,
-                    keyframe: fv
-                        .get("keyframe")
-                        .and_then(|x| x.as_bool())
-                        .unwrap_or(fi == 0),
+                    keyframe: kf_opt.unwrap_or(false),
                     discontinuity: fv
                         .get("discontinuity")
                         .and_then(|x| x.as_bool())
@@ -3653,6 +3651,8 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                     width: width_u64 as u32,
                     height: height_u64 as u32,
                     rgba,
+                    keyframe_state: hbllm_hcir_cognition::KeyframeState::from_option(kf_opt),
+                    ..Default::default()
                 });
             }
             let parse_str_list_strict = |key: &str| -> Result<Vec<String>, String> {

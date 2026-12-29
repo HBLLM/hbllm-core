@@ -35,7 +35,7 @@ pub use seed::{validate_seed_bundle, SeedSummary};
 pub use text::{
     lower_to_meaning_ir, lower_with_lexicon, normalize_token_preserve_unicode, tokenize_with_spans,
     LanguageProfile, LexicalIndex, LexicalSenseEntry, MeaningIr, MeaningWithSenses, ScriptTag,
-    TextSpanToken,
+    SenseStatus, TextSpanToken,
 };
 pub use uscr::{
     uscr_canonical_digest, validate_proposition_against_relation, ContinuousValue, EpisodeRecord,

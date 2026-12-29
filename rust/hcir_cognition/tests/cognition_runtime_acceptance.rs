@@ -401,6 +401,7 @@ fn m4_integrated_multimodal_turn_language_and_all_6_section7_experiments() {
         sense_id: "sense:door".into(),
         symbol_id: "sym:door".into(),
         prior_weight: 1.0,
+        ..Default::default()
     });
     let mut dlg = DialogueState::new();
     let mws = dlg.ingest_utterance("දොර", None, &lex);
@@ -624,6 +625,7 @@ fn transition_kb_pattern_d_habenular_ior_subgoal_stack_construction_grammar_and_
         sense_id: "sense:unlatch".into(),
         symbol_id: "motor.interact".into(),
         prior_weight: 1.0,
+        ..Default::default()
     });
     let ret = EvidenceRetriever::new();
     let wm = WorldModel::new();

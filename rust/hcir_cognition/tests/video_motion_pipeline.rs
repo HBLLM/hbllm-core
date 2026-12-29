@@ -121,6 +121,7 @@ fn build_occlude_contact_clip(
             width: w as u32,
             height: h as u32,
             rgba,
+            ..Default::default()
         });
     }
     VideoClipPacket {
@@ -217,6 +218,7 @@ fn mt01_mt15_full_video_vertical_slice_and_negative_controls() {
             width: w as u32,
             height: h as u32,
             rgba: render_bg(w, h, fi as i32, 0),
+            ..Default::default()
         });
     }
     let pan_rep = sess
