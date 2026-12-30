@@ -10,6 +10,7 @@ pub use hbllm_perception_rs;
 pub mod cortical;
 pub mod experiments;
 pub mod fuzzy;
+pub mod general_learner;
 pub mod integrated;
 pub mod language;
 pub mod learning;
@@ -33,6 +34,12 @@ pub use experiments::{
     run_exp6_research, ExperimentResult, Section7Report, TrialRecord,
 };
 pub use fuzzy::{apply_hedge, fuzzy_and, fuzzy_or, validate_grade, Hedge, TNorm};
+pub use general_learner::{
+    anti_unify_lcs, char_ngrams, dice_similarity, is_permitted_experience_source,
+    match_variable_pattern, normalize_unicode_word, split_unicode_clauses, tokenize_unicode_words,
+    ExperienceEpisode, ExperienceMatch, ExperienceMemory, InducedVariableTemplate, TokenIdfIndex,
+    MAX_EXPERIENCE_EPISODES, MAX_IDF_VOCAB, MAX_LCS_TOKENS,
+};
 pub use hbllm_hcir_kernel::ReceiptFusedSummary;
 pub use integrated::{
     IntegratedAudioInput, IntegratedError, IntegratedEvidenceInput, IntegratedQuantityCheck,

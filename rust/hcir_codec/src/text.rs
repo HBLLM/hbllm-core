@@ -51,7 +51,7 @@ fn classify_char_script(c: char) -> ScriptTag {
 
 /// Preserves Sinhala, Tamil, Arabic, Hebrew, Devanagari, Indic, Thai, Lao, Tibetan,
 /// Myanmar, Khmer, and Latin combining marks attached to base letters (M1 enum unchanged).
-fn is_combining_mark(c: char) -> bool {
+pub fn is_combining_mark(c: char) -> bool {
     let cp = c as u32;
     matches!(
         cp,

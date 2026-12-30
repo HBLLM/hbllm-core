@@ -346,6 +346,10 @@ impl ConstructionGrammar {
         self.templates.is_empty()
     }
 
+    pub fn templates(&self) -> &[ConstructionTemplate] {
+        &self.templates
+    }
+
     /// Resolve a token sequence across learned templates using the 4-step Pattern F pipeline.
     #[allow(clippy::too_many_arguments)]
     pub fn resolve_4_step(
