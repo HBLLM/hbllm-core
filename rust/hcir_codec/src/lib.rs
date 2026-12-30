@@ -14,8 +14,9 @@ pub mod uscr;
 pub mod value;
 
 pub use ast::{
-    format_canonical, format_float, is_bare_ident, is_valid_kw_body, is_valid_var, parse_sexprs,
-    quote_str, ParseError, ParseLimits, SNode, Span, FORBIDDEN_LISP_HEADS, REGISTER_NAMES,
+    format_canonical, format_float, is_bare_ident, is_valid_kw_body, is_valid_var,
+    normalize_bigint_str, parse_sexprs, quote_str, ParseError, ParseLimits, SNode, Span,
+    FORBIDDEN_LISP_HEADS, MAX_BIGINT_DIGITS, REGISTER_NAMES,
 };
 pub use bytecode::{
     verify_stream, Instruction, InstructionStream, Opcode, StreamLimits, VerifyError,
@@ -24,7 +25,7 @@ pub use hcir_ir::{
     decode_hcir_document, document_exact_digest, document_semantic_digest, encode_hcir_document,
     format_hcir_multiline, EdgePattern, FuzzyExpr, GraphPattern, HcirBody, HcirDocument,
     HcirEdgeRecord, HcirNodeKind, HcirNodeRecord, NodePattern, DEFAULT_MAX_WIDTH,
-    HCIR_DOCUMENT_VERSION,
+    HCIR_DOCUMENT_VERSION, MULTILINE_HEADS,
 };
 pub use package::{
     is_safe_package_name, is_safe_relative_subpath, is_safe_version, CapabilityDeclaration,

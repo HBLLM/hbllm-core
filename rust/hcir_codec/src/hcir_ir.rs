@@ -18,8 +18,42 @@ pub const HCIR_DOCUMENT_VERSION: u64 = 1;
 /// Default multiline formatting target column width matching Python's `_render_snode`.
 pub const DEFAULT_MAX_WIDTH: usize = 88;
 
-/// Multiline S-expression heads formatted across indented lines when exceeding `max_width`.
-const MULTILINE_HEADS: &[&str] = &[
+/// Multiline S-expression heads formatted across indented lines.
+///
+/// Includes the full Python `_MULTILINE_HEADS` set from `hbllm/hcir/sexpr.py` plus
+/// Rust typed-IR heads so pretty-printing matches Python layout semantics without
+/// changing canonical single-line digests.
+pub const MULTILINE_HEADS: &[&str] = &[
+    // Python `hbllm/hcir/sexpr.py::_MULTILINE_HEADS`
+    "hcir",
+    "seed-bundle",
+    "stream",
+    "pattern",
+    "nodes",
+    "edges",
+    "any-of",
+    "none-of",
+    "skill",
+    "procedure",
+    "rule",
+    "construction",
+    "concept",
+    "adaptive-membership",
+    "node-record",
+    "composition-policy",
+    "edge-def",
+    "meta",
+    "params",
+    "body",
+    "compiled-template",
+    "concepts",
+    "rules",
+    "skills",
+    "constructions",
+    "lexical-rules",
+    "slot-constraints",
+    "semantic-mapping",
+    // Rust typed-IR heads
     "hcir-doc",
     "concept-node",
     "procedure-node",
@@ -32,8 +66,6 @@ const MULTILINE_HEADS: &[&str] = &[
     "fuzzy-expr",
     "node-pat",
     "edge-pat",
-    "nodes",
-    "edges",
     "instruction-stream",
     "instructions",
     "ins",
@@ -860,31 +892,56 @@ pub fn format_hcir_multiline(node: &SNode, max_width: usize) -> Result<String, P
     render_node(node, 0, max_width)
 }
 
-fn render_node(node: &SNode, indent: usize, max_width: usize) -> Result<String, ParseError> {
-    let single = format_canonical(node)?;
-    if single.len() <= max_width {
-        return Ok(single);
-    }
+fn can_render_inline(node: &SNode) -> bool {
     let SNode::List(items, _) = node else {
-        return Ok(single);
+        return true;
     };
-    if items.len() <= 1 {
-        return Ok(single);
+    if matches!(items.first(), Some(SNode::Sym(h, _)) if MULTILINE_HEADS.contains(&h.as_str())) {
+        return false;
     }
-    let is_multiline_head =
-        matches!(items.first(), Some(SNode::Sym(h, _)) if MULTILINE_HEADS.contains(&h.as_str()));
-    if !is_multiline_head && items.len() <= 3 {
-        return Ok(single);
+    items.iter().all(|c| match c {
+        SNode::List(sub, _) => {
+            !matches!(sub.first(), Some(SNode::Sym(h, _)) if MULTILINE_HEADS.contains(&h.as_str()))
+        }
+        _ => true,
+    })
+}
+
+fn render_node(node: &SNode, indent: usize, max_width: usize) -> Result<String, ParseError> {
+    let SNode::List(items, _) = node else {
+        return render_atom_or_compact(node);
+    };
+    if items.is_empty() {
+        return Ok("()".to_string());
+    }
+    if can_render_inline(node) {
+        let single = format_canonical(node)?;
+        if indent + single.len() <= max_width {
+            return Ok(single);
+        }
     }
     let pad = " ".repeat(indent + 2);
     let mut out = String::new();
     out.push('(');
-    out.push_str(&render_atom_or_compact(&items[0])?);
-    let mut idx = 1;
+    let mut idx = 0usize;
+    if matches!(items[0], SNode::Sym(_, _)) {
+        out.push_str(&render_atom_or_compact(&items[0])?);
+        idx = 1;
+        // Keep short inline label/name right after head on line 0 (matches Python `_group_list_entries`).
+        if idx < items.len() && !matches!(items[idx], SNode::Kw(_, _) | SNode::List(_, _)) {
+            out.push(' ');
+            out.push_str(&render_atom_or_compact(&items[idx])?);
+            idx += 1;
+        }
+    }
     while idx < items.len() {
         out.push('\n');
         out.push_str(&pad);
-        if matches!(items[idx], SNode::Kw(_, _)) && idx + 1 < items.len() {
+        let is_flag_kw = matches!(
+            &items[idx],
+            SNode::Kw(k, _) if matches!(k.as_str(), "no-capability" | "no-pattern" | "empty")
+        );
+        if matches!(items[idx], SNode::Kw(_, _)) && !is_flag_kw && idx + 1 < items.len() {
             out.push_str(&render_atom_or_compact(&items[idx])?);
             out.push(' ');
             out.push_str(&render_node(&items[idx + 1], indent + 2, max_width)?);
@@ -904,6 +961,7 @@ fn render_atom_or_compact(node: &SNode) -> Result<String, ParseError> {
         SNode::Bool(true, _) => Ok("true".to_string()),
         SNode::Bool(false, _) => Ok("false".to_string()),
         SNode::Int(v, _) => Ok(v.to_string()),
+        SNode::BigInt(s, _) => Ok(s.clone()),
         SNode::Float(v, _) => format_float(*v),
         SNode::Str(s, _) => Ok(quote_str(s)),
         SNode::Reg(r, _) | SNode::Var(r, _) | SNode::Sym(r, _) => Ok(r.clone()),
@@ -1028,6 +1086,11 @@ fn decode_json_snode(node: &SNode) -> Result<serde_json::Value, ParseError> {
         SNode::Nil(_) => Ok(serde_json::Value::Null),
         SNode::Bool(b, _) => Ok(serde_json::Value::Bool(*b)),
         SNode::Int(i, _) => Ok(serde_json::json!(*i)),
+        SNode::BigInt(s, sp) => Err(ParseError::new(
+            format!("integer {s} exceeds JSON i64/u64 param range"),
+            sp.line,
+            sp.col,
+        )),
         SNode::Float(f, sp) => serde_json::Number::from_f64(*f)
             .map(serde_json::Value::Number)
             .ok_or_else(|| ParseError::new("non-finite float in S-expression", sp.line, sp.col)),

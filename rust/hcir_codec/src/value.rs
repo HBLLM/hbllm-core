@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::ast::{
-    format_float, is_valid_var, ParseError, SNode, Span, FORBIDDEN_LISP_HEADS, REGISTER_NAMES,
+    format_float, is_valid_var, normalize_bigint_str, ParseError, SNode, Span,
+    FORBIDDEN_LISP_HEADS, REGISTER_NAMES,
 };
 
 /// Lossless typed value corresponding to untyped `.hcir` payloads.
@@ -15,6 +16,8 @@ pub enum HcirValue {
     Nil,
     Bool(bool),
     Int(i64),
+    /// Exact arbitrary-precision base-10 integer string (canonicalized on encode/digest).
+    BigInt(String),
     Float(f64),
     Str(String),
     Reg(String),
@@ -33,6 +36,14 @@ impl HcirValue {
             HcirValue::Nil => Ok(SNode::Nil(sp)),
             HcirValue::Bool(b) => Ok(SNode::Bool(*b, sp)),
             HcirValue::Int(i) => Ok(SNode::Int(*i, sp)),
+            HcirValue::BigInt(s) => {
+                let norm = normalize_bigint_str(s)?;
+                if let Ok(i) = norm.parse::<i64>() {
+                    Ok(SNode::Int(i, sp))
+                } else {
+                    Ok(SNode::BigInt(norm, sp))
+                }
+            }
             HcirValue::Float(f) => {
                 if f.is_nan() {
                     return Err(ParseError::new("NaN is not permitted in .hcir", 0, 0));
@@ -87,6 +98,15 @@ impl HcirValue {
             SNode::Nil(_) => Ok(HcirValue::Nil),
             SNode::Bool(b, _) => Ok(HcirValue::Bool(*b)),
             SNode::Int(i, _) => Ok(HcirValue::Int(*i)),
+            SNode::BigInt(s, sp) => {
+                let norm = normalize_bigint_str(s)
+                    .map_err(|e| ParseError::new(e.message, sp.line, sp.col))?;
+                if let Ok(i) = norm.parse::<i64>() {
+                    Ok(HcirValue::Int(i))
+                } else {
+                    Ok(HcirValue::BigInt(norm))
+                }
+            }
             SNode::Float(f, sp) => {
                 if f.is_nan() {
                     return Err(ParseError::new(
@@ -191,6 +211,14 @@ impl HcirValue {
             HcirValue::Nil => Ok(json!(["nil"])),
             HcirValue::Bool(b) => Ok(json!(["bool", b])),
             HcirValue::Int(i) => Ok(json!(["int", i])),
+            HcirValue::BigInt(s) => {
+                let norm = normalize_bigint_str(s)?;
+                if let Ok(i) = norm.parse::<i64>() {
+                    Ok(json!(["int", i]))
+                } else {
+                    Ok(json!(["bigint", norm]))
+                }
+            }
             HcirValue::Float(f) => {
                 if f.is_nan() {
                     return Err(ParseError::new("NaN cannot be digested", 0, 0));
@@ -224,42 +252,138 @@ impl HcirValue {
         }
     }
 
-    /// Canonical 64-hex BLAKE3 digest of this value.
+    /// Canonical 64-hex BLAKE3 digest of this value (matches Python `sexpr_digest` for arbitrary-precision ints).
     pub fn semantic_digest(&self) -> Result<String, ParseError> {
-        let tagged = self.to_digest_json()?;
-        let bytes =
-            serde_json::to_vec(&tagged).map_err(|e| ParseError::new(e.to_string(), 0, 0))?;
+        let mut bytes = Vec::new();
+        self.write_digest_bytes(&mut bytes)?;
         Ok(blake3::hash(&bytes).to_hex().to_string())
+    }
+
+    fn write_digest_bytes(&self, out: &mut Vec<u8>) -> Result<(), ParseError> {
+        match self {
+            HcirValue::Nil => out.extend_from_slice(br#"["nil"]"#),
+            HcirValue::Bool(true) => out.extend_from_slice(br#"["bool",true]"#),
+            HcirValue::Bool(false) => out.extend_from_slice(br#"["bool",false]"#),
+            HcirValue::Int(i) => {
+                out.extend_from_slice(br#"["int","#);
+                out.extend_from_slice(i.to_string().as_bytes());
+                out.push(b']');
+            }
+            HcirValue::BigInt(s) => {
+                let norm = normalize_bigint_str(s)?;
+                out.extend_from_slice(br#"["int","#);
+                out.extend_from_slice(norm.as_bytes());
+                out.push(b']');
+            }
+            HcirValue::Float(f) => {
+                if f.is_nan() {
+                    return Err(ParseError::new("NaN cannot be digested", 0, 0));
+                }
+                let fs = serde_json::to_string(&format_float(*f)?)
+                    .map_err(|e| ParseError::new(e.to_string(), 0, 0))?;
+                out.extend_from_slice(br#"["float","#);
+                out.extend_from_slice(fs.as_bytes());
+                out.push(b']');
+            }
+            HcirValue::Str(s) | HcirValue::Reg(s) | HcirValue::Var(s) | HcirValue::Sym(s) => {
+                let es =
+                    serde_json::to_string(s).map_err(|e| ParseError::new(e.to_string(), 0, 0))?;
+                out.extend_from_slice(br#"["str","#);
+                out.extend_from_slice(es.as_bytes());
+                out.push(b']');
+            }
+            HcirValue::List(items) => {
+                out.extend_from_slice(br#"["list",["#);
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(b',');
+                    }
+                    item.write_digest_bytes(out)?;
+                }
+                out.extend_from_slice(b"]]");
+            }
+            HcirValue::Tuple(items) => {
+                out.extend_from_slice(br#"["tuple",["#);
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(b',');
+                    }
+                    item.write_digest_bytes(out)?;
+                }
+                out.extend_from_slice(b"]]");
+            }
+            HcirValue::Map(map) => {
+                out.extend_from_slice(br#"["map",["#);
+                for (idx, (k, v)) in map.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(b',');
+                    }
+                    let ek = serde_json::to_string(k)
+                        .map_err(|e| ParseError::new(e.to_string(), 0, 0))?;
+                    out.push(b'[');
+                    out.extend_from_slice(ek.as_bytes());
+                    out.push(b',');
+                    v.write_digest_bytes(out)?;
+                    out.push(b']');
+                }
+                out.extend_from_slice(b"]]");
+            }
+        }
+        Ok(())
     }
 }
 
 /// Canonical 64-hex BLAKE3 digest of an S-expression AST node (ignores source spans!).
 pub fn snode_semantic_digest(node: &SNode) -> Result<String, ParseError> {
-    let tagged = snode_to_digest_json(node)?;
-    let bytes = serde_json::to_vec(&tagged).map_err(|e| ParseError::new(e.to_string(), 0, 0))?;
+    let mut bytes = Vec::new();
+    write_snode_digest_bytes(node, &mut bytes)?;
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
-fn snode_to_digest_json(node: &SNode) -> Result<serde_json::Value, ParseError> {
-    use serde_json::json;
+fn write_snode_digest_bytes(node: &SNode, out: &mut Vec<u8>) -> Result<(), ParseError> {
+    let push_tagged_str = |tag: &str, s: &str, buf: &mut Vec<u8>| -> Result<(), ParseError> {
+        let es = serde_json::to_string(s).map_err(|e| ParseError::new(e.to_string(), 0, 0))?;
+        buf.extend_from_slice(b"[\"");
+        buf.extend_from_slice(tag.as_bytes());
+        buf.extend_from_slice(b"\",");
+        buf.extend_from_slice(es.as_bytes());
+        buf.push(b']');
+        Ok(())
+    };
     match node {
-        SNode::Nil(_) => Ok(json!(["nil"])),
-        SNode::Bool(b, _) => Ok(json!(["bool", b])),
-        SNode::Int(i, _) => Ok(json!(["int", i])),
-        SNode::Float(f, _) => Ok(json!(["float", format_float(*f)?])),
-        SNode::Str(s, _) => Ok(json!(["str", s])),
-        SNode::Reg(r, _) => Ok(json!(["reg", r])),
-        SNode::Var(v, _) => Ok(json!(["var", v])),
-        SNode::Kw(k, _) => Ok(json!(["kw", k])),
-        SNode::Sym(s, _) => Ok(json!(["sym", s])),
+        SNode::Nil(_) => out.extend_from_slice(br#"["nil"]"#),
+        SNode::Bool(true, _) => out.extend_from_slice(br#"["bool",true]"#),
+        SNode::Bool(false, _) => out.extend_from_slice(br#"["bool",false]"#),
+        SNode::Int(i, _) => {
+            out.extend_from_slice(br#"["int","#);
+            out.extend_from_slice(i.to_string().as_bytes());
+            out.push(b']');
+        }
+        SNode::BigInt(s, sp) => {
+            let norm =
+                normalize_bigint_str(s).map_err(|e| ParseError::new(e.message, sp.line, sp.col))?;
+            out.extend_from_slice(br#"["int","#);
+            out.extend_from_slice(norm.as_bytes());
+            out.push(b']');
+        }
+        SNode::Float(f, _) => push_tagged_str("float", &format_float(*f)?, out)?,
+        SNode::Str(s, _) => push_tagged_str("str", s, out)?,
+        SNode::Reg(r, _) => push_tagged_str("reg", r, out)?,
+        SNode::Var(v, _) => push_tagged_str("var", v, out)?,
+        SNode::Kw(k, _) => push_tagged_str("kw", k, out)?,
+        SNode::Sym(s, _) => push_tagged_str("sym", s, out)?,
         SNode::List(items, _) => {
-            let mut arr = Vec::with_capacity(items.len());
-            for item in items {
-                arr.push(snode_to_digest_json(item)?);
+            out.extend_from_slice(br#"["list",["#);
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_snode_digest_bytes(item, out)?;
             }
-            Ok(json!(["list", arr]))
+            out.extend_from_slice(b"]]");
         }
     }
+    Ok(())
 }
 
 /// Exact 64-hex BLAKE3 digest of raw UTF-8 `.hcir` bytes.

@@ -1151,3 +1151,171 @@ fn section3_lexical_index_lifecycle_determinism_relations_cycles_and_scripts() {
         1
     );
 }
+
+#[test]
+fn m2_arbitrary_precision_ints_and_multiline_heads_parity() {
+    use hbllm_hcir_codec::{
+        format_canonical, normalize_bigint_str, SNode, MAX_BIGINT_DIGITS, MULTILINE_HEADS,
+    };
+
+    let limits = ParseLimits::default();
+
+    // 1. Normalization: zero, -0, leading zeros, +, huge positive/negative, malformed, overflow.
+    assert_eq!(normalize_bigint_str("0").unwrap(), "0");
+    assert_eq!(normalize_bigint_str("-0").unwrap(), "0");
+    assert_eq!(normalize_bigint_str("+00042").unwrap(), "42");
+    assert_eq!(normalize_bigint_str("-00099").unwrap(), "-99");
+    let beyond_u64 = "18446744073709551616000000000000000001";
+    let neg_beyond_i64 = "-92233720368547758090000000000000000007";
+    assert_eq!(normalize_bigint_str(beyond_u64).unwrap(), beyond_u64);
+    assert_eq!(
+        normalize_bigint_str(neg_beyond_i64).unwrap(),
+        neg_beyond_i64
+    );
+    assert!(normalize_bigint_str("").is_err());
+    assert!(normalize_bigint_str("12a3").is_err());
+    assert!(normalize_bigint_str(&"9".repeat(MAX_BIGINT_DIGITS + 1)).is_err());
+
+    // 2. Round-trip S-expression & HcirValue without silent clamping or wrapping.
+    let src = format!(
+        "(map (\"z\" 0) (\"nz\" -0) (\"i64max\" {}) (\"i64min\" {}) (\"bigpos\" {beyond_u64}) (\"bigneg\" {neg_beyond_i64}))",
+        i64::MAX,
+        i64::MIN
+    );
+    let parsed = parse_sexprs(&src, limits).unwrap();
+    let val = HcirValue::from_snode(&parsed[0]).unwrap();
+    let HcirValue::Map(ref map) = val else {
+        panic!("expected map");
+    };
+    assert_eq!(map["z"], HcirValue::Int(0));
+    assert_eq!(map["nz"], HcirValue::Int(0));
+    assert_eq!(map["i64max"], HcirValue::Int(i64::MAX));
+    assert_eq!(map["i64min"], HcirValue::Int(i64::MIN));
+    assert_eq!(map["bigpos"], HcirValue::BigInt(beyond_u64.to_string()));
+    assert_eq!(map["bigneg"], HcirValue::BigInt(neg_beyond_i64.to_string()));
+
+    let rt_node = val.to_snode().unwrap();
+    let rt_text = format_canonical(&rt_node).unwrap();
+    assert!(rt_text.contains(beyond_u64));
+    assert!(rt_text.contains(neg_beyond_i64));
+    let reparsed = parse_sexprs(&rt_text, limits).unwrap();
+    assert_eq!(
+        val.semantic_digest().unwrap(),
+        HcirValue::from_snode(&reparsed[0])
+            .unwrap()
+            .semantic_digest()
+            .unwrap()
+    );
+
+    // Direct BigInt("42") and Int(42) MUST produce identical canonical encoding and digest.
+    let bi42 = HcirValue::BigInt("+0042".to_string());
+    let i42 = HcirValue::Int(42);
+    assert_eq!(
+        bi42.semantic_digest().unwrap(),
+        i42.semantic_digest().unwrap()
+    );
+    assert_eq!(
+        format_canonical(&bi42.to_snode().unwrap()).unwrap(),
+        format_canonical(&i42.to_snode().unwrap()).unwrap()
+    );
+
+    // Exact cross-language BLAKE3 check: `["int",18446744073709551616000000000000000001]`
+    let expected_bigpos_digest = blake3::hash(format!("[\"int\",{beyond_u64}]").as_bytes())
+        .to_hex()
+        .to_string();
+    assert_eq!(
+        HcirValue::BigInt(beyond_u64.to_string())
+            .semantic_digest()
+            .unwrap(),
+        expected_bigpos_digest
+    );
+    let SNode::List(ref items, _) = parsed[0] else {
+        panic!("expected list");
+    };
+    let SNode::List(ref bigpos_pair, _) = items[5] else {
+        panic!("expected pair");
+    };
+    assert_eq!(
+        snode_semantic_digest(&bigpos_pair[1]).unwrap(),
+        expected_bigpos_digest
+    );
+
+    // Reject overflowing BigInt inside instruction JSON params rather than clamping/lossy f64.
+    let bad_stream = format!(
+        "(hcir-doc :version 1 (instruction-stream \"s1\" (instructions (ins \"i1\" ASSERT (params (\"n\" {beyond_u64}))))))"
+    );
+    assert!(decode_hcir_document(&bad_stream, limits, &[]).is_err());
+
+    // 3. Every Python `_MULTILINE_HEADS` entry is present and forces multiline layout.
+    let python_heads = [
+        "hcir",
+        "seed-bundle",
+        "stream",
+        "pattern",
+        "nodes",
+        "edges",
+        "any-of",
+        "none-of",
+        "skill",
+        "procedure",
+        "rule",
+        "construction",
+        "concept",
+        "adaptive-membership",
+        "node-record",
+        "composition-policy",
+        "edge-def",
+        "meta",
+        "params",
+        "body",
+        "compiled-template",
+        "concepts",
+        "rules",
+        "skills",
+        "constructions",
+        "lexical-rules",
+        "slot-constraints",
+        "semantic-mapping",
+    ];
+    for head in python_heads {
+        assert!(
+            MULTILINE_HEADS.contains(&head),
+            "missing Python _MULTILINE_HEADS entry: {head}"
+        );
+        let sample = format!("({head} \"id1\" :k \"v\")");
+        let ast = parse_sexprs(&sample, limits).unwrap();
+        let formatted = format_hcir_multiline(&ast[0], 88).unwrap();
+        assert!(
+            formatted.contains('\n'),
+            "head {head} must render multiline: {formatted}"
+        );
+        assert!(
+            formatted.starts_with(&format!("({head} \"id1\"\n  :k \"v\")")),
+            "head {head} layout mismatch: {formatted}"
+        );
+        let rep = parse_sexprs(&formatted, limits).unwrap();
+        assert_eq!(
+            snode_semantic_digest(&ast[0]).unwrap(),
+            snode_semantic_digest(&rep[0]).unwrap()
+        );
+    }
+
+    // 4. Nested typed-node values: empty collections, null, bool, float -0.0 normalization, UTF-8.
+    let nested_doc = HcirDocument::new(HcirBody::Value(HcirValue::Map(BTreeMap::from([
+        ("empty_list".into(), HcirValue::List(vec![])),
+        ("empty_map".into(), HcirValue::Map(BTreeMap::new())),
+        ("null_val".into(), HcirValue::Nil),
+        ("flag".into(), HcirValue::Bool(false)),
+        ("neg_zero".into(), HcirValue::Float(-0.0)),
+        ("unicode".into(), HcirValue::Str("බෝලය / பந்து".into())),
+        ("big".into(), HcirValue::BigInt(beyond_u64.to_string())),
+    ]))));
+    let enc = encode_hcir_document(&nested_doc, true).unwrap();
+    let dec = decode_hcir_document(&enc, limits, &[]).unwrap();
+    assert_eq!(
+        document_semantic_digest(&nested_doc).unwrap(),
+        document_semantic_digest(&dec).unwrap()
+    );
+    assert!(enc.contains("0.0"));
+    assert!(!enc.contains("-0.0"));
+}

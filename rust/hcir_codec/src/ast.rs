@@ -63,12 +63,60 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+/// Maximum decimal digits permitted in an arbitrary-precision `.hcir` integer literal.
+pub const MAX_BIGINT_DIGITS: usize = 4096;
+
+/// Normalize an arbitrary-precision base-10 integer string without clamping or wrapping.
+///
+/// Rejects empty strings, non-digit characters, and magnitudes exceeding `MAX_BIGINT_DIGITS`.
+/// Strips leading `+` and leading zeros, and normalizes `-0` to `"0"`.
+pub fn normalize_bigint_str(raw: &str) -> Result<String, ParseError> {
+    if raw.is_empty() {
+        return Err(ParseError::new("Empty integer literal", 0, 0));
+    }
+    let (neg, rest) = if let Some(r) = raw.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = raw.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, raw)
+    };
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ParseError::new(
+            format!("Invalid integer literal {raw:?}"),
+            0,
+            0,
+        ));
+    }
+    let trimmed = rest.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Ok("0".to_string());
+    }
+    if trimmed.len() > MAX_BIGINT_DIGITS {
+        return Err(ParseError::new(
+            format!(
+                "Integer literal length {} exceeds max_bigint_digits {MAX_BIGINT_DIGITS}",
+                trimmed.len()
+            ),
+            0,
+            0,
+        ));
+    }
+    if neg {
+        Ok(format!("-{trimmed}"))
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
 /// Concrete `.hcir` S-expression node.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SNode {
     Nil(Span),
     Bool(bool, Span),
     Int(i64, Span),
+    /// Exact normalized base-10 arbitrary-precision integer outside `i64::MIN..=i64::MAX`.
+    BigInt(String, Span),
     Float(f64, Span),
     Str(String, Span),
     Reg(String, Span),
@@ -84,6 +132,7 @@ impl SNode {
             SNode::Nil(s)
             | SNode::Bool(_, s)
             | SNode::Int(_, s)
+            | SNode::BigInt(_, s)
             | SNode::Float(_, s)
             | SNode::Str(_, s)
             | SNode::Reg(_, s)
@@ -507,14 +556,12 @@ fn classify_atom(txt: String, span: Span) -> Result<SNode, ParseError> {
         return Ok(SNode::Float(f64::NEG_INFINITY, span));
     }
     if is_int_literal(&txt) {
-        let v = txt.parse::<i64>().map_err(|_| {
-            ParseError::new(
-                format!("Integer literal out of i64 range: {txt:?}"),
-                span.line,
-                span.col,
-            )
-        })?;
-        return Ok(SNode::Int(v, span));
+        if let Ok(v) = txt.parse::<i64>() {
+            return Ok(SNode::Int(v, span));
+        }
+        let norm = normalize_bigint_str(&txt)
+            .map_err(|e| ParseError::new(e.message, span.line, span.col))?;
+        return Ok(SNode::BigInt(norm, span));
     }
     if is_float_literal(&txt) {
         let mut v = txt.parse::<f64>().map_err(|_| {
@@ -694,6 +741,7 @@ fn write_canonical(node: &SNode, out: &mut String) -> Result<(), ParseError> {
         SNode::Bool(true, _) => out.push_str("true"),
         SNode::Bool(false, _) => out.push_str("false"),
         SNode::Int(v, _) => out.push_str(&v.to_string()),
+        SNode::BigInt(s, _) => out.push_str(s),
         SNode::Float(v, _) => out.push_str(&format_float(*v)?),
         SNode::Str(s, _) => out.push_str(&quote_str(s)),
         SNode::Reg(r, _) | SNode::Var(r, _) | SNode::Sym(r, _) => out.push_str(r),

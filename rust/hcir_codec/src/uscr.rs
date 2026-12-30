@@ -326,9 +326,12 @@ pub fn validate_proposition_against_relation(
             let kind_ok = match expected_kind.to_ascii_lowercase().as_str() {
                 "str" | "string" => matches!(role_val, HcirValue::Str(_)),
                 "symbol" => matches!(role_val, HcirValue::Sym(_) | HcirValue::Str(_)),
-                "int" | "integer" => matches!(role_val, HcirValue::Int(_)),
+                "int" | "integer" => matches!(role_val, HcirValue::Int(_) | HcirValue::BigInt(_)),
                 "float" | "number" => {
-                    matches!(role_val, HcirValue::Float(_) | HcirValue::Int(_))
+                    matches!(
+                        role_val,
+                        HcirValue::Float(_) | HcirValue::Int(_) | HcirValue::BigInt(_)
+                    )
                 }
                 "bool" | "boolean" => matches!(role_val, HcirValue::Bool(_)),
                 "list" | "array" => matches!(role_val, HcirValue::List(_)),
