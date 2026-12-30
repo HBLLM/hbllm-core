@@ -1,0 +1,7 @@
+milestone	PASS	PARTIAL	FAIL	BLOCKED	NOT_APPLICABLE	milestone_decision
+M1	5	1	0	0	0	NOT_CLOSED (local kernel/failpoints PASS; af965003/S3 replay/P0.9 open)
+M2	2	1	0	0	0	NOT_CLOSED (core codec/quarantine PASS; Python sexpr.py full parity PARTIAL)
+M3	3	0	0	0	0	PASS_LOCAL_PENDING_CI (1-line clippy fix applied; full workspace clippy + CI pending push)
+M4	2	2	0	1	0	NOT_CLOSED (reasoning & synthetic EXP-1..6 PASS; discourse/STRIPS-SSP PARTIAL; real media/hardware BLOCKED)
+M5	1	2	0	2	0	NOT_CLOSED (standalone node & failpoints PASS; 103 unsigned routes + doc codecs/WebRTC PARTIAL; container image + hosted Linux CI BLOCKED)
+TOTAL	13	6	0	3	0	M1-M5 NOT CLOSED

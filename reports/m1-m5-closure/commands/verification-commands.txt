@@ -1,0 +1,39 @@
+# M1–M5 Closure Verification Commands (Branch: feat/rust-hcir-migration, Baseline HEAD: ca80236148defceabb5fd14129a10814082d91d9)
+
+# 1. Baseline & Immutable Audit Checksums
+git status --short --branch
+git branch --show-current
+git rev-parse HEAD
+git log -1 --format=fuller
+git diff --stat
+git diff --check
+rustc --version --verbose
+cargo --version
+.venv/bin/python --version
+(cd HBLLM_Rust_Migration && sh verify-files.sh)
+
+# 2. Full Rust Workspace (--no-default-features)
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --no-default-features --all-targets -- -D warnings
+cargo test --locked --workspace --no-default-features
+cargo build --locked --workspace --no-default-features
+cargo tree --locked --workspace --no-default-features
+
+# 3. Targeted Clippy Fix Verification & Failpoints / Crash Recovery
+cargo clippy --locked -p hbllm_hcir_vm --no-default-features --all-targets -- -D warnings
+cargo test --locked -p hbllm_hcir_vm --no-default-features --test capability_matrix_84_acceptance
+cargo clippy --locked -p hbllm_hcir_kernel --no-default-features --features failpoints --all-targets -- -D warnings
+cargo test --locked -p hbllm_hcir_kernel --no-default-features --features failpoints
+cargo test --locked -p hbllm_node --no-default-features --features failpoints \
+  --test delegation_reward_plugins_failpoints \
+  --test node_crash_recovery_failpoints \
+  --test collection_document_recovery_failpoints \
+  --test dialogue_stream_failpoints \
+  --test multimodal_ingress_and_auth \
+  --test standalone_node_full_acceptance
+
+# 4. Migration Validators & Cross-Language Parity
+.venv/bin/python scripts/validate_migration_current.py
+cargo run --locked -p hbllm_hcir_kernel --no-default-features --bin hbllm-migration-check -- HBLLM_Rust_Migration/audit reports/migration-progress --json
+.venv/bin/python scripts/compare_python_rust_parity.py --self-test
+.venv/bin/python scripts/compare_python_rust_parity.py --require-oracle --expected-sha <HEAD> --binary target/debug/hbllm-node

@@ -112,6 +112,7 @@ kaggle_submission/environment_files/
 !/reports/ablation/
 !/reports/audit/
 !/reports/migration-current/
+!/reports/m1-m5-closure/
 /reports/audit/probes/
 !/reports/dev/
 !/reports/adversarial/
