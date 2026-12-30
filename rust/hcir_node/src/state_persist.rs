@@ -145,6 +145,25 @@ pub struct WorkspaceOperationalState {
     pub deleted_collections: BTreeSet<String>,
     #[serde(default)]
     pub session_history: BTreeMap<String, Vec<serde_json::Value>>,
+    #[serde(default, alias = "task_observations")]
+    pub verified_outcomes: BTreeMap<String, VerifiedOutcomeRecord>,
+}
+
+/// Receipt-verified external outcome ingested via `POST /v1/cognition/outcomes`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VerifiedOutcomeRecord {
+    pub outcome_id: String,
+    pub request_id: String,
+    pub workspace_id: String,
+    pub disposition: String,
+    #[serde(default)]
+    pub utility: Option<f64>,
+    #[serde(default)]
+    pub domain_tag: Option<String>,
+    pub receipt_digest: String,
+    pub recorded_at: String,
+    #[serde(default)]
+    pub annotation_count: usize,
 }
 
 /// Collection generation pinning policy (`S2`).

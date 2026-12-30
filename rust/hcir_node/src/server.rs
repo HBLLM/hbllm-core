@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -121,6 +121,38 @@ pub fn route_catalog() -> Vec<RouteDescriptor> {
             admin_only: false,
             transport: "http",
             description: "Native crate & adapter capability manifest",
+        },
+        RouteDescriptor {
+            method: "GET",
+            path: "/v1/health",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Authenticated runtime health and cognitive pool telemetry",
+        },
+        RouteDescriptor {
+            method: "POST",
+            path: "/v1/cognition/propose",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Read-only epistemic grounding and candidate action proposal",
+        },
+        RouteDescriptor {
+            method: "POST",
+            path: "/v1/cognition/outcomes",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Idempotent receipt-verified external outcome ingestion",
+        },
+        RouteDescriptor {
+            method: "POST",
+            path: "/v1/tasks/propose",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Task planning and read-only cognitive proposal endpoint",
         },
         RouteDescriptor {
             method: "POST",
@@ -778,6 +810,9 @@ pub struct NodeServerState {
     pub pre_commit_hook: Arc<Mutex<Option<PreCommitHookFn>>>,
     pub video_cancel_flags: Arc<Mutex<BTreeMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
     pub video_jobs: Arc<Mutex<BTreeMap<String, serde_json::Value>>>,
+    pub inflight_proposals: AtomicUsize,
+    pub max_inflight_proposals: usize,
+    pub proposal_idem_cache: Mutex<crate::cognition_api::ProposalIdemCache>,
     seq_counter: AtomicU64,
 }
 
@@ -840,6 +875,13 @@ impl NodeServerState {
             pre_commit_hook: Arc::new(Mutex::new(None)),
             video_cancel_flags: Arc::new(Mutex::new(BTreeMap::new())),
             video_jobs: Arc::new(Mutex::new(BTreeMap::new())),
+            inflight_proposals: AtomicUsize::new(0),
+            max_inflight_proposals: std::env::var("HBLLM_MAX_INFLIGHT_PROPOSALS")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .map(|n| n.max(1))
+                .unwrap_or(16),
+            proposal_idem_cache: Mutex::new(crate::cognition_api::ProposalIdemCache::default()),
             seq_counter: AtomicU64::new(1),
         })
     }
@@ -2115,8 +2157,101 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
             &mut stream,
             200,
             "OK",
-            &serde_json::json!({"status": "ok", "runtime": "pure-rust", "python_required": false}),
+            &serde_json::json!({
+                "status": "ok",
+                "runtime": "pure-rust",
+                "python_required": false,
+                "protocol_version": "1.0",
+                "mode": "native_only"
+            }),
         ),
+        ("GET", "/v1/health") => {
+            let grant = match verify_auth(false) {
+                Ok(g) => g,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let reply = crate::cognition_api::handle_v1_health(state, &grant);
+            write_raw(
+                &mut stream,
+                reply.code,
+                reply.reason,
+                reply.content_type,
+                &reply.body,
+            )
+        }
+        ("POST", "/v1/cognition/propose") | ("POST", "/v1/tasks/propose") => {
+            let grant = match verify_auth(false) {
+                Ok(g) => g,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let payload = match parse_json_object(&body, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let reply =
+                crate::cognition_api::handle_cognition_propose(state, &grant, &payload, now_ms());
+            write_raw(
+                &mut stream,
+                reply.code,
+                reply.reason,
+                reply.content_type,
+                &reply.body,
+            )
+        }
+        ("POST", "/v1/cognition/outcomes") => {
+            let grant = match verify_auth(false) {
+                Ok(g) => g,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let payload = match parse_json_object(&body, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let reply =
+                crate::cognition_api::handle_cognition_outcome(state, &grant, &payload, now_ms());
+            write_raw(
+                &mut stream,
+                reply.code,
+                reply.reason,
+                reply.content_type,
+                &reply.body,
+            )
+        }
         ("GET", "/ready") => {
             write_json(&mut stream, 200, "OK", &serde_json::json!({"ready": true}))
         }

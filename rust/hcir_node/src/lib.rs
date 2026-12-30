@@ -5,6 +5,7 @@
 
 pub mod auth;
 pub mod capability_port;
+pub mod cognition_api;
 pub mod collection_handlers;
 pub mod config;
 pub mod doc_extract;
@@ -69,5 +70,5 @@ pub use sqlite_reader::{
 pub use state_persist::{
     canonical_upload_digest, partition_snapshot_path, AdminDirectory, CollectionMembershipEntry,
     CollectionPinPolicy, CollectionUploadPhase, ConsolidationSummary, PendingCollectionUpload,
-    ScopedWorkspacePort, WorkspaceOperationalState, WORKSPACE_STATE_EXT_KEY,
+    ScopedWorkspacePort, VerifiedOutcomeRecord, WorkspaceOperationalState, WORKSPACE_STATE_EXT_KEY,
 };

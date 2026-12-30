@@ -2488,19 +2488,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
             crate::collection_handlers::handle_profile_reset(state, grant, &qparams, &payload)
         }
         ("POST", "/v1/tasks/propose") => {
-            let out = state.execute_capability(
-                grant,
-                "planning.expand",
-                BranchMode::Live,
-                CognitiveMode::Propose,
-                &payload,
-            );
-            let code = if out.status == CognitiveStatus::Denied {
-                403
-            } else {
-                200
-            };
-            HttpReply::json(code, "OK", &serde_json::to_value(out).unwrap_or_default())
+            crate::cognition_api::handle_cognition_propose(state, grant, &payload, now_ms)
         }
 
         // ── Plugins (`.hbpkg` quarantine + real owner-bound uninstall; W09) ─
