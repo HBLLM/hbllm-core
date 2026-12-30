@@ -205,11 +205,25 @@ fn parse_budget(val: Option<&serde_json::Value>) -> (u64, u64, usize) {
 }
 
 fn normalized_word_set(text: &str) -> BTreeSet<String> {
-    tokenize_with_spans(text)
-        .into_iter()
+    let toks = tokenize_with_spans(text);
+    let mut set: BTreeSet<String> = toks
+        .iter()
         .filter(|t| t.is_word && !t.normalized.is_empty())
-        .map(|t| t.normalized)
-        .collect()
+        .map(|t| t.normalized.clone())
+        .collect();
+    // Language-blind hyphen join (e.g. "Wi-Fi" -> "wifi", "check-in" -> "checkin")
+    // so compound concepts match seamlessly across hyphenated and joined spellings.
+    for w in toks.windows(3) {
+        if w[0].is_word
+            && w[1].surface == "-"
+            && w[2].is_word
+            && w[0].byte_end == w[1].byte_start
+            && w[1].byte_end == w[2].byte_start
+        {
+            set.insert(format!("{}{}", w[0].normalized, w[2].normalized));
+        }
+    }
+    set
 }
 
 fn compute_request_digest(payload: &serde_json::Value) -> String {
@@ -363,6 +377,11 @@ pub fn handle_v1_health(state: &NodeServerState, grant: &VerifiedGrant) -> HttpR
         return HttpReply::json(403, "Forbidden", &serde_json::json!({"error": e}));
     }
     let inflight = state.inflight_proposals.load(Ordering::Relaxed);
+    let pack_info = state
+        .language_pack
+        .as_ref()
+        .map(|p| p.summary())
+        .unwrap_or(serde_json::Value::Null);
     HttpReply::json(
         200,
         "OK",
@@ -375,6 +394,7 @@ pub fn handle_v1_health(state: &NodeServerState, grant: &VerifiedGrant) -> HttpR
             "mode": "native_only",
             "python_required": false,
             "llm_dependency": "none",
+            "language_pack": pack_info,
             "pool": {
                 "inflight_proposals": inflight,
                 "max_inflight_proposals": state.max_inflight_proposals
@@ -710,6 +730,21 @@ pub fn handle_cognition_propose(
         }
     }
 
+    let expanded_terms = state
+        .language_pack
+        .as_ref()
+        .map(|pack| pack.expand_terms(&ir.language_tag, stimulus))
+        .unwrap_or_default();
+    let matched_intent = state
+        .language_pack
+        .as_ref()
+        .and_then(|pack| pack.match_construction(&ir.language_tag, stimulus));
+    let ranking_query = if expanded_terms.is_empty() {
+        stimulus.to_string()
+    } else {
+        format!("{stimulus} {}", expanded_terms.join(" "))
+    };
+
     // Optional read-only workspace document grounding (only opens workspace when requested).
     if payload
         .get("include_workspace_documents")
@@ -743,7 +778,7 @@ pub fn handle_cognition_propose(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .read_scoped(&port.read_view())
-            .query_spans(stimulus, MAX_DOC_HITS, doc_filter);
+            .query_spans(&ranking_query, MAX_DOC_HITS, doc_filter);
         for hit in hits {
             steps = steps.saturating_add(1);
             let ev_id = format!("doc:{}:span:{}", hit.doc_id, hit.ordinal);
@@ -764,7 +799,7 @@ pub fn handle_cognition_propose(
         }
     }
 
-    let resp = if raw_evidence_count > 0 && active_evidence.is_empty() {
+    let mut resp = if raw_evidence_count > 0 && active_evidence.is_empty() {
         make_envelope(
             request_id,
             "stale_evidence",
@@ -800,7 +835,7 @@ pub fn handle_cognition_propose(
             .map(|e| (e.id.clone(), e.content.clone()))
             .collect();
         match rank_texts_ephemeral(
-            stimulus,
+            &ranking_query,
             &ev_pairs,
             max_steps,
             &started,
@@ -824,31 +859,24 @@ pub fn handle_cognition_propose(
             Ok(scored) => {
                 let (top_score, top_pos) = scored[0];
                 let top_ev = &active_evidence[top_pos];
-                let mut diagnostics = vec!["grounded_in_evidence"];
-                if top_score <= 0.0 {
-                    diagnostics.push("zero_lexical_overlap");
-                }
-                let mut supporting_evidence = vec![top_ev.id.clone()];
-                if let Some(&(sec_score, sec_pos)) = scored.get(1) {
-                    if (top_score > 0.0 && sec_score >= top_score * 0.5)
-                        || (top_score <= 0.0 && sec_pos != top_pos)
-                    {
-                        supporting_evidence.push(active_evidence[sec_pos].id.clone());
+                let require_match = payload
+                    .get("require_lexical_match")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(active_evidence.len() > 1 || top_ev.surface_form.is_none());
+                if top_score <= 0.0 && require_match {
+                    // Fail-closed abstention: never claim "proposed" when zero lexical/concept overlap exists.
+                    let mut diags = vec!["zero_lexical_overlap"];
+                    if !expanded_terms.is_empty() {
+                        diags.push("language_pack_expanded");
                     }
-                }
-
-                // Language-blind surface output selection (no locale branches).
-                let output_text = top_ev.surface_form.as_deref().unwrap_or(&top_ev.content);
-
-                if output_text.len() > max_output_bytes {
                     make_envelope(
                         request_id,
-                        "budget_exceeded",
+                        "clarify",
                         None,
                         fallback_action,
                         vec![],
-                        vec!["output_byte_budget_exceeded"],
-                        vec![],
+                        diags,
+                        vec!["supporting_evidence"],
                         false,
                         &meaning_json,
                         &observed_revisions,
@@ -856,65 +884,111 @@ pub fn handle_cognition_propose(
                         steps,
                     )
                 } else {
-                    // General multi-candidate action selection over primary candidates.
-                    let primaries: Vec<&ActionCandidate> = candidates
-                        .iter()
-                        .filter(|c| c.role == CandidateRole::Primary)
-                        .collect();
-                    let chosen = if primaries.is_empty() {
-                        &candidates[0]
-                    } else if primaries.len() > 1
-                        && primaries.iter().any(|c| c.description.is_some())
-                    {
-                        let desc_pairs: Vec<(String, String)> = primaries
-                            .iter()
-                            .map(|c| {
-                                (
-                                    c.id.clone(),
-                                    c.description.clone().unwrap_or_else(|| c.id.clone()),
-                                )
-                            })
-                            .collect();
-                        let ctx_query = format!("{stimulus} {}", top_ev.content);
-                        match rank_texts_ephemeral(
-                            &ctx_query,
-                            &desc_pairs,
-                            max_steps,
-                            &started,
-                            wall_budget_ms,
-                            &mut steps,
-                        ) {
-                            Ok(c_scored) if c_scored[0].0 > 0.0 => {
-                                diagnostics.push("candidate_matched_by_description");
-                                primaries[c_scored[0].1]
-                            }
-                            _ => primaries[0],
+                    let mut diagnostics = vec!["grounded_in_evidence"];
+                    if top_score <= 0.0 {
+                        diagnostics.push("zero_lexical_overlap");
+                    }
+                    if !expanded_terms.is_empty() {
+                        diagnostics.push("language_pack_expanded");
+                    }
+                    let mut supporting_evidence = vec![top_ev.id.clone()];
+                    if let Some(&(sec_score, sec_pos)) = scored.get(1) {
+                        if sec_score >= top_score * 0.5 {
+                            supporting_evidence.push(active_evidence[sec_pos].id.clone());
                         }
-                    } else {
-                        primaries[0]
-                    };
+                    }
 
-                    let _ = top_ev.revision;
-                    let selected_action =
-                        build_action_json(chosen, Some(output_text), top_ev.attributes.as_ref());
-                    make_envelope(
-                        request_id,
-                        "proposed",
-                        top_ev.confidence,
-                        selected_action,
-                        supporting_evidence,
-                        diagnostics,
-                        vec![],
-                        false,
-                        &meaning_json,
-                        &observed_revisions,
-                        started.elapsed().as_millis() as u64,
-                        steps,
-                    )
+                    // Language-blind surface output selection (no locale branches).
+                    let output_text = top_ev.surface_form.as_deref().unwrap_or(&top_ev.content);
+
+                    if output_text.len() > max_output_bytes {
+                        make_envelope(
+                            request_id,
+                            "budget_exceeded",
+                            None,
+                            fallback_action,
+                            vec![],
+                            vec!["output_byte_budget_exceeded"],
+                            vec![],
+                            false,
+                            &meaning_json,
+                            &observed_revisions,
+                            started.elapsed().as_millis() as u64,
+                            steps,
+                        )
+                    } else {
+                        // General multi-candidate action selection over primary candidates.
+                        let primaries: Vec<&ActionCandidate> = candidates
+                            .iter()
+                            .filter(|c| c.role == CandidateRole::Primary)
+                            .collect();
+                        let chosen = if primaries.is_empty() {
+                            &candidates[0]
+                        } else if primaries.len() > 1
+                            && primaries.iter().any(|c| c.description.is_some())
+                        {
+                            let desc_pairs: Vec<(String, String)> = primaries
+                                .iter()
+                                .map(|c| {
+                                    (
+                                        c.id.clone(),
+                                        c.description.clone().unwrap_or_else(|| c.id.clone()),
+                                    )
+                                })
+                                .collect();
+                            let ctx_query = format!("{ranking_query} {}", top_ev.content);
+                            match rank_texts_ephemeral(
+                                &ctx_query,
+                                &desc_pairs,
+                                max_steps,
+                                &started,
+                                wall_budget_ms,
+                                &mut steps,
+                            ) {
+                                Ok(c_scored) if c_scored[0].0 > 0.0 => {
+                                    diagnostics.push("candidate_matched_by_description");
+                                    primaries[c_scored[0].1]
+                                }
+                                _ => primaries[0],
+                            }
+                        } else {
+                            primaries[0]
+                        };
+
+                        let _ = top_ev.revision;
+                        let selected_action = build_action_json(
+                            chosen,
+                            Some(output_text),
+                            top_ev.attributes.as_ref(),
+                        );
+                        make_envelope(
+                            request_id,
+                            "proposed",
+                            top_ev.confidence,
+                            selected_action,
+                            supporting_evidence,
+                            diagnostics,
+                            vec![],
+                            false,
+                            &meaning_json,
+                            &observed_revisions,
+                            started.elapsed().as_millis() as u64,
+                            steps,
+                        )
+                    }
                 }
             }
         }
     };
+
+    if let Some(intent_hit) = matched_intent {
+        if let Some(obj) = resp.as_object_mut() {
+            obj.insert(
+                "matched_intent".to_string(),
+                serde_json::to_value(intent_hit).unwrap_or(serde_json::Value::Null),
+            );
+        }
+    }
 
     state
         .proposal_idem_cache

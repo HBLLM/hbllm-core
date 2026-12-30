@@ -12,6 +12,7 @@ pub mod doc_extract;
 pub mod entrypoints;
 pub mod ffi_bridge;
 pub mod hcir_handlers;
+pub mod language_pack;
 pub mod large_io;
 pub mod mcp_handler;
 pub mod migration;

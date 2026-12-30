@@ -813,6 +813,7 @@ pub struct NodeServerState {
     pub inflight_proposals: AtomicUsize,
     pub max_inflight_proposals: usize,
     pub proposal_idem_cache: Mutex<crate::cognition_api::ProposalIdemCache>,
+    pub language_pack: Option<Arc<crate::language_pack::LanguagePackStore>>,
     seq_counter: AtomicU64,
 }
 
@@ -847,6 +848,7 @@ impl NodeServerState {
                 patch: 0,
             },
         )?;
+        let language_pack = crate::language_pack::LanguagePackStore::from_env()?.map(Arc::new);
         Ok(Self {
             auth: Arc::new(Mutex::new(auth)),
             docs: Mutex::new(docs),
@@ -882,6 +884,7 @@ impl NodeServerState {
                 .map(|n| n.max(1))
                 .unwrap_or(16),
             proposal_idem_cache: Mutex::new(crate::cognition_api::ProposalIdemCache::default()),
+            language_pack,
             seq_counter: AtomicU64::new(1),
         })
     }

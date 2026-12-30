@@ -49,41 +49,81 @@ fn classify_char_script(c: char) -> ScriptTag {
     }
 }
 
-/// Preserves Sinhala/Tamil virama & vowel signs (combining marks) attached to base letters.
+/// Preserves Sinhala, Tamil, Arabic, Hebrew, Devanagari, Indic, Thai, Lao, Tibetan,
+/// Myanmar, Khmer, and Latin combining marks attached to base letters (M1 enum unchanged).
 fn is_combining_mark(c: char) -> bool {
     let cp = c as u32;
     matches!(
         cp,
-        0x0300..=0x036F
-            | 0x0B82..=0x0B83
-            | 0x0BBE..=0x0BCD
-            | 0x0BD7
-            | 0x0D81..=0x0D83
-            | 0x0DCA
-            | 0x0DCF..=0x0DDF
-            | 0x0DF2..=0x0DF3
+        0x0300..=0x036F      // Combining Diacritical Marks (Latin/Cyrillic/Greek)
+            | 0x0591..=0x05BD | 0x05BF | 0x05C1..=0x05C2 | 0x05C4..=0x05C5 | 0x05C7 // Hebrew
+            | 0x0610..=0x061A | 0x064B..=0x065F | 0x0670 | 0x06D6..=0x06DC | 0x06DF..=0x06E4 | 0x06E7..=0x06E8 | 0x06EA..=0x06ED // Arabic
+            | 0x0900..=0x0903 | 0x093A..=0x094F | 0x0951..=0x0957 | 0x0962..=0x0963 // Devanagari
+            | 0x0981..=0x0983 | 0x09BC | 0x09BE..=0x09CD | 0x09D7 | 0x09E2..=0x09E3 // Bengali
+            | 0x0A01..=0x0A03 | 0x0A3C | 0x0A3E..=0x0A51 // Gurmukhi
+            | 0x0A81..=0x0A83 | 0x0ABC | 0x0ABE..=0x0ACD | 0x0AE2..=0x0AE3 // Gujarati
+            | 0x0B01..=0x0B03 | 0x0B3C | 0x0B3E..=0x0B4D | 0x0B56..=0x0B57 // Oriya
+            | 0x0B82..=0x0B83 | 0x0BBE..=0x0BCD | 0x0BD7 // Tamil
+            | 0x0C00..=0x0C04 | 0x0C3E..=0x0C4D | 0x0C55..=0x0C56 // Telugu
+            | 0x0C81..=0x0C83 | 0x0CBC | 0x0CBE..=0x0CCD | 0x0CD5..=0x0CD6 // Kannada
+            | 0x0D00..=0x0D03 | 0x0D3B..=0x0D4D | 0x0D57 // Malayalam
+            | 0x0D81..=0x0D83 | 0x0DCA | 0x0DCF..=0x0DDF | 0x0DF2..=0x0DF3 // Sinhala
+            | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E // Thai
+            | 0x0EB1 | 0x0EB4..=0x0EBC | 0x0EC8..=0x0ECD // Lao
+            | 0x0F18..=0x0F19 | 0x0F35 | 0x0F37 | 0x0F39 | 0x0F71..=0x0F84 | 0x0F86..=0x0F87 | 0x0F8D..=0x0FBC // Tibetan
+            | 0x102B..=0x103E | 0x1056..=0x1059 | 0x105E..=0x1060 | 0x1062..=0x1064 | 0x1067..=0x106D | 0x1071..=0x1074 | 0x1082..=0x108D // Myanmar
+            | 0x17B4..=0x17D3 | 0x17DD // Khmer
             | 0x200C
             | 0x200D
     )
+}
+
+/// Additive fine-grained Unicode script tag name (keeps M1-frozen `ScriptTag` enum untouched).
+pub fn detect_unicode_script_name(c: char) -> &'static str {
+    let cp = c as u32;
+    match cp {
+        0x0D80..=0x0DFF => "sinhala",
+        0x0B80..=0x0BFF => "tamil",
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF => "arabic",
+        0x0590..=0x05FF => "hebrew",
+        0x0900..=0x097F => "devanagari",
+        0x0980..=0x09FF => "bengali",
+        0x0C00..=0x0C7F => "telugu",
+        0x0C80..=0x0CFF => "kannada",
+        0x0D00..=0x0D7F => "malayalam",
+        0x0E00..=0x0E7F => "thai",
+        0x1000..=0x109F => "myanmar",
+        0x1780..=0x17FF => "khmer",
+        0x1200..=0x137F => "ethiopic",
+        0x0530..=0x058F => "armenian",
+        0x10A0..=0x10FF => "georgian",
+        0x0400..=0x04FF => "cyrillic",
+        0x0370..=0x03FF => "greek",
+        0x3040..=0x309F => "hiragana",
+        0x30A0..=0x30FF => "katakana",
+        0xAC00..=0xD7AF => "hangul",
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF => "han",
+        0x0041..=0x005A | 0x0061..=0x007A | 0x00C0..=0x024F => "latin",
+        _ if c.is_numeric() => "numeric",
+        _ if c.is_ascii_punctuation() => "punctuation",
+        _ => "other",
+    }
 }
 
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || is_combining_mark(c) || c == '_'
 }
 
-/// Normalize a token conservatively (preserving Sinhala/Tamil combining marks, ZWNJ/ZWJ,
-/// and non-Latin codepoints verbatim; only ASCII uppercase folds to lowercase).
+/// Normalize a token using Unicode lowercase folding while preserving Indic/Sinhala/Tamil/
+/// Arabic combining marks, ZWNJ/ZWJ, and non-cased scripts verbatim.
 pub fn normalize_token_preserve_unicode(surface: &str) -> String {
-    surface
-        .chars()
-        .map(|c| {
-            if c.is_ascii_uppercase() {
-                c.to_ascii_lowercase()
-            } else {
-                c
-            }
-        })
-        .collect()
+    let mut out = String::with_capacity(surface.len());
+    for c in surface.chars() {
+        for lc in c.to_lowercase() {
+            out.push(lc);
+        }
+    }
+    out
 }
 
 /// Tokenize UTF-8 text into exact original-byte-range tokens (zero English pivoting!).
