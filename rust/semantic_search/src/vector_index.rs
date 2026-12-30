@@ -555,8 +555,8 @@ impl DenseVectorStore {
         let Some(mut curr_ep) = self.entry_point else {
             self.entry_point = Some(slot);
             self.max_level = level;
-            for l in 0..=level {
-                self.layers[l].entry(slot).or_default();
+            for layer in self.layers.iter_mut().take(level + 1) {
+                layer.entry(slot).or_default();
             }
             return;
         };
