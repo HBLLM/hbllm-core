@@ -90,9 +90,12 @@ pub use multimodal_cycle::{
     MULTIMODAL_DEDUP_EXT_KEY,
 };
 pub use planning::{
-    validate_and_order_plan, AlternativePlan, CompiledPlan, CounterfactualPlanEvaluator,
-    EvaluatedPlan, InterruptionPolicy, OutputCompiler, PlanError, PlanStep, SubgoalDecomposer,
-    SubgoalSpec,
+    apply_strips_operator, solve_ssp_grid, solve_strips_plan, validate_and_order_plan,
+    AlternativePlan, CompiledPlan, CounterfactualPlanEvaluator, DirichletRiskPosterior,
+    EvaluatedPlan, InterruptionPolicy, OutputCompiler, PlanError, PlanStep, SspGridRequest,
+    SspPlanResult, StripsOperator, StripsPlanError, StripsPlanResult, StripsStepSummary,
+    SubgoalDecomposer, SubgoalSpec, MAX_STRIPS_DEPTH, MAX_STRIPS_EXPANDED, MAX_STRIPS_FRONTIER,
+    MAX_STRIPS_OPS,
 };
 pub use video_decoder::{decode_video_streaming_for_stream, decode_video_streaming_with_mode};
 pub use video_motion::{

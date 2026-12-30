@@ -32,13 +32,26 @@ pub struct RoleBoundClaim {
     pub uncertainty: Option<f64>,
 }
 
-/// Persistent multilingual dialogue state preserving homonym ambiguity & corrections.
+/// Persistent multilingual dialogue state preserving homonym ambiguity,
+/// cross-turn referents, topic transitions, negations, conflicts, & corrections.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DialogueState {
     pub active_language: Option<String>,
     pub turns: Vec<String>,
     pub corrections: BTreeMap<String, String>,
     pub unresolved_ambiguities: Vec<String>,
+    /// Active entity bindings across turns (slot -> symbol_id) for reference resolution.
+    #[serde(default)]
+    pub active_referents: BTreeMap<String, String>,
+    /// Bounded recent topic stack (oldest first, max 32 entries).
+    #[serde(default)]
+    pub topic_history: Vec<String>,
+    /// Claim IDs explicitly negated during dialogue.
+    #[serde(default)]
+    pub negated_claims: BTreeSet<String>,
+    /// Conflicting claim clusters (claim_id -> opposing claim_ids).
+    #[serde(default)]
+    pub conflicted_claims: BTreeMap<String, Vec<String>>,
 }
 
 impl DialogueState {
@@ -57,15 +70,80 @@ impl DialogueState {
         self.turns.push(text.to_string());
         for (tok, senses) in mws.ir.tokens.iter().zip(mws.token_senses.iter()) {
             if senses.len() > 1 {
-                self.unresolved_ambiguities.push(tok.surface.clone());
+                if !self.unresolved_ambiguities.contains(&tok.surface) {
+                    self.unresolved_ambiguities.push(tok.surface.clone());
+                }
+            } else if let Some(only) = senses.first() {
+                self.bind_referent("last_symbol", &only.symbol_id);
+                self.unresolved_ambiguities.retain(|a| a != &tok.surface);
             }
         }
         mws
     }
 
+    pub fn bind_referent(&mut self, slot: &str, symbol_id: &str) {
+        if !slot.trim().is_empty() && !symbol_id.trim().is_empty() {
+            self.active_referents
+                .insert(slot.to_string(), symbol_id.to_string());
+        }
+    }
+
+    pub fn resolve_referent(&self, slot: &str) -> Option<&str> {
+        self.active_referents.get(slot).map(String::as_str)
+    }
+
+    /// Record a topic symbol; returns `true` when it differs from the previous topic.
+    pub fn set_topic(&mut self, topic_symbol: &str) -> bool {
+        let changed = self.topic_history.last().map(String::as_str) != Some(topic_symbol);
+        if changed && !topic_symbol.trim().is_empty() {
+            if self.topic_history.len() >= 32 {
+                self.topic_history.remove(0);
+            }
+            self.topic_history.push(topic_symbol.to_string());
+        }
+        changed
+    }
+
+    pub fn clear_ambiguity(&mut self, surface: &str) {
+        self.unresolved_ambiguities.retain(|a| a != surface);
+    }
+
     pub fn record_correction(&mut self, claim_id: &str, corrected_text: &str) {
         self.corrections
             .insert(claim_id.to_string(), corrected_text.to_string());
+    }
+
+    pub fn record_negation(&mut self, claim_id: &str) {
+        if !claim_id.trim().is_empty() {
+            self.negated_claims.insert(claim_id.to_string());
+        }
+    }
+
+    /// Language-blind contradiction scan over symbolic `(subject, relation, object)` triples.
+    pub fn detect_conflicts(&mut self, claims: &[RoleBoundClaim]) {
+        self.conflicted_claims.clear();
+        let mut by_triple: BTreeMap<(&str, &str, &str), Vec<&RoleBoundClaim>> = BTreeMap::new();
+        for c in claims {
+            by_triple
+                .entry((&c.subject, &c.relation, &c.object))
+                .or_default()
+                .push(c);
+        }
+        for group in by_triple.into_values() {
+            let polarities: BTreeSet<&str> = group.iter().map(|c| c.polarity.as_str()).collect();
+            if polarities.len() > 1 {
+                for c in &group {
+                    let peers: Vec<String> = group
+                        .iter()
+                        .filter(|o| o.claim_id != c.claim_id && o.polarity != c.polarity)
+                        .map(|o| o.claim_id.clone())
+                        .collect();
+                    if !peers.is_empty() {
+                        self.conflicted_claims.insert(c.claim_id.clone(), peers);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -143,6 +221,30 @@ impl AnswerPlanner {
                         polarity: "corrected".to_string(),
                         unit: c.unit.clone(),
                         citations: vec![format!("correction:{}", c.claim_id)],
+                        uncertainty: Some(c.uncertainty.unwrap_or(0.5).max(0.5)),
+                    };
+                }
+                if dialogue.negated_claims.contains(&c.claim_id) {
+                    return ResponseClaim {
+                        text: format!("{} {} {}", c.subject, c.relation, c.object),
+                        support: EpistemicSupport::Uncertain,
+                        polarity: "negated".to_string(),
+                        unit: c.unit.clone(),
+                        citations: vec![format!("negation:{}", c.claim_id)],
+                        uncertainty: Some(c.uncertainty.unwrap_or(0.5).max(0.5)),
+                    };
+                }
+                if let Some(peers) = dialogue.conflicted_claims.get(&c.claim_id) {
+                    let mut cites = vec![c.provenance.clone()];
+                    for p in peers {
+                        cites.push(format!("conflict:{p}"));
+                    }
+                    return ResponseClaim {
+                        text: format!("{} {} {}", c.subject, c.relation, c.object),
+                        support: EpistemicSupport::Uncertain,
+                        polarity: "contested".to_string(),
+                        unit: c.unit.clone(),
+                        citations: cites,
                         uncertainty: Some(c.uncertainty.unwrap_or(0.5).max(0.5)),
                     };
                 }
