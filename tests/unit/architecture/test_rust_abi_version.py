@@ -111,6 +111,12 @@ def test_native_semantic_search_abi_and_ffi_bounds() -> None:
         "load_snapshot",
         "load_from_snapshot",
         "get_section_path",
+        "open_redb",
+        "save_redb",
+        "load_redb",
+        "compact_redb",
+        "is_redb_backed",
+        "dense_stats",
     ):
         assert hasattr(idx, method_name), f"Missing NativeHybridSpanIndex method: {method_name}"
     idx.upsert_span("t1", "s1", "d1", 0, "hello rust world", ["hello_rust"], [1.0, 0.0])

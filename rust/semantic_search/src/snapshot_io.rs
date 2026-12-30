@@ -7,6 +7,7 @@
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -142,7 +143,7 @@ pub struct SnapshotSpanRef<'a> {
     pub text: &'a str,
     pub symbols: Vec<&'a str>,
     pub section_path: &'a [String],
-    pub dense_vec: &'a [f64],
+    pub dense_vec: Cow<'a, [f64]>,
 }
 
 fn write_u32<W: Write>(w: &mut W, v: u32) -> io::Result<()> {
@@ -283,7 +284,7 @@ where
                     io::Error::new(io::ErrorKind::InvalidInput, "dense vec too long")
                 })?;
                 write_u32(&mut gz, dv_len)?;
-                for &val in s.dense_vec {
+                for &val in s.dense_vec.as_ref() {
                     if !val.is_finite() {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
@@ -324,7 +325,7 @@ pub fn write_index_snapshot(
             text: s.text.as_str(),
             symbols: s.symbols.iter().map(String::as_str).collect(),
             section_path: s.section_path.as_slice(),
-            dense_vec: s.dense_vec.as_slice(),
+            dense_vec: Cow::Borrowed(s.dense_vec.as_slice()),
         });
         (*tid, spans.len(), refs)
     });

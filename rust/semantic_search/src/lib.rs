@@ -19,8 +19,11 @@ mod hybrid_index;
 pub use hybrid_index::NativeHybridSpanIndex;
 #[cfg(feature = "python")]
 pub use hybrid_index::PyNativeHybridSpanIndex;
+mod redb_store;
+pub use redb_store::{RedbSpanIndexStore, RedbSpanPayload};
 mod snapshot_io;
 mod span_ops;
+mod vector_index;
 pub use span_ops::{
     chunk_bytes_core, compress_blob_raw, decompress_blob_raw, filter_matching_indices_core,
     scan_terms_lines_core,
@@ -30,6 +33,7 @@ pub use span_ops::{
     compress_span_blob, decompress_span_blob, native_chunk_and_extract,
     native_filter_matching_indices, native_scan_terms_lines,
 };
+pub use vector_index::EXACT_DENSE_THRESHOLD;
 
 static WORD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\w+\b").unwrap());
 

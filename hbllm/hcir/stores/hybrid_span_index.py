@@ -1387,30 +1387,47 @@ class HybridSpanIndex:
         require_native: bool = False,
         dense_encoder: DenseVectorIndex | None = None,
         disk_index_path: Path | str | None = None,
+        redb_path: Path | str | None = None,
         snapshot_path: Path | str | None = None,
     ) -> None:
+        if disk_index_path is not None and redb_path is not None:
+            raise ValueError("Cannot specify both disk_index_path and redb_path.")
         self._lock = threading.RLock()
         self._disk_index_path = disk_index_path
+        self._redb_path: Path | None = Path(redb_path) if redb_path is not None else None
         self._snapshot_path = Path(snapshot_path) if snapshot_path is not None else None
-        if require_native and (
-            not use_native or _RustHybridSpanIndex is None or disk_index_path is not None
-        ):
-            raise RuntimeError(
-                "Required native backend hbllm_semantic_search.NativeHybridSpanIndex "
-                "is unavailable; silent Python fallback is disabled."
+        if self._redb_path is not None:
+            if not use_native or _RustHybridSpanIndex is None:
+                raise RuntimeError(
+                    "redb_path requires native backend hbllm_semantic_search.NativeHybridSpanIndex."
+                )
+            self._use_native = True
+            self._backend: Any = _RustHybridSpanIndex.open_redb(str(self._redb_path))
+        else:
+            if require_native and (
+                not use_native or _RustHybridSpanIndex is None or disk_index_path is not None
+            ):
+                raise RuntimeError(
+                    "Required native backend hbllm_semantic_search.NativeHybridSpanIndex "
+                    "is unavailable; silent Python fallback is disabled."
+                )
+            self._use_native = bool(
+                use_native and _RustHybridSpanIndex is not None and disk_index_path is None
             )
-        self._use_native = bool(
-            use_native and _RustHybridSpanIndex is not None and disk_index_path is None
-        )
-        self._backend: Any = (
-            _RustHybridSpanIndex()
-            if self._use_native
-            else PythonHybridSpanIndex(disk_index_path=disk_index_path)
-        )
+            self._backend = (
+                _RustHybridSpanIndex()
+                if self._use_native
+                else PythonHybridSpanIndex(disk_index_path=disk_index_path)
+            )
         self._dense_encoder = dense_encoder
         self._section_paths: dict[tuple[str, str], tuple[str, ...]] = {}
         self._doc_spans: dict[tuple[str, str], set[str]] = defaultdict(set)
-        if self._use_native and self._snapshot_path is not None and self._snapshot_path.is_file():
+        if (
+            self._use_native
+            and self._redb_path is None
+            and self._snapshot_path is not None
+            and self._snapshot_path.is_file()
+        ):
             self.load_native_snapshot(self._snapshot_path)
 
     @classmethod
@@ -1503,6 +1520,36 @@ class HybridSpanIndex:
     def is_native(self) -> bool:
         return self._use_native
 
+    @property
+    def is_redb_backed(self) -> bool:
+        return bool(self._use_native and self._backend.is_redb_backed())
+
+    def dense_stats(self, tenant_id: str) -> tuple[int, int, bool]:
+        """Return ``(dense_count, hnsw_layers, uses_ann)`` for a tenant."""
+        with self._lock:
+            if not self._use_native:
+                return (0, 0, False)
+            cnt, layers, uses_ann = self._backend.dense_stats(str(tenant_id))
+            return (int(cnt), int(layers), bool(uses_ann))
+
+    def save_redb(self, path: Path | str) -> int:
+        """Persist native Rust index state to an ACID ``redb`` database file."""
+        with self._lock:
+            if not self._use_native:
+                raise RuntimeError("save_redb requires native Rust backend")
+            return int(self._backend.save_redb(str(path)))
+
+    def load_redb(self, path: Path | str) -> int:
+        """Load index state from an ACID ``redb`` database file and attach it."""
+        with self._lock:
+            if not self._use_native:
+                raise RuntimeError("load_redb requires native Rust backend")
+            self._section_paths.clear()
+            self._doc_spans.clear()
+            loaded = int(self._backend.load_redb(str(path)))
+            self._redb_path = Path(path)
+            return loaded
+
     def attach_dense_encoder(self, dense_encoder: DenseVectorIndex | None) -> None:
         """Attach or replace the optional dense vector encoder."""
         with self._lock:
@@ -1511,6 +1558,10 @@ class HybridSpanIndex:
     def compact(self, tenant_id: str | None = None) -> int:
         """Compact tombstoned postings/rows on the backing index and return reclaimed count."""
         with self._lock:
+            if self._use_native:
+                if self._backend.is_redb_backed():
+                    return 1 if bool(self._backend.compact_redb()) else 0
+                return 0
             compact_fn = getattr(self._backend, "compact", None)
             if callable(compact_fn):
                 return int(compact_fn(tenant_id))
