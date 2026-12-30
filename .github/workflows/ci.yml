@@ -559,6 +559,55 @@ jobs:
         id: deploy
         uses: actions/deploy-pages@v4.0.5
 
+  # ── Standalone Pure-Rust OCI Image Build & Smoke Test ────────────────
+  docker-native-smoke:
+    name: "🐳 Pure-Rust OCI Smoke Test"
+    runs-on: ubuntu-latest
+    needs: [rust]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Python-free standalone image
+        run: |
+          set -euo pipefail
+          docker build -f deploy/rust-standalone/Dockerfile.native -t hbllm-node-native:${{ github.sha }} .
+          docker image inspect --format '{{.Id}}' hbllm-node-native:${{ github.sha }} | tee /tmp/native_image_id.txt
+
+      - name: Verify zero Python/PyO3/NumPy in runtime image and smoke-test HTTP probes
+        run: |
+          set -euo pipefail
+          IMG="hbllm-node-native:${{ github.sha }}"
+          docker run --rm --entrypoint sh "$IMG" -c '
+            set -eu
+            ! command -v python && ! command -v python3
+            ! find /usr/local/lib /usr/lib /lib -iname "*libpython*" 2>/dev/null | grep -q .
+            ! find /usr/local \( -iname "*pyo3*" -o -iname "*numpy*" \) 2>/dev/null | grep -q .
+            ldd /usr/local/bin/hbllm-node | (! grep -i python)
+          '
+          docker run -d --name hbllm-smoke -p 127.0.0.1:18080:8080 "$IMG" serve 0.0.0.0:8080 /tmp/hbllm-smoke-data
+          trap 'docker logs hbllm-smoke || true; docker rm -f hbllm-smoke || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18080/health >/tmp/smoke_health.json; then
+              break
+            fi
+            sleep 1
+          done
+          cat /tmp/smoke_health.json
+          curl -sf http://127.0.0.1:18080/ready | tee /tmp/smoke_ready.json
+          curl -sf http://127.0.0.1:18080/v1/native-manifest | head -c 500 | tee /tmp/smoke_manifest.txt
+
+      - name: Upload OCI smoke evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-native-smoke
+          path: |
+            /tmp/native_image_id.txt
+            /tmp/smoke_health.json
+            /tmp/smoke_ready.json
+            /tmp/smoke_manifest.txt
+          if-no-files-found: warn
+
   # ── Docker Build & Push ──────────────────────────────────────────────
   docker:
     name: "🐳 Docker Build"

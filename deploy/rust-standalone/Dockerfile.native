@@ -5,9 +5,9 @@ FROM rust:1.88-slim-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY rust/ ./rust/
-RUN cargo build --release --no-default-features -p hbllm_node --bin hbllm-node \
- && cargo build --release --no-default-features -p hbllm_hcir_codec --bin hcir-codec \
- && cargo build --release --no-default-features -p hbllm_hcir_kernel --bin hbllm-migration-check
+RUN cargo build --locked --release --no-default-features -p hbllm_node --bin hbllm-node \
+ && cargo build --locked --release --no-default-features -p hbllm_hcir_codec --bin hcir-codec \
+ && cargo build --locked --release --no-default-features -p hbllm_hcir_kernel --bin hbllm-migration-check
 
 FROM debian:bookworm-slim AS runtime
 RUN useradd --system --uid 10001 --create-home hbllm
