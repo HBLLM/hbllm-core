@@ -455,6 +455,7 @@ fn w02_profile_reset_memory_isolation_collection_conflicts_upload_and_kg_browser
         assert_eq!(pc, 200, "{pr}");
         assert_eq!(pr["extraction"]["source_format"], ".pdf");
 
+        // Malformed `.docx` archive must fail closed with HTTP 400 and zero partial writes.
         let docx_mp = format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"doc_id\"\r\n\r\ndocx_doc\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"report.docx\"\r\nContent-Type: application/vnd.openxmlformats-officedocument.wordprocessingml.document\r\n\r\nPK\x03\x04fake\r\n--{boundary}--\r\n"
         );
@@ -466,8 +467,7 @@ fn w02_profile_reset_memory_isolation_collection_conflicts_upload_and_kg_browser
             &format!("multipart/form-data; boundary={boundary}"),
             docx_mp.as_bytes(),
         );
-        assert_eq!(xc, 501, "{xr}");
-        assert_eq!(xr["status"], "unavailable_provider");
+        assert_eq!(xc, 400, "{xr}");
         // Verify zero partial publication for docx_doc!
         let (_, up_docs) = http_json(
             addr,

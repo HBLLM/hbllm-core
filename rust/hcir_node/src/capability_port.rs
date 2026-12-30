@@ -2001,6 +2001,213 @@ impl ScopedCapabilityPort for NodeScopedCapabilityPort<'_> {
             };
         }
 
+        let planner_mode = args
+            .get("planner_mode")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("additive");
+
+        // M4/M5 SSP Bellman solver over empirical displacement kernels & Dirichlet risk costs.
+        if planner_mode == "ssp" {
+            let req: hbllm_hcir_cognition::SspGridRequest = serde_json::from_value(args.clone())
+                .map_err(|e| {
+                    (
+                        CognitiveStatus::InvalidInput,
+                        format!("invalid SSP grid request: {e}"),
+                    )
+                })?;
+            return match hbllm_hcir_cognition::solve_ssp_grid(&req) {
+                Ok(res) => Ok((
+                    CognitiveStatus::ProposalOnly,
+                    0,
+                    serde_json::json!({
+                        "valid": true,
+                        "planner_mode": "ssp",
+                        "solver": res.solver,
+                        "action_indices": res.action_indices,
+                        "step_count": res.step_count,
+                        "simulated_verified": true,
+                    }),
+                )),
+                Err(e) if e == "no_feasible_ssp_plan" => Ok((
+                    CognitiveStatus::ProposalOnly,
+                    0,
+                    serde_json::json!({
+                        "valid": false,
+                        "planner_mode": "ssp",
+                        "reason": "no_feasible_ssp_plan",
+                        "action_indices": [],
+                    }),
+                )),
+                Err(e) => Err((CognitiveStatus::InvalidInput, e)),
+            };
+        }
+
+        // M4/M5 explicit opt-in STRIPS solver supporting delete-before-add effects while
+        // preserving the additive profile's strict rejection of delete_effects by default.
+        if planner_mode == "strips" {
+            let Some(goal_val) = args.get("goal") else {
+                return Err((
+                    CognitiveStatus::InvalidInput,
+                    "strips mode requires goal".into(),
+                ));
+            };
+            let goal_facts: BTreeSet<String> = if let Some(s) = goal_val.as_str() {
+                let st = s.trim();
+                if st.is_empty() {
+                    return Err((CognitiveStatus::InvalidInput, "goal cannot be empty".into()));
+                }
+                BTreeSet::from([st.to_string()])
+            } else {
+                let set = parse_fact_set(Some(goal_val), "goal")?;
+                if set.is_empty() {
+                    return Err((CognitiveStatus::InvalidInput, "goal cannot be empty".into()));
+                }
+                set
+            };
+            let Some(ops_val) = args.get("operators").and_then(|v| v.as_array()) else {
+                return Err((
+                    CognitiveStatus::UnavailableProvider,
+                    "strips planning requires explicit operators".into(),
+                ));
+            };
+            let mut ops = Vec::with_capacity(ops_val.len());
+            for (idx, o) in ops_val.iter().enumerate() {
+                if !o.is_object() {
+                    return Err((
+                        CognitiveStatus::InvalidInput,
+                        format!("operators[{idx}] must be an object"),
+                    ));
+                }
+                let (Some(id), Some(cap)) = (
+                    o.get("id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    o.get("capability")
+                        .or_else(|| o.get("action"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                ) else {
+                    return Err((
+                        CognitiveStatus::InvalidInput,
+                        format!("operators[{idx}] requires non-empty string id and capability"),
+                    ));
+                };
+                let pre = parse_fact_set(
+                    o.get("preconditions"),
+                    &format!("operators[{idx}].preconditions"),
+                )?;
+                let mut add_effects = parse_fact_set(
+                    o.get("add_effects").or_else(|| o.get("effects")),
+                    &format!("operators[{idx}].effects"),
+                )?;
+                let mut delete_effects = parse_fact_set(
+                    o.get("delete_effects"),
+                    &format!("operators[{idx}].delete_effects"),
+                )?;
+                // Normalize inline `!fact` / `not fact` entries inside `effects` into delete_effects.
+                let inline_deletes: Vec<String> = add_effects
+                    .iter()
+                    .filter(|f| f.starts_with('!') || f.to_lowercase().starts_with("not "))
+                    .cloned()
+                    .collect();
+                for raw_d in inline_deletes {
+                    add_effects.remove(&raw_d);
+                    let stripped = if let Some(r) = raw_d.strip_prefix('!') {
+                        r.trim()
+                    } else {
+                        raw_d[4..].trim()
+                    };
+                    if stripped.is_empty() {
+                        return Err((
+                            CognitiveStatus::InvalidInput,
+                            format!("operators[{idx}] empty negated effect"),
+                        ));
+                    }
+                    delete_effects.insert(stripped.to_string());
+                }
+                let cost = match o.get("cost") {
+                    None => 1u64,
+                    Some(v) => v.as_u64().ok_or_else(|| {
+                        (
+                            CognitiveStatus::InvalidInput,
+                            format!("operators[{idx}].cost must be a non-negative u64 integer"),
+                        )
+                    })?,
+                };
+                ops.push(hbllm_hcir_cognition::StripsOperator {
+                    id: id.to_string(),
+                    capability: cap.to_string(),
+                    preconditions: pre,
+                    add_effects,
+                    delete_effects,
+                    cost,
+                });
+            }
+            return match hbllm_hcir_cognition::solve_strips_plan(
+                &satisfied,
+                &goal_facts,
+                &ops,
+                budget_limit,
+            ) {
+                Ok(res) => Ok((
+                    CognitiveStatus::ProposalOnly,
+                    0,
+                    serde_json::json!({
+                        "valid": true,
+                        "planner_mode": "strips",
+                        "solved_from_goal": true,
+                        "simulated_verified": res.simulated_verified,
+                        "order": res.order,
+                        "steps": res.steps,
+                        "total_cost": res.total_cost,
+                        "expanded_states": res.expanded_states,
+                        "final_facts": res.final_facts.into_iter().collect::<Vec<_>>(),
+                        "candidates": res.order,
+                    }),
+                )),
+                Err(hbllm_hcir_cognition::StripsPlanError::SearchLimitExceeded {
+                    expanded_states,
+                }) => Ok((
+                    CognitiveStatus::BudgetExhausted,
+                    0,
+                    serde_json::json!({
+                        "valid": false,
+                        "planner_mode": "strips",
+                        "candidates": [],
+                        "reason": "search_limit_exceeded",
+                        "expanded_states": expanded_states,
+                    }),
+                )),
+                Err(hbllm_hcir_cognition::StripsPlanError::NoFeasiblePlan { expanded_states }) => {
+                    Ok((
+                        CognitiveStatus::ProposalOnly,
+                        0,
+                        serde_json::json!({
+                            "valid": false,
+                            "planner_mode": "strips",
+                            "candidates": [],
+                            "reason": "no_feasible_plan",
+                            "expanded_states": expanded_states,
+                        }),
+                    ))
+                }
+                Err(hbllm_hcir_cognition::StripsPlanError::BudgetExceeded { limit }) => Err((
+                    CognitiveStatus::BudgetExhausted,
+                    format!("goal unreachable within budget {limit}"),
+                )),
+                Err(hbllm_hcir_cognition::StripsPlanError::CostOverflow(m))
+                | Err(hbllm_hcir_cognition::StripsPlanError::InvalidInput(m)) => {
+                    Err((CognitiveStatus::InvalidInput, m))
+                }
+                Err(hbllm_hcir_cognition::StripsPlanError::SimulationMismatch(m)) => {
+                    Err((CognitiveStatus::Failed, m))
+                }
+            };
+        }
+
         // S6 / P1.1: Strict typed goal-directed minimum-cost additive operator search.
         // Rejects duplicate IDs, malformed facts/costs, and delete effects; uses stable operator
         // indices and checked arithmetic; independently simulates the returned plan!

@@ -305,7 +305,7 @@ fn live_http_health_propose_docs_erasure_and_outcomes() {
         .unwrap()
         .contains("thermal sensor"));
     assert_eq!(pj["selected_action"]["attributes"]["joint"], 3);
-    assert_eq!(pj["meaning"]["token_count"].as_u64().unwrap() > 0, true);
+    assert!(pj["meaning"]["token_count"].as_u64().unwrap() > 0);
 
     // Zero .snap written when include_workspace_documents is false/omitted
     let snaps_before: Vec<_> = fs::read_dir(&dir)

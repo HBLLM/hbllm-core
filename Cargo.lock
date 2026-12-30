@@ -463,6 +463,7 @@ name = "hbllm_node"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "flate2",
  "hbllm_hcir_codec",
  "hbllm_hcir_cognition",
  "hbllm_hcir_kernel",
