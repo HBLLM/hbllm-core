@@ -1,0 +1,80 @@
+{
+  "schema_version": "hbllm.parity_report.v3",
+  "comparator_version": "hbllm.parity_comparator.v3",
+  "binary": "target/debug/hbllm-node",
+  "binary_build_sha": "ad934605338f4e7cf0c17bcbcb5493b7e433eebf",
+  "rust_candidate_sha": "ad934605338f4e7cf0c17bcbcb5493b7e433eebf",
+  "binary_digest_sha256": "b57cf42252413d56c8513c142df815964208f39f4f150497988f48a48c5d2bc0",
+  "python_baseline_sha": "af965003bea1e590dad6f63caf9970f18dbe58f1",
+  "fixture": "/Users/Dumith_Salinda/Projects/HBLLM/core/tests/fixtures/parity_shared_fixture.json",
+  "fixture_digest_sha256": "dc007c2cc505278d835812f2aebafbf92d34f3b9ced54036f13571d6634daa39",
+  "python_free_deployment": {
+    "dynamic_links_clean": true,
+    "link_preview": [
+      "target/debug/hbllm-node:",
+      "\t/usr/lib/libiconv.2.dylib (compatibility version 7.0.0, current version 7.0.0)",
+      "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1356.0.0)"
+    ],
+    "container_check": "PENDING_EXTERNAL_IMAGE"
+  },
+  "native_smoke": {
+    "ok": true,
+    "status_ms": 106.12,
+    "diagnostics_crate_count": 15,
+    "diagnostics_ms": 98.45,
+    "parity_eval_ms": 326.54
+  },
+  "behavioral_parity": {
+    "status": "PASS",
+    "oracle_available": true,
+    "oracle_python": "/Users/Dumith_Salinda/Projects/HBLLM/core/.venv/bin/python",
+    "oracle_python_root": "/private/var/folders/xx/yky5l5v16kg317nxtt8jhvrw0000gp/T/tmp.HjqnsIyO7B",
+    "oracle_module_path": "/private/var/folders/xx/yky5l5v16kg317nxtt8jhvrw0000gp/T/tmp.HjqnsIyO7B/hbllm/__init__.py",
+    "oracle_relative_module_path": "hbllm/__init__.py",
+    "oracle_commit_sha": "af965003bea1e590dad6f63caf9970f18dbe58f1",
+    "oracle_module_digest_sha256": "fb0a64ab83fca6bf9abeea085523f69126d119bbe2f4e330c53d57d833774fb6",
+    "oracle_replay_support": "UNSUPPORTED_NO_EVENT_REPLAY_API_AT_88842481",
+    "native_replay_status": "VERIFIED_NATIVE_S3_EXECUTED",
+    "native_replay_evidence": {
+      "replay_and_sleep_consolidation::s3_multimodal_replay_physical_noop_eviction_and_access_check": "ok",
+      "replay_and_sleep_consolidation::s3_consolidation_process_crash_recovery_and_provisional_execution_block": "ok"
+    },
+    "native_replay_receipt": {
+      "replay_idempotent": true,
+      "replay_node_delta": 0,
+      "replay_edge_delta": 0,
+      "replay_rev_delta": 0,
+      "replay_graph_digest_unchanged": true,
+      "replay_decision": {
+        "abstained": false,
+        "candidate_count": 1,
+        "concept_alias": "concept_alpha",
+        "learning_count": 1
+      }
+    },
+    "evidence_classes": {
+      "schema_parity": true,
+      "semantic_digest_parity": true,
+      "query_and_permission_parity": true,
+      "replay_contract_parity": "unsupported",
+      "native_replay_verification": "VERIFIED_NATIVE_S3_EXECUTED"
+    },
+    "oracle_opcode_count": 12,
+    "schema_valid": true,
+    "semantic_digest_cross_lang_match": true,
+    "oracle_semantic_digest": "e9981d4ccce0f84e339821737b7ce437d809f8258c321d70118906ea74476255",
+    "native_semantic_digest": "e9981d4ccce0f84e339821737b7ce437d809f8258c321d70118906ea74476255",
+    "oracle_replay_decision": {
+      "concept_alias": "concept_alpha",
+      "abstained": false,
+      "candidate_count": 1,
+      "learning_count": 1
+    },
+    "negative_controls_passed": true,
+    "negative_controls_caught": 61,
+    "negative_controls_missed": [],
+    "diffs": [],
+    "oracle_error": null
+  },
+  "ok": true
+}

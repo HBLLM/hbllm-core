@@ -5,6 +5,9 @@ description: "API documentation for the HBLLM FastAPI serving layer, MCP Server,
 
 # REST API & MCP Server
 
+> [!WARNING]
+> **Pure-Rust Standalone Route Governance (Pending Owner Sign-off):** Route dispositions between the Python FastAPI server and the standalone pure-Rust `hbllm-node` server are tracked in [`reports/m1-m5-closure/route-dispositions.tsv`](../../reports/m1-m5-closure/route-dispositions.tsv) (`80` core active, `28` aliases, `103` `RETIRED_NON_CORE_410` awaiting owner sign-off `0/103`). New clients should target canonical `/v1/*`, `/mcp`, `/collections/*`, and `/health`/`/ready` endpoints until owner sign-off completes.
+
 HBLLM exposes a **FastAPI-based REST API** with OpenAI-compatible chat completions, plus a **Model Context Protocol (MCP) Server** for tool integration.
 
 > **Building a Flutter / Mobile App?** See the complete [Flutter Mobile App Guide & API Reference](../guides/flutter-app.md) for authentication, WebSocket/SSE protocols, audio/camera streaming, and Dart client patterns.

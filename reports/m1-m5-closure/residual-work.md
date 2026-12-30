@@ -6,28 +6,23 @@ Separates **direct M1–M5 closure defects** from **M6 Python removal**, **deep-
 
 ## 1. Direct M1–M5 Code / Verification / Contract Gaps
 
-1. **`cargo clippy --locked --workspace --no-default-features --all-targets -- -D warnings` failure on `ca802361` (FAIL, fixable in 1 line):**
-   - Location: `rust/hcir_vm/tests/capability_matrix_84_acceptance.rs:1010` (`&sim_dir.join("ws.snap")` → `sim_dir.join("ws.snap")`, `clippy::needless_borrows_for_generic_args`).
-   - Action: Fix after current workspace test run finishes and re-run clippy cleanly.
-2. **Owner Review Required on `103` `RETIRED_NON_CORE_410` Routes (M5, `OWNER_REVIEW_REQUIRED`):**
-   - Register: `reports/migration-current/entrypoint_closure_211.tsv` & `reports/m1-m5-closure/route-dispositions.tsv`.
-   - Finding: `0/103` owner-signed approvals; caller audit confirms **`61/103`** still have external references in repository docs/tests (including `docs/guides/flutter-app.md` and `docs/api/serving.md` for `/studio/voice/speakers*`, `/v1/notifications*`, `/studio/canvas*`, `/studio/audio*`, `/studio/sensory*`, `/studio/motion*`, `/studio/multimodal/ws`).
-   - Action: Product owner must sign off on each route (keep/alias/implement natively/retire) and update `docs/guides/flutter-app.md` & `docs/api/serving.md` before retiring.
-3. **Compressed Document Codecs (`rust/hcir_node/src/doc_extract.rs`, M5 `OPEN`):**
-   - FlateDecode-only/encrypted PDF, `.docx`, `.xlsx`, and `.epub` currently return explicit HTTP `501` (`UnavailableProvider`).
-   - Action: Either formally classify OOXML/EPUB/compressed PDF as optional external adapters or add an audited pure-Rust decoder crate.
-4. **Non-Additive / Delete-Effect STRIPS & SSP Parity in Pure Rust (M4/M5 `PARTIAL`):**
-   - Per `docs/architecture/native-parity-inventory.md`, Rust `capability_port::plan_capability` implements strict additive Dijkstra + forward simulation, whereas Python's `UniversalSymbolicPlanner` (`hbllm/hcir/planning/universal.py`) implements Dirichlet risk posteriors, SSP start-state Bellman backups, and delete-effect STRIPS.
-   - Action: Port against Pack 04 of `build/rust_conformance_bundle/` (`40` episodes, incl. restored `language_goal_dev` `8/9/8` steps).
-5. **Deeper Multilingual Discourse Pragmatics & Codec Edge Cases (M2/M4 `PARTIAL`):**
-   - `hcir_codec`: arbitrary-precision integer parity, full typed-node/YAML parity, and `_MULTILINE_HEADS` layout deltas vs Python `sexpr.py`.
-   - `hcir_cognition`: VFR source PTS preservation and deeper multi-turn discourse pragmatics / 4-step unknown-instruction resolution vs Python.
-6. **External Transport Profile (M5 `OPEN`):**
-   - Two-peer live WebRTC signaling and authorized live HTTP web fetch remain loopback/offline-fixture verified only.
-7. **Historical `af965003` Oracle Comparison & Full `P0.9` Release-Gate Artifact Wiring (M1):**
-   - `docs/architecture/m1-proof-packet.md` records `af965003` historical comparison and full `P0.9` strict-release-gate artifact wiring as open holds.
-8. **Hosted Linux CI Execution on Final Candidate SHA:**
-   - Local tests ran on macOS APFS (`x86_64-apple-darwin`, no `docker`). Hosted Linux `ext4` CI (`rust`, `test`, `integration`, `strict-release-gate`, `dependency-audit`) must pass on the exact final candidate SHA.
+1. **Owner Review Required on `103` `RETIRED_NON_CORE_410` Routes (M5, `OWNER_REVIEW_REQUIRED`):**
+   - Register: `reports/migration-current/entrypoint_closure_211.tsv` & `reports/m1-m5-closure/route-dispositions.tsv` (now includes `proposed_disposition`: `KEEP=80`, `ALIAS=28`, `RETIRE=15`, `NEEDS_OWNER_DECISION=88`).
+   - Warnings added to `docs/guides/flutter-app.md` & `docs/api/serving.md`; **0/103 owner-signed approvals**.
+   - Action: Product owner must sign off on each route before retiring or deleting callers.
+2. **Closed-Loop Pack 04 & Pack 05 Parity Runners (M4, `PARTIAL`):**
+   - Done in sprint: delete-before-add STRIPS planner, `DirichletRiskPosterior`, SSP Bellman wrapper (`planner_mode: "strips"|"ssp"` on `planning.generate_candidates`), multi-turn discourse tracking, and 4-step unknown resolution (`m4_discourse_and_strips_ssp` `3/3`, `m5_doc_extract_and_planning` `2/2`, `planner_and_world_predict` `1/1`).
+   - Remaining: full closed-loop 40-episode Pack 04 Rust runner against Python `UniversalSymbolicPlanner` and full Pack 05 conversational response-text parity runner.
+3. **YAML Adapter & Full Typed-Node Golden Suite (M2, `PARTIAL`):**
+   - Done in sprint: arbitrary-precision `BigInt` (exact raw-JSON BLAKE3 matching Python) and all 28 Python `_MULTILINE_HEADS` (`18/18` codec tests).
+   - Remaining: native YAML-to-HCIR adapter and full byte-level Python typed-node golden suite; VFR source PTS preservation in `video_decoder.rs`.
+4. **External Transport Profile (M5, `OPEN`):**
+   - Done in sprint: pure-Rust `/FlateDecode` PDF and bounded ZIP/DOCX/XLSX/EPUB extractors (`flate2 1.1.9`, bomb/CRC/traversal/encrypted negatives).
+   - Remaining: two-peer live ICE/TURN WebRTC signaling and authorized live HTTP web fetch (currently loopback/offline-fixture verified only).
+5. **Hosted Linux CI Execution & `strict-release-gate` on Final Candidate SHA (M1/M3/M5):**
+   - Done in sprint: workspace `cargo clippy --locked --workspace --no-default-features --all-targets -- -D warnings` exit `0` across all 15 crates; S3 replay `VERIFIED_NATIVE_S3_EXECUTED` (`ok=true`); isolated `af965003` oracle `PASS` (`diffs=[]`, zero oracle-module diff vs `88842481`); `Dockerfile.native --locked` + `docker-native-smoke` CI job authored.
+   - Remaining: push branch & run hosted Linux `ext4` CI (`rust`, `test`, `integration`, `strict-release-gate`, `dependency-audit`, `docker-native-smoke`) once GitHub auth is available (`gh auth status` reports not logged in locally).
+   - Note: `oracle_replay_support` remains `UNSUPPORTED_NO_EVENT_REPLAY_API_AT_88842481` at both `88842481` and `af965003` (baseline lacks event-level replay API).
 
 ---
 

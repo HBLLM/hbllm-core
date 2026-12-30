@@ -1,16 +1,16 @@
 # M1–M5 Closure Audit Report (`feat/rust-hcir-migration`)
 
-- **Baseline HEAD SHA:** `ca80236148defceabb5fd14129a10814082d91d9` (with 1 uncommitted local 1-line clippy fix in `rust/hcir_vm/tests/capability_matrix_84_acceptance.rs:1010`)
+- **Sprint Base SHA:** `ad934605338f4e7cf0c17bcbcb5493b7e433eebf` (`+ sprint closure edits`)
 - **Final Verdict:** **`M1–M5 NOT CLOSED`**
 
 ## Why Not Closed (Honest Assessment vs. Definition of Done)
 
-The pure-Rust core substrate is strong and passes **`458/458`** unique workspace `--no-default-features` tests, **`124/124`** unique `hbllm_hcir_kernel` failpoints, **`19/19`** `hbllm_node` failpoints, **`0`** `pyo3`/`numpy` dependencies in `cargo tree --locked --workspace --no-default-features`, **`0`** baseline mismatches in `hbllm-migration-check --json` (`acceptance_cases` `11/11 ok`), and **`0`** errors in `validate_migration_current.py`.
+Sprint source-level closures resolved S3 replay evidence (`VERIFIED_NATIVE_S3_EXECUTED`, `ok=true`), isolated `af965003` oracle comparison (`ok=true`, `diffs=[]`, zero oracle-module diff vs `88842481`), full workspace clippy (`0` warnings across all 15 crates), arbitrary-precision `BigInt` + all 28 Python `_MULTILINE_HEADS`, multi-turn EN/SI/TA discourse + 4-step unknown resolution, opt-in delete-before-add STRIPS + SSP Bellman/Dirichlet risk planning, pure-Rust FlateDecode PDF + bounded ZIP/DOCX/XLSX/EPUB extraction (`flate2 1.1.9`), route `proposed_disposition` classification + doc warnings, `Dockerfile.native --locked`, and the `.github/workflows/ci.yml` `docker-native-smoke` job.
 
-However, per Section 13 ("Definition of done"), M1–M5 cannot be declared `CLOSED` while required items remain `PARTIAL` or `BLOCKED`:
+However, per Section 1 ("Mission and acceptance standard"), M1–M5 cannot be declared `CLOSED` while required items remain `PARTIAL` or `BLOCKED`:
 
-- **6 `PARTIAL`:** `M1-05` (`af965003` oracle / S3 replay log / `P0.9` release gate), `M2-03` (Python `sexpr.py` edge parity), `M4-02` (discourse pragmatics / 4-step unknown resolution), `M4-04` (non-additive STRIPS / SSP Bellman planning), `M5-02` (`0/103` owner-signed route retirements; `61/103` still referenced in docs/tests), `M5-03` (compressed PDF/OOXML/EPUB `501`, live WebRTC/HTTP fetch).
-- **3 `BLOCKED`:** `M4-05` (licensed real-world multimodal datasets & physical mic/cam/sensor/actuator hardware), `M5-04` (Python-free OCI container build/runtime — `docker` absent locally), `M5-05` (hosted Linux `ext4` CI on final candidate SHA).
+- **6 `PARTIAL`:** `M1-05` (local S3 + `af965003` closed; hosted `strict-release-gate` CI & `0/103` owner route sign-offs open), `M2-03` (`BigInt` & 28 `_MULTILINE_HEADS` closed; YAML adapter & full Python typed-node byte-level golden suite open), `M4-02` (discourse & 4-step resolution closed locally; full Pack 05 conversational text parity runner open), `M4-04` (STRIPS/SSP/Dirichlet implemented & wired; closed-loop 40-episode Pack 04 Rust runner parity open), `M5-02` (`proposed_disposition` added + doc warnings; `0/103` owner-signed approvals), `M5-03` (FlateDecode PDF/DOCX/XLSX/EPUB closed locally; external two-peer ICE/TURN WebRTC & live HTTP fetch open).
+- **3 `BLOCKED`:** `M4-05` (licensed real-world multimodal datasets & physical mic/cam/sensor/actuator hardware), `M5-04` (`docker` absent locally; CI `docker-native-smoke` pending push), `M5-05` (hosted Linux `ext4` CI on final candidate SHA; `gh` CLI unauthenticated locally).
 
 ## Artifacts in This Directory
 

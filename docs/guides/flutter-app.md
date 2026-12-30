@@ -49,6 +49,9 @@ When designing screens in Flutter, be aware of which endpoints run **out of the 
 | **Hybrid (Bus w/ Direct Node Fallback)** | `POST /v1/audio/transcribe`, `POST /v1/audio/synthesize`, `GET /v1/audio/voices` | Uses `bus.request(...)` if initialized; falls back cleanly to `AudioInputNode` / `AudioOutputNode` / `VoiceRegistry`. |
 | **Requires Brain / Bus / Bridge** | `/v1/notifications*`, `/v1/autonomy/status`, `WS /v1/audio/ws`, `/studio/voice/speakers*`, `/v1/devices*`, `WS /v1/synapse/ws`, `/v1/synapse/webrtc/offer` | Returns HTTP `503` (or WS close `1011`) if `brain` / `bus` / `device_bridge` / `synapse_gateway` is not booted on the server. |
 
+> [!WARNING]
+> **Pure-Rust Standalone Route Governance (Pending Owner Sign-off):** In the standalone pure-Rust `hbllm-node` runtime, several legacy UI/SaaS paths listed in this guide (`/studio/voice/speakers*`, `/studio/canvas*`, `/studio/audio*`, `/studio/sensory*`, `/studio/motion*`, `/studio/multimodal/ws`, `/v1/notifications*`) are classified as `RETIRED_NON_CORE_410` with `OWNER_REVIEW_REQUIRED` (`0/103` owner-signed) in [`reports/m1-m5-closure/route-dispositions.tsv`](../../reports/m1-m5-closure/route-dispositions.tsv). Do not build new mobile client dependencies on those paths until the product owner signs off on `KEEP`/`IMPLEMENT_NATIVE`/`ALIAS`/`RETIRE`.
+
 ---
 
 ## 2. Authentication, JWT Contract & Multi-Tenant Roles
