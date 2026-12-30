@@ -1007,7 +1007,7 @@ fn non_math_active_capabilities_sandbox_workspace_world_multimodal_agents_and_mo
         "t_sim",
         "ws_sim",
         "alice",
-        &sim_dir.join("ws.snap"),
+        sim_dir.join("ws.snap"),
         vec![],
         &BTreeSet::new(),
     )
