@@ -587,6 +587,34 @@ def test_hb137_predictive_reality_honest_confidence_and_real_disagreement() -> N
     assert set(report.conflicting_predictors) == {"predictor_a", "predictor_b"}
 
 
+def test_predictive_reality_does_not_conflate_action_ids_with_int_feature_beliefs() -> None:
+    """Numeric motor action IDs (e.g. '2', '3') must never inherit lethal beliefs from int feature keys."""
+    from hbllm.hcir.world.causal.transition_kb import TransitionKnowledgeBase, TransitionOutcome
+    from hbllm.hcir.world.predictive_reality import PredictiveRealityModel
+    from hbllm.hcir.world.world_state_snapshot import WorldStateSnapshot
+
+    kb = TransitionKnowledgeBase()
+    for _ in range(4):
+        kb.record_outcome(2, TransitionOutcome.TERMINAL_FAIL, scope="feature")
+        kb.record_outcome(3, TransitionOutcome.TRAVERSED, scope="feature")
+    kb.record_outcome("open_valve", TransitionOutcome.TRAVERSED, scope="feature")
+
+    model = PredictiveRealityModel()
+    snap = WorldStateSnapshot(world_id="w_pred_ns")
+
+    # Action IDs "2" and 2 must remain unknown_unseen instead of colliding with feature 2
+    for action_id in ("2", "3", 2):
+        pred = model.predict(snap, action_id, transition_kb=kb)  # type: ignore[arg-type]
+        assert pred.predicted_state["prediction_status"] == "unknown_unseen"
+        assert "lethal_prob" not in pred.predicted_state
+        assert pred.confidence < 0.5
+
+    # Named string intent lookup continues to resolve cleanly
+    named = model.predict(snap, "open_valve", transition_kb=kb)
+    assert named.predicted_state["prediction_status"] == "grounded"
+    assert named.predicted_state["traversability_posterior"] > 0.5
+
+
 def test_hb138_world_state_interpreter_validates_nan_unknown_and_exports_confidence() -> None:
     """HB-138: Non-finite/unknown telemetry never gets nominal 0.95 confidence; exports preserve confidence & go to causal_predicates."""
     from hbllm.hcir.world.world_state_interpreter import WorldStateInterpreter

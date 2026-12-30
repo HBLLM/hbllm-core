@@ -180,14 +180,14 @@ class PredictiveRealityModel:
                 component_predictions["symbolic_rules"] = (rule_state, rule_conf)
                 predictors_used.append("symbolic_rules")
 
-            belief = transition_kb.get_belief(action_intent, scope="feature")
-            if belief is None and isinstance(action_intent, str):
-                try:
-                    parsed_act = int(action_intent)
-                except ValueError:
-                    parsed_act = None
-                if parsed_act is not None:
-                    belief = transition_kb.get_belief(parsed_act, scope="feature")
+            # Do not coerce numeric action ID strings (e.g. "2") to int feature keys;
+            # integer keys in TransitionKnowledgeBase._feature_beliefs represent visual/cell
+            # features, not motor actions.
+            belief = (
+                transition_kb.get_belief(action_intent, scope="feature")
+                if isinstance(action_intent, str)
+                else None
+            )
 
             if belief is not None and belief.total_observations() > 0.0:
                 post = belief.dirichlet_posterior()
