@@ -147,6 +147,64 @@ pub struct WorkspaceOperationalState {
     pub session_history: BTreeMap<String, Vec<serde_json::Value>>,
     #[serde(default, alias = "task_observations")]
     pub verified_outcomes: BTreeMap<String, VerifiedOutcomeRecord>,
+    /// Persistent multilingual `hcir_cognition::DialogueState` per `session_id` (bounded LRU).
+    #[serde(default)]
+    pub dialogue_states: BTreeMap<String, hbllm_hcir_cognition::DialogueState>,
+    /// True LRU recency order for `dialogue_states` / `pending_actions` (oldest at front, MRU at back).
+    #[serde(default)]
+    pub dialogue_session_order: Vec<String>,
+    /// Active slot-filling action drafts per `session_id`.
+    #[serde(default)]
+    pub pending_actions: BTreeMap<String, PendingActionDraft>,
+    /// Workspace-trained `hcir_cognition::ConstructionGrammar` (anti-unified & Pattern F).
+    /// NOTE: Transitional operational-state storage; future migration targets typed `ConstructionNode`s
+    /// inside `TieredWorkspace` (`AGENTS.md` §1.9).
+    #[serde(default)]
+    pub construction_grammar: hbllm_hcir_cognition::ConstructionGrammar,
+    /// Optional metadata per learned `ConstructionTemplate::id`.
+    #[serde(default)]
+    pub construction_meta: BTreeMap<String, LearnedConstructionMeta>,
+    /// Zero-hardcoding non-self-reinforcing `(utterance <-> verified_response)` memory
+    /// with unsupervised IDF/BM25 stopword discovery and LCS variable template induction.
+    #[serde(default)]
+    pub experience_memory: hbllm_hcir_cognition::ExperienceMemory,
+}
+
+/// Language-blind active action draft tracking required/optional slots across turns.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PendingActionDraft {
+    pub action_id: String,
+    pub template_id: String,
+    pub intent: String,
+    pub capability: String,
+    pub language_tag: String,
+    #[serde(default)]
+    pub slots: BTreeMap<String, String>,
+    #[serde(default)]
+    pub required_slots: Vec<String>,
+    #[serde(default)]
+    pub optional_slots: Vec<String>,
+    #[serde(default)]
+    pub awaiting_confirmation: bool,
+    #[serde(default)]
+    pub status: String,
+}
+
+/// Metadata attached to a workspace-trained `hbllm_hcir_cognition::ConstructionTemplate`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LearnedConstructionMeta {
+    #[serde(default)]
+    pub intent: String,
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub exact_full_match: bool,
+    #[serde(default)]
+    pub example_count: u64,
+    #[serde(default)]
+    pub anti_unified_pattern: Vec<String>,
 }
 
 /// Receipt-verified external outcome ingested via `POST /v1/cognition/outcomes`.

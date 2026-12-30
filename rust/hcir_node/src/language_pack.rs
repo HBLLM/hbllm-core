@@ -3,8 +3,9 @@
 //! Zero Python, zero new Cargo dependencies, `#![forbid(unsafe_code)]`.
 //! - Fails closed on `eval_only: true`, unrecognized/rejected license tiers, or SHA-256 mismatch.
 //! - Honors `HBLLM_REQUIRE_PERMISSIVE_PACK=true` to refuse `sharealike` bundles in widget deployments.
-//! - Lazy-loads per-locale `lexical_index`, `concept_bridge`, and `constructions` behind a bounded
-//!   LRU/FIFO cache (`HBLLM_LANGUAGE_PACK_MAX_LOCALES`, default `8`) to preserve low RSS.
+//! - Lazy-loads per-locale `lexical_index`, `concept_bridge`, `constructions`, and
+//!   `dialogue_frames` behind a bounded LRU cache (`HBLLM_LANGUAGE_PACK_MAX_LOCALES`, default `8`)
+//!   to preserve low RSS. Zero hardcoded natural-language strings live in this module.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
@@ -12,13 +13,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use hbllm_hcir_codec::{normalize_language_tag, tokenize_with_spans, LexicalIndex};
-use hbllm_hcir_cognition::TemplatePart;
+use hbllm_hcir_cognition::{split_unicode_clauses, ConstructionTemplate, TemplatePart};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::sha256;
 
 const DEFAULT_MAX_CACHED_LOCALES: usize = 8;
-const MAX_EXPANSION_TERMS: usize = 16;
+const MAX_EXPANSION_TERMS: usize = 20;
 
 fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -59,6 +60,10 @@ struct PackManifest {
     #[serde(default)]
     locales: Vec<String>,
     #[serde(default)]
+    default_locale: Option<String>,
+    #[serde(default)]
+    script_default_locales: BTreeMap<String, String>,
+    #[serde(default)]
     files: Vec<PackFileEntry>,
 }
 
@@ -85,6 +90,8 @@ struct PackTemplate {
     intent: String,
     #[serde(default)]
     domain: String,
+    #[serde(default)]
+    exact_full_match: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -93,11 +100,40 @@ struct ConstructionsFile {
     templates: Vec<PackTemplate>,
 }
 
+/// Declarative action slot specification loaded from `dialogue_frames.<lang>.json`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ActionSpec {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub required_slots: Vec<String>,
+    #[serde(default)]
+    pub optional_slots: Vec<String>,
+}
+
+/// Declarative per-locale dialogue realization frames & polite wrappers (`CC0-1.0`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DialogueFramesDoc {
+    #[serde(default)]
+    pub language_tag: String,
+    #[serde(default)]
+    pub polite_wrappers: Vec<String>,
+    #[serde(default)]
+    pub action_labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub slot_labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub frames: BTreeMap<String, String>,
+    #[serde(default)]
+    pub action_specs: BTreeMap<String, ActionSpec>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct LocalePackData {
     lexical: Option<LexicalIndex>,
     bridge: BTreeMap<String, Vec<BridgeTarget>>,
     templates: Vec<PackTemplate>,
+    dialogue_frames: Option<DialogueFramesDoc>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -107,6 +143,7 @@ pub struct MatchedIntent {
     pub intent: String,
     pub domain: String,
     pub bindings: BTreeMap<String, String>,
+    pub exact_full_match: bool,
 }
 
 /// Verified, lazy-loaded multilingual pack store with bounded per-locale caching.
@@ -115,6 +152,8 @@ pub struct LanguagePackStore {
     pack_version: String,
     license_tier: String,
     available_locales: BTreeSet<String>,
+    default_locale: Option<String>,
+    script_default_locales: BTreeMap<String, String>,
     file_hashes: HashMap<String, String>,
     cldr_locale_count: usize,
     max_cached_locales: usize,
@@ -190,12 +229,32 @@ impl LanguagePackStore {
             .map(|l| normalize_language_tag(&l))
             .filter(|l| !l.is_empty())
             .collect();
+        let default_locale = manifest
+            .default_locale
+            .as_deref()
+            .map(normalize_language_tag)
+            .filter(|l| !l.is_empty() && available_locales.contains(l))
+            .or_else(|| {
+                if available_locales.len() == 1 {
+                    available_locales.iter().next().cloned()
+                } else {
+                    None
+                }
+            });
+        let script_default_locales: BTreeMap<String, String> = manifest
+            .script_default_locales
+            .into_iter()
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), normalize_language_tag(&v)))
+            .filter(|(k, v)| !k.is_empty() && available_locales.contains(v))
+            .collect();
 
         Ok(Self {
             root_dir,
             pack_version: manifest.pack_version,
             license_tier: manifest.license_tier,
             available_locales,
+            default_locale,
+            script_default_locales,
             file_hashes,
             cldr_locale_count,
             max_cached_locales: max_cached_locales.max(1),
@@ -242,10 +301,10 @@ impl LanguagePackStore {
             .map_err(|e| format!("utf8 error reading {rel}: {e}"))
     }
 
-    fn load_locale(&self, lang: &str) -> Option<LocalePackData> {
+    fn load_locale(&self, lang: &str) -> Result<Option<LocalePackData>, String> {
         let key = normalize_language_tag(lang);
         if key.is_empty() {
-            return None;
+            return Ok(None);
         }
         // Try exact tag first (e.g. `zh-cn`), else primary subtag (e.g. `fr` from `fr-FR`).
         let resolved = if self.available_locales.contains(&key) {
@@ -254,10 +313,10 @@ impl LanguagePackStore {
             if self.available_locales.contains(primary) {
                 primary.to_string()
             } else {
-                return None;
+                return Ok(None);
             }
         } else {
-            return None;
+            return Ok(None);
         };
 
         {
@@ -265,28 +324,30 @@ impl LanguagePackStore {
             if let Some(hit) = guard.0.get(&resolved).cloned() {
                 guard.1.retain(|k| k != &resolved);
                 guard.1.push_back(resolved);
-                return Some(hit);
+                return Ok(Some(hit));
             }
         }
 
         let mut data = LocalePackData::default();
-        if let Ok(Some(raw)) = self.read_verified_string(&format!("lexical_index.{resolved}.json"))
-        {
-            if let Ok(idx) = serde_json::from_str::<LexicalIndex>(&raw) {
-                data.lexical = Some(idx);
-            }
+        if let Some(raw) = self.read_verified_string(&format!("lexical_index.{resolved}.json"))? {
+            let idx = serde_json::from_str::<LexicalIndex>(&raw)
+                .map_err(|e| format!("parse lexical_index.{resolved}.json: {e}"))?;
+            data.lexical = Some(idx);
         }
-        if let Ok(Some(raw)) = self.read_verified_string(&format!("concept_bridge.{resolved}.json"))
-        {
-            if let Ok(bf) = serde_json::from_str::<BridgeFile>(&raw) {
-                data.bridge = bf.entries;
-            }
+        if let Some(raw) = self.read_verified_string(&format!("concept_bridge.{resolved}.json"))? {
+            let bf = serde_json::from_str::<BridgeFile>(&raw)
+                .map_err(|e| format!("parse concept_bridge.{resolved}.json: {e}"))?;
+            data.bridge = bf.entries;
         }
-        if let Ok(Some(raw)) = self.read_verified_string(&format!("constructions.{resolved}.json"))
-        {
-            if let Ok(cf) = serde_json::from_str::<ConstructionsFile>(&raw) {
-                data.templates = cf.templates;
-            }
+        if let Some(raw) = self.read_verified_string(&format!("constructions.{resolved}.json"))? {
+            let cf = serde_json::from_str::<ConstructionsFile>(&raw)
+                .map_err(|e| format!("parse constructions.{resolved}.json: {e}"))?;
+            data.templates = cf.templates;
+        }
+        if let Some(raw) = self.read_verified_string(&format!("dialogue_frames.{resolved}.json"))? {
+            let df = serde_json::from_str::<DialogueFramesDoc>(&raw)
+                .map_err(|e| format!("parse dialogue_frames.{resolved}.json: {e}"))?;
+            data.dialogue_frames = Some(df);
         }
 
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -298,13 +359,213 @@ impl LanguagePackStore {
         guard.1.retain(|k| k != &resolved);
         guard.1.push_back(resolved.clone());
         guard.0.insert(resolved, data.clone());
-        Some(data)
+        Ok(Some(data))
     }
 
-    /// Expand query tokens using verified `concept_bridge` + `LexicalIndex` (cross-lingual & lemmas).
-    pub fn expand_terms(&self, lang: &str, stimulus: &str) -> Vec<String> {
-        let Some(data) = self.load_locale(lang) else {
+    pub fn dialogue_frames_checked(&self, lang: &str) -> Result<Option<DialogueFramesDoc>, String> {
+        Ok(self.load_locale(lang)?.and_then(|d| d.dialogue_frames))
+    }
+
+    pub fn dialogue_frames(&self, lang: &str) -> Option<DialogueFramesDoc> {
+        self.dialogue_frames_checked(lang).ok().flatten()
+    }
+
+    pub fn polite_wrappers_checked(&self, lang: &str) -> Result<Vec<String>, String> {
+        Ok(self
+            .dialogue_frames_checked(lang)?
+            .map(|d| d.polite_wrappers)
+            .unwrap_or_default())
+    }
+
+    pub fn polite_wrappers(&self, lang: &str) -> Vec<String> {
+        self.polite_wrappers_checked(lang).unwrap_or_default()
+    }
+
+    /// Manifest-declared default fallback locale (zero hardcoded locale literal in Rust).
+    pub fn default_locale(&self) -> Option<&str> {
+        self.default_locale.as_deref()
+    }
+
+    /// Manifest-declared Unicode script -> default locale mapping (zero hardcoded table in Rust).
+    pub fn infer_locale_for_script(&self, script_name: &str) -> Option<&str> {
+        self.script_default_locales
+            .get(&script_name.trim().to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    /// Render a named frame template from `dialogue_frames.<lang>.json`
+    /// (falls back only to manifest-declared `default_locale`).
+    pub fn render_frame_checked(
+        &self,
+        lang: &str,
+        frame_key: &str,
+        vars: &[(&str, &str)],
+    ) -> Result<Option<String>, String> {
+        let mut tmpl = self
+            .dialogue_frames_checked(lang)?
+            .and_then(|d| d.frames.get(frame_key).cloned());
+        if tmpl.is_none() {
+            if let Some(def) = self.default_locale.as_deref() {
+                if normalize_language_tag(lang) != def {
+                    tmpl = self
+                        .dialogue_frames_checked(def)?
+                        .and_then(|d| d.frames.get(frame_key).cloned());
+                }
+            }
+        }
+        let Some(mut out) = tmpl else {
+            return Ok(None);
+        };
+        for (k, v) in vars {
+            out = out.replace(&format!("{{{k}}}"), v);
+        }
+        Ok(Some(out))
+    }
+
+    pub fn render_frame(
+        &self,
+        lang: &str,
+        frame_key: &str,
+        vars: &[(&str, &str)],
+    ) -> Option<String> {
+        self.render_frame_checked(lang, frame_key, vars)
+            .ok()
+            .flatten()
+    }
+
+    pub fn action_spec_checked(
+        &self,
+        lang: &str,
+        capability: &str,
+    ) -> Result<Option<ActionSpec>, String> {
+        if let Some(spec) = self
+            .dialogue_frames_checked(lang)?
+            .and_then(|d| d.action_specs.get(capability).cloned())
+        {
+            return Ok(Some(spec));
+        }
+        if let Some(def) = self.default_locale.as_deref() {
+            if normalize_language_tag(lang) != def {
+                return Ok(self
+                    .dialogue_frames_checked(def)?
+                    .and_then(|d| d.action_specs.get(capability).cloned()));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn action_spec(&self, lang: &str, capability: &str) -> Option<ActionSpec> {
+        self.action_spec_checked(lang, capability).ok().flatten()
+    }
+
+    pub fn action_label_checked(
+        &self,
+        lang: &str,
+        capability: &str,
+    ) -> Result<Option<String>, String> {
+        if let Some(lbl) = self
+            .dialogue_frames_checked(lang)?
+            .and_then(|d| d.action_labels.get(capability).cloned())
+        {
+            return Ok(Some(lbl));
+        }
+        Ok(self.action_spec_checked(lang, capability)?.map(|s| s.label))
+    }
+
+    pub fn action_label(&self, lang: &str, capability: &str) -> Option<String> {
+        self.action_label_checked(lang, capability).ok().flatten()
+    }
+
+    pub fn slot_label_checked(&self, lang: &str, slot: &str) -> Result<Option<String>, String> {
+        if let Some(lbl) = self
+            .dialogue_frames_checked(lang)?
+            .and_then(|d| d.slot_labels.get(slot).cloned())
+        {
+            return Ok(Some(lbl));
+        }
+        if let Some(def) = self.default_locale.as_deref() {
+            if normalize_language_tag(lang) != def {
+                return Ok(self
+                    .dialogue_frames_checked(def)?
+                    .and_then(|d| d.slot_labels.get(slot).cloned()));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn slot_label(&self, lang: &str, slot: &str) -> Option<String> {
+        self.slot_label_checked(lang, slot).ok().flatten()
+    }
+
+    /// Strip leading/trailing declarative polite wrappers from normalized word tokens.
+    pub fn strip_polite_tokens_checked(
+        &self,
+        lang: &str,
+        tokens: &[String],
+    ) -> Result<Vec<String>, String> {
+        let wrappers = self.polite_wrappers_checked(lang)?;
+        if wrappers.is_empty() || tokens.is_empty() {
+            return Ok(tokens.to_vec());
+        }
+        let wrapper_seqs: Vec<Vec<String>> = wrappers
+            .iter()
+            .map(|w| {
+                tokenize_with_spans(w)
+                    .into_iter()
+                    .filter(|t| t.is_word && !t.normalized.is_empty())
+                    .map(|t| t.normalized)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|seq| !seq.is_empty())
+            .collect();
+        let mut slice = tokens;
+        for _ in 0..2 {
+            let mut changed = false;
+            for seq in &wrapper_seqs {
+                if slice.len() > seq.len() && slice.starts_with(seq.as_slice()) {
+                    slice = &slice[seq.len()..];
+                    changed = true;
+                    break;
+                }
+                if slice.len() > seq.len() && slice.ends_with(seq.as_slice()) {
+                    slice = &slice[..slice.len() - seq.len()];
+                    changed = true;
+                    break;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        Ok(slice.to_vec())
+    }
+
+    pub fn strip_polite_tokens(&self, lang: &str, tokens: &[String]) -> Vec<String> {
+        self.strip_polite_tokens_checked(lang, tokens)
+            .unwrap_or_else(|_| tokens.to_vec())
+    }
+
+    /// Convert loaded locale templates into `hcir_cognition::ConstructionTemplate` records.
+    pub fn templates_as_cognition(&self, lang: &str) -> Vec<ConstructionTemplate> {
+        let Ok(Some(data)) = self.load_locale(lang) else {
             return Vec::new();
+        };
+        let norm_lang = normalize_language_tag(lang);
+        data.templates
+            .into_iter()
+            .map(|t| ConstructionTemplate {
+                id: t.id,
+                language_tag: norm_lang.clone(),
+                parts: t.parts,
+                target_capability: t.target_capability,
+            })
+            .collect()
+    }
+
+    /// Expand query tokens using verified `concept_bridge` + `LexicalIndex` (fail-closed on tamper/parse error).
+    pub fn expand_terms_checked(&self, lang: &str, stimulus: &str) -> Result<Vec<String>, String> {
+        let Some(data) = self.load_locale(lang)? else {
+            return Ok(Vec::new());
         };
         let norm_lang = normalize_language_tag(lang);
         let words: Vec<String> = tokenize_with_spans(stimulus)
@@ -312,7 +573,7 @@ impl LanguagePackStore {
             .filter(|t| t.is_word && !t.normalized.is_empty())
             .map(|t| t.normalized)
             .collect();
-        // Also retain whitespace-delimited tokens preserving internal hyphens/apostrophes
+        // Retain whitespace-delimited tokens preserving internal hyphens/apostrophes
         // (e.g. Sinhala "වයි-ෆයි", "check-in", "wi-fi") so concept_bridge keys match verbatim.
         let raw_tokens: Vec<String> = stimulus
             .split_whitespace()
@@ -338,7 +599,7 @@ impl LanguagePackStore {
             }
         };
 
-        // Check hyphenated/raw tokens first (highest specificity, e.g. "වයි-ෆයි" -> "wifi").
+        // 1. Hyphenated/raw tokens (highest specificity, e.g. "වයි-ෆයි" -> "wifi").
         for rt in &raw_tokens {
             if rt.contains('-') || rt.contains('\'') {
                 if let Some(targets) = data.bridge.get(rt) {
@@ -358,7 +619,19 @@ impl LanguagePackStore {
             }
         }
 
-        // Check bigrams next (e.g., multi-word concepts like "petit déjeuner", "காலை உணவு").
+        // 2. Trigrams (e.g., 3-word Wikidata aliases like "ආරෝග්යශාලා හෙවත් රෝහල්" -> "hospital").
+        for tri in words.windows(3) {
+            let tg = format!("{} {} {}", tri[0], tri[1], tri[2]);
+            if let Some(targets) = data.bridge.get(&tg) {
+                for bt in targets.iter().take(2) {
+                    if bt.confidence >= 0.5 {
+                        push_term(&mut out, &mut seen, &bt.target);
+                    }
+                }
+            }
+        }
+
+        // 3. Bigrams (e.g., "petit déjeuner", "காலை உணவு").
         for pair in words.windows(2) {
             let bg = format!("{} {}", pair[0], pair[1]);
             if let Some(targets) = data.bridge.get(&bg) {
@@ -370,6 +643,7 @@ impl LanguagePackStore {
             }
         }
 
+        // 4. Unigrams + morphological lemmas/synonyms/transliterations.
         for w in &words {
             if let Some(targets) = data.bridge.get(w) {
                 for bt in targets.iter().take(3) {
@@ -395,31 +669,29 @@ impl LanguagePackStore {
                 break;
             }
         }
-        out
+        Ok(out)
     }
 
-    /// Match normalized stimulus tokens against loaded `ConstructionTemplate` patterns.
-    pub fn match_construction(&self, lang: &str, stimulus: &str) -> Option<MatchedIntent> {
-        let data = self.load_locale(lang)?;
-        if data.templates.is_empty() {
-            return None;
-        }
-        let tokens: Vec<String> = tokenize_with_spans(stimulus)
-            .into_iter()
-            .filter(|t| t.is_word && !t.normalized.is_empty())
-            .map(|t| t.normalized)
-            .collect();
+    pub fn expand_terms(&self, lang: &str, stimulus: &str) -> Vec<String> {
+        self.expand_terms_checked(lang, stimulus)
+            .unwrap_or_default()
+    }
+
+    fn match_tokens_against(
+        templates: &[PackTemplate],
+        tokens: &[String],
+    ) -> Option<MatchedIntent> {
         if tokens.is_empty() {
             return None;
         }
-
-        let mut best: Option<(usize, MatchedIntent)> = None;
-        for tmpl in &data.templates {
+        let mut best: Option<(usize, u8, MatchedIntent)> = None;
+        for tmpl in templates {
             if tmpl.parts.len() != tokens.len() {
                 continue;
             }
             let mut matched = true;
             let mut lit_count = 0usize;
+            let mut has_slot = false;
             let mut bindings = BTreeMap::new();
             for (part, tok) in tmpl.parts.iter().zip(tokens.iter()) {
                 match part {
@@ -432,25 +704,93 @@ impl LanguagePackStore {
                         }
                     }
                     TemplatePart::Slot { name } => {
+                        has_slot = true;
                         bindings.insert(name.clone(), tok.clone());
                     }
                 }
             }
-            // Require >= 2 literal tokens (prevents 1-word query noise like "price" -> "takeaway_order").
-            if matched && lit_count >= 2 {
+            if !matched {
+                continue;
+            }
+            // - Exact full-match dialogue acts (`exact_full_match: true`, no slots) allow 1 literal.
+            // - Declarative `action.*` slotted templates allow 1 literal + slot (e.g. `book <target>`).
+            // - All general MASSIVE templates require >= 2 literals to block 1-word query noise.
+            let allowed = if (tmpl.exact_full_match && !has_slot)
+                || (has_slot && tmpl.target_capability.starts_with("action."))
+            {
+                lit_count >= 1
+            } else {
+                lit_count >= 2
+            };
+            if allowed {
+                let specificity_rank = u8::from(tmpl.exact_full_match)
+                    + u8::from(tmpl.target_capability.starts_with("action."));
                 let candidate = MatchedIntent {
                     template_id: tmpl.id.clone(),
                     target_capability: tmpl.target_capability.clone(),
                     intent: tmpl.intent.clone(),
                     domain: tmpl.domain.clone(),
                     bindings,
+                    exact_full_match: tmpl.exact_full_match,
                 };
-                if best.as_ref().is_none_or(|(b_lits, _)| lit_count > *b_lits) {
-                    best = Some((lit_count, candidate));
+                if best.as_ref().is_none_or(|(b_lits, b_rank, _)| {
+                    (lit_count, specificity_rank) > (*b_lits, *b_rank)
+                }) {
+                    best = Some((lit_count, specificity_rank, candidate));
                 }
             }
         }
-        best.map(|(_, m)| m)
+        best.map(|(_, _, m)| m)
+    }
+
+    /// Match normalized stimulus tokens (and wrapper-stripped tokens) fail-closed on tamper/parse error.
+    pub fn match_construction_checked(
+        &self,
+        lang: &str,
+        stimulus: &str,
+    ) -> Result<Option<MatchedIntent>, String> {
+        let Some(data) = self.load_locale(lang)? else {
+            return Ok(None);
+        };
+        if data.templates.is_empty() {
+            return Ok(None);
+        }
+        let tokens: Vec<String> = tokenize_with_spans(stimulus)
+            .into_iter()
+            .filter(|t| t.is_word && !t.normalized.is_empty())
+            .map(|t| t.normalized)
+            .collect();
+        if let Some(hit) = Self::match_tokens_against(&data.templates, &tokens) {
+            return Ok(Some(hit));
+        }
+        let stripped = self.strip_polite_tokens_checked(lang, &tokens)?;
+        if stripped != tokens {
+            if let Some(hit) = Self::match_tokens_against(&data.templates, &stripped) {
+                return Ok(Some(hit));
+            }
+        }
+        // Clause-level fallback (e.g. `"Hi, how are you?"` -> clause `["hi"]`).
+        let clauses = split_unicode_clauses(stimulus);
+        if clauses.len() > 1 {
+            for cl in clauses {
+                if let Some(hit) = Self::match_tokens_against(&data.templates, &cl) {
+                    return Ok(Some(hit));
+                }
+                let cl_stripped = self.strip_polite_tokens_checked(lang, &cl)?;
+                if cl_stripped != cl {
+                    if let Some(hit) = Self::match_tokens_against(&data.templates, &cl_stripped) {
+                        return Ok(Some(hit));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn match_construction(&self, lang: &str, stimulus: &str) -> Option<MatchedIntent> {
+        self.match_construction_checked(lang, stimulus)
+            .ok()
+            .flatten()
     }
 
     /// Non-sensitive summary for `GET /v1/health`.
@@ -483,24 +823,27 @@ mod tests {
     }
 
     #[test]
-    fn loads_verified_pack_expands_bridge_and_matches_template() {
+    fn loads_verified_pack_expands_trigrams_dialogue_acts_and_frames() {
         let tmp = std::env::temp_dir().join(format!("hbllm_pack_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
         let lex_json = r#"{"entries":[{"language_tag":"fr","surface_normalized":"chambres","senses":[{"language_tag":"fr","surface_normalized":"chambres","sense_id":"s1","symbol_id":"lemma:fr:chambre","inflection_of":"chambre"}]}],"profiles":{},"audit_log":[]}"#;
-        let br_json = r#"{"language_tag":"fr","license_tier":"permissive","entries":{"tarif":[{"target":"price","confidence":0.92}],"check-in":[{"target":"arrival","confidence":0.95}]}}"#;
-        let cxn_json = r#"{"language_tag":"fr","license_tier":"permissive","templates":[{"id":"cxn:1","language_tag":"fr","parts":[{"kind":"literal","token":"bonjour"},{"kind":"slot","name":"person"}],"target_capability":"massive.greet","intent":"greet","domain":"general"},{"id":"cxn:2","language_tag":"fr","parts":[{"kind":"literal","token":"bonjour"},{"kind":"literal","token":"mon"},{"kind":"slot","name":"person"}],"target_capability":"massive.greet","intent":"greet","domain":"general"}]}"#;
+        let br_json = r#"{"language_tag":"fr","license_tier":"permissive","entries":{"tarif":[{"target":"price","confidence":0.92}],"check-in":[{"target":"arrival","confidence":0.95}],"grand hotel spa":[{"target":"resort","confidence":0.94}]}}"#;
+        let cxn_json = r#"{"language_tag":"fr","license_tier":"permissive","templates":[{"id":"cxn:1","language_tag":"fr","parts":[{"kind":"literal","token":"bonjour"},{"kind":"slot","name":"person"}],"target_capability":"massive.greet","intent":"greet","domain":"general"},{"id":"dlg:1","language_tag":"fr","parts":[{"kind":"literal","token":"bonjour"}],"target_capability":"dialogue.greet","intent":"greet","domain":"general","exact_full_match":true},{"id":"act:1","language_tag":"fr","parts":[{"kind":"literal","token":"réserver"},{"kind":"slot","name":"target"}],"target_capability":"action.booking_request","intent":"booking_request","domain":"commerce"},{"id":"cxn:2","language_tag":"fr","parts":[{"kind":"literal","token":"bonjour"},{"kind":"literal","token":"mon"},{"kind":"slot","name":"person"}],"target_capability":"massive.greet","intent":"greet","domain":"general"}]}"#;
+        let df_json = r#"{"language_tag":"fr","license_tier":"permissive","spdx_license":"CC0-1.0","polite_wrappers":["s'il vous plaît","je voudrais"],"action_labels":{"action.booking_request":"demande de réservation"},"slot_labels":{"date":"date","quantity":"quantité"},"frames":{"greet":"Bonjour !","clarify_slot":"Pour {action}, précisez : {missing_slots}."},"action_specs":{"action.booking_request":{"label":"booking request","required_slots":["date","quantity"],"optional_slots":["target"]}}}"#;
+
         let f1 = write_with_sha(&tmp, "lexical_index.fr.json", lex_json, "permissive");
         let f2 = write_with_sha(&tmp, "concept_bridge.fr.json", br_json, "permissive");
         let f3 = write_with_sha(&tmp, "constructions.fr.json", cxn_json, "permissive");
+        let f4 = write_with_sha(&tmp, "dialogue_frames.fr.json", df_json, "permissive");
 
         let manifest = serde_json::json!({
             "pack_version": "v1-test",
             "license_tier": "permissive",
             "eval_only": false,
             "locales": ["fr"],
-            "files": [f1, f2, f3]
+            "files": [f1, f2, f3, f4]
         });
         fs::write(
             tmp.join("manifest.json"),
@@ -509,13 +852,40 @@ mod tests {
         .unwrap();
 
         let store = LanguagePackStore::open(&tmp, 4, true).unwrap();
-        let expanded = store.expand_terms("fr", "tarif chambres check-in?");
+        let expanded = store.expand_terms("fr", "tarif chambres check-in grand hotel spa?");
         assert!(expanded.contains(&"price".to_string()));
         assert!(expanded.contains(&"chambre".to_string()));
         assert!(expanded.contains(&"arrival".to_string()));
-        // Single-literal template must NOT fire (prevents 1-word false positives).
+        assert!(expanded.contains(&"resort".to_string()));
+
+        // General 1-literal template still blocked (prevents 1-word MASSIVE noise).
         assert!(store.match_construction("fr", "Bonjour Amaya").is_none());
-        // Multi-literal template (>= 2 literal tokens) matches cleanly with slot binding.
+        // Exact-full-match dialogue act matches cleanly on single token.
+        let dlg = store.match_construction("fr", "Bonjour!").unwrap();
+        assert_eq!(dlg.target_capability, "dialogue.greet");
+        assert!(dlg.exact_full_match);
+        // Declarative action.* template matches with polite wrapper stripped!
+        let act = store
+            .match_construction("fr", "je voudrais réserver suite")
+            .unwrap();
+        assert_eq!(act.target_capability, "action.booking_request");
+        assert_eq!(
+            act.bindings.get("target").map(String::as_str),
+            Some("suite")
+        );
+        // Declarative frame realization.
+        assert_eq!(
+            store.render_frame(
+                "fr",
+                "clarify_slot",
+                &[
+                    ("action", "demande de réservation"),
+                    ("missing_slots", "date")
+                ]
+            ),
+            Some("Pour demande de réservation, précisez : date.".to_string())
+        );
+        // Multi-literal template (>= 2 literal tokens) matches cleanly.
         let matched = store.match_construction("fr", "Bonjour mon Amaya").unwrap();
         assert_eq!(matched.intent, "greet");
         assert_eq!(
@@ -523,11 +893,26 @@ mod tests {
             Some("amaya")
         );
 
-        // Tamper detection fails closed
+        // Tamper detection on dialogue_frames.fr.json fails closed at runtime without caching empty data.
+        let store_df = LanguagePackStore::open(&tmp, 4, true).unwrap();
+        fs::write(tmp.join("dialogue_frames.fr.json"), "{}").unwrap();
+        assert!(store_df.dialogue_frames_checked("fr").is_err());
+        assert!(store_df.expand_terms_checked("fr", "tarif").is_err());
+        assert_eq!(
+            store_df
+                .cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+                .len(),
+            0
+        );
+
+        // Tamper detection fails closed at open time.
         fs::write(tmp.join("concept_bridge.fr.json"), "{}").unwrap();
         assert!(LanguagePackStore::open(&tmp, 4, true).is_err());
 
-        // eval_only=true fails closed
+        // eval_only=true fails closed.
         let eval_mf = serde_json::json!({"pack_version": "ev", "license_tier": "permissive", "eval_only": true, "locales": [], "files": []});
         fs::write(
             tmp.join("manifest.json"),

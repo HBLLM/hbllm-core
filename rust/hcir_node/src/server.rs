@@ -148,6 +148,78 @@ pub fn route_catalog() -> Vec<RouteDescriptor> {
         },
         RouteDescriptor {
             method: "POST",
+            path: "/v1/learning/teach-construction",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Teach ConstructionGrammar templates directly or via anti_unify_tokens",
+        },
+        RouteDescriptor {
+            method: "GET",
+            path: "/v1/learning/constructions",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "List workspace-learned ConstructionGrammar templates",
+        },
+        RouteDescriptor {
+            method: "POST",
+            path: "/v1/learning/trace",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Verify and persist an ISA v2 instruction_trace node",
+        },
+        RouteDescriptor {
+            method: "POST",
+            path: "/v1/learning/promote-skill",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Promote a provisional skill_candidate with optimistic generation CAS",
+        },
+        RouteDescriptor {
+            method: "POST",
+            path: "/v1/learning/fold-trace",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Fold an ISA v2 trace using active promoted skill nodes",
+        },
+        RouteDescriptor {
+            method: "POST",
+            path: "/v1/learning/resolve-unknown",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Run Pattern F 4-step ConstructionGrammar unknown-span resolution",
+        },
+        RouteDescriptor {
+            method: "POST",
+            path: "/v1/learning/teach-reply",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Admit verified (utterance, response) pair into ExperienceMemory",
+        },
+        RouteDescriptor {
+            method: "POST",
+            path: "/v1/learning/consolidate-experience",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Induce variable-length LCS templates from verified ExperienceMemory",
+        },
+        RouteDescriptor {
+            method: "POST",
+            path: "/v1/learning/experience-feedback",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Record positive/negative feedback on a learned experience episode",
+        },
+        RouteDescriptor {
+            method: "POST",
             path: "/v1/tasks/propose",
             auth_required: true,
             admin_only: false,
@@ -2247,6 +2319,283 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
             };
             let reply =
                 crate::cognition_api::handle_cognition_outcome(state, &grant, &payload, now_ms());
+            write_raw(
+                &mut stream,
+                reply.code,
+                reply.reason,
+                reply.content_type,
+                &reply.body,
+            )
+        }
+        ("POST", "/v1/learning/teach-construction") => {
+            let grant = match verify_auth(false) {
+                Ok(g) => g,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let payload = match parse_json_object(&body, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let reply = crate::learning_api::handle_teach_construction(state, &grant, &payload);
+            write_raw(
+                &mut stream,
+                reply.code,
+                reply.reason,
+                reply.content_type,
+                &reply.body,
+            )
+        }
+        ("GET", "/v1/learning/constructions") => {
+            let grant = match verify_auth(false) {
+                Ok(g) => g,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let reply = crate::learning_api::handle_list_constructions(state, &grant);
+            write_raw(
+                &mut stream,
+                reply.code,
+                reply.reason,
+                reply.content_type,
+                &reply.body,
+            )
+        }
+        ("POST", "/v1/learning/trace") => {
+            let grant = match verify_auth(false) {
+                Ok(g) => g,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let payload = match parse_json_object(&body, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let reply = crate::learning_api::handle_record_trace(state, &grant, &payload);
+            write_raw(
+                &mut stream,
+                reply.code,
+                reply.reason,
+                reply.content_type,
+                &reply.body,
+            )
+        }
+        ("POST", "/v1/learning/promote-skill") => {
+            let grant = match verify_auth(false) {
+                Ok(g) => g,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let payload = match parse_json_object(&body, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let reply = crate::learning_api::handle_promote_skill(state, &grant, &payload);
+            write_raw(
+                &mut stream,
+                reply.code,
+                reply.reason,
+                reply.content_type,
+                &reply.body,
+            )
+        }
+        ("POST", "/v1/learning/fold-trace") => {
+            let grant = match verify_auth(false) {
+                Ok(g) => g,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let payload = match parse_json_object(&body, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let reply = crate::learning_api::handle_fold_trace(state, &grant, &payload);
+            write_raw(
+                &mut stream,
+                reply.code,
+                reply.reason,
+                reply.content_type,
+                &reply.body,
+            )
+        }
+        ("POST", "/v1/learning/resolve-unknown") => {
+            let grant = match verify_auth(false) {
+                Ok(g) => g,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let payload = match parse_json_object(&body, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let reply = crate::learning_api::handle_resolve_unknown(state, &grant, &payload);
+            write_raw(
+                &mut stream,
+                reply.code,
+                reply.reason,
+                reply.content_type,
+                &reply.body,
+            )
+        }
+        ("POST", "/v1/learning/teach-reply") => {
+            let grant = match verify_auth(false) {
+                Ok(g) => g,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let payload = match parse_json_object(&body, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let reply = crate::learning_api::handle_teach_reply(state, &grant, &payload);
+            write_raw(
+                &mut stream,
+                reply.code,
+                reply.reason,
+                reply.content_type,
+                &reply.body,
+            )
+        }
+        ("POST", "/v1/learning/consolidate-experience") => {
+            let grant = match verify_auth(false) {
+                Ok(g) => g,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let payload = match parse_json_object(&body, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let reply = crate::learning_api::handle_consolidate_experience(state, &grant, &payload);
+            write_raw(
+                &mut stream,
+                reply.code,
+                reply.reason,
+                reply.content_type,
+                &reply.body,
+            )
+        }
+        ("POST", "/v1/learning/experience-feedback") => {
+            let grant = match verify_auth(false) {
+                Ok(g) => g,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let payload = match parse_json_object(&body, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let reply = crate::learning_api::handle_experience_feedback(state, &grant, &payload);
             write_raw(
                 &mut stream,
                 reply.code,

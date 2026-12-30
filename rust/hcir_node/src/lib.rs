@@ -14,6 +14,7 @@ pub mod ffi_bridge;
 pub mod hcir_handlers;
 pub mod language_pack;
 pub mod large_io;
+pub mod learning_api;
 pub mod mcp_handler;
 pub mod migration;
 pub mod network;

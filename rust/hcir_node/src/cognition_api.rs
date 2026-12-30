@@ -730,15 +730,32 @@ pub fn handle_cognition_propose(
         }
     }
 
-    let expanded_terms = state
-        .language_pack
-        .as_ref()
-        .map(|pack| pack.expand_terms(&ir.language_tag, stimulus))
-        .unwrap_or_default();
-    let matched_intent = state
-        .language_pack
-        .as_ref()
-        .and_then(|pack| pack.match_construction(&ir.language_tag, stimulus));
+    let expanded_terms = match state.language_pack.as_ref() {
+        Some(pack) => match pack.expand_terms_checked(&ir.language_tag, stimulus) {
+            Ok(terms) => terms,
+            Err(e) => {
+                return HttpReply::json(
+                    500,
+                    "Internal Server Error",
+                    &serde_json::json!({"error": format!("language_pack_integrity_error: {e}")}),
+                );
+            }
+        },
+        None => Vec::new(),
+    };
+    let matched_intent = match state.language_pack.as_ref() {
+        Some(pack) => match pack.match_construction_checked(&ir.language_tag, stimulus) {
+            Ok(m) => m,
+            Err(e) => {
+                return HttpReply::json(
+                    500,
+                    "Internal Server Error",
+                    &serde_json::json!({"error": format!("language_pack_integrity_error: {e}")}),
+                );
+            }
+        },
+        None => None,
+    };
     let ranking_query = if expanded_terms.is_empty() {
         stimulus.to_string()
     } else {

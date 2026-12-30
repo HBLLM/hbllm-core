@@ -389,10 +389,14 @@ pub fn dispatch_catalog_http_real_with_content_type(
                         // P1.2: If this exact idempotency_key was already answered in this session,
                         // return the frozen committed answer + response_plan EVEN if workspace
                         // evidence changed afterwards!
-                        let prior_hist = open_port(state, grant)
+                        let prior_ops = open_port(state, grant)
                             .ok()
                             .and_then(|p| p.read_operational().ok())
-                            .and_then(|ops| ops.session_history.get(session_id).cloned())
+                            .unwrap_or_default();
+                        let prior_hist = prior_ops
+                            .session_history
+                            .get(session_id)
+                            .cloned()
                             .unwrap_or_default();
                         if let Some(frozen) = prior_hist.iter().find(|e| {
                             e.get("idempotency_key").and_then(|v| v.as_str())
@@ -428,10 +432,81 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                 }),
                             );
                         }
+                        // Hydrate persistent DialogueState, PendingActionDraft & workspace ConstructionGrammar.
+                        let mut dialogue = prior_ops
+                            .dialogue_states
+                            .get(session_id)
+                            .cloned()
+                            .unwrap_or_else(DialogueState::new);
+                        let mut pending_action = prior_ops.pending_actions.get(session_id).cloned();
+                        let active_lang = crate::learning_api::resolve_chat_language(
+                            req.language_tag.as_deref(),
+                            dialogue.active_language.as_deref(),
+                            &req.text_query,
+                            state.language_pack.as_deref(),
+                        );
+                        let raw_words = crate::learning_api::word_tokens(&req.text_query);
+                        let stripped_words = match state.language_pack.as_ref() {
+                            Some(p) => {
+                                match p.strip_polite_tokens_checked(&active_lang, &raw_words) {
+                                    Ok(w) => w,
+                                    Err(e) => {
+                                        return HttpReply::json(
+                                            500,
+                                            "Internal Server Error",
+                                            &serde_json::json!({"error": format!("language_pack_integrity_error: {e}")}),
+                                        );
+                                    }
+                                }
+                            }
+                            None => raw_words.clone(),
+                        };
+
+                        // Construction matching priority: workspace-learned ConstructionGrammar wins over shared pack.
+                        let (matched_intent, mut matched_source) = if let Some(wm) =
+                            crate::learning_api::match_workspace_construction_clauses(
+                                &prior_ops.construction_grammar,
+                                &prior_ops.construction_meta,
+                                &active_lang,
+                                &req.text_query,
+                                &raw_words,
+                                &stripped_words,
+                            ) {
+                            (Some(wm), Some("workspace_construction_grammar"))
+                        } else if let Some(p) = state.language_pack.as_ref() {
+                            match p.match_construction_checked(&active_lang, &req.text_query) {
+                                Ok(Some(pm)) => (Some(pm), Some("language_pack")),
+                                Ok(None) => (None, None),
+                                Err(e) => {
+                                    return HttpReply::json(
+                                        500,
+                                        "Internal Server Error",
+                                        &serde_json::json!({"error": format!("language_pack_integrity_error: {e}")}),
+                                    );
+                                }
+                            }
+                        } else {
+                            (None, None)
+                        };
+                        let expanded_terms = match state.language_pack.as_ref() {
+                            Some(p) => {
+                                match p.expand_terms_checked(&active_lang, &req.text_query) {
+                                    Ok(t) => t,
+                                    Err(e) => {
+                                        return HttpReply::json(
+                                            500,
+                                            "Internal Server Error",
+                                            &serde_json::json!({"error": format!("language_pack_integrity_error: {e}")}),
+                                        );
+                                    }
+                                }
+                            }
+                            None => Vec::new(),
+                        };
+
                         // MM4/P1.2: synthesize grounded answer text from ACTIVE workspace claims &
                         // learned multimodal bindings via AnswerPlanner, with language-independent
-                        // multi-turn session referent continuity (prior turns in same request/session
-                        // supply context tokens ONLY when current non-empty query has 0 direct hits).
+                        // multi-turn session referent continuity and cross-lingual pack expansion.
                         let mut answer_text =
                             "I do not have sufficient grounded evidence to answer that."
                                 .to_string();
@@ -439,15 +514,31 @@ pub fn dispatch_catalog_http_real_with_content_type(
                         let mut context_resolved = false;
                         let mut resolved_referents: std::collections::BTreeSet<String> =
                             std::collections::BTreeSet::new();
+                        let mut matched_count = 0usize;
                         let mut uncertain_reference = false;
                         let mut topic_changed = false;
                         let mut correction_applied = false;
+                        let mut new_ambiguities: Vec<String> = Vec::new();
+                        let mut new_correction: Option<(String, String)> = None;
+                        let mut new_negation: Option<String> = None;
+                        let mut pending_delta: u8 = 0; // 0 = no change, 1 = set, 2 = clear
+                        let mut draft_status: Option<&'static str> = None;
+                        let mut matched_role_claims_out: Vec<RoleBoundClaim> = Vec::new();
                         let prior_hist_snapshot: Vec<serde_json::Value> = prior_hist.clone();
-                        let prev_referent: Option<String> = prior_hist_snapshot
-                            .last()
-                            .and_then(|h| h.get("resolved_referent"))
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
+                        let prev_referent: Option<String> = dialogue
+                            .resolve_referent("last_symbol")
+                            .map(str::to_string)
+                            .or_else(|| {
+                                prior_hist_snapshot
+                                    .last()
+                                    .and_then(|h| h.get("resolved_referent"))
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string)
+                            });
+                        let is_pure_dialogue_act = matched_intent.as_ref().is_some_and(|m| {
+                            m.target_capability.starts_with("dialogue.")
+                                || m.target_capability.starts_with("action.")
+                        });
                         if let Ok(port) = open_port(state, grant) {
                             let rv = port.read_view();
                             let query_tokens: Vec<String> = req
@@ -458,17 +549,44 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                 .collect();
                             let mut token_set: std::collections::BTreeSet<String> =
                                 query_tokens.iter().cloned().collect();
+                            for exp in &expanded_terms {
+                                for tok in exp
+                                    .split(|c: char| !c.is_alphanumeric())
+                                    .filter(|t| !t.is_empty())
+                                {
+                                    token_set.insert(tok.to_lowercase());
+                                }
+                            }
                             let mut retriever = EvidenceRetriever::new();
+                            let mut matched_role_claims: Vec<RoleBoundClaim> = Vec::new();
                             let allowed =
                                 std::collections::BTreeSet::from(["workspace".to_string()]);
-                            let mut matched_count = 0usize;
                             let mut contradiction_notes: Vec<String> = Vec::new();
-                            let gather = |toks: &std::collections::BTreeSet<String>,
-                                          ret: &mut EvidenceRetriever,
-                                          cnotes: &mut Vec<String>,
-                                          refs: &mut std::collections::BTreeSet<String>|
+                            // Build unsupervised IDF index over workspace claims + experience memory
+                            // (automatically suppresses ubiquitous filler words like "is"/"are"/"you" in any language!).
+                            let mut live_idf = prior_ops.experience_memory.idf_index.clone();
+                            if let Ok(re_idf) = hydrate_reasoning_engine(&rv) {
+                                for clm in re_idf.claims().values() {
+                                    let ctoks =
+                                        hbllm_hcir_cognition::tokenize_unicode_words(&format!(
+                                            "{} {} {}",
+                                            clm.subject, clm.predicate, clm.object
+                                        ));
+                                    live_idf.observe_document(&ctoks);
+                                }
+                            }
+                            let mut gather = |toks: &std::collections::BTreeSet<String>,
+                                              ret: &mut EvidenceRetriever,
+                                              all_claims: &mut Vec<RoleBoundClaim>,
+                                              cnotes: &mut Vec<String>,
+                                              refs: &mut std::collections::BTreeSet<String>|
                              -> usize {
                                 let mut cnt = 0usize;
+                                let informative: std::collections::BTreeSet<&str> = toks
+                                    .iter()
+                                    .map(String::as_str)
+                                    .filter(|t| live_idf.is_informative(t))
+                                    .collect();
                                 if let Ok(re) = hydrate_reasoning_engine(&rv) {
                                     let contras = re.detect_contradictions();
                                     for clm in re.claims().values() {
@@ -481,7 +599,9 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                         .any(|f| {
                                             f.split(|c: char| !c.is_alphanumeric())
                                                 .filter(|t| !t.is_empty())
-                                                .any(|t| toks.contains(&t.to_lowercase()))
+                                                .any(|t| {
+                                                    informative.contains(t.to_lowercase().as_str())
+                                                })
                                         });
                                         if fields_match {
                                             refs.insert(clm.subject.clone());
@@ -495,7 +615,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                                     clm.claim_id
                                                 ));
                                             }
-                                            ret.index(RoleBoundClaim {
+                                            let rc = RoleBoundClaim {
                                                 claim_id: clm.claim_id.clone(),
                                                 subject: clm.subject.clone(),
                                                 relation: if clm.negated {
@@ -520,7 +640,9 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                                 } else {
                                                     (1.0 - clm.epistemic_confidence).clamp(0.0, 1.0)
                                                 }),
-                                            });
+                                            };
+                                            all_claims.push(rc.clone());
+                                            ret.index(rc);
                                             cnt += 1;
                                         }
                                     }
@@ -536,7 +658,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                             } else {
                                                 pred.names.join(", ")
                                             };
-                                            ret.index(RoleBoundClaim {
+                                            let rc = RoleBoundClaim {
                                                 claim_id: format!("mm:{tok}"),
                                                 subject: tok.clone(),
                                                 relation: "denotes".into(),
@@ -550,10 +672,18 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                                 uncertainty: Some(
                                                     (1.0 - pred.confidence).clamp(0.0, 1.0),
                                                 ),
-                                            });
+                                            };
+                                            all_claims.push(rc.clone());
+                                            ret.index(rc);
                                             cnt += 1;
                                         } else if !pred.ambiguous_candidates.is_empty() {
-                                            ret.index(RoleBoundClaim {
+                                            if !dialogue.unresolved_ambiguities.contains(tok) {
+                                                dialogue.unresolved_ambiguities.push(tok.clone());
+                                            }
+                                            if !new_ambiguities.contains(tok) {
+                                                new_ambiguities.push(tok.clone());
+                                            }
+                                            let rc = RoleBoundClaim {
                                                 claim_id: format!("mm-amb:{tok}"),
                                                 subject: tok.clone(),
                                                 relation: "is_ambiguous_among".into(),
@@ -565,18 +695,28 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                                 scope: "workspace".into(),
                                                 entailed: false,
                                                 uncertainty: Some(1.0),
-                                            });
+                                            };
+                                            all_claims.push(rc.clone());
+                                            ret.index(rc);
                                             cnt += 1;
                                         }
                                     }
                                 }
                                 cnt
                             };
+                            let structural_slots =
+                                crate::learning_api::extract_structural_slots(&req.text_query);
+                            let awaiting_slot_reply = pending_action
+                                .as_ref()
+                                .is_some_and(|d| !d.awaiting_confirmation)
+                                && !structural_slots.is_empty()
+                                && matched_intent.is_none();
                             // R08/MM4: empty or punctuation-only queries MUST NOT admit all claims.
-                            if !query_tokens.is_empty() {
+                            if !query_tokens.is_empty() && !is_pure_dialogue_act {
                                 matched_count = gather(
                                     &token_set,
                                     &mut retriever,
+                                    &mut matched_role_claims,
                                     &mut contradiction_notes,
                                     &mut resolved_referents,
                                 );
@@ -597,7 +737,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                             }
                                         }
                                     }
-                                } else {
+                                } else if !awaiting_slot_reply {
                                     let mut prior_toks: std::collections::BTreeSet<String> =
                                         std::collections::BTreeSet::new();
                                     if let Some(arr) =
@@ -649,6 +789,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                         let m2 = gather(
                                             &token_set,
                                             &mut retriever,
+                                            &mut matched_role_claims,
                                             &mut contradiction_notes,
                                             &mut resolved_referents,
                                         );
@@ -660,12 +801,50 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                 }
                                 uncertain_reference = resolved_referents.len() > 1;
                             }
+                            let want_corr = payload
+                                .get("correction")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let want_neg = payload
+                                .get("negation")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            if want_corr || want_neg {
+                                if let Some(cid) = payload.get("claim_id").and_then(|v| v.as_str())
+                                {
+                                    let exists = hydrate_reasoning_engine(&rv)
+                                        .ok()
+                                        .is_some_and(|re| re.claims().contains_key(cid));
+                                    if !exists {
+                                        return HttpReply::json(
+                                            404,
+                                            "Not Found",
+                                            &serde_json::json!({"error": "unknown_claim_id", "claim_id": cid}),
+                                        );
+                                    }
+                                    if want_corr {
+                                        let val = payload
+                                            .get("corrected_value")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or(&req.text_query);
+                                        dialogue.record_correction(cid, val);
+                                        new_correction = Some((cid.to_string(), val.to_string()));
+                                        correction_applied = true;
+                                    }
+                                    if want_neg {
+                                        dialogue.record_negation(cid);
+                                        new_negation = Some(cid.to_string());
+                                    }
+                                }
+                            }
+                            matched_role_claims_out = matched_role_claims.clone();
+                            dialogue.detect_conflicts(&matched_role_claims);
+
                             let hits = if matched_count > 0 {
                                 retriever.retrieve(&allowed, None)
                             } else {
                                 Vec::new()
                             };
-                            let dialogue = DialogueState::new();
                             if let Ok(plan) = AnswerPlanner::new().plan(
                                 &req.idempotency_key,
                                 &receipt.turn.receipt_digest,
@@ -696,9 +875,221 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                 response_plan_json =
                                     serde_json::to_value(&plan).unwrap_or(serde_json::Value::Null);
                             }
+                            let mut realized_reply = matched_count > 0;
+
+                            // Declarative dialogue-act, action slot-filling, and pack frame realization.
+                            let pack_err = |e: String| {
+                                HttpReply::json(
+                                    500,
+                                    "Internal Server Error",
+                                    &serde_json::json!({"error": format!("language_pack_integrity_error: {e}")}),
+                                )
+                            };
+                            let pack_render =
+                                |key: &str,
+                                 vars: &[(&str, &str)]|
+                                 -> Result<Option<String>, String> {
+                                    match state.language_pack.as_ref() {
+                                        Some(p) => p.render_frame_checked(&active_lang, key, vars),
+                                        None => Ok(None),
+                                    }
+                                };
+                            let pack_action_label = |cap: &str| -> Result<Option<String>, String> {
+                                match state.language_pack.as_ref() {
+                                    Some(p) => p.action_label_checked(&active_lang, cap),
+                                    None => Ok(None),
+                                }
+                            };
+                            let pack_slot_label = |slot: &str| -> Result<Option<String>, String> {
+                                match state.language_pack.as_ref() {
+                                    Some(p) => p.slot_label_checked(&active_lang, slot),
+                                    None => Ok(None),
+                                }
+                            };
+                            let render_action_msg =
+                                |draft: &crate::state_persist::PendingActionDraft| -> Result<String, String> {
+                                    let missing =
+                                        crate::learning_api::missing_required_slots(draft);
+                                    let action_lbl = pack_action_label(&draft.capability)?
+                                        .unwrap_or_else(|| draft.capability.clone());
+                                    if !missing.is_empty() {
+                                        let mut localized_missing = Vec::with_capacity(missing.len());
+                                        for s in &missing {
+                                            localized_missing.push(
+                                                pack_slot_label(s)?.unwrap_or_else(|| s.clone()),
+                                            );
+                                        }
+                                        let m_str = localized_missing.join(", ");
+                                        Ok(pack_render(
+                                            "clarify_slot",
+                                            &[("action", &action_lbl), ("missing_slots", &m_str)],
+                                        )?
+                                        .unwrap_or_else(|| {
+                                            format!("missing_slots:{action_lbl}:{m_str}")
+                                        }))
+                                    } else {
+                                        let summary =
+                                            crate::learning_api::format_slot_summary(draft);
+                                        Ok(pack_render(
+                                            "action_confirm",
+                                            &[("action", &action_lbl), ("summary", &summary)],
+                                        )?
+                                        .unwrap_or_else(|| {
+                                            format!("awaiting_confirmation:{action_lbl}:{summary}")
+                                        }))
+                                    }
+                                };
+
+                            if let Some(ref mi) = matched_intent {
+                                let cap = mi.target_capability.as_str();
+                                if cap == "dialogue.confirm_yes" && pending_action.is_some() {
+                                    let done = pending_action.take().unwrap();
+                                    let summary = crate::learning_api::format_slot_summary(&done);
+                                    let action_lbl = match pack_action_label(&done.capability) {
+                                        Ok(v) => v.unwrap_or_else(|| done.capability.clone()),
+                                        Err(e) => return pack_err(e),
+                                    };
+                                    let base_msg = match pack_render("confirm_yes", &[]) {
+                                        Ok(v) => v.unwrap_or_else(|| "confirmed_draft".to_string()),
+                                        Err(e) => return pack_err(e),
+                                    };
+                                    answer_text = if summary.is_empty() {
+                                        base_msg
+                                    } else {
+                                        format!("{base_msg} [{action_lbl}: {summary}]")
+                                    };
+                                    draft_status = Some("confirmed_draft");
+                                    pending_delta = 2;
+                                    realized_reply = true;
+                                } else if cap == "dialogue.confirm_no" && pending_action.is_some() {
+                                    pending_action = None;
+                                    answer_text = match pack_render("confirm_no", &[]) {
+                                        Ok(v) => v.unwrap_or_else(|| "cancelled_draft".to_string()),
+                                        Err(e) => return pack_err(e),
+                                    };
+                                    draft_status = Some("cancelled_draft");
+                                    pending_delta = 2;
+                                    realized_reply = true;
+                                } else if cap.starts_with("action.") {
+                                    let spec = match state.language_pack.as_ref() {
+                                        Some(p) => match p.action_spec_checked(&active_lang, cap) {
+                                            Ok(s) => s,
+                                            Err(e) => return pack_err(e),
+                                        },
+                                        None => None,
+                                    };
+                                    let mut slots = mi.bindings.clone();
+                                    for (k, v) in structural_slots {
+                                        slots.insert(k, v);
+                                    }
+                                    let mut draft = crate::state_persist::PendingActionDraft {
+                                        action_id: format!(
+                                            "draft:{}",
+                                            &receipt.turn.receipt_digest
+                                                [..12.min(receipt.turn.receipt_digest.len())]
+                                        ),
+                                        template_id: mi.template_id.clone(),
+                                        intent: mi.intent.clone(),
+                                        capability: cap.to_string(),
+                                        language_tag: active_lang.clone(),
+                                        slots,
+                                        required_slots: spec
+                                            .as_ref()
+                                            .map(|s| s.required_slots.clone())
+                                            .unwrap_or_else(|| vec!["target".to_string()]),
+                                        optional_slots: spec
+                                            .as_ref()
+                                            .map(|s| s.optional_slots.clone())
+                                            .unwrap_or_default(),
+                                        awaiting_confirmation: false,
+                                        status: "collecting_slots".to_string(),
+                                    };
+                                    let missing =
+                                        crate::learning_api::missing_required_slots(&draft);
+                                    if missing.is_empty() {
+                                        draft.awaiting_confirmation = true;
+                                        draft.status = "awaiting_confirmation".to_string();
+                                        draft_status = Some("awaiting_confirmation");
+                                    } else {
+                                        draft_status = Some("collecting_slots");
+                                    }
+                                    answer_text = match render_action_msg(&draft) {
+                                        Ok(m) => m,
+                                        Err(e) => return pack_err(e),
+                                    };
+                                    pending_action = Some(draft);
+                                    pending_delta = 1;
+                                    realized_reply = true;
+                                } else if let Some(frame_key) = cap.strip_prefix("dialogue.") {
+                                    match pack_render(frame_key, &[]) {
+                                        Ok(Some(rendered)) => {
+                                            answer_text = rendered;
+                                            realized_reply = true;
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => return pack_err(e),
+                                    }
+                                }
+                            } else if matched_count == 0 && !structural_slots.is_empty() {
+                                if let Some(mut draft) = pending_action.take() {
+                                    for (k, v) in structural_slots {
+                                        draft.slots.insert(k, v);
+                                    }
+                                    let missing =
+                                        crate::learning_api::missing_required_slots(&draft);
+                                    if missing.is_empty() {
+                                        draft.awaiting_confirmation = true;
+                                        draft.status = "awaiting_confirmation".to_string();
+                                        draft_status = Some("awaiting_confirmation");
+                                    } else {
+                                        draft.status = "collecting_slots".to_string();
+                                        draft_status = Some("collecting_slots");
+                                    }
+                                    answer_text = match render_action_msg(&draft) {
+                                        Ok(m) => m,
+                                        Err(e) => return pack_err(e),
+                                    };
+                                    pending_action = Some(draft);
+                                    pending_delta = 1;
+                                    realized_reply = true;
+                                }
+                            }
+                            // If neither KB claims nor a declarative dialogue/action frame realized a reply
+                            // (including unmatched intents or MASSIVE intents without a response frame),
+                            // consult learned ExperienceMemory before falling back to `clarify_missing`.
+                            if !realized_reply && !query_tokens.is_empty() {
+                                if let Some(exp_hit) = prior_ops
+                                    .experience_memory
+                                    .retrieve_best_response(&req.text_query, 0.35)
+                                {
+                                    answer_text = exp_hit.response;
+                                    matched_source = Some("experience_memory");
+                                } else {
+                                    match pack_render("clarify_missing", &[]) {
+                                        Ok(Some(rendered)) => {
+                                            answer_text = rendered;
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => return pack_err(e),
+                                    }
+                                }
+                            }
+                        }
+
+                        // Update DialogueState before persisting atomically.
+                        dialogue.active_language = Some(active_lang.clone());
+                        dialogue.turns.push(req.text_query.clone());
+                        if dialogue.turns.len() > 32 {
+                            let drop_n = dialogue.turns.len() - 32;
+                            dialogue.turns.drain(0..drop_n);
+                        }
+                        if dialogue.unresolved_ambiguities.len() > 32 {
+                            let drop_n = dialogue.unresolved_ambiguities.len() - 32;
+                            dialogue.unresolved_ambiguities.drain(0..drop_n);
                         }
                         let mut session_turns = 0usize;
                         let mut history_persisted = false;
+                        let mut dialogue_state_persisted = false;
                         let can_persist_history =
                             require_permission(grant, crate::auth::OperationPermission::GraphWrite)
                                 .is_ok();
@@ -708,6 +1099,10 @@ pub fn dispatch_catalog_http_real_with_content_type(
                         } else {
                             None
                         };
+                        if let Some(ref rref) = resolved_referent_opt {
+                            dialogue.bind_referent("last_symbol", rref);
+                            let _ = dialogue.set_topic(rref);
+                        }
                         if can_persist_history {
                             if let Ok(mut port) = open_port(state, grant) {
                                 let idem = req.idempotency_key.clone();
@@ -717,12 +1112,17 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                 let rev_after = receipt.turn.revision_after;
                                 let sid = session_id.to_string();
                                 let rref = resolved_referent_opt.clone();
+                                let active_lang_c = active_lang.clone();
+                                let turn_q = req.text_query.clone();
+                                let pending_c = pending_action.clone();
+                                let rref_tx = rref.clone();
                                 match port.mutate_operational(|ops| {
                                     let hist = ops.session_history.entry(sid.clone()).or_default();
-                                    if !hist.iter().any(|e| {
+                                    let is_new_turn = !hist.iter().any(|e| {
                                         e.get("idempotency_key").and_then(|v| v.as_str())
                                             == Some(idem.as_str())
-                                    }) {
+                                    });
+                                    if is_new_turn {
                                         hist.push(serde_json::json!({
                                             "idempotency_key": idem,
                                             "user": user_txt,
@@ -740,11 +1140,79 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                             hist.drain(0..drop_n);
                                         }
                                     }
+                                    // Merge turn deltas into the latest live DialogueState (prevents lost updates).
+                                    let live_dlg = ops
+                                        .dialogue_states
+                                        .entry(sid.clone())
+                                        .or_insert_with(DialogueState::new);
+                                    live_dlg.active_language = Some(active_lang_c);
+                                    if is_new_turn {
+                                        live_dlg.turns.push(turn_q);
+                                        if live_dlg.turns.len() > 32 {
+                                            let drop_n = live_dlg.turns.len() - 32;
+                                            live_dlg.turns.drain(0..drop_n);
+                                        }
+                                    }
+                                    for amb in new_ambiguities {
+                                        if !live_dlg.unresolved_ambiguities.contains(&amb) {
+                                            live_dlg.unresolved_ambiguities.push(amb);
+                                        }
+                                    }
+                                    if live_dlg.unresolved_ambiguities.len() > 32 {
+                                        let drop_n = live_dlg.unresolved_ambiguities.len() - 32;
+                                        live_dlg.unresolved_ambiguities.drain(0..drop_n);
+                                    }
+                                    if let Some((cid, val)) = new_correction {
+                                        live_dlg.record_correction(&cid, &val);
+                                    }
+                                    if let Some(cid) = new_negation {
+                                        live_dlg.record_negation(&cid);
+                                    }
+                                    if !matched_role_claims_out.is_empty() {
+                                        live_dlg.detect_conflicts(&matched_role_claims_out);
+                                    }
+                                    if let Some(ref rr) = rref_tx {
+                                        live_dlg.bind_referent("last_symbol", rr);
+                                        let _ = live_dlg.set_topic(rr);
+                                    }
+                                    // True LRU eviction order for bounded 64-session cache.
+                                    ops.dialogue_session_order.retain(|k| k != &sid);
+                                    ops.dialogue_session_order.push(sid.clone());
+                                    while ops.dialogue_states.len() > 64 {
+                                        let evict_key = ops
+                                            .dialogue_session_order
+                                            .iter()
+                                            .position(|k| k != &sid)
+                                            .map(|idx| ops.dialogue_session_order.remove(idx))
+                                            .or_else(|| {
+                                                ops.dialogue_states
+                                                    .keys()
+                                                    .find(|k| *k != &sid)
+                                                    .cloned()
+                                            });
+                                        let Some(ek) = evict_key else {
+                                            break;
+                                        };
+                                        ops.dialogue_states.remove(&ek);
+                                        ops.pending_actions.remove(&ek);
+                                    }
+                                    match pending_delta {
+                                        1 => {
+                                            if let Some(p) = pending_c {
+                                                ops.pending_actions.insert(sid, p);
+                                            }
+                                        }
+                                        2 => {
+                                            ops.pending_actions.remove(&sid);
+                                        }
+                                        _ => {}
+                                    }
                                     Ok(hist.len())
                                 }) {
                                     Ok(n) => {
                                         session_turns = n;
                                         history_persisted = true;
+                                        dialogue_state_persisted = true;
                                     }
                                     Err(e) => {
                                         return HttpReply::json(
@@ -769,6 +1237,13 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                 "session_id": session_id,
                                 "session_turns": session_turns,
                                 "history_persisted": history_persisted,
+                                "dialogue_state_persisted": dialogue_state_persisted,
+                                "language_tag": active_lang,
+                                "matched_intent": matched_intent,
+                                "matched_source": matched_source,
+                                "language_pack_expanded_terms": expanded_terms,
+                                "pending_action": pending_action,
+                                "draft_status": draft_status,
                                 "context_resolved_from_session": context_resolved,
                                 "resolved_referent": resolved_referent_opt,
                                 "uncertain_reference": uncertain_reference,
