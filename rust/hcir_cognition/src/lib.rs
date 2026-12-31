@@ -84,9 +84,9 @@ pub use mind_graph::{
     node_to_construction, node_to_episode, node_to_form, node_to_observation, node_to_preference,
     node_to_skill, node_to_tracked_object, normalize_sensor_unit_value, observation_node_id,
     observation_to_node, observed_as_edge, preference_node_id, preference_to_node,
-    resolve_active_concept_id, retract_claim_in_graph, segment_grapheme_clusters,
-    segment_unicode_views, skill_node_id, skill_to_graph_ops, skill_to_node,
-    split_concept_in_graph, supersede_claim_in_graph, supersede_named_by_edge,
+    resolve_active_concept_id, retract_claim_in_graph, retract_claims_for_subject_in_graph,
+    segment_grapheme_clusters, segment_unicode_views, skill_node_id, skill_to_graph_ops,
+    skill_to_node, split_concept_in_graph, supersede_claim_in_graph, supersede_named_by_edge,
     tracked_object_node_id, tracked_object_to_node, traverse_dependent_skills,
     unmerge_concept_in_graph, ConceptRecord, ConstructionNodeMeta, FormRecord,
     MultimodalObservationRecord, UnicodeTextViews, EDGE_TYPE_AFFORDS, EDGE_TYPE_CLAIM_RELATES,
@@ -148,6 +148,6 @@ pub use video_pattern::{
 };
 pub use world::{
     AbductiveHypothesis, AutonomyCalibrationHistory, CalibrationRecord, CausalLaw, ClaimEntry,
-    ContradictionPair, Interval, QuantitativeReasoner, Quantity, Rational, ReasoningEngine,
-    SnnCognitiveBridge, SnnStepReport, WorldModel,
+    ContradictionPair, EntityExplanation, Interval, QuantitativeReasoner, Quantity, Rational,
+    ReasoningEngine, SnnCognitiveBridge, SnnStepReport, WorldModel,
 };

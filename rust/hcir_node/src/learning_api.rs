@@ -63,13 +63,15 @@ fn validate_target_capability(cap: &str) -> Result<(), (u16, String)> {
     }
     let declarative = trimmed.starts_with("action.")
         || trimmed.starts_with("dialogue.")
+        || trimmed.starts_with("knowledge.")
+        || trimmed.starts_with("memory.")
         || trimmed.starts_with("massive.")
         || trimmed.starts_with("concept:");
     if !declarative {
         return Err((
             403,
             format!(
-                "learned construction target_capability must use declarative namespace (action.*, dialogue.*, massive.*, concept:*), got {trimmed:?}"
+                "learned construction target_capability must use declarative namespace (action.*, dialogue.*, knowledge.*, memory.*, massive.*, concept:*), got {trimmed:?}"
             ),
         ));
     }

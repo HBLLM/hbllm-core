@@ -603,6 +603,8 @@ pub fn dispatch_catalog_http_real_with_content_type(
                             }
                             m.target_capability.starts_with("dialogue.")
                                 || m.target_capability.starts_with("action.")
+                                || m.target_capability.starts_with("knowledge.")
+                                || m.target_capability.starts_with("memory.")
                         });
                         if let Ok(port) = open_port(state, grant) {
                             let rv = port.read_view();
@@ -632,19 +634,28 @@ pub fn dispatch_catalog_http_real_with_content_type(
                             let mut live_idf = prior_ops.experience_memory.idf_index.clone();
                             if let Ok(re_idf) = hydrate_reasoning_engine(&rv) {
                                 for clm in re_idf.claims().values() {
-                                    let ctoks =
-                                        hbllm_hcir_cognition::tokenize_unicode_words(&format!(
-                                            "{} {} {}",
-                                            clm.subject, clm.predicate, clm.object
-                                        ));
+                                    let ctoks: Vec<String> = [
+                                        clm.subject.as_str(),
+                                        clm.predicate.as_str(),
+                                        clm.object.as_str(),
+                                    ]
+                                    .into_iter()
+                                    .flat_map(|f| {
+                                        f.split(|c: char| !c.is_alphanumeric())
+                                            .filter(|t| !t.is_empty())
+                                            .map(str::to_lowercase)
+                                    })
+                                    .collect();
                                     live_idf.observe_document(&ctoks);
                                 }
                             }
+                            let mut query_mentions_known_subject = false;
                             let mut gather = |toks: &std::collections::BTreeSet<String>,
                                               ret: &mut EvidenceRetriever,
                                               all_claims: &mut Vec<RoleBoundClaim>,
                                               cnotes: &mut Vec<String>,
-                                              refs: &mut std::collections::BTreeSet<String>|
+                                              refs: &mut std::collections::BTreeSet<String>,
+                                              named_subj: &mut bool|
                              -> usize {
                                 let mut cnt = 0usize;
                                 if let Ok(re) = hydrate_reasoning_engine(&rv) {
@@ -654,6 +665,64 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                         .filter(|t| live_idf.is_informative(t))
                                         .cloned()
                                         .collect();
+                                    // Multi-entity relational bridging gate (language-blind):
+                                    // count DISTINCT whole claim subjects (preserving `_` so
+                                    // `boiler_alpha` is ONE entity, never split into two!).
+                                    // If a query mentions 2+ distinct known workspace subjects
+                                    // with NO non-taxonomic claim path linking any pair, abstain
+                                    // honestly rather than returning an unrelated single-entity claim.
+                                    let q_entity_units: std::collections::BTreeSet<String> = req
+                                        .text_query
+                                        .split(|c: char| !c.is_alphanumeric() && c != '_')
+                                        .filter(|t| !t.is_empty())
+                                        .map(str::to_lowercase)
+                                        .collect();
+                                    let known_subjects: std::collections::BTreeSet<String> = re
+                                        .claims()
+                                        .values()
+                                        .map(|clm| clm.subject.trim().to_lowercase())
+                                        .filter(|s| !s.is_empty())
+                                        .filter(|s| {
+                                            // Avoid treating common stopword subjects as entities.
+                                            s.contains('_')
+                                                || s.contains(' ')
+                                                || live_idf.is_informative(s)
+                                        })
+                                        .collect();
+                                    let q_subjects: Vec<String> = known_subjects
+                                        .iter()
+                                        .filter(|subj| {
+                                            if subj.contains(' ') {
+                                                let s_lo = req.text_query.to_lowercase();
+                                                s_lo.contains(subj.as_str())
+                                            } else {
+                                                q_entity_units.contains(*subj)
+                                            }
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    if !q_subjects.is_empty() {
+                                        *named_subj = true;
+                                    }
+                                    if q_subjects.len() >= 2 {
+                                        let mut any_linked = false;
+                                        'pair: for i in 0..q_subjects.len() {
+                                            for j in (i + 1)..q_subjects.len() {
+                                                if re.are_entities_connected_excluding(
+                                                    &q_subjects[i],
+                                                    &q_subjects[j],
+                                                    3,
+                                                    &["is_a", "hypernym", "definition", "gloss"],
+                                                ) {
+                                                    any_linked = true;
+                                                    break 'pair;
+                                                }
+                                            }
+                                        }
+                                        if !any_linked {
+                                            return 0;
+                                        }
+                                    }
                                     for clm in re.claims().values() {
                                         let subj_toks: Vec<String> = clm
                                             .subject
@@ -661,15 +730,19 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                             .filter(|t| !t.is_empty())
                                             .map(str::to_lowercase)
                                             .collect();
+                                        let mut pred_obj_toks = Vec::new();
                                         let mut doc_toks = Vec::new();
                                         doc_toks.extend(subj_toks.iter().cloned());
                                         doc_toks.extend(subj_toks.iter().cloned());
                                         for f in [clm.predicate.as_str(), clm.object.as_str()] {
-                                            doc_toks.extend(
-                                                f.split(|c: char| !c.is_alphanumeric())
-                                                    .filter(|t| !t.is_empty())
-                                                    .map(str::to_lowercase),
-                                            );
+                                            for t in f
+                                                .split(|c: char| !c.is_alphanumeric())
+                                                .filter(|t| !t.is_empty())
+                                                .map(str::to_lowercase)
+                                            {
+                                                pred_obj_toks.push(t.clone());
+                                                doc_toks.push(t);
+                                            }
                                         }
                                         // Prevent generic words like "in"/"from"/"all" in claim objects
                                         // from hijacking unrelated queries: require either an informative
@@ -679,6 +752,9 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                             q_informative.contains(st)
                                                 && live_idf.specificity(st) >= 0.25
                                         });
+                                        let pred_obj_hit = pred_obj_toks
+                                            .iter()
+                                            .any(|pt| q_informative.contains(pt));
                                         let spec_q: Vec<String> = q_informative
                                             .iter()
                                             .filter(|t| live_idf.specificity(t) >= 0.35)
@@ -686,6 +762,44 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                             .collect();
                                         let bm25_hit = !spec_q.is_empty()
                                             && live_idf.bm25_normalized(&spec_q, &doc_toks) >= 0.45;
+                                        // Reject spurious subject-only fallback on long unaligned
+                                        // comparative/relational queries (0 predicate/object overlap,
+                                        // >=4 unmatched low-df tokens, <20% query token coverage).
+                                        if subj_hit && !pred_obj_hit && !bm25_hit {
+                                            let claim_tok_set: std::collections::BTreeSet<&str> =
+                                                doc_toks.iter().map(String::as_str).collect();
+                                            let matched_n = query_tokens
+                                                .iter()
+                                                .filter(|qt| {
+                                                    live_idf.is_informative(qt)
+                                                        && claim_tok_set.contains(qt.as_str())
+                                                })
+                                                .count();
+                                            let unmatched_low_df: std::collections::BTreeSet<&str> =
+                                                query_tokens
+                                                    .iter()
+                                                    .filter(|qt| {
+                                                        !claim_tok_set.contains(qt.as_str())
+                                                    })
+                                                    .filter(|qt| {
+                                                        live_idf.doc_count < 5
+                                                            || (live_idf
+                                                                .df
+                                                                .get(qt.as_str())
+                                                                .copied()
+                                                                .unwrap_or(0)
+                                                                as f64
+                                                                / live_idf.doc_count as f64)
+                                                                < 0.25
+                                                    })
+                                                    .map(String::as_str)
+                                                    .collect();
+                                            if unmatched_low_df.len() >= 4
+                                                && matched_n.saturating_mul(5) < query_tokens.len()
+                                            {
+                                                continue;
+                                            }
+                                        }
                                         let fields_match = subj_hit || bm25_hit;
                                         if fields_match {
                                             refs.insert(clm.subject.clone());
@@ -803,6 +917,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                     &mut matched_role_claims,
                                     &mut contradiction_notes,
                                     &mut resolved_referents,
+                                    &mut query_mentions_known_subject,
                                 );
                                 // S7: explicit referent/correction/topic continuity — only follow
                                 // the most recent referent (never pool unrelated older turns!).
@@ -821,7 +936,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                             }
                                         }
                                     }
-                                } else if !awaiting_slot_reply {
+                                } else if !awaiting_slot_reply && !query_mentions_known_subject {
                                     let mut prior_toks: std::collections::BTreeSet<String> =
                                         std::collections::BTreeSet::new();
                                     if let Some(arr) =
@@ -870,12 +985,14 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                     }
                                     if !prior_toks.is_empty() {
                                         token_set.extend(prior_toks);
+                                        let mut ignored_named = false;
                                         let m2 = gather(
                                             &token_set,
                                             &mut retriever,
                                             &mut matched_role_claims,
                                             &mut contradiction_notes,
                                             &mut resolved_referents,
+                                            &mut ignored_named,
                                         );
                                         if m2 > 0 {
                                             matched_count = m2;
@@ -1104,6 +1221,255 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                     pending_action = Some(draft);
                                     pending_delta = 1;
                                     realized_reply = true;
+                                } else if cap.starts_with("knowledge.") {
+                                    let explicit_target = mi.bindings.get("target").cloned();
+                                    let resolved_from_ctx = explicit_target.is_none();
+                                    let target_opt =
+                                        explicit_target.or_else(|| prev_referent.clone());
+                                    if let Some(target) = target_opt {
+                                        if let Ok(re) = hydrate_reasoning_engine(&rv) {
+                                            let rendered_opt = match cap {
+                                                "knowledge.explain_why" => {
+                                                    let chain =
+                                                        re.trace_backward_chain("causes", &target, 8);
+                                                    if !chain.is_empty() {
+                                                        Some(hbllm_hcir_cognition::ReasoningEngine::format_backward_chain(&target, &chain))
+                                                    } else {
+                                                        re.explain_entity(&target, 4).map(|exp| {
+                                                            hbllm_hcir_cognition::ReasoningEngine::format_explanation(&exp)
+                                                        })
+                                                    }
+                                                }
+                                                "knowledge.explain_how" => {
+                                                    let chain =
+                                                        re.trace_forward_chain("requires", &target, 8);
+                                                    if !chain.is_empty() {
+                                                        Some(hbllm_hcir_cognition::ReasoningEngine::format_forward_chain(&chain))
+                                                    } else {
+                                                        re.explain_entity(&target, 4).map(|exp| {
+                                                            hbllm_hcir_cognition::ReasoningEngine::format_explanation(&exp)
+                                                        })
+                                                    }
+                                                }
+                                                _ => re.explain_entity(&target, 4).map(|exp| {
+                                                    hbllm_hcir_cognition::ReasoningEngine::format_explanation(&exp)
+                                                }),
+                                            };
+                                            if let Some(txt) = rendered_opt {
+                                                answer_text = txt;
+                                                resolved_referents.insert(target);
+                                                if resolved_from_ctx {
+                                                    context_resolved = true;
+                                                }
+                                            } else {
+                                                answer_text = format!(
+                                                    "I do not know; I do not have sufficient grounded evidence about {target}."
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        answer_text =
+                                            "I do not have sufficient grounded evidence to answer that."
+                                                .to_string();
+                                    }
+                                    realized_reply = true;
+                                } else if cap.starts_with("memory.") {
+                                    match cap {
+                                        "memory.recall" => {
+                                            let explicit_target =
+                                                mi.bindings.get("target").cloned();
+                                            let resolved_from_ctx = explicit_target.is_none();
+                                            if let Some(target) =
+                                                explicit_target.or_else(|| prev_referent.clone())
+                                            {
+                                                if let Ok(re) = hydrate_reasoning_engine(&rv) {
+                                                    if let Some(exp) = re.explain_entity(&target, 2)
+                                                    {
+                                                        answer_text = hbllm_hcir_cognition::ReasoningEngine::format_explanation(&exp);
+                                                        resolved_referents.insert(exp.entity);
+                                                        if resolved_from_ctx {
+                                                            context_resolved = true;
+                                                        }
+                                                    } else {
+                                                        answer_text = format!(
+                                                            "I do not have sufficient grounded evidence about {target}."
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            realized_reply = true;
+                                        }
+                                        "memory.forget" => {
+                                            if let Err(e) = require_permission(
+                                                grant,
+                                                crate::auth::OperationPermission::GraphWrite,
+                                            ) {
+                                                return HttpReply::json(
+                                                    403,
+                                                    "Forbidden",
+                                                    &serde_json::json!({"error": e}),
+                                                );
+                                            }
+                                            let target_opt = mi
+                                                .bindings
+                                                .get("target")
+                                                .cloned()
+                                                .or_else(|| prev_referent.clone());
+                                            if let Some(target) = target_opt {
+                                                let mut retracted = Vec::new();
+                                                if let Ok(mut mut_port) = open_port(state, grant) {
+                                                    let verifier = mut_port.auth_verifier();
+                                                    let grant_c = grant.clone();
+                                                    let target_c = target.clone();
+                                                    let tx_res = mut_port
+                                                        .runtime_mut()
+                                                        .transact_graph_and_extension_with_rev(
+                                                            crate::state_persist::WORKSPACE_STATE_EXT_KEY,
+                                                            |rev, graph, _prev| {
+                                                                verifier(
+                                                                    &grant_c,
+                                                                    crate::auth::OperationPermission::GraphWrite,
+                                                                )?;
+                                                                let (next_g, ids) = hbllm_hcir_cognition::retract_claims_for_subject_in_graph(
+                                                                    graph,
+                                                                    &target_c,
+                                                                    "user_forget",
+                                                                    rev,
+                                                                )
+                                                                .map_err(hbllm_hcir_kernel::KernelError::Codec)?;
+                                                                *graph = next_g;
+                                                                Ok((None, ids))
+                                                            },
+                                                        );
+                                                    match tx_res {
+                                                        Ok(ids) => retracted = ids,
+                                                        Err(e) => {
+                                                            return HttpReply::json(
+                                                                500,
+                                                                "Internal Server Error",
+                                                                &serde_json::json!({"error": format!("forget_failed: {e:?}")}),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                let n = retracted.len();
+                                                answer_text = format!(
+                                                    "Acknowledged. Forgotten {n} memories for {target}."
+                                                );
+                                                draft_status = Some("memory_forgotten");
+                                            } else {
+                                                answer_text =
+                                                    "I do not know which memory to forget."
+                                                        .to_string();
+                                            }
+                                            realized_reply = true;
+                                        }
+                                        "memory.store" | "memory.assert" => {
+                                            if let Err(e) = require_permission(
+                                                grant,
+                                                crate::auth::OperationPermission::GraphWrite,
+                                            ) {
+                                                return HttpReply::json(
+                                                    403,
+                                                    "Forbidden",
+                                                    &serde_json::json!({"error": e}),
+                                                );
+                                            }
+                                            let subj = mi
+                                                .bindings
+                                                .get("subject")
+                                                .cloned()
+                                                .unwrap_or_default();
+                                            let obj = mi
+                                                .bindings
+                                                .get("object")
+                                                .cloned()
+                                                .unwrap_or_default();
+                                            let pred = mi
+                                                .bindings
+                                                .get("predicate")
+                                                .cloned()
+                                                .unwrap_or_else(|| "is".to_string());
+                                            let negated = mi
+                                                .bindings
+                                                .get("negated")
+                                                .is_some_and(|v| v == "true")
+                                                || mi.intent == "assert_negated"
+                                                || mi.intent == "store_negated";
+                                            if !subj.is_empty() && !obj.is_empty() {
+                                                let cid = format!(
+                                                    "chat:{}:{}:{}:{}",
+                                                    subj,
+                                                    pred,
+                                                    obj,
+                                                    if negated { "neg" } else { "pos" }
+                                                );
+                                                let claim = hbllm_hcir_cognition::ClaimEntry {
+                                                    claim_id: cid,
+                                                    subject: subj.clone(),
+                                                    predicate: pred.clone(),
+                                                    object: obj.clone(),
+                                                    negated,
+                                                    epistemic_confidence: 0.9,
+                                                    source_id: format!("chat:{session_id}"),
+                                                };
+                                                let mut contra_count = 0usize;
+                                                if let Ok(mut mut_port) = open_port(state, grant) {
+                                                    if let Err(e) = mut_port.add_claim(claim) {
+                                                        return HttpReply::json(
+                                                            500,
+                                                            "Internal Server Error",
+                                                            &serde_json::json!({"error": format!("store_claim_failed: {e}")}),
+                                                        );
+                                                    }
+                                                    if let Ok(re_after) = hydrate_reasoning_engine(
+                                                        &mut_port.read_view(),
+                                                    ) {
+                                                        let s_lo = subj.to_lowercase();
+                                                        let p_lo = pred.to_lowercase();
+                                                        let o_lo = obj.to_lowercase();
+                                                        contra_count = re_after
+                                                            .detect_contradictions()
+                                                            .into_iter()
+                                                            .filter(|pair| {
+                                                                re_after
+                                                                    .claims()
+                                                                    .get(&pair.positive_claim_id)
+                                                                    .is_some_and(|c| {
+                                                                        c.subject.to_lowercase()
+                                                                            == s_lo
+                                                                            && c.predicate
+                                                                                .to_lowercase()
+                                                                                == p_lo
+                                                                            && c.object
+                                                                                .to_lowercase()
+                                                                                == o_lo
+                                                                    })
+                                                            })
+                                                            .count();
+                                                    }
+                                                }
+                                                resolved_referents.insert(subj.clone());
+                                                let rel_str = if negated {
+                                                    format!("not {pred}")
+                                                } else {
+                                                    pred
+                                                };
+                                                answer_text = if contra_count > 0 {
+                                                    format!(
+                                                        "Understood. Remembered {subj} {rel_str} {obj} [contradiction_detected: {contra_count}]."
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "Understood. Remembered {subj} {rel_str} {obj}."
+                                                    )
+                                                };
+                                                draft_status = Some("memory_stored");
+                                            }
+                                            realized_reply = true;
+                                        }
+                                        _ => {}
+                                    }
                                 } else if let Some(frame_key) = cap.strip_prefix("dialogue.") {
                                     if cap == "dialogue.greet" && raw_words.len() > 4 {
                                         // Do not let a clause-level "hey"/"hi" swallow a long question.

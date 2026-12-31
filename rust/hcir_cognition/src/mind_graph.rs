@@ -415,6 +415,41 @@ pub fn retract_claim_in_graph(
     Ok(graph.with_node_added(updated))
 }
 
+/// Retract all `ACTIVE` `claim_node`s matching `subject` (case-insensitive) while preserving
+/// complete provenance and `RETRACTED` tombstone audit history (`B3`).
+pub fn retract_claims_for_subject_in_graph(
+    graph: &GraphState,
+    subject: &str,
+    reason: &str,
+    rev: u64,
+) -> Result<(GraphState, Vec<String>), String> {
+    let needle = subject.trim().to_lowercase();
+    if needle.is_empty() {
+        return Err("subject must be non-empty".to_string());
+    }
+    let mut to_retract: Vec<String> = Vec::new();
+    for node in graph.nodes_of_type(NODE_TYPE_CLAIM) {
+        let state = node
+            .properties
+            .get("validity_state")
+            .map(String::as_str)
+            .unwrap_or(node.lifecycle.as_str());
+        if state == VALIDITY_RETRACTED || state == VALIDITY_SUPERSEDED {
+            continue;
+        }
+        let claim = node_to_claim(node)?;
+        if claim.subject.trim().to_lowercase() == needle {
+            to_retract.push(claim.claim_id);
+        }
+    }
+    to_retract.sort();
+    let mut next = graph.clone();
+    for cid in &to_retract {
+        next = retract_claim_in_graph(&next, cid, reason, rev)?;
+    }
+    Ok((next, to_retract))
+}
+
 /// Supersede an existing claim with a new evidenced claim, preserving the old claim
 /// as `SUPERSEDED` and linking them via a typed `SUPERSEDES` edge (`B3`, `E3`).
 pub fn supersede_claim_in_graph(
