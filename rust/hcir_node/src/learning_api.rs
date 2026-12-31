@@ -35,9 +35,10 @@ const MAX_TEMPLATE_PARTS: usize = 64;
 const MAX_VISION_RGBA_BYTES: usize = 4 * 1024 * 1024;
 const MAX_AUDIO_WAV_BYTES: usize = 2 * 1024 * 1024;
 
-/// Validate a capability identifier used in constructions or traces.
-/// Returns `Err((status, msg))`: `403` for intentionally disabled `code.python_ast`,
-/// `400` for empty/oversized/malformed identifiers.
+/// Validate a capability identifier used in declarative constructions.
+/// Returns `Err((status, msg))`: `403` for `code.python_ast` or non-declarative/privileged
+/// capability namespaces so learned constructions can never silently mint executable capability
+/// traces; `400` for empty/oversized/malformed identifiers.
 fn validate_target_capability(cap: &str) -> Result<(), (u16, String)> {
     let trimmed = cap.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_ID_LEN {
@@ -60,7 +61,71 @@ fn validate_target_capability(cap: &str) -> Result<(), (u16, String)> {
             format!("target_capability contains disallowed characters: {trimmed:?}"),
         ));
     }
+    let declarative = trimmed.starts_with("action.")
+        || trimmed.starts_with("dialogue.")
+        || trimmed.starts_with("massive.")
+        || trimmed.starts_with("concept:");
+    if !declarative {
+        return Err((
+            403,
+            format!(
+                "learned construction target_capability must use declarative namespace (action.*, dialogue.*, massive.*, concept:*), got {trimmed:?}"
+            ),
+        ));
+    }
     Ok(())
+}
+
+fn mark_evicted_episode_nodes(
+    graph: &mut hbllm_hcir_cognition::hbllm_hcir_graph::GraphState,
+    evicted_ids: &[String],
+) {
+    for ev_id in evicted_ids {
+        let nid = hbllm_hcir_cognition::episode_node_id(ev_id);
+        if let Some(mut node) = graph.get_node(&nid).cloned() {
+            node.lifecycle = hbllm_hcir_cognition::VALIDITY_FORGOTTEN.to_string();
+            node.properties.insert(
+                "forgotten_reason".to_string(),
+                "capacity_evicted".to_string(),
+            );
+            *graph = graph.with_node_added(node);
+        }
+    }
+}
+
+fn normalize_and_validate_parts(raw_parts: Vec<TemplatePart>) -> Result<Vec<TemplatePart>, String> {
+    if raw_parts.is_empty() || raw_parts.len() > MAX_TEMPLATE_PARTS {
+        return Err(format!(
+            "parts must contain 1..={MAX_TEMPLATE_PARTS} TemplatePart items"
+        ));
+    }
+    let mut norm_parts = Vec::with_capacity(raw_parts.len());
+    let mut literal_count = 0usize;
+    for pt in raw_parts {
+        match pt {
+            TemplatePart::Literal { token } => {
+                let norm = word_tokens(&token).into_iter().next().unwrap_or_default();
+                if norm.is_empty() {
+                    return Err("literal part token must contain an indexable word".to_string());
+                }
+                literal_count += 1;
+                norm_parts.push(TemplatePart::Literal { token: norm });
+            }
+            TemplatePart::Slot { name } => {
+                let n = name.trim();
+                if n.is_empty() || n.len() > 64 {
+                    return Err("slot name must be 1..=64 chars".to_string());
+                }
+                norm_parts.push(TemplatePart::Slot {
+                    name: n.to_string(),
+                });
+            }
+        }
+    }
+    if literal_count == 0 {
+        return Err("construction template must contain at least 1 literal anchor".to_string());
+    }
+    Ok(norm_parts)
 }
 
 fn upsert_graph_node_and_edges(
@@ -394,21 +459,12 @@ pub fn handle_teach_construction(
         payload.get("parts")
     {
         match serde_json::from_value::<Vec<TemplatePart>>(raw_parts.clone()) {
-            Ok(p) if !p.is_empty() => {
-                let norm_parts: Vec<TemplatePart> = p
-                    .into_iter()
-                    .map(|pt| match pt {
-                        TemplatePart::Literal { token } => TemplatePart::Literal {
-                            token: word_tokens(&token)
-                                .into_iter()
-                                .next()
-                                .unwrap_or_else(|| token.to_lowercase()),
-                        },
-                        slot => slot,
-                    })
-                    .collect();
-                (norm_parts, Vec::new(), 1u64, "explicit_parts")
-            }
+            Ok(p) => match normalize_and_validate_parts(p) {
+                Ok(norm_parts) => (norm_parts, Vec::new(), 1u64, "explicit_parts"),
+                Err(msg) => {
+                    return HttpReply::json(400, "Bad Request", &serde_json::json!({"error": msg}));
+                }
+            },
             _ => {
                 return HttpReply::json(
                     400,
@@ -446,6 +502,16 @@ pub fn handle_teach_construction(
                     .zip(next)
                     .map(|(prev, cur)| if prev.starts_with("?v") { prev } else { cur })
                     .collect();
+            }
+            if acc
+                .iter()
+                .all(|t| t.starts_with("?v") || t.starts_with("?*v"))
+            {
+                return HttpReply::json(
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({"error": "anti_unify_tokens found no common anchor tokens across examples"}),
+                );
             }
             (acc, "exact_length")
         } else {
@@ -1322,8 +1388,34 @@ pub fn handle_resolve_unknown(
         })
         .unwrap_or_default();
 
+    let (mut active_grammar, _) = match hydrate_construction_grammar_from_graph(&snap) {
+        Ok(res) => res,
+        Err(e) => {
+            return HttpReply::json(
+                500,
+                "Internal Server Error",
+                &serde_json::json!({"error": format!("hydrate constructions failed: {e:?}")}),
+            );
+        }
+    };
+    let suspended_cxns: BTreeSet<String> = snap
+        .nodes_of_type(hbllm_hcir_cognition::NODE_TYPE_CONSTRUCTION)
+        .into_iter()
+        .filter(|n| n.lifecycle != VALIDITY_ACTIVE)
+        .filter_map(|n| n.properties.get("template_id").cloned())
+        .collect();
+    let active_ids: BTreeSet<String> = active_grammar
+        .templates()
+        .iter()
+        .map(|t| t.id.clone())
+        .collect();
+    for t in ops.construction_grammar.templates() {
+        if !active_ids.contains(&t.id) && !suspended_cxns.contains(&t.id) {
+            active_grammar.learn(t.clone());
+        }
+    }
     let tok_refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
-    let res = ops.construction_grammar.resolve_4_step(
+    let res = active_grammar.resolve_4_step(
         &lang, &tok_refs, &lex, &retriever, &allowed, None, &world, &sim_facts,
     );
 
@@ -1579,7 +1671,7 @@ pub fn handle_teach_reply(
     match port.mutate_graph_and_operational_checked(
         OperationPermission::LearningWrite,
         move |rev_live, graph, ops| {
-            let added = ops.experience_memory.record_episode_input(
+            let (added, evicted) = ops.experience_memory.record_episode_input_evicting(
                 hbllm_hcir_cognition::EpisodeRecordInput {
                     episode_id: &eid,
                     language_tag: &lang_c,
@@ -1590,12 +1682,15 @@ pub fn handle_teach_reply(
                     revision: rev_live.max(rev),
                 },
             )?;
+            if !evicted.is_empty() {
+                mark_evicted_episode_nodes(graph, &evicted);
+            }
             if added {
                 if let Some(ep) = ops
                     .experience_memory
                     .episodes
-                    .iter()
-                    .find(|e| e.episode_id == eid)
+                    .last()
+                    .filter(|e| e.episode_id == eid)
                 {
                     let node = episode_to_node(ep)?;
                     *graph = graph.with_node_added(node);
@@ -1913,12 +2008,21 @@ pub fn handle_train_batch(
         let parts: Vec<TemplatePart> = match serde_json::from_value::<Vec<TemplatePart>>(
             raw_parts.clone(),
         ) {
-            Ok(p) if !p.is_empty() && p.len() <= MAX_TEMPLATE_PARTS => p,
+            Ok(p) => match normalize_and_validate_parts(p) {
+                Ok(norm) => norm,
+                Err(msg) => {
+                    return HttpReply::json(
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": format!("constructions[{idx}].{msg}")}),
+                    );
+                }
+            },
             _ => {
                 return HttpReply::json(
                     400,
                     "Bad Request",
-                    &serde_json::json!({"error": format!("constructions[{idx}].parts must have 1..={MAX_TEMPLATE_PARTS} items")}),
+                    &serde_json::json!({"error": format!("constructions[{idx}].parts must have 1..={MAX_TEMPLATE_PARTS} valid items")}),
                 );
             }
         };
@@ -1933,6 +2037,13 @@ pub fn handle_train_batch(
                     blake3::hash(format!("{lang}|{target_capability}|{sig}").as_bytes()).to_hex();
                 format!("wcxn:{}", &h[..16])
             });
+        if tid.len() > MAX_ID_LEN {
+            return HttpReply::json(
+                400,
+                "Bad Request",
+                &serde_json::json!({"error": format!("constructions[{idx}].id exceeds MAX_ID_LEN ({MAX_ID_LEN})")}),
+            );
+        }
         let tmpl = ConstructionTemplate {
             id: tid,
             language_tag: lang,
@@ -1997,7 +2108,7 @@ pub fn handle_train_batch(
             let mut ep_added = 0usize;
             let mut ep_deduped = 0usize;
             for be in parsed_eps {
-                let added = ops.experience_memory.record_episode_input(
+                let (added, evicted) = ops.experience_memory.record_episode_input_evicting(
                     hbllm_hcir_cognition::EpisodeRecordInput {
                         episode_id: &be.episode_id,
                         language_tag: &be.language_tag,
@@ -2008,14 +2119,17 @@ pub fn handle_train_batch(
                         revision: rev,
                     },
                 )?;
+                if mirror_graph_nodes && !evicted.is_empty() {
+                    mark_evicted_episode_nodes(graph, &evicted);
+                }
                 if added {
                     ep_added += 1;
                     if mirror_graph_nodes {
                         if let Some(ep) = ops
                             .experience_memory
                             .episodes
-                            .iter()
-                            .find(|e| e.episode_id == be.episode_id)
+                            .last()
+                            .filter(|e| e.episode_id == be.episode_id)
                         {
                             let node = episode_to_node(ep)?;
                             *graph = graph.with_node_added(node);

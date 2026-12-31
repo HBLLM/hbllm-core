@@ -64,6 +64,7 @@ struct TenantIndex {
     doc_freqs: HashMap<String, usize>,
     section_paths: HashMap<String, Vec<String>>,
     dense_index: DenseVectorStore,
+    non_finite_dense_ids: HashSet<String>,
     free_slots: Vec<usize>,
     active_count: usize,
     total_doc_len: usize,
@@ -166,6 +167,7 @@ impl TenantIndex {
         self.active_slots.remove(slot_u32);
         self.id_to_slot.remove(&rec.span_id);
         self.section_paths.remove(&rec.span_id);
+        self.non_finite_dense_ids.remove(&rec.span_id);
         if let Some(slots) = self.doc_slots.get_mut(&rec.doc_id) {
             slots.remove(slot_u32);
             if slots.is_empty() {
@@ -340,8 +342,13 @@ impl TenantIndex {
         self.active_count += 1;
         self.total_doc_len += doc_len;
 
-        if !dense_vec.is_empty() {
-            self.dense_index.upsert(slot_u32, &span_id, &dense_vec);
+        if dense_vec.iter().any(|x| !x.is_finite()) {
+            self.non_finite_dense_ids.insert(span_id.clone());
+        } else {
+            self.non_finite_dense_ids.remove(&span_id);
+            if !dense_vec.is_empty() {
+                self.dense_index.upsert(slot_u32, &span_id, &dense_vec);
+            }
         }
 
         for (term, count) in tf {
@@ -1053,6 +1060,15 @@ impl NativeHybridSpanIndex {
             .map(|(k, v)| (k.as_str(), v))
             .collect();
         sorted_tenants.sort_by_key(|(k, _)| *k);
+        if sorted_tenants
+            .iter()
+            .any(|(_, t)| !t.non_finite_dense_ids.is_empty())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "dense_vec contains non-finite float",
+            ));
+        }
 
         let empty_sec: Vec<String> = Vec::new();
         let tenant_count = sorted_tenants.len();
@@ -1373,6 +1389,27 @@ mod tests {
             .is_empty());
         assert_eq!(idx.remove_document("t1", "d1"), 1);
         assert_eq!(idx.span_count("t1"), 0);
+
+        // Non-finite dense_vec must fail closed on save_snapshot (HB-095)
+        idx.upsert_span(
+            "t1".into(),
+            "bad_nan".into(),
+            "d_bad".into(),
+            0,
+            "nan vector span".into(),
+            vec![],
+            vec![f64::NAN],
+            None,
+        );
+        let bad_snap =
+            std::env::temp_dir().join(format!("native_idx_bad_{}.hbhs", std::process::id()));
+        let err = idx.save_snapshot(bad_snap.to_str().unwrap()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let _ = std::fs::remove_file(&bad_snap);
+        // Overwriting or removing the bad span restores snapshotability
+        assert_eq!(idx.remove_document("t1", "d_bad"), 1);
+        assert_eq!(idx.save_snapshot(snap_path.to_str().unwrap()).unwrap(), 1);
+        let _ = std::fs::remove_file(&snap_path);
         // LA-05: document removal must purge section_paths too
         assert!(idx.get_section_path("t1", "s0").is_empty());
     }

@@ -425,3 +425,282 @@ fn full_learning_lifecycle_restart_isolation_revocation_and_bounds() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn capability_safety_forgotten_concept_suspension_atomic_rollback_and_revocation() {
+    use hbllm_hcir_cognition::{concept_to_node, forget_concept_in_graph, ConceptRecord};
+    use hbllm_node::learning_api::handle_resolve_unknown;
+    use hbllm_node::OperationPermission;
+
+    let dir = tmp_dir("sec_hardening");
+    let secret = "0123456789abcdef0123456789abcdef";
+    let auth = AuthService::new(secret);
+    let scopes = [
+        "kb.read",
+        "kb.write",
+        "state.read",
+        "state.write",
+        "learning.write",
+        "turn.execute",
+    ];
+    let (_, g_alice) = mint_grant(&auth, "tok_sec_a", "t_sec", "ws_1", "alice", &scopes);
+    let (_, g_other) = mint_grant(&auth, "tok_sec_b", "t_other", "ws_1", "bob", &scopes);
+    let docs = AtomicDocumentStore::open_or_create(dir.join("documents.json")).unwrap();
+    let state = Arc::new(NodeServerState::new(auth, docs, dir.clone()));
+
+    // 1. Privileged/non-declarative capabilities cannot be minted via teach-construction or train-batch.
+    for priv_cap in [
+        "device.unlock",
+        "motor.execute",
+        "system.exec",
+        "fs.write",
+        "plugin.load",
+    ] {
+        assert_eq!(
+            handle_teach_construction(
+                &state,
+                &g_alice,
+                &serde_json::json!({
+                    "language_tag": "en",
+                    "target_capability": priv_cap,
+                    "parts": [{"kind": "literal", "token": "open"}, {"kind": "slot", "name": "x"}],
+                }),
+            )
+            .code,
+            403,
+            "expected 403 for {priv_cap}"
+        );
+        assert_eq!(
+            handle_train_batch(
+                &state,
+                &g_alice,
+                &serde_json::json!({
+                    "constructions": [{
+                        "language_tag": "en",
+                        "target_capability": priv_cap,
+                        "parts": [{"kind": "literal", "token": "open"}, {"kind": "slot", "name": "x"}],
+                    }]
+                }),
+            )
+            .code,
+            403,
+            "expected 403 in train-batch for {priv_cap}"
+        );
+    }
+
+    // 2. All-slot and empty-literal templates rejected cleanly.
+    assert_eq!(
+        handle_teach_construction(
+            &state,
+            &g_alice,
+            &serde_json::json!({
+                "language_tag": "en",
+                "target_capability": "action.rfq_draft",
+                "parts": [{"kind": "slot", "name": "x"}, {"kind": "slot", "name": "y"}],
+            }),
+        )
+        .code,
+        400
+    );
+    assert_eq!(
+        handle_teach_construction(
+            &state,
+            &g_alice,
+            &serde_json::json!({
+                "language_tag": "en",
+                "target_capability": "action.rfq_draft",
+                "examples": ["alpha beta", "gamma delta"],
+            }),
+        )
+        .code,
+        400
+    );
+    assert_eq!(
+        handle_train_batch(
+            &state,
+            &g_alice,
+            &serde_json::json!({
+                "constructions": [{
+                    "language_tag": "en",
+                    "target_capability": "action.rfq_draft",
+                    "parts": [{"kind": "literal", "token": "!!!"}],
+                }]
+            }),
+        )
+        .code,
+        400
+    );
+
+    // 3. Atomic rollback: train-batch with 1 valid + 1 oversized episode leaves ZERO partial state!
+    let r_fail = handle_train_batch(
+        &state,
+        &g_alice,
+        &serde_json::json!({
+            "episodes": [
+                {"episode_id": "rb_ok", "language_tag": "en", "utterance": "hello rollback", "verified_response": "NO"},
+                {"episode_id": "rb_bad", "language_tag": "en", "utterance": "x".repeat(5000), "verified_response": "NO"},
+            ]
+        }),
+    );
+    assert_eq!(r_fail.code, 400);
+    let ops_rb = state
+        .open_workspace_for_grant(&g_alice)
+        .unwrap()
+        .read_operational()
+        .unwrap();
+    assert!(
+        ops_rb.experience_memory.episodes.is_empty(),
+        "failed train-batch must roll back atomically without committing rb_ok"
+    );
+    let snap_rb = state
+        .open_workspace_for_grant(&g_alice)
+        .unwrap()
+        .read_view()
+        .snapshot()
+        .unwrap();
+    assert!(snap_rb.nodes_of_type(NODE_TYPE_EPISODE).is_empty());
+
+    // 4. Forgetting a concept suspends dependent construction across list, chat, and resolve-unknown.
+    let mut port = state.open_workspace_for_grant(&g_alice).unwrap();
+    port.mutate_graph_and_operational_checked(
+        OperationPermission::GraphWrite,
+        |_rev, graph, _ops| {
+            let rec = ConceptRecord {
+                concept_id: "concept:secret_item".into(),
+                member_count: 1,
+                visual_count: 0,
+                audio_count: 0,
+                sensor_count: 0,
+                confidence: 0.9,
+                visual_prototype: Vec::new(),
+                visual_prototypes: Vec::new(),
+                audio_prototype: Vec::new(),
+                audio_prototypes: Vec::new(),
+                sensor_unit: None,
+                sensor_mean: None,
+                sensor_uncertainty: None,
+                context_tags: BTreeSet::new(),
+                independent_sources: BTreeSet::from(["test".to_string()]),
+                contradiction_count: 0,
+                prediction_hits: 0,
+                prediction_total: 0,
+                provisional: false,
+                merged_into: None,
+                split_from: None,
+                created_ms: 1,
+                last_observed_ms: 1,
+            };
+            *graph = graph.with_node_added(concept_to_node(&rec)?);
+            Ok(())
+        },
+    )
+    .unwrap();
+    drop(port);
+
+    assert_eq!(
+        handle_teach_construction(
+            &state,
+            &g_alice,
+            &serde_json::json!({
+                "id": "cxn:dep_secret",
+                "language_tag": "en",
+                "target_capability": "concept:secret_item",
+                "parts": [
+                    {"kind": "literal", "token": "fetch"},
+                    {"kind": "literal", "token": "secret"}
+                ],
+                "exact_full_match": true,
+            }),
+        )
+        .code,
+        200
+    );
+    assert_eq!(
+        parse_body(&handle_list_constructions(&state, &g_alice))["graph_backed_count"],
+        1
+    );
+    let mut port_f = state.open_workspace_for_grant(&g_alice).unwrap();
+    port_f
+        .mutate_graph_and_operational_checked(
+            OperationPermission::GraphWrite,
+            |rev, graph, _ops| {
+                *graph = forget_concept_in_graph(graph, "concept:secret_item", "erasure", rev)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+    drop(port_f);
+
+    let list_after = parse_body(&handle_list_constructions(&state, &g_alice));
+    assert_eq!(list_after["graph_backed_count"], 0);
+    assert_eq!(list_after["suspended_count"], 1);
+    assert_eq!(list_after["count"], 0);
+
+    let (ep, _) = find_entrypoint("HTTP", "POST", "/v1/chat/completions").expect("chat endpoint");
+    let chat_after = dispatch_catalog_http_real(
+        &state,
+        ep,
+        BTreeMap::new(),
+        None,
+        Some(&g_alice),
+        serde_json::to_vec(&serde_json::json!({
+            "session_id": "s_forget",
+            "text_query": "fetch secret",
+            "language_tag": "en",
+        }))
+        .unwrap()
+        .as_slice(),
+        now_ms(),
+    );
+    assert_eq!(chat_after.code, 200);
+    assert_ne!(
+        parse_body(&chat_after)["matched_source"],
+        "workspace_construction_grammar"
+    );
+
+    let res_after = handle_resolve_unknown(
+        &state,
+        &g_alice,
+        &serde_json::json!({
+            "text": "fetch secret",
+            "language_tag": "en",
+        }),
+    );
+    assert_eq!(res_after.code, 200);
+    assert_ne!(
+        parse_body(&res_after)["resolution"]["status"],
+        "resolved_and_learn"
+    );
+
+    // 5. Cross-tenant isolation on read/list + revoked token cannot mutate.
+    assert_eq!(
+        parse_body(&handle_list_constructions(&state, &g_other))["count"],
+        0
+    );
+    let auth_rev = AuthService::new(secret);
+    let (_, g_rev) = mint_grant(&auth_rev, "tok_live_rev", "t_sec", "ws_1", "alice", &scopes);
+    let docs_rev = AtomicDocumentStore::open_or_create(dir.join("documents_rev.json")).unwrap();
+    let dir_rev = tmp_dir("rev_write");
+    let state_rev = Arc::new(NodeServerState::new(auth_rev, docs_rev, dir_rev.clone()));
+    let mut port_rev = state_rev.open_workspace_for_grant(&g_rev).unwrap();
+    // Simulate mid-flight token revocation: auth service rejects subsequent commits!
+    {
+        let mut auth_guard = state_rev.auth.lock().unwrap_or_else(|e| e.into_inner());
+        auth_guard.revoke_token("tok_live_rev");
+    }
+    assert!(
+        port_rev
+            .mutate_graph_and_operational_checked(
+                OperationPermission::LearningWrite,
+                |_rev, _g, ops| {
+                    ops.consolidation_runs += 1;
+                    Ok(())
+                },
+            )
+            .is_err(),
+        "revoked token must be blocked at commit lock"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir_rev);
+}

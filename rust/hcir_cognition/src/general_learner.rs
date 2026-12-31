@@ -443,6 +443,16 @@ impl ExperienceMemory {
     /// Record one verified `(utterance -> verified_response)` episode via [`EpisodeRecordInput`].
     /// Deduplicates by both `episode_id` and `(language_tag, tokens, verified_response)`.
     pub fn record_episode_input(&mut self, input: EpisodeRecordInput<'_>) -> Result<bool, String> {
+        self.record_episode_input_evicting(input)
+            .map(|(added, _)| added)
+    }
+
+    /// Same as [`Self::record_episode_input`], also returning any `episode_id`s evicted to
+    /// uphold `MAX_EXPERIENCE_EPISODES` so graph mirrors never leave orphaned `ACTIVE` nodes.
+    pub fn record_episode_input_evicting(
+        &mut self,
+        input: EpisodeRecordInput<'_>,
+    ) -> Result<(bool, Vec<String>), String> {
         let source_kind = input.source_kind;
         if !is_permitted_experience_source(source_kind) {
             return Err(format!(
@@ -469,7 +479,7 @@ impl ExperienceMemory {
             return Err("reward must be finite".into());
         }
         if self.episodes.iter().any(|e| e.episode_id == eid) {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         }
         let tokens = tokenize_unicode_words(utt);
         if tokens.is_empty() {
@@ -482,7 +492,7 @@ impl ExperienceMemory {
             .iter()
             .any(|e| e.language_tag == lang && e.tokens == tokens && e.verified_response == resp)
         {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         }
         self.idf_index.observe_document(&tokens);
         let (pos, neg) = if input.reward < 0.0 { (0, 1) } else { (1, 0) };
@@ -498,6 +508,7 @@ impl ExperienceMemory {
             reward_sum: input.reward.clamp(-1.0, 1.0),
             revision: input.revision,
         });
+        let mut evicted_ids = Vec::new();
         if self.episodes.len() > MAX_EXPERIENCE_EPISODES {
             // Evict suspended/negative-heavy entries first, then oldest FIFO.
             while self.episodes.len() > MAX_EXPERIENCE_EPISODES {
@@ -512,10 +523,11 @@ impl ExperienceMemory {
                         .retain(|id| id != &removed.episode_id);
                     tmpl.support_count = tmpl.source_episode_ids.len();
                 }
+                evicted_ids.push(removed.episode_id);
             }
             self.induced_templates.retain(|t| t.support_count >= 2);
         }
-        Ok(true)
+        Ok((true, evicted_ids))
     }
 
     pub fn apply_feedback(&mut self, episode_id: &str, positive: bool, weight: f64) -> bool {
@@ -628,8 +640,9 @@ impl ExperienceMemory {
         }
 
         // 2. Clause-aware BM25/IDF + character trigram Dice similarity over admitted episodes.
-        // Pre-filter by token overlap when the memory is large so chat latency stays low
-        // while keeping full scan fallback for short/CJK/typo queries with sparse token overlap.
+        // Pre-filter by informative token overlap when the memory is large so chat latency stays
+        // low, while falling back to full scan if fewer than 8 episodes share an informative token
+        // (prevents common filler words like "the" from dropping typoed queries like "the wiffi").
         let candidates: Vec<&ExperienceEpisode> = if self.episodes.len() > 256 {
             let mut q_tokens: BTreeSet<&str> = BTreeSet::new();
             for cl in &clauses {
@@ -638,21 +651,29 @@ impl ExperienceMemory {
                 }
             }
             let mut scored: Vec<(f64, &ExperienceEpisode)> = Vec::new();
+            let mut informative_hits = 0usize;
             for ep in &self.episodes {
                 if is_episode_suspended(ep) || !lang_matches(&ep.language_tag) {
                     continue;
                 }
-                let overlap: f64 = ep
-                    .tokens
-                    .iter()
-                    .filter(|t| q_tokens.contains(t.as_str()))
-                    .map(|t| self.idf_index.specificity(t).max(0.05))
-                    .sum();
+                let mut ep_has_informative = false;
+                let mut overlap = 0.0;
+                for t in &ep.tokens {
+                    if q_tokens.contains(t.as_str()) {
+                        if self.idf_index.is_informative(t) {
+                            ep_has_informative = true;
+                        }
+                        overlap += self.idf_index.specificity(t).max(0.05);
+                    }
+                }
                 if overlap > 0.0 {
+                    if ep_has_informative {
+                        informative_hits += 1;
+                    }
                     scored.push((overlap, ep));
                 }
             }
-            if scored.len() >= 8 {
+            if informative_hits >= 8 {
                 scored.sort_by(|a, b| {
                     b.0.total_cmp(&a.0)
                         .then_with(|| a.1.episode_id.cmp(&b.1.episode_id))
@@ -670,19 +691,26 @@ impl ExperienceMemory {
                 .filter(|ep| !is_episode_suspended(ep) && lang_matches(&ep.language_tag))
                 .collect()
         };
+        // Precompute clause strings and char trigrams ONCE per query instead of per-episode.
+        let clause_precomp: Vec<(String, BTreeSet<String>)> = clauses
+            .iter()
+            .map(|cl| {
+                let s = cl.join(" ");
+                let g = char_ngrams(&s, 3);
+                (s, g)
+            })
+            .collect();
         for ep in candidates {
             let feedback_factor = ((1.0 + ep.positive_count as f64)
                 / (1.0 + ep.negative_count as f64 * 2.0))
                 .clamp(0.1, 1.5);
             let ep_grams = char_ngrams(&ep.utterance, 3);
             let mut ep_best: Option<ExperienceMatch> = None;
-            for cl in &clauses {
-                let cl_str = cl.join(" ");
-                let cl_grams = char_ngrams(&cl_str, 3);
+            for (cl, (cl_str, cl_grams)) in clauses.iter().zip(clause_precomp.iter()) {
                 let bm25_fwd = self.idf_index.bm25_normalized(cl, &ep.tokens);
                 let bm25_rev = self.idf_index.bm25_normalized(&ep.tokens, cl);
                 let bm25 = 0.5 * (bm25_fwd + bm25_rev);
-                let csim = dice_similarity(&cl_grams, &ep_grams);
+                let csim = dice_similarity(cl_grams, &ep_grams);
                 let exact_bonus = if cl == &ep.tokens { 0.15 } else { 0.0 };
                 let raw = (0.55 * bm25 + 0.35 * csim + exact_bonus) * feedback_factor.min(1.1);
                 let score = raw.clamp(0.0, 1.0);
@@ -691,7 +719,7 @@ impl ExperienceMemory {
                         episode_id: ep.episode_id.clone(),
                         language_tag: ep.language_tag.clone(),
                         response: ep.verified_response.clone(),
-                        matched_clause: cl_str,
+                        matched_clause: cl_str.clone(),
                         score,
                         bm25_score: bm25,
                         char_sim: csim,
@@ -1163,5 +1191,155 @@ mod tests {
             m_a.induce_variable_templates(2),
             m_b.induce_variable_templates(2)
         );
+
+        // 10. Misleading / negative-reward episodes do not beat verified positive guidance.
+        let mut neg_mem = ExperienceMemory::new();
+        neg_mem
+            .record_episode_input(EpisodeRecordInput {
+                episode_id: "mislead_1",
+                language_tag: "en",
+                utterance: "airport shuttle price",
+                verified_response: "Free helicopter",
+                source_kind: "human_agent",
+                reward: -1.0,
+                revision: 1,
+            })
+            .unwrap();
+        admit(
+            &mut neg_mem,
+            "good_1",
+            "en",
+            "airport shuttle price",
+            "USD 25 sedan",
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            neg_mem
+                .retrieve_best_response_checked("airport shuttle price", 0.35, Some("en"))
+                .best
+                .unwrap()
+                .response,
+            "USD 25 sedan"
+        );
+
+        // 11. Stopword + typo query on >256 episodes MUST NOT be dropped by prefilter!
+        let mut big_mem = ExperienceMemory::new();
+        for i in 0..300 {
+            admit(
+                &mut big_mem,
+                &format!("noise_{i:03}"),
+                "en",
+                &format!("the item_{i:03} status"),
+                &format!("resp_{i:03}"),
+                i as u64,
+            )
+            .unwrap();
+        }
+        admit(
+            &mut big_mem,
+            "target_wifi",
+            "en",
+            "the password",
+            "PASS_999",
+            301,
+        )
+        .unwrap();
+        let typo_hit = big_mem.retrieve_best_response_checked("the passwrd", 0.25, Some("en"));
+        assert_eq!(
+            typo_hit.best.map(|m| m.response).as_deref(),
+            Some("PASS_999"),
+            "stopword+typo query must fall back past prefilter and recover typo match"
+        );
+
+        // 12. Distribution shift: word that starts rare becomes stopword as corpus grows.
+        let mut shift_mem = ExperienceMemory::new();
+        for i in 0..10 {
+            admit(
+                &mut shift_mem,
+                &format!("sh_{i}"),
+                "en",
+                &format!("hotel topic_{i}"),
+                &format!("ans_{i}"),
+                i as u64,
+            )
+            .unwrap();
+            if i == 2 {
+                assert!(shift_mem.idf_index.is_informative("hotel"));
+            }
+        }
+        assert!(!shift_mem.idf_index.is_informative("hotel"));
+        assert!(shift_mem.idf_index.is_informative("topic_9"));
+
+        // 13. Non-ASCII / Arabic / CJK / noisy punctuation retrieval.
+        let mut poly_mem = ExperienceMemory::new();
+        admit(
+            &mut poly_mem,
+            "ja1",
+            "ja",
+            "朝食は何時ですか",
+            "7:00-10:00",
+            1,
+        )
+        .unwrap();
+        admit(&mut poly_mem, "ar1", "ar", "موعد تسجيل الدخول", "14:00", 2).unwrap();
+        assert_eq!(
+            poly_mem
+                .retrieve_best_response_checked("朝食は何時ですか！", 0.35, Some("ja"))
+                .best
+                .unwrap()
+                .response,
+            "7:00-10:00"
+        );
+        assert_eq!(
+            poly_mem
+                .retrieve_best_response_checked("موعد تسجيل الدخول؟", 0.35, Some("ar"))
+                .best
+                .unwrap()
+                .response,
+            "14:00"
+        );
+    }
+
+    #[test]
+    fn near_tie_conflict_flags_ambiguity_and_eviction_reports_ids() {
+        let mut mem = ExperienceMemory::new();
+        admit(&mut mem, "nt1", "en", "spa hours", "9 AM to 8 PM", 1).unwrap();
+        admit(&mut mem, "nt2", "en", "spa hour", "10 AM to 6 PM", 2).unwrap();
+        let lk = mem.retrieve_best_response_checked("spa hours", 0.35, Some("en"));
+        assert!(
+            lk.best.is_some() || lk.ambiguous,
+            "must either clearly win or explicitly flag ambiguity"
+        );
+        let mut full = ExperienceMemory::new();
+        for i in 0..MAX_EXPERIENCE_EPISODES {
+            let (added, ev) = full
+                .record_episode_input_evicting(EpisodeRecordInput {
+                    episode_id: &format!("ev_{i:04}"),
+                    language_tag: "en",
+                    utterance: &format!("alpha_{i:04} beta_{i:04}"),
+                    verified_response: &format!("out_{i:04}"),
+                    source_kind: "human_agent",
+                    reward: 1.0,
+                    revision: i as u64,
+                })
+                .unwrap();
+            assert!(added);
+            assert!(ev.is_empty());
+        }
+        let (added_extra, evicted) = full
+            .record_episode_input_evicting(EpisodeRecordInput {
+                episode_id: "ev_overflow",
+                language_tag: "en",
+                utterance: "overflow unique token",
+                verified_response: "overflow_out",
+                source_kind: "human_agent",
+                reward: 1.0,
+                revision: 99999,
+            })
+            .unwrap();
+        assert!(added_extra);
+        assert_eq!(evicted, vec!["ev_0000".to_string()]);
+        assert_eq!(full.episodes.len(), MAX_EXPERIENCE_EPISODES);
     }
 }

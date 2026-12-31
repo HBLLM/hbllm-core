@@ -119,6 +119,14 @@ fn read_verified_pack_file(
     if bytes.len() as u64 > max_bytes {
         return Err(format!("pack file {rel:?} exceeded size limit during read"));
     }
+    if let Some(exp_len) = expected_bytes {
+        if exp_len > 0 && bytes.len() as u64 != exp_len {
+            return Err(format!(
+                "size mismatch during read for pack file {rel:?}: expected {exp_len}, got {}",
+                bytes.len()
+            ));
+        }
+    }
     let actual = hex_encode(&sha256(&bytes));
     if actual != expected_sha {
         return Err(format!(
@@ -247,7 +255,7 @@ pub struct LanguagePackStore {
     file_hashes: HashMap<String, (String, u64)>,
     cldr_locale_count: usize,
     max_cached_locales: usize,
-    cache: Mutex<(HashMap<String, LocalePackData>, VecDeque<String>)>,
+    cache: Mutex<(HashMap<String, LocalePackData>, VecDeque<String>, u64)>,
 }
 
 impl LanguagePackStore {
@@ -375,7 +383,7 @@ impl LanguagePackStore {
             file_hashes,
             cldr_locale_count,
             max_cached_locales: max_cached_locales.clamp(1, MAX_CACHED_LOCALES_CEILING),
-            cache: Mutex::new((HashMap::new(), VecDeque::new())),
+            cache: Mutex::new((HashMap::new(), VecDeque::new(), 0)),
         })
     }
 
@@ -384,6 +392,7 @@ impl LanguagePackStore {
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         guard.0.clear();
         guard.1.clear();
+        guard.2 = guard.2.wrapping_add(1);
     }
 
     /// Construct from environment (`HBLLM_LANGUAGE_PACK_DIR`). Returns `Ok(None)` when unset.
@@ -445,14 +454,15 @@ impl LanguagePackStore {
             return Ok(None);
         };
 
-        {
+        let load_epoch = {
             let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = guard.0.get(&resolved).cloned() {
                 guard.1.retain(|k| k != &resolved);
                 guard.1.push_back(resolved);
                 return Ok(Some(hit));
             }
-        }
+            guard.2
+        };
 
         let mut data = LocalePackData::default();
         if let Some(raw) = self.read_verified_string(&format!("lexical_index.{resolved}.json"))? {
@@ -477,14 +487,16 @@ impl LanguagePackStore {
         }
 
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.0.len() >= self.max_cached_locales && !guard.0.contains_key(&resolved) {
-            if let Some(evicted) = guard.1.pop_front() {
-                guard.0.remove(&evicted);
+        if guard.2 == load_epoch {
+            if guard.0.len() >= self.max_cached_locales && !guard.0.contains_key(&resolved) {
+                if let Some(evicted) = guard.1.pop_front() {
+                    guard.0.remove(&evicted);
+                }
             }
+            guard.1.retain(|k| k != &resolved);
+            guard.1.push_back(resolved.clone());
+            guard.0.insert(resolved, data.clone());
         }
-        guard.1.retain(|k| k != &resolved);
-        guard.1.push_back(resolved.clone());
-        guard.0.insert(resolved, data.clone());
         Ok(Some(data))
     }
 
@@ -1252,7 +1264,90 @@ mod tests {
             fs::remove_file(&link_path).unwrap();
         }
 
-        // Concurrent multi-threaded access + bounded cache eviction
+        // Malformed manifest, oversized file check, parent-directory symlink,
+        // exact byte-length mismatch, and concurrent clear_cache() race safety.
+        let tiny_file = pack.join("tiny.json");
+        fs::write(&tiny_file, "{}").unwrap();
+        let tiny_sha = hex_encode(&sha256(b"{}"));
+        assert!(read_verified_pack_file(&pack, "tiny.json", &tiny_sha, Some(2), 1).is_err());
+        assert!(read_verified_pack_file(&pack, "tiny.json", &tiny_sha, Some(99), 1024).is_err());
+
+        // Oversized manifest.json (> MAX_MANIFEST_BYTES) fails closed.
+        let big_mf_dir = base.join("big_mf");
+        fs::create_dir_all(&big_mf_dir).unwrap();
+        fs::write(
+            big_mf_dir.join("manifest.json"),
+            vec![b' '; (MAX_MANIFEST_BYTES as usize) + 1],
+        )
+        .unwrap();
+        assert!(LanguagePackStore::open(&big_mf_dir, 4, true).is_err());
+
+        // Manifest mutation after open() does not silently accept tampered locale payloads.
+        let f_mut = write_with_sha(
+            &pack,
+            "concept_bridge.it.json",
+            r#"{"entries":{"ciao":[{"target":"hello","confidence":0.9}]}}"#,
+            "permissive",
+        );
+        let mut_mf = serde_json::json!({
+            "pack_version": "mut",
+            "license_tier": "permissive",
+            "eval_only": false,
+            "locales": ["it"],
+            "files": [f_mut]
+        });
+        fs::write(
+            pack.join("manifest.json"),
+            serde_json::to_string(&mut_mf).unwrap(),
+        )
+        .unwrap();
+        let mut_store = LanguagePackStore::open(&pack, 4, true).unwrap();
+        let f_mut_tampered = write_with_sha(
+            &pack,
+            "concept_bridge.it.json",
+            r#"{"entries":{"ciao":[{"target":"evil","confidence":0.9}]}}"#,
+            "permissive",
+        );
+        let tampered_mf = serde_json::json!({
+            "pack_version": "mut2",
+            "license_tier": "permissive",
+            "eval_only": false,
+            "locales": ["it"],
+            "files": [f_mut_tampered]
+        });
+        fs::write(
+            pack.join("manifest.json"),
+            serde_json::to_string(&tampered_mf).unwrap(),
+        )
+        .unwrap();
+        assert!(mut_store.expand_terms_checked("it", "ciao").is_err());
+
+        #[cfg(unix)]
+        {
+            // Parent-directory symlink inside pack must be rejected.
+            let sub_link = pack.join("sub");
+            std::os::unix::fs::symlink(&outside, &sub_link).unwrap();
+            let secret_sha = hex_encode(&sha256(&fs::read(&secret_file).unwrap()));
+            let p_sym_mf = serde_json::json!({
+                "pack_version": "psym",
+                "license_tier": "permissive",
+                "eval_only": false,
+                "locales": ["en"],
+                "files": [{"path": "sub/secret.json", "sha256": secret_sha, "bytes": 0, "license_tier": "permissive"}]
+            });
+            fs::write(
+                pack.join("manifest.json"),
+                serde_json::to_string(&p_sym_mf).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                LanguagePackStore::open(&pack, 4, true).is_err(),
+                "parent directory symlink in pack must be rejected"
+            );
+            fs::remove_file(&sub_link).unwrap();
+        }
+
+        // Concurrent multi-threaded access + clear_cache() epoch invalidation + bounded eviction
         let mut files = Vec::new();
         for loc in ["en", "fr", "de", "es"] {
             files.push(write_with_sha(
@@ -1280,6 +1375,9 @@ mod tests {
             let s = store.clone();
             handles.push(std::thread::spawn(move || {
                 for j in 0..20 {
+                    if j % 7 == 0 {
+                        s.clear_cache();
+                    }
                     let loc = ["en", "fr", "de", "es"][(i + j) % 4];
                     let exp = s.expand_terms_checked(loc, "ping").unwrap();
                     assert!(exp.contains(&"pong".to_string()));

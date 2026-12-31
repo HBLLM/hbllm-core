@@ -3111,8 +3111,8 @@ async def test_hb071_closure_kernel_ledger_mandatory_scope_effect_and_two_phase_
     release_record = threading.Event()
 
     class _BarrierLearner(LibraryLearner):
-        def __init__(self) -> None:
-            super().__init__()
+        def __init__(self, *, ledger_db_path: Path) -> None:
+            super().__init__(ledger_db_path=ledger_db_path)
             self.calls = 0
 
         def record_stream(self, *args: Any, **kwargs: Any) -> Any:
@@ -3121,7 +3121,7 @@ async def test_hb071_closure_kernel_ledger_mandatory_scope_effect_and_two_phase_
             release_record.wait(timeout=5.0)
             return super().record_stream(*args, **kwargs)
 
-    barrier_learner = _BarrierLearner()
+    barrier_learner = _BarrierLearner(ledger_db_path=tmp_path / "opt_barrier_learner.db")
     eng_a = SymbolicOptionDiscovery(
         dedup_db_path=barrier_db, receipt_lookup=services.receipt_lookup, reservation_ttl_s=30.0
     )

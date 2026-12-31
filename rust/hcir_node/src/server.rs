@@ -2115,7 +2115,17 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
             let kl = k.trim().to_ascii_lowercase();
             let val = v.trim();
             if kl == "content-length" {
-                content_length = val.parse().unwrap_or(0);
+                content_length = match val.parse::<usize>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        return write_json(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &serde_json::json!({"error": "invalid content-length header"}),
+                        );
+                    }
+                };
             } else if kl == "content-type" {
                 content_type_hdr = Some(val.to_string());
             } else if kl == "authorization" {
