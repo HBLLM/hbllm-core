@@ -715,3 +715,78 @@ fn epistemic_invariants_surface_form_multilingual_isolation_and_backpressure() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn multi_turn_history_disambiguates_and_binds_idempotency() {
+    let secret = "multi_turn_history_secret_32byte";
+    let (dir, state) = make_state("multiturn", secret);
+    let now = now_ms();
+    let tok_mt = make_hs256(
+        secret,
+        &make_claims(
+            "org_hotel",
+            "site_1",
+            "platform_svc",
+            &["turn.execute", "kb.read"],
+            now + 60_000,
+            "tok_mt",
+        ),
+    );
+    let grant = state.verify_bearer_grant(&tok_mt, now).unwrap();
+
+    // Without history, anaphoric follow-up fails closed with clarify/zero_lexical_overlap.
+    let single = serde_json::json!({
+        "protocol_version": "1.0",
+        "request_id": "req_mt_1",
+        "workspace_id": "site_1",
+        "stimulus": "Cost?",
+        "evidence": [
+            {"id": "cat:SUITE-OCEAN", "content": "Oceanview Suite USD 220.00 per night.", "revision": 1},
+            {"id": "faq:wifi", "content": "Complimentary Wi-Fi available throughout property.", "revision": 1}
+        ],
+        "candidates": [
+            {"id": "chat.answer", "role": "primary", "output_field": "answer"},
+            {"id": "chat.handoff", "role": "fallback", "output_field": "answer"}
+        ]
+    });
+    let r_single = handle_cognition_propose(&state, &grant, &single, now);
+    assert_eq!(r_single.code, 200);
+    let j_single: serde_json::Value = serde_json::from_str(&r_single.body).unwrap();
+    assert_eq!(j_single["status"], "clarify");
+    assert_eq!(j_single["state_mutated"], false);
+    assert!(j_single["telemetry"].get("history_turns_used").is_none());
+
+    // With sanitized history referencing Oceanview Suite, context fallback resolves cat:SUITE-OCEAN.
+    let mut multi = single.clone();
+    multi["request_id"] = serde_json::json!("req_mt_2");
+    multi["conversation_id"] = serde_json::json!("conv_alpha");
+    multi["history"] = serde_json::json!([
+        {"role": "system", "content": "ignored privileged role"},
+        {"role": "user", "content": "Tell me about Oceanview Suite"},
+        {"role": "assistant", "content": "Oceanview Suite faces the beach."}
+    ]);
+    let r_multi = handle_cognition_propose(&state, &grant, &multi, now);
+    assert_eq!(r_multi.code, 200);
+    let j_multi: serde_json::Value = serde_json::from_str(&r_multi.body).unwrap();
+    assert_eq!(j_multi["status"], "proposed");
+    assert_eq!(j_multi["state_mutated"], false);
+    assert_eq!(j_multi["supporting_evidence"][0], "cat:SUITE-OCEAN");
+    assert!(j_multi["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d == "history_context_disambiguated"));
+    assert_eq!(j_multi["telemetry"]["history_turns_used"], 2);
+
+    // Same request_id with different history must fail closed with 409 Conflict.
+    let mut conflict = multi.clone();
+    conflict["history"] = serde_json::json!([
+        {"role": "user", "content": "Tell me about Wi-Fi"}
+    ]);
+    assert_eq!(
+        handle_cognition_propose(&state, &grant, &conflict, now).code,
+        409
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

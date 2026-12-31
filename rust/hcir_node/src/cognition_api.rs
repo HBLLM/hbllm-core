@@ -33,6 +33,50 @@ const MAX_OUTPUT_BYTES_CEILING: usize = 262_144;
 const MIN_OUTPUT_BYTES: usize = 64;
 const MAX_IDEM_CACHE_ENTRIES: usize = 1024;
 const MAX_DOC_HITS: usize = 4;
+const MAX_HISTORY_TURNS: usize = 16;
+const MAX_HISTORY_CONTENT_BYTES: usize = 1000;
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn parse_history(val: Option<&serde_json::Value>) -> Vec<(String, String)> {
+    let Some(arr) = val.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut parsed: Vec<(String, String)> = Vec::new();
+    for item in arr {
+        let Some(role_raw) = item.get("role").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let role = match role_raw.trim().to_ascii_lowercase().as_str() {
+            "user" | "visitor" => "user",
+            "assistant" => "assistant",
+            _ => continue,
+        };
+        let Some(content_raw) = item.get("content").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let trimmed = content_raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let bounded = truncate_utf8(trimmed, MAX_HISTORY_CONTENT_BYTES);
+        parsed.push((role.to_string(), bounded.to_string()));
+    }
+    if parsed.len() > MAX_HISTORY_TURNS {
+        let start = parsed.len() - MAX_HISTORY_TURNS;
+        parsed.drain(0..start);
+    }
+    parsed
+}
 
 #[derive(Clone, Debug)]
 struct CachedProposal {
@@ -246,6 +290,16 @@ fn compute_request_digest(payload: &serde_json::Value) -> String {
             .unwrap_or_default();
         h.update(&(canon.len() as u64).to_le_bytes());
         h.update(canon.as_bytes());
+    }
+    // Hash optional multi-turn fields only when supplied so single-turn digests remain stable.
+    for opt_field in ["conversation_id", "history"] {
+        if let Some(v) = payload.get(opt_field) {
+            h.update(opt_field.as_bytes());
+            h.update(&[0u8]);
+            let canon = serde_json::to_string(v).unwrap_or_default();
+            h.update(&(canon.len() as u64).to_le_bytes());
+            h.update(canon.as_bytes());
+        }
     }
     h.finalize().to_hex().to_string()
 }
@@ -630,6 +684,8 @@ pub fn handle_cognition_propose(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let history = parse_history(payload.get("history"));
+    let history_turns_used = history.len();
 
     let mut steps: u64 = 1;
     let ir = lower_to_meaning_ir(stimulus, language_tag);
@@ -874,12 +930,62 @@ pub fn handle_cognition_propose(
                 steps,
             ),
             Ok(scored) => {
-                let (top_score, top_pos) = scored[0];
-                let top_ev = &active_evidence[top_pos];
+                let (mut top_score, mut top_pos) = scored[0];
+                let mut active_scored = scored;
+                let mut history_disambiguated = false;
                 let require_match = payload
                     .get("require_lexical_match")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(active_evidence.len() > 1 || top_ev.surface_form.is_none());
+                    .unwrap_or(
+                        active_evidence.len() > 1
+                            || active_evidence[top_pos].surface_form.is_none(),
+                    );
+                // Multi-turn context fallback: when the current stimulus alone has zero overlap
+                // (e.g. anaphoric follow-ups), re-rank against the last 2 prior user turns.
+                if top_score <= 0.0 && require_match && !history.is_empty() {
+                    let prior_users: Vec<&str> = history
+                        .iter()
+                        .rev()
+                        .filter(|(role, _)| role == "user")
+                        .take(2)
+                        .map(|(_, content)| content.as_str())
+                        .collect();
+                    if !prior_users.is_empty() {
+                        let mut ctx_parts: Vec<String> = Vec::with_capacity(prior_users.len() * 2);
+                        for turn in &prior_users {
+                            ctx_parts.push((*turn).to_string());
+                            if let Some(pack) = state.language_pack.as_ref() {
+                                match pack.expand_terms_checked(&ir.language_tag, turn) {
+                                    Ok(mut extra) => ctx_parts.append(&mut extra),
+                                    Err(e) => {
+                                        return HttpReply::json(
+                                            500,
+                                            "Internal Server Error",
+                                            &serde_json::json!({"error": format!("language_pack_integrity_error: {e}")}),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        let ctx_query = ctx_parts.join(" ");
+                        if let Ok(ctx_scored) = rank_texts_ephemeral(
+                            &ctx_query,
+                            &ev_pairs,
+                            max_steps,
+                            &started,
+                            wall_budget_ms,
+                            &mut steps,
+                        ) {
+                            if ctx_scored[0].0 > 0.0 {
+                                top_score = ctx_scored[0].0;
+                                top_pos = ctx_scored[0].1;
+                                active_scored = ctx_scored;
+                                history_disambiguated = true;
+                            }
+                        }
+                    }
+                }
+                let top_ev = &active_evidence[top_pos];
                 if top_score <= 0.0 && require_match {
                     // Fail-closed abstention: never claim "proposed" when zero lexical/concept overlap exists.
                     let mut diags = vec!["zero_lexical_overlap"];
@@ -908,8 +1014,11 @@ pub fn handle_cognition_propose(
                     if !expanded_terms.is_empty() {
                         diagnostics.push("language_pack_expanded");
                     }
+                    if history_disambiguated {
+                        diagnostics.push("history_context_disambiguated");
+                    }
                     let mut supporting_evidence = vec![top_ev.id.clone()];
-                    if let Some(&(sec_score, sec_pos)) = scored.get(1) {
+                    if let Some(&(sec_score, sec_pos)) = active_scored.get(1) {
                         if sec_score >= top_score * 0.5 {
                             supporting_evidence.push(active_evidence[sec_pos].id.clone());
                         }
@@ -1003,6 +1112,14 @@ pub fn handle_cognition_propose(
             obj.insert(
                 "matched_intent".to_string(),
                 serde_json::to_value(intent_hit).unwrap_or(serde_json::Value::Null),
+            );
+        }
+    }
+    if history_turns_used > 0 {
+        if let Some(tel) = resp.get_mut("telemetry").and_then(|v| v.as_object_mut()) {
+            tel.insert(
+                "history_turns_used".to_string(),
+                serde_json::json!(history_turns_used),
             );
         }
     }
