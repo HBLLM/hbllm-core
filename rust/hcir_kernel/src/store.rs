@@ -347,26 +347,59 @@ struct PersistedSnapshotV28 {
     payload_digest: String,
 }
 
+struct Blake3Writer(blake3::Hasher);
+
+impl Write for Blake3Writer {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn digest_body(body: &SnapshotBody) -> Result<String, KernelError> {
-    let bytes = serde_json::to_vec(body).map_err(|e| KernelError::Codec(e.to_string()))?;
-    Ok(blake3::hash(&bytes).to_hex().to_string())
+    let mut w = Blake3Writer(blake3::Hasher::new());
+    serde_json::to_writer(&mut w, body).map_err(|e| KernelError::Codec(e.to_string()))?;
+    Ok(w.0.finalize().to_hex().to_string())
 }
 
 fn digest_body_v28(body: &SnapshotBodyV28) -> Result<String, KernelError> {
-    let bytes = serde_json::to_vec(body).map_err(|e| KernelError::Codec(e.to_string()))?;
-    Ok(blake3::hash(&bytes).to_hex().to_string())
+    let mut w = Blake3Writer(blake3::Hasher::new());
+    serde_json::to_writer(&mut w, body).map_err(|e| KernelError::Codec(e.to_string()))?;
+    Ok(w.0.finalize().to_hex().to_string())
+}
+
+#[derive(Deserialize)]
+struct ReplaySchemaProbe {
+    #[serde(default)]
+    body: Option<ReplaySchemaProbeBody>,
+}
+
+#[derive(Deserialize)]
+struct ReplaySchemaProbeBody {
+    #[serde(default)]
+    replay_records: Option<serde_json::Value>,
 }
 
 /// Detect whether raw snapshot bytes use Session 28's 5-field `replay_records` schema (`R30-01`).
+/// Skips `graph`/`optional_extensions` linearly without building a multi-MB DOM tree.
 /// Returns `Ok(true)` if ALL replay records lack modern envelope fields, `Ok(false)` if absent
 /// or ALL carry modern fields, and `Err(UnsupportedSchema)` if mixed/ambiguous.
 fn is_session28_replay_schema(bytes: &[u8]) -> Result<bool, KernelError> {
-    let raw: serde_json::Value =
+    let probe: ReplaySchemaProbe =
         serde_json::from_slice(bytes).map_err(|e| KernelError::Codec(e.to_string()))?;
-    let Some(records) = raw
-        .get("body")
-        .and_then(|b| b.get("replay_records"))
-        .and_then(|r| r.as_object())
+    let Some(records) = probe
+        .body
+        .and_then(|b| b.replay_records)
+        .and_then(|v| match v {
+            serde_json::Value::Object(m) => Some(m),
+            _ => None,
+        })
     else {
         return Ok(false);
     };
@@ -1103,8 +1136,9 @@ fn logical_snapshot_digest(body: &SnapshotBody) -> Result<String, KernelError> {
         graph: &body.graph,
         publication: &body.publication,
     };
-    let bytes = serde_json::to_vec(&view).map_err(|e| KernelError::Codec(e.to_string()))?;
-    Ok(blake3::hash(&bytes).to_hex().to_string())
+    let mut w = Blake3Writer(blake3::Hasher::new());
+    serde_json::to_writer(&mut w, &view).map_err(|e| KernelError::Codec(e.to_string()))?;
+    Ok(w.0.finalize().to_hex().to_string())
 }
 
 struct ValidatedSnapshot {
@@ -1214,13 +1248,10 @@ fn validate_snapshot_bytes(
     };
     env.validate(supported_features)?;
 
-    let mut graph = GraphState::new();
-    for node in &snap.body.graph.nodes {
-        graph = graph.with_node_added(FastNode::from(node.clone()));
-    }
-    for edge in &snap.body.graph.edges {
-        graph = graph.with_edge_added(FastEdge::from(edge.clone()));
-    }
+    let graph = GraphState::from_nodes_and_edges(
+        snap.body.graph.nodes.iter().cloned().map(FastNode::from),
+        snap.body.graph.edges.iter().cloned().map(FastEdge::from),
+    );
 
     let graph_hash = graph.canonical_hash();
     if graph_hash != snap.body.graph_canonical_hash {
@@ -1426,6 +1457,60 @@ impl DurableWorkspaceStore {
         ensure_no_unresolved_recovery(path, &paths, expected_partition)
     }
 
+    /// Read and validate on-disk snapshot lineage metadata using `host`'s raw-file BLAKE3
+    /// cache. Always verifies absence of unresolved recovery metadata and reads raw disk bytes
+    /// so any single-bit modification, replacement, or external write misses the cache and
+    /// triggers full `validate_snapshot_bytes`.
+    pub(crate) fn peek_disk_lineage_cached_locked(
+        path: &Path,
+        host: &Host,
+        expected_partition: &Partition,
+        supported_features: &BTreeSet<String>,
+    ) -> Result<Option<DiskLineage>, KernelError> {
+        let paths = derive_snapshot_meta_paths(path)?;
+        ensure_no_unresolved_recovery(path, &paths, expected_partition)?;
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(KernelError::Io(e.to_string())),
+        };
+        let raw_h = *blake3::hash(&bytes).as_bytes();
+        if let Some(hit) =
+            host.lookup_verified_disk_cache(path, &raw_h, expected_partition, supported_features)
+        {
+            return Ok(Some(DiskLineage {
+                payload_digest: hit.payload_digest,
+                tx_revision: hit.tx_revision,
+                parent_digest: hit.parent_digest,
+                lineage_digests: hit.lineage_digests,
+                replay_records: hit.replay_records,
+            }));
+        }
+        let validated = validate_snapshot_bytes(&bytes, expected_partition, supported_features)?;
+        let logical_digest = logical_snapshot_digest(&validated.snap.body)?;
+        let entry = crate::authority::VerifiedDiskCacheEntry {
+            raw_blake3: raw_h,
+            partition: expected_partition.clone(),
+            supported_features: supported_features.clone(),
+            payload_digest: validated.snap.payload_digest.clone(),
+            tx_revision: validated.snap.body.tx_revision,
+            parent_digest: validated.snap.body.parent_digest.clone(),
+            lineage_digests: validated.snap.body.lineage_digests.clone(),
+            replay_records: validated.snap.body.replay_records.clone(),
+            was_migrated: validated.was_migrated,
+            logical_digest,
+        };
+        let lineage = DiskLineage {
+            payload_digest: entry.payload_digest.clone(),
+            tx_revision: entry.tx_revision,
+            parent_digest: entry.parent_digest.clone(),
+            lineage_digests: entry.lineage_digests.clone(),
+            replay_records: entry.replay_records.clone(),
+        };
+        host.store_verified_disk_cache(path.to_path_buf(), entry);
+        Ok(Some(lineage))
+    }
+
     /// Read and validate the on-disk snapshot lineage metadata while holding
     /// `acquire_snapshot_os_lock` for freshness and continuity checks (`R30-04`, `R31-02`).
     pub(crate) fn peek_disk_lineage_locked(
@@ -1448,20 +1533,6 @@ impl DurableWorkspaceStore {
             lineage_digests: validated.snap.body.lineage_digests,
             replay_records: validated.snap.body.replay_records,
         }))
-    }
-
-    /// Read and validate the on-disk snapshot `payload_digest` while holding `acquire_snapshot_os_lock`.
-    /// Fails closed on unresolved recovery metadata (`S5`/`S6`), ownership, integrity,
-    /// schema, I/O, and codec errors (`M1-21-01`).
-    pub(crate) fn peek_disk_digest_locked(
-        path: &Path,
-        expected_partition: &Partition,
-        supported_features: &BTreeSet<String>,
-    ) -> Result<Option<String>, KernelError> {
-        Ok(
-            Self::peek_disk_lineage_locked(path, expected_partition, supported_features)?
-                .map(|info| info.payload_digest),
-        )
     }
 
     /// Workspace-owned consistent snapshot save (items 1, 2, 9, 10).
@@ -1591,30 +1662,70 @@ impl DurableWorkspaceStore {
             match fs::read(path) {
                 Ok(bytes) => {
                     let expected = expected_disk_digest.ok_or(KernelError::StaleRevision)?;
-                    let existing = validate_snapshot_bytes(
-                        &bytes,
+                    let raw_h = *blake3::hash(&bytes).as_bytes();
+                    if let Some(hit) = host.lookup_verified_disk_cache(
+                        path,
+                        &raw_h,
                         &ws.partition_clone(),
                         &capture.required_features,
-                    )?;
-                    if existing.snap.payload_digest != expected {
-                        return Err(KernelError::StaleRevision);
+                    ) {
+                        if hit.payload_digest != expected {
+                            return Err(KernelError::StaleRevision);
+                        }
+                        let mut chain = hit.lineage_digests;
+                        chain.push(expected.to_string());
+                        if chain.len() > LINEAGE_HISTORY_WINDOW {
+                            let excess = chain.len() - LINEAGE_HISTORY_WINDOW;
+                            chain.drain(0..excess);
+                        }
+                        (
+                            Some(hit.tx_revision),
+                            chain,
+                            Some(expected.to_string()),
+                            Some((hit.was_migrated, hit.logical_digest, hit.payload_digest)),
+                        )
+                    } else {
+                        let existing = validate_snapshot_bytes(
+                            &bytes,
+                            &ws.partition_clone(),
+                            &capture.required_features,
+                        )?;
+                        if existing.snap.payload_digest != expected {
+                            return Err(KernelError::StaleRevision);
+                        }
+                        let logical_digest = logical_snapshot_digest(&existing.snap.body)?;
+                        host.store_verified_disk_cache(
+                            path.to_path_buf(),
+                            crate::authority::VerifiedDiskCacheEntry {
+                                raw_blake3: raw_h,
+                                partition: ws.partition_clone(),
+                                supported_features: capture.required_features.clone(),
+                                payload_digest: existing.snap.payload_digest.clone(),
+                                tx_revision: existing.snap.body.tx_revision,
+                                parent_digest: existing.snap.body.parent_digest.clone(),
+                                lineage_digests: existing.snap.body.lineage_digests.clone(),
+                                replay_records: existing.snap.body.replay_records.clone(),
+                                was_migrated: existing.was_migrated,
+                                logical_digest: logical_digest.clone(),
+                            },
+                        );
+                        let mut chain = existing.snap.body.lineage_digests.clone();
+                        chain.push(expected.to_string());
+                        if chain.len() > LINEAGE_HISTORY_WINDOW {
+                            let excess = chain.len() - LINEAGE_HISTORY_WINDOW;
+                            chain.drain(0..excess);
+                        }
+                        (
+                            Some(existing.snap.body.tx_revision),
+                            chain,
+                            Some(expected.to_string()),
+                            Some((
+                                existing.was_migrated,
+                                logical_digest,
+                                existing.snap.payload_digest,
+                            )),
+                        )
                     }
-                    let mut chain = existing.snap.body.lineage_digests.clone();
-                    chain.push(expected.to_string());
-                    if chain.len() > LINEAGE_HISTORY_WINDOW {
-                        let excess = chain.len() - LINEAGE_HISTORY_WINDOW;
-                        chain.drain(0..excess);
-                    }
-                    (
-                        Some(existing.snap.body.tx_revision),
-                        chain,
-                        Some(expected.to_string()),
-                        Some((
-                            existing.was_migrated,
-                            logical_snapshot_digest(&existing.snap.body)?,
-                            existing.snap.payload_digest,
-                        )),
-                    )
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     if expected_disk_digest.is_some() {
@@ -1692,18 +1803,25 @@ impl DurableWorkspaceStore {
         // complete authoritative logical state (excluding ancestry bookkeeping) matches
         // `body`, return the existing verified `(graph_hash, payload_digest)` with zero
         // disk rewrite, zero digest change, zero lineage growth, and zero peer conflict.
+        let body_logical_digest = logical_snapshot_digest(&body)?;
         if let Some((was_migrated, existing_logical, existing_digest)) = existing_for_idempotency {
-            if !was_migrated && logical_snapshot_digest(&body)? == existing_logical {
+            if !was_migrated && body_logical_digest == existing_logical {
                 return Ok((graph_canonical_hash, existing_digest));
             }
         }
         let payload_digest = digest_body(&body)?;
+        let cache_entry_meta = (
+            body.tx_revision,
+            body.parent_digest.clone(),
+            body.lineage_digests.clone(),
+            body.replay_records.clone(),
+        );
         let snap = PersistedSnapshot {
             body,
             payload_digest: payload_digest.clone(),
         };
-        let bytes =
-            serde_json::to_vec_pretty(&snap).map_err(|e| KernelError::Codec(e.to_string()))?;
+        let bytes = serde_json::to_vec(&snap).map_err(|e| KernelError::Codec(e.to_string()))?;
+        let new_raw_blake3 = *blake3::hash(&bytes).as_bytes();
         if let Some(limit) = max_snapshot_bytes {
             if bytes.len() > limit {
                 return Err(KernelError::Exhausted);
@@ -1839,6 +1957,21 @@ impl DurableWorkspaceStore {
         }
         #[cfg(feature = "failpoints")]
         fire_pause_hook(PersistPausePoint::AfterRenameBeforeHostInstall);
+        host.store_verified_disk_cache(
+            path.to_path_buf(),
+            crate::authority::VerifiedDiskCacheEntry {
+                raw_blake3: new_raw_blake3,
+                partition: ws.partition_clone(),
+                supported_features: candidate_state.required_features.clone(),
+                payload_digest: payload_digest.clone(),
+                tx_revision: cache_entry_meta.0,
+                parent_digest: cache_entry_meta.1,
+                lineage_digests: cache_entry_meta.2,
+                replay_records: cache_entry_meta.3,
+                was_migrated: false,
+                logical_digest: body_logical_digest,
+            },
+        );
         Ok((graph_canonical_hash, payload_digest))
     }
 
@@ -1872,7 +2005,25 @@ impl DurableWorkspaceStore {
         let loaded_rec = read_recovery_record_checked(path, &paths)?;
 
         let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
+        let raw_h = *blake3::hash(&bytes).as_bytes();
         let validated = validate_snapshot_bytes(&bytes, &ws.partition_clone(), supported_features)?;
+        if let Ok(logical_digest) = logical_snapshot_digest(&validated.snap.body) {
+            host.store_verified_disk_cache(
+                path.to_path_buf(),
+                crate::authority::VerifiedDiskCacheEntry {
+                    raw_blake3: raw_h,
+                    partition: ws.partition_clone(),
+                    supported_features: supported_features.clone(),
+                    payload_digest: validated.snap.payload_digest.clone(),
+                    tx_revision: validated.snap.body.tx_revision,
+                    parent_digest: validated.snap.body.parent_digest.clone(),
+                    lineage_digests: validated.snap.body.lineage_digests.clone(),
+                    replay_records: validated.snap.body.replay_records.clone(),
+                    was_migrated: validated.was_migrated,
+                    logical_digest,
+                },
+            );
+        }
         let source_identity = StorageIdentity::from_path(path);
         let tx_rev = validated.snap.body.tx_revision;
         let payload_digest = validated.snap.payload_digest;
@@ -2118,7 +2269,25 @@ impl DurableWorkspaceStore {
             return Err(KernelError::Denied);
         }
         let bytes = fs::read(path).map_err(|e| KernelError::Io(e.to_string()))?;
+        let raw_h = *blake3::hash(&bytes).as_bytes();
         let validated = validate_snapshot_bytes(&bytes, &ws.partition_clone(), supported_features)?;
+        if let Ok(logical_digest) = logical_snapshot_digest(&validated.snap.body) {
+            host.store_verified_disk_cache(
+                path.to_path_buf(),
+                crate::authority::VerifiedDiskCacheEntry {
+                    raw_blake3: raw_h,
+                    partition: ws.partition_clone(),
+                    supported_features: supported_features.clone(),
+                    payload_digest: validated.snap.payload_digest.clone(),
+                    tx_revision: validated.snap.body.tx_revision,
+                    parent_digest: validated.snap.body.parent_digest.clone(),
+                    lineage_digests: validated.snap.body.lineage_digests.clone(),
+                    replay_records: validated.snap.body.replay_records.clone(),
+                    was_migrated: validated.was_migrated,
+                    logical_digest,
+                },
+            );
+        }
         let source_identity = StorageIdentity::from_path(path);
         let tx_rev = validated.snap.body.tx_revision;
         let payload_digest = validated.snap.payload_digest;

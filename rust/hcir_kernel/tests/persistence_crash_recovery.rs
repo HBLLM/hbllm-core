@@ -213,19 +213,28 @@ fn open_rt(
     .unwrap()
 }
 
-/// Mutate a pretty-printed `PersistedSnapshot` body in place while preserving struct
+/// Mutate a `PersistedSnapshot` body (pretty or compact JSON) in place while preserving struct
 /// field declaration order and recomputing the exact compact `blake3` `payload_digest`.
-fn mutate_and_rehash_snapshot(pretty_bytes: &[u8], from: &str, to: &str) -> (Vec<u8>, String) {
-    let text = std::str::from_utf8(pretty_bytes).unwrap();
-    let start = text.find("\"body\": ").unwrap() + "\"body\": ".len();
-    let end = text.rfind(",\n  \"payload_digest\":").unwrap();
-    let body_pretty = &text[start..end];
-    let mutated_pretty = body_pretty.replace(from, to);
-    assert_ne!(mutated_pretty, body_pretty, "pattern `{from}` not found");
-    let mut compact = String::with_capacity(mutated_pretty.len());
+fn mutate_and_rehash_snapshot(raw_bytes: &[u8], from: &str, to: &str) -> (Vec<u8>, String) {
+    let text = std::str::from_utf8(raw_bytes).unwrap();
+    let (start, end) = if let Some(p) = text.find("\"body\": ") {
+        (
+            p + "\"body\": ".len(),
+            text.rfind(",\n  \"payload_digest\":").unwrap(),
+        )
+    } else {
+        (
+            text.find("\"body\":").unwrap() + "\"body\":".len(),
+            text.rfind(",\"payload_digest\":").unwrap(),
+        )
+    };
+    let body_raw = &text[start..end];
+    let mutated_raw = body_raw.replace(from, to);
+    assert_ne!(mutated_raw, body_raw, "pattern `{from}` not found");
+    let mut compact = String::with_capacity(mutated_raw.len());
     let mut in_str = false;
     let mut esc = false;
-    for ch in mutated_pretty.chars() {
+    for ch in mutated_raw.chars() {
         if in_str {
             compact.push(ch);
             if esc {
@@ -243,11 +252,18 @@ fn mutate_and_rehash_snapshot(pretty_bytes: &[u8], from: &str, to: &str) -> (Vec
         }
     }
     let new_digest = blake3::hash(compact.as_bytes()).to_hex().to_string();
-    let digest_pos = text.rfind("\"payload_digest\": \"").unwrap() + "\"payload_digest\": \"".len();
+    let (digest_pos, suffix) = if let Some(p) = text.rfind("\"payload_digest\": \"") {
+        (p + "\"payload_digest\": \"".len(), "\"\n}")
+    } else {
+        (
+            text.rfind("\"payload_digest\":\"").unwrap() + "\"payload_digest\":\"".len(),
+            "\"}",
+        )
+    };
     let out = format!(
-        "{}{}{}{new_digest}\"\n}}",
+        "{}{}{}{new_digest}{suffix}",
         &text[..start],
-        mutated_pretty,
+        mutated_raw,
         &text[end..digest_pos]
     );
     (out.into_bytes(), new_digest)
@@ -521,7 +537,7 @@ fn m1_21_03_recovery_matrix_r1_to_r6() {
         // R2a: Valid divergent snapshot at SAME revision (candidate_revision) -> REJECT!
         let (div_bytes, _div_digest) = mutate_and_rehash_snapshot(
             &real_cand_bytes,
-            "\"optional_extensions\": {}",
+            "\"optional_extensions\":{}",
             "\"optional_extensions\": {\n      \"diverged\": \"yes\"\n    }",
         );
         std::fs::write(&snap, div_bytes).unwrap();
@@ -701,7 +717,7 @@ fn m1_21_03_recovery_matrix_r1_to_r6() {
         // Forged higher-revision snapshot altering an extension (with VALID digest!) MUST be rejected!
         let (forged_bytes, _forged_digest) = mutate_and_rehash_snapshot(
             &legit_bytes,
-            "\"optional_extensions\": {}",
+            "\"optional_extensions\":{}",
             "\"optional_extensions\": {\n      \"tamper\": \"evil\"\n    }",
         );
         std::fs::write(&snap, forged_bytes).unwrap();

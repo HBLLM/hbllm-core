@@ -85,6 +85,140 @@ impl GraphState {
         self.edges.contains_key(id)
     }
 
+    /// O(N) bulk constructor matching sequential `with_node_added` + `with_edge_added`
+    /// semantics without quadratic `type_index` or adjacency-list cloning.
+    pub fn from_nodes_and_edges(
+        nodes: impl IntoIterator<Item = FastNode>,
+        edges: impl IntoIterator<Item = FastEdge>,
+    ) -> Self {
+        let mut nodes_store = ChunkedStore::new();
+        let mut node_types: HashMap<String, String> = HashMap::new();
+        let mut type_lists: HashMap<String, Vec<String>> = HashMap::new();
+        let mut type_seen: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut stale_by_type: HashMap<String, HashSet<String>> = HashMap::new();
+
+        for node in nodes {
+            let nid = node.id.clone();
+            let ntype = node.node_type.clone();
+            if let Some(old_type) = node_types.insert(nid.clone(), ntype.clone()) {
+                if old_type != ntype {
+                    stale_by_type
+                        .entry(old_type)
+                        .or_default()
+                        .insert(nid.clone());
+                    stale_by_type.entry(ntype.clone()).or_default().remove(&nid);
+                }
+            }
+            if type_seen
+                .entry(ntype.clone())
+                .or_default()
+                .insert(nid.clone())
+            {
+                type_lists.entry(ntype).or_default().push(nid.clone());
+            }
+            nodes_store.insert_in_place(nid, node);
+        }
+
+        let mut type_index = ChunkedStore::new();
+        for (ntype, mut list) in type_lists {
+            if let Some(stale) = stale_by_type.get(&ntype) {
+                list.retain(|id| !stale.contains(id));
+            }
+            if !list.is_empty() {
+                type_index.insert_in_place(ntype, list);
+            }
+        }
+
+        let mut edges_store = ChunkedStore::new();
+        let mut out_lists: HashMap<String, Vec<String>> = HashMap::new();
+        let mut out_seen: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut in_lists: HashMap<String, Vec<String>> = HashMap::new();
+        let mut in_seen: HashMap<String, HashSet<String>> = HashMap::new();
+
+        for edge in edges {
+            let eid = edge.id.clone();
+            for src in &edge.sources {
+                if out_seen.entry(src.clone()).or_default().insert(eid.clone()) {
+                    out_lists.entry(src.clone()).or_default().push(eid.clone());
+                }
+            }
+            for tgt in &edge.targets {
+                if in_seen.entry(tgt.clone()).or_default().insert(eid.clone()) {
+                    in_lists.entry(tgt.clone()).or_default().push(eid.clone());
+                }
+            }
+            edges_store.insert_in_place(eid, edge);
+        }
+
+        let mut outgoing_index = ChunkedStore::new();
+        for (src, list) in out_lists {
+            outgoing_index.insert_in_place(src, list);
+        }
+        let mut incoming_index = ChunkedStore::new();
+        for (tgt, list) in in_lists {
+            incoming_index.insert_in_place(tgt, list);
+        }
+
+        Self {
+            nodes: nodes_store,
+            edges: edges_store,
+            outgoing_index,
+            incoming_index,
+            type_index,
+        }
+    }
+
+    /// Insert or update a batch of nodes in O(existing_bucket + batch_len) instead of
+    /// O(batch_len * bucket_len), updating each affected `type_index` bucket once.
+    pub fn insert_nodes_batch(&mut self, nodes: impl IntoIterator<Item = FastNode>) {
+        let mut added_by_type: HashMap<String, Vec<String>> = HashMap::new();
+        let mut removed_by_type: HashMap<String, HashSet<String>> = HashMap::new();
+
+        for node in nodes {
+            let nid = node.id.clone();
+            let ntype = node.node_type.clone();
+            if let Some(old_type) = self.nodes.get(&nid).map(|n| n.node_type.clone()) {
+                if old_type != ntype {
+                    removed_by_type
+                        .entry(old_type)
+                        .or_default()
+                        .insert(nid.clone());
+                    if let Some(rem) = removed_by_type.get_mut(&ntype) {
+                        rem.remove(&nid);
+                    }
+                }
+            }
+            added_by_type.entry(ntype).or_default().push(nid.clone());
+            self.nodes.insert_in_place(nid, node);
+        }
+
+        let mut touched: HashSet<String> = HashSet::new();
+        touched.extend(removed_by_type.keys().cloned());
+        touched.extend(added_by_type.keys().cloned());
+
+        for ntype in touched {
+            let mut list: Vec<String> = self.type_index.get(&ntype).cloned().unwrap_or_default();
+            if let Some(adds) = added_by_type.get(&ntype) {
+                let mut seen: HashSet<String> = list.iter().cloned().collect();
+                for id in adds {
+                    if seen.insert(id.clone()) {
+                        list.push(id.clone());
+                    }
+                }
+            }
+            if let Some(rem) = removed_by_type.get(&ntype) {
+                if !rem.is_empty() {
+                    list.retain(|id| !rem.contains(id));
+                }
+            }
+            if list.is_empty() {
+                self.type_index.remove_in_place(&ntype);
+            } else {
+                self.type_index.insert_in_place(ntype, list);
+            }
+        }
+    }
+
     /// Returns a new GraphState with the node inserted/updated, copying only the affected chunk.
     pub fn with_node_added(&self, node: FastNode) -> Self {
         let node_id = node.id.clone();
@@ -606,5 +740,48 @@ mod tests {
             base.with_edge_added(e_ab).canonical_hash(),
             base.with_edge_added(e_or).canonical_hash()
         );
+    }
+
+    #[test]
+    fn test_bulk_from_nodes_and_edges_and_batch_insert_match_sequential() {
+        let seq = GraphState::new()
+            .with_node_added(make_node("n1", "Fact"))
+            .with_node_added(make_node("n2", "Episode"))
+            .with_node_added(make_node("n1", "Rule")) // type change
+            .with_node_added(make_node("n3", "Episode"))
+            .with_edge_added(make_edge("e1", "NEXT", "n1", "n2"))
+            .with_edge_added(make_edge("e2", "NEXT", "n2", "n3"));
+
+        let bulk = GraphState::from_nodes_and_edges(
+            vec![
+                make_node("n1", "Fact"),
+                make_node("n2", "Episode"),
+                make_node("n1", "Rule"),
+                make_node("n3", "Episode"),
+            ],
+            vec![
+                make_edge("e1", "NEXT", "n1", "n2"),
+                make_edge("e2", "NEXT", "n2", "n3"),
+            ],
+        );
+        assert_eq!(bulk.canonical_hash(), seq.canonical_hash());
+        assert!(bulk.nodes_of_type("Fact").is_empty());
+        assert_eq!(bulk.nodes_of_type("Rule").len(), 1);
+        assert_eq!(bulk.nodes_of_type("Episode").len(), 2);
+
+        let mut batched = GraphState::new();
+        batched.insert_nodes_batch(vec![
+            make_node("n1", "Fact"),
+            make_node("n2", "Episode"),
+            make_node("n1", "Rule"),
+            make_node("n3", "Episode"),
+        ]);
+        batched = batched
+            .with_edge_added(make_edge("e1", "NEXT", "n1", "n2"))
+            .with_edge_added(make_edge("e2", "NEXT", "n2", "n3"));
+        assert_eq!(batched.canonical_hash(), seq.canonical_hash());
+        assert!(batched.nodes_of_type("Fact").is_empty());
+        assert_eq!(batched.nodes_of_type("Rule").len(), 1);
+        assert_eq!(batched.nodes_of_type("Episode").len(), 2);
     }
 }

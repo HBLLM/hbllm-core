@@ -723,6 +723,26 @@ pub(crate) struct PendingFinalizedRecovery {
     pub(crate) storage_key: String,
 }
 
+const MAX_VERIFIED_DISK_CACHE_ENTRIES: usize = 128;
+
+/// Verified metadata cached per `Host` strictly keyed by exact raw-file BLAKE3 digest.
+/// Callers MUST always run `ensure_no_unresolved_recovery` and read disk bytes first;
+/// any single-bit modification, truncation, deletion, or external write misses the cache
+/// and falls straight back to full `validate_snapshot_bytes`.
+#[derive(Clone, Debug)]
+pub(crate) struct VerifiedDiskCacheEntry {
+    pub(crate) raw_blake3: [u8; 32],
+    pub(crate) partition: Partition,
+    pub(crate) supported_features: BTreeSet<String>,
+    pub(crate) payload_digest: String,
+    pub(crate) tx_revision: u64,
+    pub(crate) parent_digest: Option<String>,
+    pub(crate) lineage_digests: Vec<String>,
+    pub(crate) replay_records: BTreeMap<String, DurableReplayRecord>,
+    pub(crate) was_migrated: bool,
+    pub(crate) logical_digest: String,
+}
+
 #[derive(Default)]
 struct HostState {
     grants: BTreeMap<Partition, (GrantEpoch, bool)>,
@@ -734,6 +754,7 @@ struct HostState {
     tx_locks: BTreeMap<Partition, Arc<Mutex<()>>>,
     fenced_partitions: BTreeMap<Partition, RecoveryContext>,
     pending_finalized: BTreeMap<Partition, PendingFinalizedRecovery>,
+    verified_disk_cache: BTreeMap<std::path::PathBuf, VerifiedDiskCacheEntry>,
 }
 
 /// Administrative host boundary. Never exposed to plugins or cognitive code.
@@ -775,6 +796,41 @@ impl Host {
     fn partition_tx_lock_for(&self, partition: &Partition) -> Arc<Mutex<()>> {
         let mut st = self.state.lock();
         Arc::clone(st.tx_locks.entry(partition.clone()).or_default())
+    }
+
+    pub(crate) fn lookup_verified_disk_cache(
+        &self,
+        path: &std::path::Path,
+        raw_blake3: &[u8; 32],
+        partition: &Partition,
+        supported_features: &BTreeSet<String>,
+    ) -> Option<VerifiedDiskCacheEntry> {
+        let st = self.state.lock();
+        let entry = st.verified_disk_cache.get(path)?;
+        if &entry.raw_blake3 == raw_blake3
+            && entry.partition == *partition
+            && entry.supported_features == *supported_features
+        {
+            Some(entry.clone())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn store_verified_disk_cache(
+        &self,
+        path: std::path::PathBuf,
+        entry: VerifiedDiskCacheEntry,
+    ) {
+        let mut st = self.state.lock();
+        if !st.verified_disk_cache.contains_key(&path)
+            && st.verified_disk_cache.len() >= MAX_VERIFIED_DISK_CACHE_ENTRIES
+        {
+            if let Some(first_key) = st.verified_disk_cache.keys().next().cloned() {
+                st.verified_disk_cache.remove(&first_key);
+            }
+        }
+        st.verified_disk_cache.insert(path, entry);
     }
 
     /// Fence all handles for `ws`'s partition with a trusted `RecoveryContext`.

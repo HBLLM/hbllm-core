@@ -242,8 +242,9 @@ impl WorkspaceRuntime {
 
         let (last_disk_digest, last_disk_revision) = match std::fs::metadata(&snapshot_path) {
             Ok(_) => {
-                let info = DurableWorkspaceStore::peek_disk_lineage_locked(
+                let info = DurableWorkspaceStore::peek_disk_lineage_cached_locked(
                     &snapshot_path,
+                    &host,
                     &ws.partition_clone(),
                     supported_features,
                 )?;
@@ -829,11 +830,13 @@ impl WorkspaceRuntime {
     }
 
     fn verify_disk_revision_locked(&self) -> Result<(), KernelError> {
-        let on_disk = DurableWorkspaceStore::peek_disk_digest_locked(
+        let on_disk = DurableWorkspaceStore::peek_disk_lineage_cached_locked(
             &self.snapshot_path,
+            &self.host,
             &self.ws.partition_clone(),
             &self.supported_features,
-        )?;
+        )?
+        .map(|info| info.payload_digest);
         if on_disk.as_deref() != self.last_disk_digest.as_deref() {
             return Err(KernelError::StaleRevision);
         }
@@ -963,8 +966,9 @@ impl WorkspaceRuntime {
     fn sync_disk_if_clean_locked(&mut self) -> Result<(), KernelError> {
         self.host.ensure_no_volatile_turns(&self.ws)?;
         let live_rev = self.host.tx_revision(&self.ws)?;
-        let disk_info = DurableWorkspaceStore::peek_disk_lineage_locked(
+        let disk_info = DurableWorkspaceStore::peek_disk_lineage_cached_locked(
             &self.snapshot_path,
+            &self.host,
             &self.ws.partition_clone(),
             &self.supported_features,
         )?;

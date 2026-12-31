@@ -58,6 +58,27 @@ impl<V: Clone> ChunkedStore<V> {
         self.chunks[idx].contains_key(key)
     }
 
+    /// Insert or update a value in place, cloning ONLY the affected chunk if shared.
+    pub fn insert_in_place(&mut self, key: String, value: V) {
+        let idx = Self::chunk_index(&key);
+        let chunk = Arc::make_mut(&mut self.chunks[idx]);
+        if chunk.insert(key, value).is_none() {
+            self.total_count += 1;
+        }
+    }
+
+    /// Remove a key in place, cloning ONLY the affected chunk if shared.
+    pub fn remove_in_place(&mut self, key: &str) {
+        let idx = Self::chunk_index(key);
+        if !self.chunks[idx].contains_key(key) {
+            return;
+        }
+        let chunk = Arc::make_mut(&mut self.chunks[idx]);
+        if chunk.remove(key).is_some() {
+            self.total_count = self.total_count.saturating_sub(1);
+        }
+    }
+
     /// Insert or update a value, cloning ONLY the affected chunk if shared.
     pub fn with_inserted(&self, key: String, value: V) -> Self {
         let idx = Self::chunk_index(&key);

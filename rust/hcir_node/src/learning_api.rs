@@ -2109,6 +2109,8 @@ pub fn handle_train_batch(
         move |rev, graph, ops| {
             let mut ep_added = 0usize;
             let mut ep_deduped = 0usize;
+            let mut mirrored_nodes: Vec<hbllm_hcir_cognition::hbllm_hcir_graph::FastNode> =
+                Vec::new();
             for be in parsed_eps {
                 let (added, evicted) = ops.experience_memory.record_episode_input_evicting(
                     hbllm_hcir_cognition::EpisodeRecordInput {
@@ -2122,6 +2124,9 @@ pub fn handle_train_batch(
                     },
                 )?;
                 if mirror_graph_nodes && !evicted.is_empty() {
+                    if !mirrored_nodes.is_empty() {
+                        graph.insert_nodes_batch(std::mem::take(&mut mirrored_nodes));
+                    }
                     mark_evicted_episode_nodes(graph, &evicted);
                 }
                 if added {
@@ -2133,13 +2138,15 @@ pub fn handle_train_batch(
                             .last()
                             .filter(|e| e.episode_id == be.episode_id)
                         {
-                            let node = episode_to_node(ep)?;
-                            *graph = graph.with_node_added(node);
+                            mirrored_nodes.push(episode_to_node(ep)?);
                         }
                     }
                 } else {
                     ep_deduped += 1;
                 }
+            }
+            if !mirrored_nodes.is_empty() {
+                graph.insert_nodes_batch(mirrored_nodes);
             }
             let cxn_added = parsed_cxns.len();
             for (tmpl, meta) in parsed_cxns {
