@@ -55,4 +55,4 @@ Separates **direct M1–M5 closure defects** from **M6 Python removal**, **deep-
 ## 5. M6 Work Deliberately Excluded from M1–M5
 
 - **G11 (`reports/migration-progress/architecture.tsv`):** Remove remaining Python runtime (`699` `.py` files in `hbllm/`), Python plugins (`313` `.py` files in `plugins/`), and classify `106` `OPEN_NEEDS_CLASSIFICATION` rows in `inventory_current_2028.tsv`.
-- **Legacy `CU_FILE_COVERAGE_LEDGER.csv` sync:** Pre-existing `test_e22_coverage_verifier_integrity_and_iiec_confidence_kind` failure reported 5 stale blob SHAs + 2 missing entries under `rust/hcir_node/` (`auth.rs`, `hcir_handlers.rs`, `lib.rs`, `server.rs`, `state_persist.rs`, `cognition_api.rs`, `cognition_propose_and_outcome.rs`).
+- **Legacy `CU_FILE_COVERAGE_LEDGER.csv` sync:** Synced in closure commit (`CLOS-010`) with honest `review_status=INVENTORIED` for newly tracked files (no fabricated `VERIFIED` rows).
