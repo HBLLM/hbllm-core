@@ -2,6 +2,6 @@ milestone	PASS	PARTIAL	FAIL	BLOCKED	NOT_APPLICABLE	milestone_decision
 M1	5	1	0	0	0	NOT_CLOSED (local kernel/failpoints/S3 replay/af965003 PASS; hosted strict-release-gate CI & 0/103 route sign-offs open)
 M2	2	1	0	0	0	NOT_CLOSED (BigInt & 28 _MULTILINE_HEADS PASS; native YAML adapter & full typed-node byte-level golden suite open)
 M3	3	0	0	0	0	PASS_LOCAL_PENDING_CI (all 15 crates clippy clean -D warnings under rustc 1.101.0 / clippy 0.1.98; hosted CI rerun pending push)
-M4	2	3	0	1	0	NOT_CLOSED (discourse/4-step/STRIPS/SSP/Dirichlet + expanded general_learner synthetic eval at 79176f58; Pack 04/05, real user corpus, NFD/NFC & ECE=0.2602 PARTIAL; real media/hardware BLOCKED)
-M5	2	2	0	2	0	NOT_CLOSED (FlateDecode PDF/DOCX/XLSX/EPUB, hardened language_pack/learning API + 19/19 failpoints PASS at 79176f58; 0/103 owner-signed routes & live WebRTC/HTTP PARTIAL; Docker/hosted CI BLOCKED)
+M4	2	3	0	1	0	NOT_CLOSED (c879e5b0: Pack 05 unseeded 7/7 abstentions incl. fz_2, seeded 32/32 w/ rev4 tombstones & honest ta_2 synonym note; 40-ep planning 40/40; NFD/NFC CLOS-018, ECE=0.2833 CLOS-019 & real user/media/hardware BLOCKED)
+M5	2	2	0	2	0	NOT_CLOSED (a01ce22b CLOS-015 3x ingest/2.9x commit/1.05s rel fsync floor; 502080a3 HTTP 414/431/400/501 + tenant-scoped WebRTC + live health-probe 200; 0/103 owner-signed routes, WAN ICE/TURN 501, Docker & hosted CI BLOCKED)
 TOTAL	14	7	0	3	0	M1-M5 NOT CLOSED

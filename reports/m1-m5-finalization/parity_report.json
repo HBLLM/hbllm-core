@@ -1,17 +1,17 @@
 {
   "schema_version": "hbllm.parity_report.v3",
   "comparator_version": "hbllm.parity_comparator.v3",
-  "binary": "target/debug/hbllm-node",
-  "binary_build_sha": "0e228aa1588f03a4d34b2e90a05e8f6c2e4b3244",
-  "rust_candidate_sha": "0e228aa1588f03a4d34b2e90a05e8f6c2e4b3244",
-  "binary_digest_sha256": "2ac8bfe2ed2568792a17d4faace17de853ff1d545b64925cde6c10196dcae007",
-  "python_baseline_sha": "0e228aa1588f03a4d34b2e90a05e8f6c2e4b3244",
+  "binary": "/Users/Dumith_Salinda/Projects/HBLLM/core/target/debug/hbllm-node",
+  "binary_build_sha": "238cc07b39996191ca312c3d3cc2af7d47a70a1e",
+  "rust_candidate_sha": "238cc07b39996191ca312c3d3cc2af7d47a70a1e",
+  "binary_digest_sha256": "71d820e098a7cabb0bf63d8ce20e2b06c8de3af64c5f94ab3ed7de39408f0ca1",
+  "python_baseline_sha": "238cc07b39996191ca312c3d3cc2af7d47a70a1e",
   "fixture": "/Users/Dumith_Salinda/Projects/HBLLM/core/tests/fixtures/parity_shared_fixture.json",
   "fixture_digest_sha256": "dc007c2cc505278d835812f2aebafbf92d34f3b9ced54036f13571d6634daa39",
   "python_free_deployment": {
     "dynamic_links_clean": true,
     "link_preview": [
-      "target/debug/hbllm-node:",
+      "/Users/Dumith_Salinda/Projects/HBLLM/core/target/debug/hbllm-node:",
       "\t/usr/lib/libiconv.2.dylib (compatibility version 7.0.0, current version 7.0.0)",
       "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1356.0.0)"
     ],
@@ -19,10 +19,10 @@
   },
   "native_smoke": {
     "ok": true,
-    "status_ms": 142.33,
+    "status_ms": 78.76,
     "diagnostics_crate_count": 15,
-    "diagnostics_ms": 114.1,
-    "parity_eval_ms": 437.09
+    "diagnostics_ms": 92.36,
+    "parity_eval_ms": 253.8
   },
   "behavioral_parity": {
     "status": "PASS",
@@ -31,7 +31,7 @@
     "oracle_python_root": "/Users/Dumith_Salinda/Projects/HBLLM/core",
     "oracle_module_path": "/Users/Dumith_Salinda/Projects/HBLLM/core/hbllm/__init__.py",
     "oracle_relative_module_path": "hbllm/__init__.py",
-    "oracle_commit_sha": "0e228aa1588f03a4d34b2e90a05e8f6c2e4b3244",
+    "oracle_commit_sha": "238cc07b39996191ca312c3d3cc2af7d47a70a1e",
     "oracle_module_digest_sha256": "fb0a64ab83fca6bf9abeea085523f69126d119bbe2f4e330c53d57d833774fb6",
     "oracle_replay_support": "UNSUPPORTED_NO_EVENT_REPLAY_API_AT_88842481",
     "native_replay_status": "VERIFIED_NATIVE_S3_EXECUTED",

@@ -39,8 +39,8 @@ native-tls v0.2.18
 | Zero Python / PyO3 / NumPy | `--no-default-features` across `hbllm_node`, `hbllm_hcir_codec`, `hbllm_hcir_kernel` | `cargo tree` verified (`0` matches); runtime image scan pending Docker |
 | Non-root user | `useradd --system --uid 10001 --create-home hbllm` + `USER hbllm` | Static OK; container runtime check pending Docker |
 | Persistent writable data dir | `mkdir -p /var/lib/hbllm && chown hbllm:hbllm /var/lib/hbllm` | Static OK; container runtime check pending Docker |
-| Real HTTP health check | `HEALTHCHECK ... CMD ["/usr/local/bin/hbllm-node", "health-probe", "127.0.0.1:8080"]` (stdlib TCP `GET /health` checking HTTP `200`) | Code added; container runtime check pending Docker |
-| Readiness / native manifest / shutdown / recovery | Verified in unit/integration suites; container execution pending Docker | **Pending Docker / CI** |
+| Real HTTP health check | `HEALTHCHECK ... CMD ["/usr/local/bin/hbllm-node", "health-probe", "127.0.0.1:8080"]` (stdlib TCP `GET /health` checking HTTP `200`) | Verified live on host (`hbllm-node serve 127.0.0.1:18923` + `health-probe` → `HTTP/1.1 200 OK`, exit `0`); container runtime check pending Docker |
+| Readiness / native manifest / shutdown / recovery | Verified in `m5_production_runtime_and_security` (`2/2`) + `otool -L` (`libiconv.2.dylib`, `libSystem.B.dylib` only) | Container execution pending Docker |
 
 ## 3. Required External Validation Commands
 

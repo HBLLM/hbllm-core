@@ -7,20 +7,20 @@
 
 | Area | Rust Owner | Status | Notes |
 | :--- | :--- | :--- | :--- |
-| HTTP server & routing (`211` catalog) | `hbllm_node::server`, `entrypoints.rs` | PASS_LOCAL | Malformed `Content-Length` rejected with `400`; `16 MiB` body cap |
+| HTTP server & routing (`211` catalog) | `hbllm_node::server`, `entrypoints.rs` | PASS_LOCAL | `15s` read/write timeouts, `414` URI limit (`8 KiB`), `431` header line/count limits (`16 KiB` / `128`), `400` malformed & conflicting duplicate `Content-Length`, `400` dot-dot/`%2e%2e` traversal, `501` `Transfer-Encoding`, `413` `16 MiB` body cap (`502080a3`) |
 | Authentication & live revocation | `hbllm_node::auth` | PASS_LOCAL | Keyed BLAKE3 / HMAC-SHA256 `ct_eq`, monotonic principal epochs, additive revocation merge, commit-lock revalidation |
-| Authorization & tenant isolation | `ScopedWorkspacePort`, `Host` | PASS_LOCAL | Triple-key `(tenant_id, workspace_id, principal_id)` snapshot hash path |
+| Authorization & tenant isolation | `ScopedWorkspacePort`, `Host` | PASS_LOCAL | Triple-key `(tenant_id, workspace_id, principal_id)` snapshot hash path + injective tenant/workspace WebRTC signaling scoping |
 | Plugins & MCP integration | `plugins.rs`, `mcp_handler.rs` | PASS_LOCAL | Verified in `delegation_reward_plugins`, `delegate_network_ws_mcp` |
 | SSE streaming & WebSocket (RFC 6455) | `server.rs`, `hcir_handlers.rs` | PASS_LOCAL | `dialogue_and_incremental_sse`, `dialogue_stream_failpoints`, `delegate_network_ws_mcp` |
 | Large I/O & document codecs | `large_io.rs`, `doc_extract.rs` | PASS_LOCAL | FlateDecode PDF + bounded ZIP/DOCX/XLSX/EPUB (`flate2 1.1.9`, bomb/CRC/traversal negatives) |
-| Federation & delegation | `network.rs`, `state_persist.rs` | PASS_LOCAL | Hop-by-hop scope narrowing, CSPRNG worker lease claims |
-| Native manifest, health, readiness, `health-probe` | `server.rs`, `main.rs` | PASS_LOCAL | Added real TCP HTTP `GET /health` `health-probe` subcommand |
-| Persistent storage & restart recovery | `state_persist.rs`, `hbllm_hcir_kernel::store` | PASS_LOCAL (APFS) | `2,000`-episode `single_mut_commit=7.30s` debug (`CLOS-015` perf open) |
-| Graceful shutdown | `server.rs` | IMPLEMENTED_NOT_STRESS_TESTED | Container signal/graceful-stop test pending Docker / Linux CI |
+| Federation & delegation | `network.rs`, `state_persist.rs` | PASS_LOCAL | Hop-by-hop scope narrowing, CSPRNG worker lease claims, `MAX_SIGNALING_SESSIONS = 1024` ceiling with `Closed` eviction (`429`) |
+| Native manifest, health, readiness, `health-probe` | `server.rs`, `main.rs` | PASS_LOCAL | Live OS-process `hbllm-node serve` + `health-probe` (`HTTP/1.1 200 OK`, exit `0`), `/ready` `200`, `/v1/native-manifest` `200`, `otool -L` clean (`libiconv.2.dylib`, `libSystem.B.dylib` only) |
+| Persistent storage & restart recovery | `state_persist.rs`, `hbllm_hcir_kernel::store`, `hbllm_hcir_graph` | PASS_LOCAL (APFS) | `a01ce22b` (`CLOS-015`): `ingest_4x500` `16.2–17.8s → 5.39s` debug / `4.76s` release; `single_mut_commit` `7.05–7.30s → 2.52s` debug / `1.05s` release (APFS `fsync` floor); `snap` `4.67 MB → 3.36 MB`; `cold_reopen` `327.9 ms` release; `124/124` kernel + `19/19` node failpoints |
+| Graceful shutdown | `server.rs` | PASS_LOCAL_NON_CONTAINER | `NodeServer::shutdown()` + restart persistence verified in `m5_production_runtime_and_security` (`2/2`); container signal test pending Docker / Linux CI |
 
 ## 2. External Connectivity (Honest Gap Disclosure)
 
-- **Live two-peer WebRTC / ICE negotiation / TURN relay:** Loopback signaling state machine verified (`delegate_network_ws_mcp.rs`); external ICE/TURN explicitly returns HTTP **`501 unavailable_provider`** (`hcir_handlers.rs:2245`). **NOT production-ready** for WAN WebRTC.
+- **Live two-peer WebRTC / ICE negotiation / TURN relay:** Loopback signaling state machine verified with cross-tenant isolation & `MAX_SIGNALING_SESSIONS = 1024` ceiling (`m5_production_runtime_and_security` `2/2`, `delegate_network_ws_mcp.rs`); external ICE/TURN explicitly returns HTTP **`501 unavailable_provider`** (`hcir_handlers.rs`). **NOT production-ready** for WAN WebRTC.
 - **Authorized live HTTP web fetch:** Offline-fixture / interface tested only; live outbound fetch requires deployment egress allowlist & policy sign-off.
 
 ## 3. Security Test Coverage
