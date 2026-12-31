@@ -462,11 +462,73 @@ pub fn dispatch_catalog_http_real_with_content_type(
                             None => raw_words.clone(),
                         };
 
-                        // Construction matching priority: workspace-learned ConstructionGrammar wins over shared pack.
+                        // Construction matching priority: active graph-backed `construction_node`s
+                        // (excluding SUSPENDED nodes whose dependent concept was forgotten) win over
+                        // legacy operational templates and the shared language pack.
+                        let (active_cxn_grammar, active_cxn_meta, graph_exp_fallback) =
+                            if let Ok(port_g) = open_port(state, grant) {
+                                if let Ok(snap_g) = port_g.read_view().snapshot() {
+                                    let (mut g_cxn, mut g_meta) =
+                                    hbllm_hcir_cognition::hydrate_construction_grammar_from_graph(
+                                        &snap_g,
+                                    )
+                                    .unwrap_or_else(|_| {
+                                        (
+                                            hbllm_hcir_cognition::ConstructionGrammar::new(),
+                                            std::collections::BTreeMap::new(),
+                                        )
+                                    });
+                                    let suspended: std::collections::BTreeSet<String> = snap_g
+                                        .nodes_of_type(hbllm_hcir_cognition::NODE_TYPE_CONSTRUCTION)
+                                        .into_iter()
+                                        .filter(|n| {
+                                            n.lifecycle != hbllm_hcir_cognition::VALIDITY_ACTIVE
+                                        })
+                                        .filter_map(|n| n.properties.get("template_id").cloned())
+                                        .collect();
+                                    let active_ids: std::collections::BTreeSet<String> =
+                                        g_cxn.templates().iter().map(|t| t.id.clone()).collect();
+                                    for t in prior_ops.construction_grammar.templates() {
+                                        if !active_ids.contains(&t.id) && !suspended.contains(&t.id)
+                                        {
+                                            g_cxn.learn(t.clone());
+                                            if let Some(m) = prior_ops.construction_meta.get(&t.id)
+                                            {
+                                                g_meta.insert(t.id.clone(), m.clone());
+                                            }
+                                        }
+                                    }
+                                    let exp_fb = if prior_ops.experience_memory.episodes.is_empty()
+                                        && !snap_g
+                                            .nodes_of_type(hbllm_hcir_cognition::NODE_TYPE_EPISODE)
+                                            .is_empty()
+                                    {
+                                        hbllm_hcir_cognition::hydrate_experience_memory_from_graph(
+                                            &snap_g,
+                                        )
+                                        .ok()
+                                    } else {
+                                        None
+                                    };
+                                    (g_cxn, g_meta, exp_fb)
+                                } else {
+                                    (
+                                        prior_ops.construction_grammar.clone(),
+                                        prior_ops.construction_meta.clone(),
+                                        None,
+                                    )
+                                }
+                            } else {
+                                (
+                                    prior_ops.construction_grammar.clone(),
+                                    prior_ops.construction_meta.clone(),
+                                    None,
+                                )
+                            };
                         let (matched_intent, mut matched_source) = if let Some(wm) =
                             crate::learning_api::match_workspace_construction_clauses(
-                                &prior_ops.construction_grammar,
-                                &prior_ops.construction_meta,
+                                &active_cxn_grammar,
+                                &active_cxn_meta,
                                 &active_lang,
                                 &req.text_query,
                                 &raw_words,
@@ -536,6 +598,9 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                     .map(str::to_string)
                             });
                         let is_pure_dialogue_act = matched_intent.as_ref().is_some_and(|m| {
+                            if m.target_capability == "dialogue.greet" && raw_words.len() > 4 {
+                                return false;
+                            }
                             m.target_capability.starts_with("dialogue.")
                                 || m.target_capability.starts_with("action.")
                         });
@@ -582,27 +647,46 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                               refs: &mut std::collections::BTreeSet<String>|
                              -> usize {
                                 let mut cnt = 0usize;
-                                let informative: std::collections::BTreeSet<&str> = toks
-                                    .iter()
-                                    .map(String::as_str)
-                                    .filter(|t| live_idf.is_informative(t))
-                                    .collect();
                                 if let Ok(re) = hydrate_reasoning_engine(&rv) {
                                     let contras = re.detect_contradictions();
-                                    for clm in re.claims().values() {
-                                        let fields_match = [
-                                            clm.subject.as_str(),
-                                            clm.predicate.as_str(),
-                                            clm.object.as_str(),
-                                        ]
+                                    let q_informative: Vec<String> = toks
                                         .iter()
-                                        .any(|f| {
-                                            f.split(|c: char| !c.is_alphanumeric())
-                                                .filter(|t| !t.is_empty())
-                                                .any(|t| {
-                                                    informative.contains(t.to_lowercase().as_str())
-                                                })
+                                        .filter(|t| live_idf.is_informative(t))
+                                        .cloned()
+                                        .collect();
+                                    for clm in re.claims().values() {
+                                        let subj_toks: Vec<String> = clm
+                                            .subject
+                                            .split(|c: char| !c.is_alphanumeric())
+                                            .filter(|t| !t.is_empty())
+                                            .map(str::to_lowercase)
+                                            .collect();
+                                        let mut doc_toks = Vec::new();
+                                        doc_toks.extend(subj_toks.iter().cloned());
+                                        doc_toks.extend(subj_toks.iter().cloned());
+                                        for f in [clm.predicate.as_str(), clm.object.as_str()] {
+                                            doc_toks.extend(
+                                                f.split(|c: char| !c.is_alphanumeric())
+                                                    .filter(|t| !t.is_empty())
+                                                    .map(str::to_lowercase),
+                                            );
+                                        }
+                                        // Prevent generic words like "in"/"from"/"all" in claim objects
+                                        // from hijacking unrelated queries: require either an informative
+                                        // subject token hit (spec >= 0.25) or strong BM25 overlap (>= 0.45)
+                                        // on high-specificity tokens (spec >= 0.35).
+                                        let subj_hit = subj_toks.iter().any(|st| {
+                                            q_informative.contains(st)
+                                                && live_idf.specificity(st) >= 0.25
                                         });
+                                        let spec_q: Vec<String> = q_informative
+                                            .iter()
+                                            .filter(|t| live_idf.specificity(t) >= 0.35)
+                                            .cloned()
+                                            .collect();
+                                        let bm25_hit = !spec_q.is_empty()
+                                            && live_idf.bm25_normalized(&spec_q, &doc_toks) >= 0.45;
+                                        let fields_match = subj_hit || bm25_hit;
                                         if fields_match {
                                             refs.insert(clm.subject.clone());
                                             let is_contradicted = contras.iter().any(|p| {
@@ -1021,13 +1105,17 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                     pending_delta = 1;
                                     realized_reply = true;
                                 } else if let Some(frame_key) = cap.strip_prefix("dialogue.") {
-                                    match pack_render(frame_key, &[]) {
-                                        Ok(Some(rendered)) => {
-                                            answer_text = rendered;
-                                            realized_reply = true;
+                                    if cap == "dialogue.greet" && raw_words.len() > 4 {
+                                        // Do not let a clause-level "hey"/"hi" swallow a long question.
+                                    } else {
+                                        match pack_render(frame_key, &[]) {
+                                            Ok(Some(rendered)) => {
+                                                answer_text = rendered;
+                                                realized_reply = true;
+                                            }
+                                            Ok(None) => {}
+                                            Err(e) => return pack_err(e),
                                         }
-                                        Ok(None) => {}
-                                        Err(e) => return pack_err(e),
                                     }
                                 }
                             } else if matched_count == 0 && !structural_slots.is_empty() {
@@ -1058,10 +1146,15 @@ pub fn dispatch_catalog_http_real_with_content_type(
                             // (including unmatched intents or MASSIVE intents without a response frame),
                             // consult learned ExperienceMemory before falling back to `clarify_missing`.
                             if !realized_reply && !query_tokens.is_empty() {
-                                if let Some(exp_hit) = prior_ops
-                                    .experience_memory
-                                    .retrieve_best_response(&req.text_query, 0.35)
-                                {
+                                let exp_mem = graph_exp_fallback
+                                    .as_ref()
+                                    .unwrap_or(&prior_ops.experience_memory);
+                                let lookup = exp_mem.retrieve_best_response_checked(
+                                    &req.text_query,
+                                    0.35,
+                                    Some(&active_lang),
+                                );
+                                if let Some(exp_hit) = lookup.best {
                                     answer_text = exp_hit.response;
                                     matched_source = Some("experience_memory");
                                 } else {
@@ -1140,6 +1233,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                             hist.drain(0..drop_n);
                                         }
                                     }
+                                    let hist_len = hist.len();
                                     // Merge turn deltas into the latest live DialogueState (prevents lost updates).
                                     let live_dlg = ops
                                         .dialogue_states
@@ -1195,6 +1289,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                         };
                                         ops.dialogue_states.remove(&ek);
                                         ops.pending_actions.remove(&ek);
+                                        ops.session_history.remove(&ek);
                                     }
                                     match pending_delta {
                                         1 => {
@@ -1207,7 +1302,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                         }
                                         _ => {}
                                     }
-                                    Ok(hist.len())
+                                    Ok(hist_len)
                                 }) {
                                     Ok(n) => {
                                         session_turns = n;

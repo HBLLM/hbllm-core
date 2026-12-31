@@ -156,9 +156,8 @@ pub struct WorkspaceOperationalState {
     /// Active slot-filling action drafts per `session_id`.
     #[serde(default)]
     pub pending_actions: BTreeMap<String, PendingActionDraft>,
-    /// Workspace-trained `hcir_cognition::ConstructionGrammar` (anti-unified & Pattern F).
-    /// NOTE: Transitional operational-state storage; future migration targets typed `ConstructionNode`s
-    /// inside `TieredWorkspace` (`AGENTS.md` §1.9).
+    /// Workspace-trained `hcir_cognition::ConstructionGrammar` (anti-unified & Pattern F),
+    /// dual-synced atomically with typed `hcir.mind.v2` `construction_node`s inside `GraphState`.
     #[serde(default)]
     pub construction_grammar: hbllm_hcir_cognition::ConstructionGrammar,
     /// Optional metadata per learned `ConstructionTemplate::id`.
@@ -190,22 +189,9 @@ pub struct PendingActionDraft {
     pub status: String,
 }
 
-/// Metadata attached to a workspace-trained `hbllm_hcir_cognition::ConstructionTemplate`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct LearnedConstructionMeta {
-    #[serde(default)]
-    pub intent: String,
-    #[serde(default)]
-    pub domain: String,
-    #[serde(default)]
-    pub source: String,
-    #[serde(default)]
-    pub exact_full_match: bool,
-    #[serde(default)]
-    pub example_count: u64,
-    #[serde(default)]
-    pub anti_unified_pattern: Vec<String>,
-}
+/// Metadata attached to a workspace-trained `hbllm_hcir_cognition::ConstructionTemplate`,
+/// shared 1:1 with homoiconic `hcir.mind.v2` `construction_node` records.
+pub type LearnedConstructionMeta = hbllm_hcir_cognition::ConstructionNodeMeta;
 
 /// Receipt-verified external outcome ingested via `POST /v1/cognition/outcomes`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -487,6 +473,43 @@ impl ScopedWorkspacePort {
     {
         crate::auth::require_permission(&self.grant, crate::auth::OperationPermission::GraphWrite)?;
         self.mutate_operational_checked(crate::auth::OperationPermission::GraphWrite, f)
+    }
+
+    /// Atomically mutate both homoiconic `GraphState` and per-partition operational state
+    /// inside ONE M1 transaction lock with live authority verification (`A4`, `AGENTS.md` §1.9).
+    pub fn mutate_graph_and_operational_checked<F, R>(
+        &mut self,
+        perm: crate::auth::OperationPermission,
+        f: F,
+    ) -> Result<R, String>
+    where
+        F: FnOnce(
+            u64,
+            &mut hbllm_hcir_cognition::hbllm_hcir_graph::GraphState,
+            &mut WorkspaceOperationalState,
+        ) -> Result<R, String>,
+    {
+        crate::auth::require_permission(&self.grant, perm)?;
+        let grant = self.grant.clone();
+        let verifier = self.auth_verifier.clone();
+        self.rt
+            .transact_graph_and_extension_with_rev(
+                WORKSPACE_STATE_EXT_KEY,
+                |rev, graph, prev_ext| {
+                    verifier(&grant, perm)?;
+                    let mut ops: WorkspaceOperationalState = match prev_ext {
+                        Some(raw) => serde_json::from_str(raw).map_err(|e| {
+                            KernelError::Codec(format!("corrupt operational state: {e}"))
+                        })?,
+                        None => WorkspaceOperationalState::default(),
+                    };
+                    let out = f(rev, graph, &mut ops).map_err(KernelError::Codec)?;
+                    let encoded = serde_json::to_string(&ops)
+                        .map_err(|e| KernelError::Codec(e.to_string()))?;
+                    Ok((Some(encoded), out))
+                },
+            )
+            .map_err(|e| format!("{e:?}"))
     }
 
     fn mutate_operational_checked<F, R>(
@@ -1064,10 +1087,10 @@ impl ScopedWorkspacePort {
                         )));
                     }
                     for eref in &evidence_refs {
-                        if !graph
+                        if graph
                             .nodes
                             .get(eref)
-                            .is_some_and(|n| n.lifecycle == "ACTIVE")
+                            .is_none_or(|n| n.lifecycle != "ACTIVE")
                         {
                             return Ok(hbllm_hcir_kernel::TxOutcome::ReturnWithoutCommit((
                                 None,

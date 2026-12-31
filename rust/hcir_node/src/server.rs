@@ -220,6 +220,14 @@ pub fn route_catalog() -> Vec<RouteDescriptor> {
         },
         RouteDescriptor {
             method: "POST",
+            path: "/v1/learning/train-batch",
+            auth_required: true,
+            admin_only: false,
+            transport: "http",
+            description: "Atomically ingest verified episodes and constructions as graph nodes",
+        },
+        RouteDescriptor {
+            method: "POST",
             path: "/v1/tasks/propose",
             auth_required: true,
             admin_only: false,
@@ -2596,6 +2604,38 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 }
             };
             let reply = crate::learning_api::handle_experience_feedback(state, &grant, &payload);
+            write_raw(
+                &mut stream,
+                reply.code,
+                reply.reason,
+                reply.content_type,
+                &reply.body,
+            )
+        }
+        ("POST", "/v1/learning/train-batch") => {
+            let grant = match verify_auth(false) {
+                Ok(g) => g,
+                Err((code, msg)) => {
+                    return write_json(
+                        &mut stream,
+                        code,
+                        "Error",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let payload = match parse_json_object(&body, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": msg}),
+                    );
+                }
+            };
+            let reply = crate::learning_api::handle_train_batch(state, &grant, &payload);
             write_raw(
                 &mut stream,
                 reply.code,

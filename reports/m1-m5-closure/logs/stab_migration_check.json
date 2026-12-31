@@ -1,0 +1,104 @@
+{
+  "ok": false,
+  "tables": [
+    {
+      "table": "inventory",
+      "rows": 2028,
+      "mismatched": 0,
+      "unresolved": 1537,
+      "ok": false
+    },
+    {
+      "table": "test-port",
+      "rows": 3600,
+      "mismatched": 0,
+      "unresolved": 3600,
+      "ok": false
+    },
+    {
+      "table": "entrypoint_matrix",
+      "rows": 211,
+      "mismatched": 0,
+      "unresolved": 0,
+      "ok": true
+    },
+    {
+      "table": "capability_contract_matrix",
+      "rows": 84,
+      "mismatched": 0,
+      "unresolved": 0,
+      "ok": true
+    },
+    {
+      "table": "state_authority_matrix",
+      "rows": 16,
+      "mismatched": 0,
+      "unresolved": 0,
+      "ok": true
+    },
+    {
+      "table": "finding_register",
+      "rows": 99,
+      "mismatched": 0,
+      "unresolved": 0,
+      "ok": true
+    },
+    {
+      "table": "branch_delta",
+      "rows": 14,
+      "mismatched": 0,
+      "unresolved": 0,
+      "ok": true
+    },
+    {
+      "table": "new_tests",
+      "rows": 8,
+      "mismatched": 0,
+      "unresolved": 0,
+      "ok": true
+    },
+    {
+      "table": "architecture",
+      "rows": 30,
+      "mismatched": 0,
+      "unresolved": 1,
+      "ok": false
+    },
+    {
+      "table": "discovery",
+      "rows": 51680,
+      "mismatched": 0,
+      "unresolved": 0,
+      "ok": true
+    },
+    {
+      "table": "workspace_ports",
+      "rows": 16,
+      "mismatched": 0,
+      "unresolved": 0,
+      "ok": true
+    },
+    {
+      "table": "v3_delta",
+      "rows": 8,
+      "mismatched": 0,
+      "unresolved": 0,
+      "ok": true
+    },
+    {
+      "table": "v4_delta",
+      "rows": 10,
+      "mismatched": 0,
+      "unresolved": 0,
+      "ok": true
+    },
+    {
+      "table": "acceptance_cases",
+      "rows": 11,
+      "mismatched": 0,
+      "unresolved": 0,
+      "ok": true
+    }
+  ],
+  "missing_proofs": []
+}

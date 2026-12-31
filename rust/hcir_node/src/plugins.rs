@@ -1262,6 +1262,29 @@ impl DeviceWireFrame {
     }
 }
 
+/// Verified acknowledgement frame paired with a [`DeviceWireFrame`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DeviceWireAck {
+    pub sequence: u64,
+    pub payload_digest: String,
+    pub accepted: bool,
+    pub device_receipt: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl DeviceWireAck {
+    pub fn encode_line(&self) -> Result<String, String> {
+        let mut s = serde_json::to_string(self).map_err(|e| e.to_string())?;
+        s.push('\n');
+        Ok(s)
+    }
+
+    pub fn decode_line(line: &str) -> Result<Self, String> {
+        serde_json::from_str(line.trim()).map_err(|e| e.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1521,28 +1544,5 @@ mod tests {
         assert_eq!(r1.next_install_seq("ns_c").unwrap(), 1);
         assert_eq!(r2.next_install_seq("ns_c").unwrap(), 1);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-/// Verified acknowledgement frame paired with a [`DeviceWireFrame`].
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct DeviceWireAck {
-    pub sequence: u64,
-    pub payload_digest: String,
-    pub accepted: bool,
-    pub device_receipt: String,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-impl DeviceWireAck {
-    pub fn encode_line(&self) -> Result<String, String> {
-        let mut s = serde_json::to_string(self).map_err(|e| e.to_string())?;
-        s.push('\n');
-        Ok(s)
-    }
-
-    pub fn decode_line(line: &str) -> Result<Self, String> {
-        serde_json::from_str(line.trim()).map_err(|e| e.to_string())
     }
 }

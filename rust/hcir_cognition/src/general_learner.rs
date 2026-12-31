@@ -16,8 +16,36 @@ use hbllm_hcir_codec::{is_combining_mark, normalize_token_preserve_unicode, toke
 use serde::{Deserialize, Serialize};
 
 pub const MAX_LCS_TOKENS: usize = 64;
+pub const MAX_MATCH_TOKENS: usize = 128;
+pub const MAX_MATCH_STEPS: usize = 4_096;
 pub const MAX_IDF_VOCAB: usize = 50_000;
-pub const MAX_EXPERIENCE_EPISODES: usize = 512;
+pub const MAX_EXPERIENCE_EPISODES: usize = 8_192;
+pub const MAX_INDUCED_TEMPLATES: usize = 512;
+pub const MAX_EPISODE_TEXT_BYTES: usize = 4_096;
+pub const MAX_EPISODE_ID_BYTES: usize = 128;
+pub const MAX_NGRAM_CHARS: usize = 512;
+pub const MAX_REWARD_SUM_ABS: f64 = 100.0;
+const CONFLICT_SCORE_EPSILON: f64 = 0.03;
+
+/// Parameter bundle for [`ExperienceMemory::record_episode_input`] (avoids long arg lists).
+#[derive(Clone, Debug)]
+pub struct EpisodeRecordInput<'a> {
+    pub episode_id: &'a str,
+    pub language_tag: &'a str,
+    pub utterance: &'a str,
+    pub verified_response: &'a str,
+    pub source_kind: &'a str,
+    pub reward: f64,
+    pub revision: u64,
+}
+
+/// Lookup result exposing ambiguity/conflict rather than silently picking an arbitrary tie.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExperienceLookup {
+    pub best: Option<ExperienceMatch>,
+    pub ambiguous: bool,
+    pub competing_responses: Vec<String>,
+}
 
 fn is_clause_separator(c: char) -> bool {
     matches!(
@@ -129,55 +157,74 @@ pub fn anti_unify_lcs(a: &[&str], b: &[&str]) -> Vec<String> {
 
 /// Match a variable-length pattern produced by [`anti_unify_lcs`] against `tokens`.
 /// Wildcards `?*v*` match zero or more arbitrary tokens; requires >= 1 literal anchor.
+/// Strictly bounded by `MAX_LCS_TOKENS`, `MAX_MATCH_TOKENS`, and `MAX_MATCH_STEPS`.
 pub fn match_variable_pattern(
     pattern: &[String],
     tokens: &[String],
 ) -> Option<BTreeMap<String, String>> {
-    if pattern.is_empty() || pattern.iter().all(|p| p.starts_with("?*v")) {
+    if pattern.is_empty()
+        || pattern.len() > MAX_LCS_TOKENS
+        || tokens.len() > MAX_MATCH_TOKENS
+        || pattern.iter().all(|p| p.starts_with("?*v"))
+    {
         return None;
     }
-    fn rec(
-        pat: &[String],
-        toks: &[String],
-        pi: usize,
-        ti: usize,
-        out: &mut BTreeMap<String, String>,
-        failed: &mut [bool],
-    ) -> bool {
-        if pi == pat.len() {
-            return ti == toks.len();
-        }
-        let stride = toks.len() + 1;
-        let state_idx = pi * stride + ti;
-        if failed[state_idx] {
-            return false;
-        }
-        let matched = if pat[pi].starts_with("?*v") {
-            // Try matching 0..=(toks.len()-ti) tokens; prefer shortest match.
-            let mut ok = false;
-            for end in ti..=toks.len() {
-                if rec(pat, toks, pi + 1, end, out, failed) {
-                    if end > ti {
-                        out.insert(pat[pi].clone(), toks[ti..end].join(" "));
-                    }
-                    ok = true;
-                    break;
-                }
+    struct Matcher<'a> {
+        pat: &'a [String],
+        toks: &'a [String],
+        stride: usize,
+        failed: Vec<bool>,
+        steps: usize,
+    }
+    impl<'a> Matcher<'a> {
+        fn rec(&mut self, pi: usize, ti: usize, out: &mut BTreeMap<String, String>) -> bool {
+            self.steps = self.steps.saturating_add(1);
+            if self.steps > MAX_MATCH_STEPS {
+                return false;
             }
-            ok
-        } else if ti < toks.len() && pat[pi] == toks[ti] {
-            rec(pat, toks, pi + 1, ti + 1, out, failed)
-        } else {
-            false
-        };
-        if !matched {
-            failed[state_idx] = true;
+            if pi == self.pat.len() {
+                return ti == self.toks.len();
+            }
+            let state_idx = pi * self.stride + ti;
+            if self.failed[state_idx] {
+                return false;
+            }
+            let matched = if self.pat[pi].starts_with("?*v") {
+                // Try matching 0..=(toks.len()-ti) tokens; prefer shortest match.
+                let mut ok = false;
+                for end in ti..=self.toks.len() {
+                    if self.steps > MAX_MATCH_STEPS {
+                        break;
+                    }
+                    if self.rec(pi + 1, end, out) {
+                        if end > ti {
+                            out.insert(self.pat[pi].clone(), self.toks[ti..end].join(" "));
+                        }
+                        ok = true;
+                        break;
+                    }
+                }
+                ok
+            } else if ti < self.toks.len() && self.pat[pi] == self.toks[ti] {
+                self.rec(pi + 1, ti + 1, out)
+            } else {
+                false
+            };
+            if !matched {
+                self.failed[state_idx] = true;
+            }
+            matched
         }
-        matched
     }
     let mut bindings = BTreeMap::new();
-    let mut failed = vec![false; (pattern.len() + 1) * (tokens.len() + 1)];
-    if rec(pattern, tokens, 0, 0, &mut bindings, &mut failed) {
+    let mut matcher = Matcher {
+        pat: pattern,
+        toks: tokens,
+        stride: tokens.len() + 1,
+        failed: vec![false; (pattern.len() + 1) * (tokens.len() + 1)],
+        steps: 0,
+    };
+    if matcher.rec(0, 0, &mut bindings) {
         Some(bindings)
     } else {
         None
@@ -280,6 +327,7 @@ impl TokenIdfIndex {
 }
 
 /// Extract Unicode character n-grams (handles morphology, typos, CJK, agglutinative scripts).
+/// Bounded to the first `MAX_NGRAM_CHARS` normalized chars to prevent allocation spikes.
 pub fn char_ngrams(text: &str, n: usize) -> BTreeSet<String> {
     let n = n.max(2);
     let normalized: Vec<char> = text
@@ -287,6 +335,7 @@ pub fn char_ngrams(text: &str, n: usize) -> BTreeSet<String> {
         .flat_map(|c| c.to_lowercase())
         .map(|c| if c.is_whitespace() { '_' } else { c })
         .filter(|c| c.is_alphanumeric() || is_combining_mark(*c) || *c == '_')
+        .take(MAX_NGRAM_CHARS)
         .collect();
     let mut out = BTreeSet::new();
     if normalized.is_empty() {
@@ -362,19 +411,23 @@ pub struct ExperienceMemory {
     pub induced_templates: Vec<InducedVariableTemplate>,
 }
 
-/// Guard against reinforcing unverified or self-generated model outputs.
+/// Strict allowlist guard against reinforcing unverified, bot, LLM, or self-generated outputs.
 pub fn is_permitted_experience_source(source_kind: &str) -> bool {
     let s = source_kind.trim().to_ascii_lowercase();
-    if s.is_empty()
-        || s.starts_with("self")
-        || matches!(
-            s.as_str(),
-            "model_output" | "unverified" | "fictional" | "tainted" | "non_executable"
-        )
-    {
-        return false;
-    }
-    true
+    matches!(
+        s.as_str(),
+        "human_agent"
+            | "human_verified"
+            | "operator"
+            | "operator_review"
+            | "user_verified"
+            | "verified_corpus"
+            | "curated_corpus"
+    )
+}
+
+fn is_episode_suspended(ep: &ExperienceEpisode) -> bool {
+    ep.negative_count >= 3 && ep.negative_count > ep.positive_count.saturating_mul(2)
 }
 
 impl ExperienceMemory {
@@ -387,55 +440,80 @@ impl ExperienceMemory {
         self.idf_index.observe_document(&toks);
     }
 
-    /// Admit one verified `(utterance -> verified_response)` episode. Returns `Ok(true)` if newly added.
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_episode(
-        &mut self,
-        episode_id: &str,
-        language_tag: &str,
-        utterance: &str,
-        verified_response: &str,
-        source_kind: &str,
-        reward: f64,
-        revision: u64,
-    ) -> Result<bool, String> {
+    /// Record one verified `(utterance -> verified_response)` episode via [`EpisodeRecordInput`].
+    /// Deduplicates by both `episode_id` and `(language_tag, tokens, verified_response)`.
+    pub fn record_episode_input(&mut self, input: EpisodeRecordInput<'_>) -> Result<bool, String> {
+        let source_kind = input.source_kind;
         if !is_permitted_experience_source(source_kind) {
             return Err(format!(
                 "policy_denied: source_kind={source_kind:?} cannot reinforce experience memory"
             ));
         }
-        let utt = utterance.trim();
-        let resp = verified_response.trim();
-        if episode_id.trim().is_empty() || utt.is_empty() || resp.is_empty() {
+        let eid = input.episode_id.trim();
+        let utt = input.utterance.trim();
+        let resp = input.verified_response.trim();
+        if eid.is_empty() || utt.is_empty() || resp.is_empty() {
             return Err("episode_id, utterance, and verified_response must be non-empty".into());
         }
-        if !reward.is_finite() {
+        if eid.len() > MAX_EPISODE_ID_BYTES {
+            return Err(format!(
+                "episode_id exceeds MAX_EPISODE_ID_BYTES ({MAX_EPISODE_ID_BYTES})"
+            ));
+        }
+        if utt.len() > MAX_EPISODE_TEXT_BYTES || resp.len() > MAX_EPISODE_TEXT_BYTES {
+            return Err(format!(
+                "utterance/verified_response exceeds MAX_EPISODE_TEXT_BYTES ({MAX_EPISODE_TEXT_BYTES})"
+            ));
+        }
+        if !input.reward.is_finite() {
             return Err("reward must be finite".into());
         }
-        if self.episodes.iter().any(|e| e.episode_id == episode_id) {
+        if self.episodes.iter().any(|e| e.episode_id == eid) {
             return Ok(false);
         }
         let tokens = tokenize_unicode_words(utt);
         if tokens.is_empty() {
             return Err("utterance contains no indexable Unicode tokens".into());
         }
+        let lang = input.language_tag.trim().to_ascii_lowercase();
+        // Prevent duplicate identical examples with distinct IDs from inflating support/IDF.
+        if self
+            .episodes
+            .iter()
+            .any(|e| e.language_tag == lang && e.tokens == tokens && e.verified_response == resp)
+        {
+            return Ok(false);
+        }
         self.idf_index.observe_document(&tokens);
-        let (pos, neg) = if reward < 0.0 { (0, 1) } else { (1, 0) };
+        let (pos, neg) = if input.reward < 0.0 { (0, 1) } else { (1, 0) };
         self.episodes.push(ExperienceEpisode {
-            episode_id: episode_id.to_string(),
-            language_tag: language_tag.to_string(),
+            episode_id: eid.to_string(),
+            language_tag: lang,
             utterance: utt.to_string(),
             tokens,
             verified_response: resp.to_string(),
-            source_kind: source_kind.to_string(),
+            source_kind: source_kind.trim().to_ascii_lowercase(),
             positive_count: pos,
             negative_count: neg,
-            reward_sum: reward.clamp(-1.0, 1.0),
-            revision,
+            reward_sum: input.reward.clamp(-1.0, 1.0),
+            revision: input.revision,
         });
         if self.episodes.len() > MAX_EXPERIENCE_EPISODES {
-            let drop_n = self.episodes.len() - MAX_EXPERIENCE_EPISODES;
-            self.episodes.drain(0..drop_n);
+            // Evict suspended/negative-heavy entries first, then oldest FIFO.
+            while self.episodes.len() > MAX_EXPERIENCE_EPISODES {
+                let drop_idx = self
+                    .episodes
+                    .iter()
+                    .position(is_episode_suspended)
+                    .unwrap_or(0);
+                let removed = self.episodes.remove(drop_idx);
+                for tmpl in &mut self.induced_templates {
+                    tmpl.source_episode_ids
+                        .retain(|id| id != &removed.episode_id);
+                    tmpl.support_count = tmpl.source_episode_ids.len();
+                }
+            }
+            self.induced_templates.retain(|t| t.support_count >= 2);
         }
         Ok(true)
     }
@@ -452,38 +530,74 @@ impl ExperienceMemory {
         {
             if positive {
                 ep.positive_count = ep.positive_count.saturating_add(1);
-                ep.reward_sum += w;
+                ep.reward_sum = (ep.reward_sum + w).clamp(-MAX_REWARD_SUM_ABS, MAX_REWARD_SUM_ABS);
             } else {
                 ep.negative_count = ep.negative_count.saturating_add(1);
-                ep.reward_sum -= w;
+                ep.reward_sum = (ep.reward_sum - w).clamp(-MAX_REWARD_SUM_ABS, MAX_REWARD_SUM_ABS);
             }
             return true;
         }
         false
     }
 
-    /// Retrieve the best verified response across full query, Unicode clauses, and LCS templates.
-    pub fn retrieve_best_response(
+    fn template_is_live(&self, tmpl: &InducedVariableTemplate) -> bool {
+        if tmpl.source_episode_ids.is_empty() {
+            return false;
+        }
+        let mut live = 0usize;
+        let mut suspended = 0usize;
+        for sid in &tmpl.source_episode_ids {
+            if let Some(ep) = self.episodes.iter().find(|e| &e.episode_id == sid) {
+                if is_episode_suspended(ep) {
+                    suspended += 1;
+                } else {
+                    live += 1;
+                }
+            }
+        }
+        live > 0 && live >= suspended
+    }
+
+    /// Ambiguity-aware lookup across full query, Unicode clauses, and live LCS templates.
+    /// Fails closed (`best: None, ambiguous: true`) when distinct responses tie within `CONFLICT_SCORE_EPSILON`.
+    pub fn retrieve_best_response_checked(
         &self,
         query_text: &str,
         min_score: f64,
-    ) -> Option<ExperienceMatch> {
+        language_hint: Option<&str>,
+    ) -> ExperienceLookup {
         if self.episodes.is_empty() && self.induced_templates.is_empty() {
-            return None;
+            return ExperienceLookup::default();
         }
         let full_tokens = tokenize_unicode_words(query_text);
-        if full_tokens.is_empty() {
-            return None;
+        if full_tokens.is_empty() || full_tokens.len() > MAX_MATCH_TOKENS {
+            return ExperienceLookup::default();
         }
         let mut clauses = split_unicode_clauses(query_text);
         if !clauses.contains(&full_tokens) {
             clauses.insert(0, full_tokens.clone());
         }
+        let lang_norm = language_hint
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty() && l != "und");
+        let lang_matches = |ep_lang: &str| -> bool {
+            match lang_norm.as_deref() {
+                None => true,
+                Some(lh) => {
+                    ep_lang == "*"
+                        || ep_lang == lh
+                        || lh.split('-').next() == ep_lang.split('-').next()
+                }
+            }
+        };
 
-        let mut best: Option<ExperienceMatch> = None;
+        let mut ranked: Vec<ExperienceMatch> = Vec::new();
 
-        // 1. Direct match over induced variable-length LCS templates (`["hi", "?*v0"]`).
+        // 1. Direct match over live induced variable-length LCS templates (`["hi", "?*v0"]`).
         for tmpl in &self.induced_templates {
+            if !lang_matches(&tmpl.language_tag) || !self.template_is_live(tmpl) {
+                continue;
+            }
             for cl in &clauses {
                 if match_variable_pattern(&tmpl.pattern, cl).is_some() {
                     let lit_count = tmpl
@@ -492,8 +606,8 @@ impl ExperienceMemory {
                         .filter(|p| !p.starts_with("?*v"))
                         .count();
                     let score = (0.72 + 0.05 * lit_count as f64).min(0.95);
-                    if score >= min_score && best.as_ref().is_none_or(|b| score > b.score) {
-                        best = Some(ExperienceMatch {
+                    if score >= min_score {
+                        ranked.push(ExperienceMatch {
                             episode_id: tmpl
                                 .source_episode_ids
                                 .first()
@@ -514,13 +628,52 @@ impl ExperienceMemory {
         }
 
         // 2. Clause-aware BM25/IDF + character trigram Dice similarity over admitted episodes.
-        for ep in &self.episodes {
+        // Pre-filter by token overlap when the memory is large so chat latency stays low
+        // while keeping full scan fallback for short/CJK/typo queries with sparse token overlap.
+        let candidates: Vec<&ExperienceEpisode> = if self.episodes.len() > 256 {
+            let mut q_tokens: BTreeSet<&str> = BTreeSet::new();
+            for cl in &clauses {
+                for t in cl {
+                    q_tokens.insert(t.as_str());
+                }
+            }
+            let mut scored: Vec<(f64, &ExperienceEpisode)> = Vec::new();
+            for ep in &self.episodes {
+                if is_episode_suspended(ep) || !lang_matches(&ep.language_tag) {
+                    continue;
+                }
+                let overlap: f64 = ep
+                    .tokens
+                    .iter()
+                    .filter(|t| q_tokens.contains(t.as_str()))
+                    .map(|t| self.idf_index.specificity(t).max(0.05))
+                    .sum();
+                if overlap > 0.0 {
+                    scored.push((overlap, ep));
+                }
+            }
+            if scored.len() >= 8 {
+                scored.sort_by(|a, b| {
+                    b.0.total_cmp(&a.0)
+                        .then_with(|| a.1.episode_id.cmp(&b.1.episode_id))
+                });
+                scored.into_iter().take(160).map(|(_, ep)| ep).collect()
+            } else {
+                self.episodes
+                    .iter()
+                    .filter(|ep| !is_episode_suspended(ep) && lang_matches(&ep.language_tag))
+                    .collect()
+            }
+        } else {
+            self.episodes
+                .iter()
+                .filter(|ep| !is_episode_suspended(ep) && lang_matches(&ep.language_tag))
+                .collect()
+        };
+        for ep in candidates {
             let feedback_factor = ((1.0 + ep.positive_count as f64)
                 / (1.0 + ep.negative_count as f64 * 2.0))
                 .clamp(0.1, 1.5);
-            if ep.negative_count >= 3 && ep.negative_count > ep.positive_count * 2 {
-                continue;
-            }
             let ep_grams = char_ngrams(&ep.utterance, 3);
             let mut ep_best: Option<ExperienceMatch> = None;
             for cl in &clauses {
@@ -548,16 +701,57 @@ impl ExperienceMemory {
                 }
             }
             if let Some(cand) = ep_best {
-                if cand.score >= min_score && best.as_ref().is_none_or(|b| cand.score > b.score) {
-                    best = Some(cand);
+                if cand.score >= min_score {
+                    ranked.push(cand);
                 }
             }
         }
-        best
+        if ranked.is_empty() {
+            return ExperienceLookup::default();
+        }
+        ranked.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.episode_id.cmp(&b.episode_id))
+        });
+        let top = ranked[0].clone();
+        let mut distinct_competing: Vec<String> = Vec::new();
+        for cand in ranked.iter().skip(1) {
+            if top.score - cand.score <= CONFLICT_SCORE_EPSILON
+                && cand.response != top.response
+                && !distinct_competing.contains(&cand.response)
+            {
+                distinct_competing.push(cand.response.clone());
+            }
+        }
+        if !distinct_competing.is_empty() {
+            let mut all_comp = vec![top.response];
+            all_comp.extend(distinct_competing);
+            return ExperienceLookup {
+                best: None,
+                ambiguous: true,
+                competing_responses: all_comp,
+            };
+        }
+        ExperienceLookup {
+            best: Some(top),
+            ambiguous: false,
+            competing_responses: Vec::new(),
+        }
     }
 
-    /// Group admitted episodes by `(language_tag, verified_response)` and induce
-    /// variable-length LCS templates automatically (zero hand-written rules!).
+    /// Retrieve the best unambiguous verified response across full query, Unicode clauses, and LCS templates.
+    pub fn retrieve_best_response(
+        &self,
+        query_text: &str,
+        min_score: f64,
+    ) -> Option<ExperienceMatch> {
+        self.retrieve_best_response_checked(query_text, min_score, None)
+            .best
+    }
+
+    /// Group admitted episodes by `(language_tag, verified_response)` in deterministic `episode_id`
+    /// order and induce variable-length LCS templates automatically (blocks stopword-only patterns).
     pub fn induce_variable_templates(
         &mut self,
         min_support: usize,
@@ -574,12 +768,15 @@ impl ExperienceMemory {
                 .push(ep);
         }
         let mut out = Vec::new();
-        for ((lang, resp), eps) in groups {
+        for ((lang, resp), mut eps) in groups {
             if eps.len() < min_support {
                 continue;
             }
+            // Deterministic sort guarantees identical induction regardless of ingestion order.
+            eps.sort_by(|a, b| a.episode_id.cmp(&b.episode_id));
             let mut acc: Vec<String> = eps[0].tokens.clone();
             let mut ids = vec![eps[0].episode_id.clone()];
+            let mut matched_eps = vec![eps[0]];
             for ep in eps.iter().skip(1) {
                 let a_refs: Vec<&str> = acc.iter().map(String::as_str).collect();
                 let b_refs: Vec<&str> = ep.tokens.iter().map(String::as_str).collect();
@@ -589,8 +786,27 @@ impl ExperienceMemory {
                 }
                 acc = next;
                 ids.push(ep.episode_id.clone());
+                matched_eps.push(ep);
             }
-            if ids.len() >= min_support && acc.iter().any(|p| !p.starts_with("?*v")) {
+            let literals: Vec<&str> = acc
+                .iter()
+                .map(String::as_str)
+                .filter(|p| !p.starts_with("?*v"))
+                .collect();
+            // Anti-overgeneralization gate: reject patterns whose anchors are all high-frequency
+            // stopwords once corpus IDF is active, or 1-literal prefixes not backed by a full
+            // 1-token utterance example.
+            let has_informative_anchor = literals
+                .iter()
+                .any(|tok| self.idf_index.is_informative(tok));
+            let single_lit_grounded = literals.len() >= 2
+                || matched_eps
+                    .iter()
+                    .any(|e| e.tokens.len() == 1 && e.tokens[0] == literals[0]);
+            let allow_pattern = !literals.is_empty()
+                && has_informative_anchor
+                && (self.idf_index.doc_count < 5 || literals.len() >= 2 || single_lit_grounded);
+            if ids.len() >= min_support && allow_pattern {
                 out.push(InducedVariableTemplate {
                     language_tag: lang,
                     pattern: acc,
@@ -600,6 +816,13 @@ impl ExperienceMemory {
                 });
             }
         }
+        out.sort_by(|a, b| {
+            b.support_count
+                .cmp(&a.support_count)
+                .then_with(|| a.language_tag.cmp(&b.language_tag))
+                .then_with(|| a.pattern.cmp(&b.pattern))
+        });
+        out.truncate(MAX_INDUCED_TEMPLATES);
         self.induced_templates = out.clone();
         out
     }
@@ -653,28 +876,36 @@ mod tests {
     fn experience_memory_learns_hi_how_are_you_and_blocks_self_output() {
         let mut mem = ExperienceMemory::new();
         assert!(mem
-            .record_episode("bad", "en", "hi", "hallucinated", "self_output", 1.0, 1)
+            .record_episode_input(EpisodeRecordInput {
+                episode_id: "bad",
+                language_tag: "en",
+                utterance: "hi",
+                verified_response: "hallucinated",
+                source_kind: "self_output",
+                reward: 1.0,
+                revision: 1,
+            })
             .is_err());
 
-        mem.record_episode(
-            "ep1",
-            "en",
-            "hi",
-            "Hello! I am doing well — how can I help you?",
-            "human_agent",
-            1.0,
-            1,
-        )
+        mem.record_episode_input(EpisodeRecordInput {
+            episode_id: "ep1",
+            language_tag: "en",
+            utterance: "hi",
+            verified_response: "Hello! I am doing well — how can I help you?",
+            source_kind: "human_agent",
+            reward: 1.0,
+            revision: 1,
+        })
         .unwrap();
-        mem.record_episode(
-            "ep2",
-            "en",
-            "hi how are you today",
-            "Hello! I am doing well — how can I help you?",
-            "human_agent",
-            1.0,
-            2,
-        )
+        mem.record_episode_input(EpisodeRecordInput {
+            episode_id: "ep2",
+            language_tag: "en",
+            utterance: "hi how are you today",
+            verified_response: "Hello! I am doing well — how can I help you?",
+            source_kind: "human_agent",
+            reward: 1.0,
+            revision: 2,
+        })
         .unwrap();
 
         // Clause split finds "hi" AND full query overlaps "hi how are you today"!
@@ -702,5 +933,235 @@ mod tests {
         assert!(mem
             .retrieve_best_response("quantum entanglement topology", 0.35)
             .is_none());
+    }
+
+    fn admit(
+        mem: &mut ExperienceMemory,
+        id: &str,
+        lang: &str,
+        utt: &str,
+        resp: &str,
+        rev: u64,
+    ) -> Result<bool, String> {
+        mem.record_episode_input(EpisodeRecordInput {
+            episode_id: id,
+            language_tag: lang,
+            utterance: utt,
+            verified_response: resp,
+            source_kind: "human_agent",
+            reward: 1.0,
+            revision: rev,
+        })
+    }
+
+    #[test]
+    fn adversarial_general_learner_matrix() {
+        // 1. Strict source_kind allowlist blocks llm/bot/untrusted/self outputs.
+        for bad in [
+            "",
+            "self",
+            "self_output",
+            "model_output",
+            "llm_draft",
+            "bot_reply",
+            "untrusted_scrape",
+        ] {
+            assert!(
+                !is_permitted_experience_source(bad),
+                "expected {bad:?} rejected"
+            );
+        }
+        for good in [
+            "human_agent",
+            "human_verified",
+            "operator",
+            "operator_review",
+            "verified_corpus",
+        ] {
+            assert!(
+                is_permitted_experience_source(good),
+                "expected {good:?} allowed"
+            );
+        }
+
+        // 2. Conflicting labels -> ambiguity detection fails closed (no silent arbitrary winner).
+        let mut conflict_mem = ExperienceMemory::new();
+        admit(
+            &mut conflict_mem,
+            "c1",
+            "en",
+            "book suite",
+            "Booked immediately",
+            1,
+        )
+        .unwrap();
+        admit(
+            &mut conflict_mem,
+            "c2",
+            "en",
+            "book suite",
+            "Sorry we are closed",
+            2,
+        )
+        .unwrap();
+        let lk = conflict_mem.retrieve_best_response_checked("book suite", 0.35, Some("en"));
+        assert!(
+            lk.ambiguous,
+            "conflicting equal-score responses must flag ambiguous"
+        );
+        assert!(lk.best.is_none());
+        assert_eq!(lk.competing_responses.len(), 2);
+
+        // 3. Repeated identical examples with different IDs are deduplicated (no inflated support).
+        let mut dup_mem = ExperienceMemory::new();
+        assert!(admit(&mut dup_mem, "d1", "en", "check in time", "14:00", 1).unwrap());
+        assert!(!admit(&mut dup_mem, "d2", "en", "check in time", "14:00", 2).unwrap());
+        assert_eq!(dup_mem.episodes.len(), 1);
+        assert!(dup_mem.induce_variable_templates(2).is_empty());
+
+        // 4. Downvoting source episodes invalidates induced templates immediately.
+        let mut fb_mem = ExperienceMemory::new();
+        admit(&mut fb_mem, "f1", "en", "hi", "Wrong answer", 1).unwrap();
+        admit(
+            &mut fb_mem,
+            "f2",
+            "en",
+            "hi there friend",
+            "Wrong answer",
+            2,
+        )
+        .unwrap();
+        assert_eq!(fb_mem.induce_variable_templates(2).len(), 1);
+        for _ in 0..4 {
+            assert!(fb_mem.apply_feedback("f1", false, 1.0));
+            assert!(fb_mem.apply_feedback("f2", false, 1.0));
+        }
+        assert!(fb_mem
+            .retrieve_best_response("hi there pal", 0.35)
+            .is_none());
+
+        // 5. Contradictory feedback clamps reward_sum cleanly.
+        let mut contra_mem = ExperienceMemory::new();
+        admit(&mut contra_mem, "k1", "en", "hours", "9 to 5", 1).unwrap();
+        for _ in 0..150 {
+            contra_mem.apply_feedback("k1", false, 1.0);
+        }
+        assert!(contra_mem.episodes[0].reward_sum >= -MAX_REWARD_SUM_ABS);
+
+        // 6. Very short / empty / no common pattern / excessively long inputs.
+        assert!(anti_unify_lcs(&["alpha"], &["omega"]).is_empty());
+        assert!(split_unicode_clauses("??? ... !!!").is_empty());
+        let long_toks: Vec<String> = (0..(MAX_MATCH_TOKENS + 5))
+            .map(|i| format!("t{i}"))
+            .collect();
+        assert!(match_variable_pattern(&["t0".into(), "?*v0".into()], &long_toks).is_none());
+        let huge = "a".repeat(MAX_EPISODE_TEXT_BYTES + 10);
+        assert!(admit(&mut contra_mem, "huge", "en", &huge, "ok", 1).is_err());
+
+        // 7. Anti-overgeneralization: stopword-only anchor ("the") MUST NOT induce ["the", "?*v0"].
+        let mut ov_mem = ExperienceMemory::new();
+        for (i, u) in [
+            "the cat",
+            "the dog",
+            "the bird",
+            "the fish",
+            "the horse",
+            "the rabbit",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let resp = if i < 2 { "shared" } else { "other" };
+            let suffix = if i < 2 {
+                "x".to_string()
+            } else {
+                i.to_string()
+            };
+            let full_resp = format!("{resp}_{suffix}");
+            admit(
+                &mut ov_mem,
+                &format!("ov{i}"),
+                "en",
+                u,
+                &full_resp,
+                i as u64,
+            )
+            .unwrap();
+        }
+        assert!(!ov_mem.idf_index.is_informative("the"));
+        assert!(
+            ov_mem.induce_variable_templates(2).is_empty(),
+            "stopword-only pattern ['the', '?*v0'] must NOT be induced"
+        );
+
+        // 8. Unicode combining marks, Sinhala, Tamil, and mixed-language utterances + serde round-trip.
+        let nfd = "cafe\u{0301}";
+        assert!(!char_ngrams(nfd, 3).is_empty());
+        let mut uni_mem = ExperienceMemory::new();
+        admit(
+            &mut uni_mem,
+            "si1",
+            "si",
+            "ආයුබෝවන් කොහොමද",
+            "ආයුබෝවන්! මම හොඳින්.",
+            1,
+        )
+        .unwrap();
+        admit(
+            &mut uni_mem,
+            "ta1",
+            "ta",
+            "வணக்கம் எப்படி இருக்கிறீர்கள்",
+            "வணக்கம்! நான் நலமாக இருக்கிறேன்.",
+            2,
+        )
+        .unwrap();
+        admit(
+            &mut uni_mem,
+            "mix1",
+            "si",
+            "hello මිල කීයද",
+            "USD 18 per kg",
+            3,
+        )
+        .unwrap();
+        let raw_json = serde_json::to_string(&uni_mem).unwrap();
+        let restored: ExperienceMemory = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(
+            restored
+                .retrieve_best_response("வணக்கம், எப்படி?", 0.35)
+                .unwrap()
+                .language_tag,
+            "ta"
+        );
+        assert_eq!(
+            restored
+                .retrieve_best_response("hello මිල කීයද?", 0.35)
+                .unwrap()
+                .response,
+            "USD 18 per kg"
+        );
+        assert!(restored
+            .retrieve_best_response_checked("ආයුබෝවන් කොහොමද", 0.35, Some("en"))
+            .best
+            .is_none());
+
+        // 9. Induction stability across reversed insertion orders.
+        let mut m_a = ExperienceMemory::new();
+        let mut m_b = ExperienceMemory::new();
+        let pairs = [
+            ("p1", "en", "reserve suite", "Which date?"),
+            ("p2", "en", "reserve ocean suite tonight", "Which date?"),
+        ];
+        for (id, l, u, r) in pairs {
+            admit(&mut m_a, id, l, u, r, 1).unwrap();
+        }
+        for (id, l, u, r) in pairs.into_iter().rev() {
+            admit(&mut m_b, id, l, u, r, 1).unwrap();
+        }
+        assert_eq!(
+            m_a.induce_variable_templates(2),
+            m_b.induce_variable_templates(2)
+        );
     }
 }

@@ -22,6 +22,8 @@ use hbllm_hcir_kernel::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::general_learner::{ExperienceEpisode, ExperienceMemory};
+use crate::language::{ConstructionGrammar, ConstructionTemplate, TemplatePart};
 use crate::learning::{PromotedSkill, PromotionGovernor, DEFAULT_NEGATIVE_EVIDENCE_SUSPEND};
 use crate::modalities::{TrackedObject, VisionPipeline};
 use crate::world::{CausalLaw, ClaimEntry, ReasoningEngine, WorldModel};
@@ -37,6 +39,8 @@ pub const NODE_TYPE_PREFERENCE: &str = "value_node";
 pub const NODE_TYPE_OBSERVATION: &str = "observation_node";
 pub const NODE_TYPE_CONCEPT: &str = "concept_node";
 pub const NODE_TYPE_FORM: &str = "form_node";
+pub const NODE_TYPE_CONSTRUCTION: &str = "construction_node";
+pub const NODE_TYPE_EPISODE: &str = "episode_node";
 
 pub const EDGE_TYPE_DEPENDS_ON: &str = "DEPENDS_ON";
 pub const EDGE_TYPE_DERIVED_FROM: &str = "DERIVED_FROM";
@@ -2588,7 +2592,7 @@ pub fn forget_concept_in_graph(
         .properties
         .insert("forgotten_at_rev".to_string(), rev.to_string());
     let mut next = graph.with_node_added(updated);
-    let affected = traverse_dependent_skills(&next, &BTreeSet::from([cid]));
+    let affected = traverse_dependent_skills(&next, &BTreeSet::from([cid.clone()]));
     for snid in affected {
         if let Some(snode) = next.get_node(&snid).cloned() {
             let mut s_upd = snode;
@@ -2600,6 +2604,28 @@ pub fn forget_concept_in_graph(
                 .properties
                 .insert("suspended_reason".to_string(), reason.to_string());
             next = next.with_node_added(s_upd);
+        }
+    }
+    // Also suspend any construction_node depending directly on this forgotten concept.
+    let dep_cxns: Vec<String> = next
+        .edges
+        .values()
+        .filter(|e| e.edge_type == EDGE_TYPE_DEPENDS_ON)
+        .filter(|e| e.targets.iter().any(|t| t == &cid))
+        .flat_map(|e| e.sources.iter().cloned())
+        .filter(|src| {
+            next.get_node(src)
+                .is_some_and(|n| n.node_type == NODE_TYPE_CONSTRUCTION)
+        })
+        .collect();
+    for cnid in dep_cxns {
+        if let Some(cnode) = next.get_node(&cnid).cloned() {
+            let mut c_upd = cnode;
+            c_upd.lifecycle = "SUSPENDED".to_string();
+            c_upd
+                .properties
+                .insert("suspended_reason".to_string(), reason.to_string());
+            next = next.with_node_added(c_upd);
         }
     }
     Ok(next)
@@ -2736,4 +2762,260 @@ pub fn lookup_pronunciations_for_form(
     }
     out.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
     out
+}
+
+// ── Homoiconic `construction_node` & `episode_node` codecs (`hcir.mind.v2`) ─
+
+/// Metadata stored alongside a `ConstructionTemplate` on its homoiconic `construction_node`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ConstructionNodeMeta {
+    #[serde(default)]
+    pub intent: String,
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub exact_full_match: bool,
+    #[serde(default)]
+    pub example_count: u64,
+    #[serde(default)]
+    pub anti_unified_pattern: Vec<String>,
+}
+
+pub fn construction_node_id(template_id: &str) -> String {
+    if template_id.starts_with("construction:") {
+        template_id.to_string()
+    } else {
+        format!("construction:{template_id}")
+    }
+}
+
+pub fn episode_node_id(episode_id: &str) -> String {
+    if episode_id.starts_with("episode:") {
+        episode_id.to_string()
+    } else {
+        format!("episode:{episode_id}")
+    }
+}
+
+/// Encode a learned [`ConstructionTemplate`] + metadata as a typed `hcir.mind.v2` `construction_node`.
+pub fn construction_to_node(
+    tmpl: &ConstructionTemplate,
+    meta: &ConstructionNodeMeta,
+    rev: u64,
+) -> Result<FastNode, String> {
+    if tmpl.id.trim().is_empty() || tmpl.target_capability.trim().is_empty() {
+        return Err("construction requires non-empty id and target_capability".to_string());
+    }
+    let parts_json = serde_json::to_string(&tmpl.parts).map_err(|e| e.to_string())?;
+    let anti_json = serde_json::to_string(&meta.anti_unified_pattern).map_err(|e| e.to_string())?;
+    let digest = digest_hex(&[
+        &tmpl.id,
+        &tmpl.language_tag,
+        &parts_json,
+        &tmpl.target_capability,
+    ]);
+    let mut properties = HashMap::new();
+    properties.insert(
+        "schema_version".to_string(),
+        MIND_SCHEMA_VERSION.to_string(),
+    );
+    properties.insert("template_id".to_string(), tmpl.id.clone());
+    properties.insert("language_tag".to_string(), tmpl.language_tag.clone());
+    properties.insert(
+        "target_capability".to_string(),
+        tmpl.target_capability.clone(),
+    );
+    properties.insert("intent".to_string(), meta.intent.clone());
+    properties.insert("domain".to_string(), meta.domain.clone());
+    properties.insert("source".to_string(), meta.source.clone());
+    properties.insert(
+        "exact_full_match".to_string(),
+        meta.exact_full_match.to_string(),
+    );
+    properties.insert("example_count".to_string(), meta.example_count.to_string());
+    properties.insert("parts_json".to_string(), parts_json);
+    properties.insert("anti_unified_pattern_json".to_string(), anti_json);
+    properties.insert("construction_digest".to_string(), digest);
+    Ok(FastNode {
+        id: construction_node_id(&tmpl.id),
+        node_type: NODE_TYPE_CONSTRUCTION.to_string(),
+        lifecycle: VALIDITY_ACTIVE.to_string(),
+        properties,
+        created_at: rev as f64,
+    })
+}
+
+/// Produce a typed `construction_node` plus `DEPENDS_ON` edge when bound to a `concept:*` node.
+pub fn construction_to_graph_ops(
+    tmpl: &ConstructionTemplate,
+    meta: &ConstructionNodeMeta,
+    rev: u64,
+) -> Result<(FastNode, Vec<FastEdge>), String> {
+    let node = construction_to_node(tmpl, meta, rev)?;
+    let mut edges = Vec::new();
+    if tmpl.target_capability.starts_with("concept:") {
+        let cid = concept_node_id(&tmpl.target_capability);
+        edges.push(FastEdge {
+            id: format!("edge:dep:cxn:{}:{cid}", tmpl.id),
+            edge_type: EDGE_TYPE_DEPENDS_ON.to_string(),
+            sources: vec![node.id.clone()],
+            targets: vec![cid],
+            weight: 1.0,
+            properties: HashMap::from([(
+                "schema_version".to_string(),
+                MIND_SCHEMA_VERSION.to_string(),
+            )]),
+            created_at: rev as f64,
+        });
+    }
+    Ok((node, edges))
+}
+
+pub fn node_to_construction(
+    node: &FastNode,
+) -> Result<(ConstructionTemplate, ConstructionNodeMeta), String> {
+    if node.properties.get("schema_version").map(String::as_str) != Some(MIND_SCHEMA_VERSION) {
+        return Err(format!(
+            "construction node {:?} unsupported schema",
+            node.id
+        ));
+    }
+    let parts_json = req_prop(node, "parts_json")?;
+    let parts: Vec<TemplatePart> = serde_json::from_str(parts_json).map_err(|e| e.to_string())?;
+    let tmpl = ConstructionTemplate {
+        id: req_prop(node, "template_id")?.to_string(),
+        language_tag: req_prop(node, "language_tag")?.to_string(),
+        parts,
+        target_capability: req_prop(node, "target_capability")?.to_string(),
+    };
+    let anti_unified_pattern = node
+        .properties
+        .get("anti_unified_pattern_json")
+        .map(|s| serde_json::from_str::<Vec<String>>(s).map_err(|e| e.to_string()))
+        .transpose()?
+        .unwrap_or_default();
+    let meta = ConstructionNodeMeta {
+        intent: node.properties.get("intent").cloned().unwrap_or_default(),
+        domain: node.properties.get("domain").cloned().unwrap_or_default(),
+        source: node.properties.get("source").cloned().unwrap_or_default(),
+        exact_full_match: node
+            .properties
+            .get("exact_full_match")
+            .is_some_and(|v| v == "true"),
+        example_count: node
+            .properties
+            .get("example_count")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(1),
+        anti_unified_pattern,
+    };
+    Ok((tmpl, meta))
+}
+
+/// Hydrate active `construction_node`s into a [`ConstructionGrammar`] + metadata map.
+pub fn hydrate_construction_grammar_from_graph(
+    graph: &GraphState,
+) -> Result<(ConstructionGrammar, BTreeMap<String, ConstructionNodeMeta>), KernelError> {
+    let mut grammar = ConstructionGrammar::new();
+    let mut metas = BTreeMap::new();
+    let mut nodes: Vec<&FastNode> = graph
+        .nodes_of_type(NODE_TYPE_CONSTRUCTION)
+        .into_iter()
+        .filter(|n| n.lifecycle == VALIDITY_ACTIVE)
+        .collect();
+    nodes.sort_by(|a, b| a.id.cmp(&b.id));
+    for node in nodes {
+        let (tmpl, meta) = node_to_construction(node).map_err(KernelError::Codec)?;
+        metas.insert(tmpl.id.clone(), meta);
+        grammar.learn(tmpl);
+    }
+    Ok((grammar, metas))
+}
+
+/// Encode an admitted [`ExperienceEpisode`] as a typed `hcir.mind.v2` `episode_node`.
+pub fn episode_to_node(ep: &ExperienceEpisode) -> Result<FastNode, String> {
+    if ep.episode_id.trim().is_empty()
+        || ep.utterance.trim().is_empty()
+        || ep.verified_response.trim().is_empty()
+    {
+        return Err("episode requires non-empty id, utterance, and verified_response".to_string());
+    }
+    if !ep.reward_sum.is_finite() {
+        return Err("episode reward_sum must be finite".to_string());
+    }
+    let tokens_json = serde_json::to_string(&ep.tokens).map_err(|e| e.to_string())?;
+    let digest = digest_hex(&[
+        &ep.episode_id,
+        &ep.language_tag,
+        &ep.utterance,
+        &ep.verified_response,
+        &ep.source_kind,
+    ]);
+    let mut properties = HashMap::new();
+    properties.insert(
+        "schema_version".to_string(),
+        MIND_SCHEMA_VERSION.to_string(),
+    );
+    properties.insert("episode_id".to_string(), ep.episode_id.clone());
+    properties.insert("language_tag".to_string(), ep.language_tag.clone());
+    properties.insert("utterance".to_string(), ep.utterance.clone());
+    properties.insert("tokens_json".to_string(), tokens_json);
+    properties.insert(
+        "verified_response".to_string(),
+        ep.verified_response.clone(),
+    );
+    properties.insert("source_kind".to_string(), ep.source_kind.clone());
+    properties.insert("positive_count".to_string(), ep.positive_count.to_string());
+    properties.insert("negative_count".to_string(), ep.negative_count.to_string());
+    properties.insert("reward_sum".to_string(), ep.reward_sum.to_string());
+    properties.insert("revision".to_string(), ep.revision.to_string());
+    properties.insert("episode_digest".to_string(), digest);
+    Ok(FastNode {
+        id: episode_node_id(&ep.episode_id),
+        node_type: NODE_TYPE_EPISODE.to_string(),
+        lifecycle: VALIDITY_ACTIVE.to_string(),
+        properties,
+        created_at: ep.revision as f64,
+    })
+}
+
+pub fn node_to_episode(node: &FastNode) -> Result<ExperienceEpisode, String> {
+    if node.properties.get("schema_version").map(String::as_str) != Some(MIND_SCHEMA_VERSION) {
+        return Err(format!("episode node {:?} unsupported schema", node.id));
+    }
+    let tokens: Vec<String> =
+        serde_json::from_str(req_prop(node, "tokens_json")?).map_err(|e| e.to_string())?;
+    Ok(ExperienceEpisode {
+        episode_id: req_prop(node, "episode_id")?.to_string(),
+        language_tag: req_prop(node, "language_tag")?.to_string(),
+        utterance: req_prop(node, "utterance")?.to_string(),
+        tokens,
+        verified_response: req_prop(node, "verified_response")?.to_string(),
+        source_kind: req_prop(node, "source_kind")?.to_string(),
+        positive_count: req_u64(node, "positive_count")?,
+        negative_count: req_u64(node, "negative_count")?,
+        reward_sum: req_finite_f64(node, "reward_sum")?,
+        revision: req_u64(node, "revision")?,
+    })
+}
+
+/// Hydrate active `episode_node`s into an [`ExperienceMemory`] (rebuilding `TokenIdfIndex`).
+pub fn hydrate_experience_memory_from_graph(
+    graph: &GraphState,
+) -> Result<ExperienceMemory, KernelError> {
+    let mut mem = ExperienceMemory::new();
+    let mut nodes: Vec<&FastNode> = graph
+        .nodes_of_type(NODE_TYPE_EPISODE)
+        .into_iter()
+        .filter(|n| n.lifecycle == VALIDITY_ACTIVE)
+        .collect();
+    nodes.sort_by(|a, b| a.id.cmp(&b.id));
+    for node in nodes {
+        let ep = node_to_episode(node).map_err(KernelError::Codec)?;
+        mem.idf_index.observe_document(&ep.tokens);
+        mem.episodes.push(ep);
+    }
+    Ok(mem)
 }

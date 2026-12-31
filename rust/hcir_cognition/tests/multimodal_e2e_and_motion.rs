@@ -1062,13 +1062,13 @@ fn section4_timing_limits_255_256_257_long_probe_and_unknown_timing_gate() {
         );
         // Pixel-marker identity: frames 0..5 must have exact bytes of unique frame 0;
         // frames 5..10 must have exact bytes of unique frame 1!
-        for i in 0..5 {
-            assert_eq!(pkt_c.frames[i].rgba, pkt_u.frames[0].rgba);
-            assert_eq!(pkt_c.frames[i].source_frame_index, Some(0));
+        for frame in pkt_c.frames.iter().take(5) {
+            assert_eq!(frame.rgba, pkt_u.frames[0].rgba);
+            assert_eq!(frame.source_frame_index, Some(0));
         }
-        for i in 5..10 {
-            assert_eq!(pkt_c.frames[i].rgba, pkt_u.frames[1].rgba);
-            assert_eq!(pkt_c.frames[i].source_frame_index, Some(1));
+        for frame in pkt_c.frames.iter().skip(5).take(5) {
+            assert_eq!(frame.rgba, pkt_u.frames[1].rgba);
+            assert_eq!(frame.source_frame_index, Some(1));
         }
         assert_eq!(
             usage_c.peak_buffer_bytes,
@@ -1315,12 +1315,8 @@ fn section4_timing_limits_255_256_257_long_probe_and_unknown_timing_gate() {
             .count(),
         3
     );
-    for i in 0..5 {
-        assert!(
-            pkt_gap.frames[i].rgba[0] > pkt_gap.frames[i].rgba[2],
-            "t={} must be red",
-            i * 200
-        );
+    for (i, frame) in pkt_gap.frames.iter().enumerate().take(5) {
+        assert!(frame.rgba[0] > frame.rgba[2], "t={} must be red", i * 200);
     }
     assert!(
         pkt_gap.frames[5].rgba[2] > pkt_gap.frames[5].rgba[0],

@@ -873,7 +873,7 @@ fn validate_prob_dist(
     }
     let mut sum = 0.0;
     for &p in &vals {
-        if p < 0.0 || p > 1.0 {
+        if !(0.0..=1.0).contains(&p) {
             return Err(inv(format!("{key:?} probabilities must lie in [0, 1]")));
         }
         sum += p;

@@ -109,6 +109,7 @@ fn route_catalog_lists_all_learning_routes() {
         ("POST", "/v1/learning/teach-reply"),
         ("POST", "/v1/learning/consolidate-experience"),
         ("POST", "/v1/learning/experience-feedback"),
+        ("POST", "/v1/learning/train-batch"),
     ] {
         assert!(
             routes.contains(&expected),
@@ -519,6 +520,247 @@ fn chat_dialogue_state_persists_validates_claim_id_and_evicts_lru() {
         !ops.dialogue_states.contains_key("s_01"),
         "LRU session s_01 should be evicted!"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn b64_encode(bytes: &[u8]) -> String {
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TBL[(n >> 18) & 63] as char);
+        out.push(TBL[(n >> 12) & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TBL[(n >> 6) & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TBL[n & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[test]
+fn graph_nodes_forget_suspension_multimodal_pattern_f_and_train_batch() {
+    use hbllm_hcir_cognition::hbllm_perception_rs::ffi::NativePerceptionCore;
+    use hbllm_hcir_cognition::{
+        concept_to_node, forget_concept_in_graph, form_to_node, named_by_edge,
+        render_synthetic_rgba, ConceptRecord, FormRecord, NODE_TYPE_CONSTRUCTION,
+        NODE_TYPE_EPISODE, VALIDITY_ACTIVE,
+    };
+
+    let (dir, state, grant) = setup("graph_mm_batch");
+    let (ep, _) = find_entrypoint("HTTP", "POST", "/v1/chat/completions").expect("chat endpoint");
+
+    // 1. Seed a concept with a visual prototype + 3-word form_node ("ceylon green tea").
+    let rgba = render_synthetic_rgba(32, 32, [20, 40, 20], [120, 210, 90], 1, 0, 7);
+    let vis_desc = NativePerceptionCore
+        .visual_descriptor_from_rgba(&rgba, 32, 32)
+        .unwrap();
+    let concept = ConceptRecord {
+        concept_id: "concept:tea".into(),
+        member_count: 1,
+        visual_count: 1,
+        audio_count: 0,
+        sensor_count: 0,
+        confidence: 0.92,
+        visual_prototype: vis_desc.clone(),
+        visual_prototypes: vec![vis_desc],
+        audio_prototype: Vec::new(),
+        audio_prototypes: Vec::new(),
+        sensor_unit: None,
+        sensor_mean: None,
+        sensor_uncertainty: None,
+        context_tags: BTreeSet::new(),
+        independent_sources: BTreeSet::from(["test".to_string()]),
+        contradiction_count: 0,
+        prediction_hits: 0,
+        prediction_total: 0,
+        provisional: false,
+        merged_into: None,
+        split_from: None,
+        created_ms: 1,
+        last_observed_ms: 1,
+    };
+    let form = FormRecord {
+        form_id: "form:tea_phrase".into(),
+        modality: "text".into(),
+        surface: "ceylon green tea".into(),
+        language_tag: "en".into(),
+        script_tag: "latn".into(),
+        mfcc_frames: Vec::new(),
+    };
+    let mut port = state.open_workspace_for_grant(&grant).unwrap();
+    port.mutate_graph_and_operational_checked(
+        hbllm_node::OperationPermission::LearningWrite,
+        move |rev, graph, _ops| {
+            let cn = concept_to_node(&concept)?;
+            let fn_node = form_to_node(&form)?;
+            let edge = named_by_edge(&concept.concept_id, &form.form_id, None, 0.92, "test", rev);
+            *graph = graph
+                .with_node_added(cn)
+                .with_node_added(fn_node)
+                .with_edge_added(edge);
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    // 2. Pattern F multi-word phrase match (zero truncation collision!) -> construction_node + DEPENDS_ON.
+    let r_phrase = handle_resolve_unknown(
+        &state,
+        &grant,
+        &serde_json::json!({"text": "ceylon green tea", "language_tag": "en"}),
+    );
+    assert_eq!(r_phrase.code, 200, "{}", r_phrase.body);
+    let b_phrase = parse_body(&r_phrase);
+    assert_eq!(b_phrase["persisted"], true, "{}", r_phrase.body);
+    assert_eq!(b_phrase["bound_concept_id"], "concept:tea");
+    assert_eq!(b_phrase["bound_via"], "phrase_form_match");
+
+    // 3. Pattern F multimodal visual grounding -> binds unknown utterance to concept:tea!
+    let r_vis = handle_resolve_unknown(
+        &state,
+        &grant,
+        &serde_json::json!({
+            "text": "emerald leaf cup",
+            "language_tag": "en",
+            "vision_rgba_base64": b64_encode(&rgba),
+            "vision_width": 32,
+            "vision_height": 32,
+        }),
+    );
+    assert_eq!(r_vis.code, 200, "{}", r_vis.body);
+    let b_vis = parse_body(&r_vis);
+    assert_eq!(b_vis["persisted"], true, "{}", r_vis.body);
+    assert_eq!(b_vis["bound_concept_id"], "concept:tea");
+    assert_eq!(b_vis["bound_via"], "multimodal:visual");
+
+    let r_list = handle_list_constructions(&state, &grant);
+    assert_eq!(r_list.code, 200);
+    let b_list = parse_body(&r_list);
+    assert!(b_list["graph_backed_count"].as_u64().unwrap() >= 2);
+
+    // 4. Forgetting concept:tea suspends its dependent construction_nodes in GraphState.
+    // Re-open workspace port so we read the latest revision committed by handle_resolve_unknown.
+    let mut port = state.open_workspace_for_grant(&grant).unwrap();
+    port.mutate_graph_and_operational_checked(
+        hbllm_node::OperationPermission::LearningWrite,
+        |rev, graph, _ops| {
+            let next = forget_concept_in_graph(graph, "concept:tea", "gdpr_forget", rev)?;
+            *graph = next;
+            Ok(())
+        },
+    )
+    .unwrap();
+    let snap_after = port.read_view().snapshot().unwrap();
+    let cxn_nodes = snap_after.nodes_of_type(NODE_TYPE_CONSTRUCTION);
+    assert!(cxn_nodes.len() >= 2);
+    assert!(
+        cxn_nodes.iter().all(|n| n.lifecycle == "SUSPENDED"),
+        "all construction_nodes depending on forgotten concept must be SUSPENDED"
+    );
+    let r_list_after = handle_list_constructions(&state, &grant);
+    let b_list_after = parse_body(&r_list_after);
+    assert_eq!(b_list_after["graph_backed_count"], 0);
+    assert_eq!(b_list_after["count"], 0);
+    assert!(b_list_after["suspended_count"].as_u64().unwrap() >= 2);
+
+    // Chat must not match suspended constructions.
+    let r_chat = dispatch_catalog_http_real(
+        &state,
+        ep,
+        BTreeMap::new(),
+        None,
+        Some(&grant),
+        serde_json::to_vec(&serde_json::json!({
+            "session_id": "s_post_forget",
+            "text_query": "emerald leaf cup",
+            "language_tag": "en",
+        }))
+        .unwrap()
+        .as_slice(),
+        now_ms(),
+    );
+    assert_eq!(r_chat.code, 200);
+    assert_ne!(
+        parse_body(&r_chat)["matched_source"],
+        "workspace_construction_grammar"
+    );
+
+    // 5. train-batch fails closed (403) on unpermitted source_kind with zero partial writes.
+    let r_bad_batch = hbllm_node::learning_api::handle_train_batch(
+        &state,
+        &grant,
+        &serde_json::json!({
+            "episodes": [
+                {"episode_id": "ok1", "utterance": "hello", "verified_response": "Hi!", "source_kind": "human_agent"},
+                {"episode_id": "bad1", "utterance": "hello", "verified_response": "bad", "source_kind": "self_output"}
+            ]
+        }),
+    );
+    assert_eq!(r_bad_batch.code, 403, "{}", r_bad_batch.body);
+    assert_eq!(
+        port.read_view()
+            .snapshot()
+            .unwrap()
+            .nodes_of_type(NODE_TYPE_EPISODE)
+            .len(),
+        0
+    );
+
+    // 6. train-batch atomically commits verified episodes + constructions + LCS induction.
+    let r_batch = hbllm_node::learning_api::handle_train_batch(
+        &state,
+        &grant,
+        &serde_json::json!({
+            "consolidate": true,
+            "min_support": 2,
+            "episodes": [
+                {"episode_id": "b1", "language_tag": "en", "utterance": "book a hotel", "verified_response": "Happy to help with hotel booking — which area?", "source_kind": "verified_corpus"},
+                {"episode_id": "b2", "language_tag": "en", "utterance": "book a hotel in town", "verified_response": "Happy to help with hotel booking — which area?", "source_kind": "verified_corpus"},
+                {"episode_id": "b3", "language_tag": "en", "utterance": "find me a train", "verified_response": "Sure, where are you travelling from and to?", "source_kind": "verified_corpus"}
+            ],
+            "constructions": [
+                {
+                    "id": "batch:cxn:1",
+                    "language_tag": "en",
+                    "target_capability": "action.booking_request",
+                    "intent": "booking_request",
+                    "domain": "multiwoz",
+                    "parts": [
+                        {"kind": "literal", "token": "reserve"},
+                        {"kind": "slot", "name": "target"}
+                    ]
+                }
+            ]
+        }),
+    );
+    assert_eq!(r_batch.code, 200, "{}", r_batch.body);
+    let b_batch = parse_body(&r_batch);
+    assert_eq!(b_batch["episodes_added"], 3);
+    assert_eq!(b_batch["constructions_added"], 1);
+    assert_eq!(b_batch["induced_count"], 1);
+    let snap_batch = state
+        .open_workspace_for_grant(&grant)
+        .unwrap()
+        .read_view()
+        .snapshot()
+        .unwrap();
+    let active_eps = snap_batch
+        .nodes_of_type(NODE_TYPE_EPISODE)
+        .into_iter()
+        .filter(|n| n.lifecycle == VALIDITY_ACTIVE)
+        .count();
+    assert_eq!(active_eps, 3);
 
     let _ = fs::remove_dir_all(&dir);
 }

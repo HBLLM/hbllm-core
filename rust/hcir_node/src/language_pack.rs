@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 use crate::auth::sha256;
 
 const DEFAULT_MAX_CACHED_LOCALES: usize = 8;
+const MAX_CACHED_LOCALES_CEILING: usize = 64;
+const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PACK_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_EXPANSION_TERMS: usize = 20;
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -29,13 +32,100 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_valid_locale_tag(tag: &str) -> bool {
+    if tag.len() < 2 || tag.len() > 16 || tag.starts_with('-') || tag.ends_with('-') {
+        return false;
+    }
+    if tag.contains("--") {
+        return false;
+    }
+    tag.bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 fn is_safe_relative_path(rel: &str) -> bool {
     !rel.is_empty()
         && !rel.starts_with('/')
         && !rel.contains('\\')
+        && !rel.contains('\0')
         && !rel
             .split('/')
             .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
+/// Read a pack file fail-closed: rejects traversal, symlinks (leaf or parent),
+/// escape outside `root_dir`, oversized files, and SHA-256 mismatch.
+fn read_verified_pack_file(
+    root_dir: &Path,
+    rel: &str,
+    expected_sha: &str,
+    expected_bytes: Option<u64>,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    if !is_safe_relative_path(rel) {
+        return Err(format!("unsafe pack path: {rel:?}"));
+    }
+    if !is_valid_sha256_hex(expected_sha) {
+        return Err(format!("invalid sha256 digest format for {rel:?}"));
+    }
+    let mut cur = root_dir.to_path_buf();
+    let parts: Vec<&str> = rel.split('/').collect();
+    for (idx, seg) in parts.iter().enumerate() {
+        cur.push(seg);
+        let meta =
+            fs::symlink_metadata(&cur).map_err(|e| format!("stat pack path {cur:?}: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing symlink in language pack: {rel:?}"));
+        }
+        if idx + 1 < parts.len() {
+            if !meta.is_dir() {
+                return Err(format!(
+                    "expected directory component in pack path: {rel:?}"
+                ));
+            }
+        } else {
+            if !meta.is_file() {
+                return Err(format!("expected regular file in pack path: {rel:?}"));
+            }
+            if meta.len() > max_bytes {
+                return Err(format!(
+                    "pack file {rel:?} exceeds size limit ({} > {max_bytes})",
+                    meta.len()
+                ));
+            }
+            if let Some(exp_len) = expected_bytes {
+                if exp_len > 0 && meta.len() != exp_len {
+                    return Err(format!(
+                        "size mismatch for pack file {rel:?}: expected {exp_len}, got {}",
+                        meta.len()
+                    ));
+                }
+            }
+        }
+    }
+    let canon = cur
+        .canonicalize()
+        .map_err(|e| format!("canonicalize pack file {rel:?}: {e}"))?;
+    if !canon.starts_with(root_dir) {
+        return Err(format!("pack file escapes root directory: {rel:?}"));
+    }
+    let bytes = fs::read(&canon).map_err(|e| format!("read pack file {rel:?}: {e}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!("pack file {rel:?} exceeded size limit during read"));
+    }
+    let actual = hex_encode(&sha256(&bytes));
+    if actual != expected_sha {
+        return Err(format!(
+            "SHA-256 mismatch for pack file {rel:?}: expected {expected_sha}, got {actual}"
+        ));
+    }
+    Ok(bytes)
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -43,10 +133,8 @@ struct PackFileEntry {
     path: String,
     sha256: String,
     #[serde(default)]
-    #[allow(dead_code)]
     bytes: u64,
     #[serde(default)]
-    #[allow(dead_code)]
     license_tier: String,
 }
 
@@ -92,6 +180,8 @@ struct PackTemplate {
     domain: String,
     #[serde(default)]
     exact_full_match: bool,
+    #[serde(default)]
+    allow_single_literal: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -154,7 +244,7 @@ pub struct LanguagePackStore {
     available_locales: BTreeSet<String>,
     default_locale: Option<String>,
     script_default_locales: BTreeMap<String, String>,
-    file_hashes: HashMap<String, String>,
+    file_hashes: HashMap<String, (String, u64)>,
     cldr_locale_count: usize,
     max_cached_locales: usize,
     cache: Mutex<(HashMap<String, LocalePackData>, VecDeque<String>)>,
@@ -171,6 +261,17 @@ impl LanguagePackStore {
             .canonicalize()
             .map_err(|e| format!("canonicalize language pack dir {dir:?}: {e}"))?;
         let manifest_path = root_dir.join("manifest.json");
+        let manifest_meta = fs::symlink_metadata(&manifest_path)
+            .map_err(|e| format!("stat manifest {manifest_path:?}: {e}"))?;
+        if manifest_meta.file_type().is_symlink() || !manifest_meta.is_file() {
+            return Err("refusing non-regular or symlinked manifest.json".to_string());
+        }
+        if manifest_meta.len() > MAX_MANIFEST_BYTES {
+            return Err(format!(
+                "manifest.json exceeds size limit ({} > {MAX_MANIFEST_BYTES})",
+                manifest_meta.len()
+            ));
+        }
         let raw_manifest = fs::read_to_string(&manifest_path)
             .map_err(|e| format!("read manifest {manifest_path:?}: {e}"))?;
         let manifest: PackManifest = serde_json::from_str(&raw_manifest)
@@ -195,27 +296,39 @@ impl LanguagePackStore {
         }
 
         let mut file_hashes = HashMap::with_capacity(manifest.files.len());
+        let mut cldr_bytes: Option<Vec<u8>> = None;
         for fe in &manifest.files {
-            if !is_safe_relative_path(&fe.path) {
-                return Err(format!("unsafe manifest file path: {:?}", fe.path));
+            if file_hashes.contains_key(&fe.path) {
+                return Err(format!("duplicate manifest file entry: {:?}", fe.path));
             }
-            let fp = root_dir.join(&fe.path);
-            let bytes = fs::read(&fp).map_err(|e| format!("read pack file {fp:?}: {e}"))?;
-            let actual = hex_encode(&sha256(&bytes));
-            if actual != fe.sha256 {
-                return Err(format!(
-                    "SHA-256 mismatch for pack file {:?}: expected {}, got {}",
-                    fe.path, fe.sha256, actual
-                ));
+            // Enforce per-file license_tier when declared (never allow sharealike/eval inside permissive).
+            match fe.license_tier.as_str() {
+                "" | "permissive" => {}
+                "sharealike" if manifest.license_tier == "sharealike" && !require_permissive => {}
+                other => {
+                    return Err(format!(
+                        "refusing file {:?} with license_tier={other:?} in {:?} pack",
+                        fe.path, manifest.license_tier
+                    ));
+                }
             }
-            file_hashes.insert(fe.path.clone(), fe.sha256.clone());
+            let bytes = read_verified_pack_file(
+                &root_dir,
+                &fe.path,
+                &fe.sha256,
+                if fe.bytes > 0 { Some(fe.bytes) } else { None },
+                MAX_PACK_FILE_BYTES,
+            )?;
+            if fe.path == "cldr_locales.json" {
+                cldr_bytes = Some(bytes);
+            }
+            file_hashes.insert(fe.path.clone(), (fe.sha256.clone(), fe.bytes));
         }
 
-        let cldr_locale_count = if file_hashes.contains_key("cldr_locales.json") {
-            let raw = fs::read_to_string(root_dir.join("cldr_locales.json"))
-                .map_err(|e| format!("read cldr_locales.json: {e}"))?;
-            let v: serde_json::Value =
-                serde_json::from_str(&raw).map_err(|e| format!("parse cldr_locales.json: {e}"))?;
+        // Parse cldr_locales.json directly from the verified buffer (zero TOCTOU double read).
+        let cldr_locale_count = if let Some(raw_bytes) = cldr_bytes {
+            let v: serde_json::Value = serde_json::from_slice(&raw_bytes)
+                .map_err(|e| format!("parse cldr_locales.json: {e}"))?;
             v.get("locales")
                 .and_then(|m| m.as_object())
                 .map_or(0, |m| m.len())
@@ -223,12 +336,16 @@ impl LanguagePackStore {
             0
         };
 
-        let available_locales: BTreeSet<String> = manifest
-            .locales
-            .into_iter()
-            .map(|l| normalize_language_tag(&l))
-            .filter(|l| !l.is_empty())
-            .collect();
+        let mut available_locales: BTreeSet<String> = BTreeSet::new();
+        for raw_loc in manifest.locales {
+            let norm = normalize_language_tag(&raw_loc);
+            if !is_valid_locale_tag(&norm) {
+                return Err(format!(
+                    "invalid locale identifier in manifest: {raw_loc:?}"
+                ));
+            }
+            available_locales.insert(norm);
+        }
         let default_locale = manifest
             .default_locale
             .as_deref()
@@ -257,9 +374,16 @@ impl LanguagePackStore {
             script_default_locales,
             file_hashes,
             cldr_locale_count,
-            max_cached_locales: max_cached_locales.max(1),
+            max_cached_locales: max_cached_locales.clamp(1, MAX_CACHED_LOCALES_CEILING),
             cache: Mutex::new((HashMap::new(), VecDeque::new())),
         })
+    }
+
+    /// Explicitly evict all cached locale payloads (forces fresh SHA-256 re-verification on next load).
+    pub fn clear_cache(&self) {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0.clear();
+        guard.1.clear();
     }
 
     /// Construct from environment (`HBLLM_LANGUAGE_PACK_DIR`). Returns `Ok(None)` when unset.
@@ -284,18 +408,20 @@ impl LanguagePackStore {
     }
 
     fn read_verified_string(&self, rel: &str) -> Result<Option<String>, String> {
-        let Some(expected_sha) = self.file_hashes.get(rel) else {
+        let Some((expected_sha, expected_bytes)) = self.file_hashes.get(rel) else {
             return Ok(None);
         };
-        if !is_safe_relative_path(rel) {
-            return Err(format!("unsafe pack path: {rel:?}"));
-        }
-        let bytes =
-            fs::read(self.root_dir.join(rel)).map_err(|e| format!("read pack file {rel}: {e}"))?;
-        let actual = hex_encode(&sha256(&bytes));
-        if &actual != expected_sha {
-            return Err(format!("runtime SHA-256 mismatch for {rel}"));
-        }
+        let bytes = read_verified_pack_file(
+            &self.root_dir,
+            rel,
+            expected_sha,
+            if *expected_bytes > 0 {
+                Some(*expected_bytes)
+            } else {
+                None
+            },
+            MAX_PACK_FILE_BYTES,
+        )?;
         String::from_utf8(bytes)
             .map(Some)
             .map_err(|e| format!("utf8 error reading {rel}: {e}"))
@@ -713,18 +839,18 @@ impl LanguagePackStore {
                 continue;
             }
             // - Exact full-match dialogue acts (`exact_full_match: true`, no slots) allow 1 literal.
-            // - Declarative `action.*` slotted templates allow 1 literal + slot (e.g. `book <target>`).
+            // - Explicitly flagged slotted templates (`allow_single_literal: true`, or legacy v1.3
+            //   `action.*` compatibility) allow 1 literal + slot (e.g. `book <target>`).
             // - All general MASSIVE templates require >= 2 literals to block 1-word query noise.
-            let allowed = if (tmpl.exact_full_match && !has_slot)
-                || (has_slot && tmpl.target_capability.starts_with("action."))
-            {
+            let single_lit_ok =
+                tmpl.allow_single_literal || tmpl.target_capability.starts_with("action.");
+            let allowed = if (tmpl.exact_full_match && !has_slot) || (has_slot && single_lit_ok) {
                 lit_count >= 1
             } else {
                 lit_count >= 2
             };
             if allowed {
-                let specificity_rank = u8::from(tmpl.exact_full_match)
-                    + u8::from(tmpl.target_capability.starts_with("action."));
+                let specificity_rank = u8::from(tmpl.exact_full_match) + u8::from(single_lit_ok);
                 let candidate = MatchedIntent {
                     template_id: tmpl.id.clone(),
                     target_capability: tmpl.target_capability.clone(),
@@ -791,6 +917,17 @@ impl LanguagePackStore {
         self.match_construction_checked(lang, stimulus)
             .ok()
             .flatten()
+    }
+
+    /// Load verified `syntax_patterns.<lang>.json` (optional UD POS/dependency statistics).
+    pub fn syntax_patterns_checked(&self, lang: &str) -> Result<Option<serde_json::Value>, String> {
+        let norm = normalize_language_tag(lang);
+        let Some(raw) = self.read_verified_string(&format!("syntax_patterns.{norm}.json"))? else {
+            return Ok(None);
+        };
+        serde_json::from_str::<serde_json::Value>(&raw)
+            .map(Some)
+            .map_err(|e| format!("parse syntax_patterns.{norm}.json: {e}"))
     }
 
     /// Non-sensitive summary for `GET /v1/health`.
@@ -922,5 +1059,240 @@ mod tests {
         assert!(LanguagePackStore::open(&tmp, 4, true).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn language_pack_security_negative_matrix_and_concurrency() {
+        let base = std::env::temp_dir().join(format!(
+            "hbllm_pack_sec_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let outside = base.join("outside");
+        let pack = base.join("pack");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&pack).unwrap();
+        let secret_file = outside.join("secret.json");
+        fs::write(
+            &secret_file,
+            r#"{"entries":[],"profiles":{},"audit_log":[]}"#,
+        )
+        .unwrap();
+
+        // 1. Path traversal, invalid sha256, invalid locale, duplicate entry, sharealike-in-permissive.
+        assert!(!is_safe_relative_path("../secret.json"));
+        assert!(!is_safe_relative_path("/etc/passwd"));
+        assert!(!is_safe_relative_path("dir\\file.json"));
+        assert!(!is_safe_relative_path("a\0b.json"));
+        assert!(!is_valid_locale_tag("../fr"));
+        assert!(!is_valid_locale_tag("EN_US"));
+        assert!(!is_valid_locale_tag("a"));
+        assert!(is_valid_locale_tag("zh-cn"));
+
+        let f_ok = write_with_sha(
+            &pack,
+            "concept_bridge.en.json",
+            r#"{"entries":{}}"#,
+            "permissive",
+        );
+        // Duplicate path
+        let dup_mf = serde_json::json!({
+            "pack_version": "dup",
+            "license_tier": "permissive",
+            "eval_only": false,
+            "locales": ["en"],
+            "files": [f_ok, f_ok]
+        });
+        fs::write(
+            pack.join("manifest.json"),
+            serde_json::to_string(&dup_mf).unwrap(),
+        )
+        .unwrap();
+        assert!(LanguagePackStore::open(&pack, 4, true).is_err());
+
+        // ShareAlike file inside permissive manifest
+        let f_sa = write_with_sha(
+            &pack,
+            "concept_bridge.fr.json",
+            r#"{"entries":{}}"#,
+            "sharealike",
+        );
+        let mix_mf = serde_json::json!({
+            "pack_version": "mix",
+            "license_tier": "permissive",
+            "eval_only": false,
+            "locales": ["fr"],
+            "files": [f_sa]
+        });
+        fs::write(
+            pack.join("manifest.json"),
+            serde_json::to_string(&mix_mf).unwrap(),
+        )
+        .unwrap();
+        assert!(LanguagePackStore::open(&pack, 4, true).is_err());
+
+        // Invalid locale tag
+        let bad_loc_mf = serde_json::json!({
+            "pack_version": "badloc",
+            "license_tier": "permissive",
+            "eval_only": false,
+            "locales": ["../en"],
+            "files": [f_ok]
+        });
+        fs::write(
+            pack.join("manifest.json"),
+            serde_json::to_string(&bad_loc_mf).unwrap(),
+        )
+        .unwrap();
+        assert!(LanguagePackStore::open(&pack, 4, true).is_err());
+
+        // Bad SHA-256 format
+        let bad_sha_mf = serde_json::json!({
+            "pack_version": "badsha",
+            "license_tier": "permissive",
+            "eval_only": false,
+            "locales": ["en"],
+            "files": [{"path": "concept_bridge.en.json", "sha256": "DEAD", "bytes": 14, "license_tier": "permissive"}]
+        });
+        fs::write(
+            pack.join("manifest.json"),
+            serde_json::to_string(&bad_sha_mf).unwrap(),
+        )
+        .unwrap();
+        assert!(LanguagePackStore::open(&pack, 4, true).is_err());
+
+        // Missing file referenced in manifest
+        let miss_mf = serde_json::json!({
+            "pack_version": "miss",
+            "license_tier": "permissive",
+            "eval_only": false,
+            "locales": ["en"],
+            "files": [{"path": "missing.json", "sha256": "a".repeat(64), "bytes": 2, "license_tier": "permissive"}]
+        });
+        fs::write(
+            pack.join("manifest.json"),
+            serde_json::to_string(&miss_mf).unwrap(),
+        )
+        .unwrap();
+        assert!(LanguagePackStore::open(&pack, 4, true).is_err());
+
+        // Malformed JSON (valid SHA) fails closed without caching!
+        let f_bad_json = write_with_sha(&pack, "concept_bridge.en.json", "{not-json", "permissive");
+        let mj_mf = serde_json::json!({
+            "pack_version": "mj",
+            "license_tier": "permissive",
+            "eval_only": false,
+            "locales": ["en"],
+            "files": [f_bad_json]
+        });
+        fs::write(
+            pack.join("manifest.json"),
+            serde_json::to_string(&mj_mf).unwrap(),
+        )
+        .unwrap();
+        let mj_store = LanguagePackStore::open(&pack, 4, true).unwrap();
+        assert!(mj_store.expand_terms_checked("en", "hello").is_err());
+        assert_eq!(mj_store.cache.lock().unwrap().0.len(), 0);
+
+        // Symlink inside pack dir rejected both at open time AND after runtime replacement!
+        #[cfg(unix)]
+        {
+            let link_path = pack.join("lexical_index.en.json");
+            std::os::unix::fs::symlink(&secret_file, &link_path).unwrap();
+            let secret_sha = hex_encode(&sha256(&fs::read(&secret_file).unwrap()));
+            let sym_mf = serde_json::json!({
+                "pack_version": "sym",
+                "license_tier": "permissive",
+                "eval_only": false,
+                "locales": ["en"],
+                "files": [{"path": "lexical_index.en.json", "sha256": secret_sha, "bytes": 0, "license_tier": "permissive"}]
+            });
+            fs::write(
+                pack.join("manifest.json"),
+                serde_json::to_string(&sym_mf).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                LanguagePackStore::open(&pack, 4, true).is_err(),
+                "symlink in pack must be rejected at open()"
+            );
+            fs::remove_file(&link_path).unwrap();
+
+            // Runtime symlink replacement after open() + clear_cache() must fail closed!
+            let f_lex = write_with_sha(
+                &pack,
+                "lexical_index.en.json",
+                r#"{"entries":[],"profiles":{},"audit_log":[]}"#,
+                "permissive",
+            );
+            let good_mf = serde_json::json!({
+                "pack_version": "rt",
+                "license_tier": "permissive",
+                "eval_only": false,
+                "locales": ["en"],
+                "files": [f_lex]
+            });
+            fs::write(
+                pack.join("manifest.json"),
+                serde_json::to_string(&good_mf).unwrap(),
+            )
+            .unwrap();
+            let rt_store = LanguagePackStore::open(&pack, 9999, true).unwrap();
+            assert_eq!(rt_store.max_cached_locales, MAX_CACHED_LOCALES_CEILING);
+            fs::remove_file(&link_path).unwrap();
+            std::os::unix::fs::symlink(&secret_file, &link_path).unwrap();
+            rt_store.clear_cache();
+            assert!(
+                rt_store.expand_terms_checked("en", "hello").is_err(),
+                "runtime symlink replacement must fail closed!"
+            );
+            fs::remove_file(&link_path).unwrap();
+        }
+
+        // Concurrent multi-threaded access + bounded cache eviction
+        let mut files = Vec::new();
+        for loc in ["en", "fr", "de", "es"] {
+            files.push(write_with_sha(
+                &pack,
+                &format!("concept_bridge.{loc}.json"),
+                r#"{"entries":{"ping":[{"target":"pong","confidence":0.9}]}}"#,
+                "permissive",
+            ));
+        }
+        let conc_mf = serde_json::json!({
+            "pack_version": "conc",
+            "license_tier": "permissive",
+            "eval_only": false,
+            "locales": ["en", "fr", "de", "es"],
+            "files": files
+        });
+        fs::write(
+            pack.join("manifest.json"),
+            serde_json::to_string(&conc_mf).unwrap(),
+        )
+        .unwrap();
+        let store = std::sync::Arc::new(LanguagePackStore::open(&pack, 2, true).unwrap());
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let s = store.clone();
+            handles.push(std::thread::spawn(move || {
+                for j in 0..20 {
+                    let loc = ["en", "fr", "de", "es"][(i + j) % 4];
+                    let exp = s.expand_terms_checked(loc, "ping").unwrap();
+                    assert!(exp.contains(&"pong".to_string()));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(store.cache.lock().unwrap().0.len() <= 2);
+        store.clear_cache();
+        assert_eq!(store.cache.lock().unwrap().0.len(), 0);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

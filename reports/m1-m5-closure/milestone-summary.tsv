@@ -2,6 +2,6 @@ milestone	PASS	PARTIAL	FAIL	BLOCKED	NOT_APPLICABLE	milestone_decision
 M1	5	1	0	0	0	NOT_CLOSED (local kernel/failpoints/S3 replay/af965003 PASS; hosted strict-release-gate CI & 0/103 route sign-offs open)
 M2	2	1	0	0	0	NOT_CLOSED (BigInt & 28 _MULTILINE_HEADS PASS; native YAML adapter & full typed-node byte-level golden suite open)
 M3	3	0	0	0	0	PASS_LOCAL_PENDING_CI (all 15 crates clippy clean -D warnings; hosted CI rerun pending push)
-M4	2	2	0	1	0	NOT_CLOSED (discourse/4-step/STRIPS/SSP/Dirichlet implemented locally; Pack 04/05 closed-loop runners PARTIAL; real media/hardware BLOCKED)
-M5	1	2	0	2	0	NOT_CLOSED (FlateDecode PDF/DOCX/XLSX/EPUB + 19/19 failpoints PASS; 0/103 owner-signed routes & live WebRTC/HTTP PARTIAL; Docker/hosted CI BLOCKED)
-TOTAL	13	6	0	3	0	M1-M5 NOT CLOSED
+M4	2	3	0	1	0	NOT_CLOSED (discourse/4-step/STRIPS/SSP/Dirichlet + general_learner synthetic eval locally; Pack 04/05 & real user corpus eval PARTIAL; real media/hardware BLOCKED)
+M5	2	2	0	2	0	NOT_CLOSED (FlateDecode PDF/DOCX/XLSX/EPUB, hardened language_pack/learning API + 19/19 failpoints PASS; 0/103 owner-signed routes & live WebRTC/HTTP PARTIAL; Docker/hosted CI BLOCKED)
+TOTAL	14	7	0	3	0	M1-M5 NOT CLOSED
