@@ -11,6 +11,7 @@ pub mod cortical;
 pub mod experiments;
 pub mod fuzzy;
 pub mod general_learner;
+pub mod hand_eye;
 pub mod integrated;
 pub mod language;
 pub mod learning;
@@ -37,10 +38,17 @@ pub use fuzzy::{apply_hedge, fuzzy_and, fuzzy_or, validate_grade, Hedge, TNorm};
 pub use general_learner::{
     anti_unify_lcs, char_ngrams, dice_similarity, is_permitted_experience_source,
     match_variable_pattern, normalize_unicode_word, split_unicode_clauses, tokenize_unicode_words,
-    EpisodeRecordInput, ExperienceEpisode, ExperienceLookup, ExperienceMatch, ExperienceMemory,
-    InducedVariableTemplate, TokenIdfIndex, MAX_EPISODE_ID_BYTES, MAX_EPISODE_TEXT_BYTES,
-    MAX_EXPERIENCE_EPISODES, MAX_IDF_VOCAB, MAX_INDUCED_TEMPLATES, MAX_LCS_TOKENS, MAX_MATCH_STEPS,
-    MAX_MATCH_TOKENS, MAX_NGRAM_CHARS, MAX_REWARD_SUM_ABS,
+    CalibrationReport, ConfidenceLevel, EpisodeRecordInput, ExperienceEpisode, ExperienceLookup,
+    ExperienceMatch, ExperienceMemory, InducedVariableTemplate, ScoreCalibrator, TokenIdfIndex,
+    MAX_EPISODE_ID_BYTES, MAX_EPISODE_TEXT_BYTES, MAX_EXPERIENCE_EPISODES, MAX_IDF_VOCAB,
+    MAX_INDUCED_TEMPLATES, MAX_LCS_TOKENS, MAX_MATCH_STEPS, MAX_MATCH_TOKENS, MAX_NGRAM_CHARS,
+    MAX_REWARD_SUM_ABS,
+};
+pub use hand_eye::{
+    ActionAuthorizationGate, CrossModalAuthorizationGate, CrossModalCycleTrace,
+    CrossModalLoopCoordinator, CrossModalTransport, EmergencyStop, HandEyeCommand,
+    HandEyeCoordinator, HandEyeCycleTrace, HandEyeFeedback, HandEyeTransport, ModalityKind,
+    OutputCommand, OutputFeedback, SensoryInputEvent, SpatialRelation, WorkspaceObservation,
 };
 pub use hbllm_hcir_kernel::ReceiptFusedSummary;
 pub use integrated::{

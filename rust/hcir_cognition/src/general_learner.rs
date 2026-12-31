@@ -856,6 +856,151 @@ impl ExperienceMemory {
     }
 }
 
+/// Epistemic confidence bucket separating known, inferred, uncertain, and unknown knowledge.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfidenceLevel {
+    Known,
+    Inferred,
+    Uncertain,
+    Unknown,
+}
+
+/// Empirical calibration metrics computed on held-out `(raw_score, is_correct)` pairs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CalibrationReport {
+    pub sample_count: usize,
+    pub ece_before: f64,
+    pub ece_after: f64,
+    pub brier_before: f64,
+    pub brier_after: f64,
+}
+
+/// Laplace-smoothed equal-width binned calibrator fitted strictly on held-out validation pairs
+/// (zero hardcoded magic weights; guarantees outputs in `(0.0, 1.0)`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScoreCalibrator {
+    pub bins: Vec<f64>,
+    pub prior_alpha: f64,
+    pub prior_beta: f64,
+}
+
+impl ScoreCalibrator {
+    /// Fit a calibrator with `num_bins` (clamped `2..=10`) strictly from `(raw_score, correct)`.
+    pub fn fit(
+        samples: &[(f64, bool)],
+        num_bins: usize,
+        prior_alpha: f64,
+        prior_beta: f64,
+    ) -> Self {
+        let k = num_bins.clamp(2, 10);
+        let a = prior_alpha.max(0.1);
+        let b = prior_beta.max(0.1);
+        let mut counts = vec![(0.0f64, 0.0f64); k];
+        for &(raw, ok) in samples {
+            if !raw.is_finite() {
+                continue;
+            }
+            let s = raw.clamp(0.0, 1.0);
+            let idx = ((s * k as f64).floor() as usize).min(k - 1);
+            counts[idx].1 += 1.0;
+            if ok {
+                counts[idx].0 += 1.0;
+            }
+        }
+        let mut bins = Vec::with_capacity(k);
+        let mut prev = 0.0f64;
+        for (pos, tot) in counts {
+            // Pool-adjacent monotonicity lower clamp keeps calibrated confidence non-decreasing.
+            let est = ((pos + a) / (tot + a + b)).clamp(0.0, 1.0).max(prev);
+            prev = est;
+            bins.push(est);
+        }
+        Self {
+            bins,
+            prior_alpha: a,
+            prior_beta: b,
+        }
+    }
+
+    pub fn calibrate(&self, raw_score: f64) -> f64 {
+        if self.bins.is_empty() || !raw_score.is_finite() {
+            return 0.0;
+        }
+        let s = raw_score.clamp(0.0, 1.0);
+        let idx = ((s * self.bins.len() as f64).floor() as usize).min(self.bins.len() - 1);
+        self.bins[idx]
+    }
+
+    /// Classify a retrieval outcome into Known / Inferred / Uncertain / Unknown.
+    pub fn classify(
+        &self,
+        raw_score: f64,
+        via_variable_template: bool,
+        ambiguous: bool,
+        abstain_threshold: f64,
+    ) -> ConfidenceLevel {
+        if ambiguous {
+            return ConfidenceLevel::Uncertain;
+        }
+        let cal = self.calibrate(raw_score);
+        if cal < abstain_threshold {
+            ConfidenceLevel::Unknown
+        } else if via_variable_template || cal < 0.8 {
+            ConfidenceLevel::Inferred
+        } else {
+            ConfidenceLevel::Known
+        }
+    }
+
+    /// Evaluate ECE and Brier score before and after calibration on held-out pairs.
+    pub fn evaluate(&self, samples: &[(f64, bool)]) -> CalibrationReport {
+        if samples.is_empty() {
+            return CalibrationReport {
+                sample_count: 0,
+                ece_before: 0.0,
+                ece_after: 0.0,
+                brier_before: 0.0,
+                brier_after: 0.0,
+            };
+        }
+        let calc = |preds: &[(f64, bool)]| -> (f64, f64) {
+            let mut bins = [(0usize, 0.0f64, 0.0f64); 5];
+            let mut brier = 0.0f64;
+            for &(p, ok) in preds {
+                let y = if ok { 1.0 } else { 0.0 };
+                let pc = p.clamp(0.0, 1.0);
+                brier += (pc - y) * (pc - y);
+                let bi = ((pc * 5.0).floor() as usize).min(4);
+                bins[bi].0 += 1;
+                bins[bi].1 += pc;
+                bins[bi].2 += y;
+            }
+            let n = preds.len() as f64;
+            let ece = bins
+                .iter()
+                .filter(|(c, _, _)| *c > 0)
+                .map(|(c, sc, sa)| (*c as f64 / n) * ((sc / *c as f64) - (sa / *c as f64)).abs())
+                .sum();
+            (ece, brier / n)
+        };
+        let raw_pairs: Vec<(f64, bool)> = samples.to_vec();
+        let cal_pairs: Vec<(f64, bool)> = samples
+            .iter()
+            .map(|&(s, ok)| (self.calibrate(s), ok))
+            .collect();
+        let (ece_before, brier_before) = calc(&raw_pairs);
+        let (ece_after, brier_after) = calc(&cal_pairs);
+        CalibrationReport {
+            sample_count: samples.len(),
+            ece_before,
+            ece_after,
+            brier_before,
+            brier_after,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

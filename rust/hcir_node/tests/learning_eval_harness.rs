@@ -5,7 +5,8 @@
 //! successful retrieval/LCS matching MUST NOT be equated with real-world semantic understanding.
 
 use hbllm_hcir_cognition::{
-    anti_unify_lcs, is_permitted_experience_source, EpisodeRecordInput, ExperienceMemory,
+    anti_unify_lcs, is_permitted_experience_source, ConfidenceLevel, EpisodeRecordInput,
+    ExperienceMemory, ScoreCalibrator,
 };
 
 struct EvalCase {
@@ -458,7 +459,51 @@ fn reproducible_en_si_ta_held_out_general_learner_evaluation() {
         .best
         .is_some_and(|m| m.response == "EN_WIFI_ROTATED_2026");
 
-    // 8. Non-allowlisted source rejection + zero common pattern check
+    // 8. Fit ScoreCalibrator strictly on held-out validation pairs (never unseen_test!)
+    //    and report before/after ECE & Brier plus ConfidenceLevel separation.
+    let mut val_calib_samples: Vec<(f64, bool)> = val_cases
+        .iter()
+        .map(|vc| {
+            let lk = mem.retrieve_best_response_checked(vc.query, 0.35, Some(vc.lang));
+            match lk.best {
+                Some(m) => (m.score, m.response == vc.expected_response),
+                None => (0.0, false),
+            }
+        })
+        .collect();
+    for (lang, q) in [("en", "unrelated tectonic geology"), ("si", "නොදන්නා වචනයක්")]
+    {
+        let lk = mem.retrieve_best_response_checked(q, 0.35, Some(lang));
+        val_calib_samples.push((lk.best.map_or(0.0, |m| m.score), false));
+    }
+    let calibrator = ScoreCalibrator::fit(&val_calib_samples, 5, 1.0, 1.0);
+    let mut test_calib_pairs: Vec<(f64, bool)> = Vec::new();
+    let mut level_counts: std::collections::BTreeMap<&'static str, usize> =
+        std::collections::BTreeMap::new();
+    for tc in &unseen_test {
+        let lk = mem.retrieve_best_response_checked(tc.query, 0.35, Some(tc.lang));
+        let (raw, via_t, ok) = match &lk.best {
+            Some(m) => (
+                m.score,
+                m.via_variable_template,
+                m.response == tc.expected_response,
+            ),
+            None => (0.0, false, false),
+        };
+        if lk.best.is_some() {
+            test_calib_pairs.push((raw, ok));
+        }
+        let lvl = match calibrator.classify(raw, via_t, lk.ambiguous, 0.45) {
+            ConfidenceLevel::Known => "known",
+            ConfidenceLevel::Inferred => "inferred",
+            ConfidenceLevel::Uncertain => "uncertain",
+            ConfidenceLevel::Unknown => "unknown",
+        };
+        *level_counts.entry(lvl).or_insert(0) += 1;
+    }
+    let cal_eval = calibrator.evaluate(&test_calib_pairs);
+
+    // 9. Non-allowlisted source rejection + zero common pattern check
     assert!(!is_permitted_experience_source("llm_generated"));
     assert!(anti_unify_lcs(&["sun", "moon"], &["cat", "dog"]).is_empty());
 
@@ -496,6 +541,8 @@ fn reproducible_en_si_ta_held_out_general_learner_evaluation() {
             "mean_confidence_incorrect": mean_conf_incorrect,
             "ece_5bin": ece,
             "predicted_positive_count": total_calib_n,
+            "calibrator_report": cal_eval,
+            "confidence_level_counts": level_counts,
         },
         "category_breakdown": category_scores,
     });

@@ -41,6 +41,7 @@ fn usage() -> &'static str {
     "Usage:
   hbllm-node status
   hbllm-node health
+  hbllm-node health-probe <host:port>
   hbllm-node diagnostics
   hbllm-node routes
   hbllm-node experiments
@@ -126,6 +127,43 @@ fn run() -> Result<String, String> {
             "llm_dependency": "none",
         }))
         .map_err(|e| e.to_string()),
+        "health-probe" => {
+            use std::io::{Read, Write};
+            use std::net::{TcpStream, ToSocketAddrs};
+            use std::time::Duration;
+            let addr_s = args.get(2).map(String::as_str).unwrap_or("127.0.0.1:8080");
+            let sock = addr_s
+                .to_socket_addrs()
+                .map_err(|e| format!("resolve {addr_s}: {e}"))?
+                .next()
+                .ok_or_else(|| format!("no socket address resolved for {addr_s}"))?;
+            let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(2))
+                .map_err(|e| format!("connect {addr_s}: {e}"))?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .map_err(|e| e.to_string())?;
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .map_err(|e| e.to_string())?;
+            stream
+                .write_all(
+                    format!("GET /health HTTP/1.1\r\nHost: {addr_s}\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .map_err(|e| format!("write probe: {e}"))?;
+            let mut buf = [0u8; 512];
+            let n = stream
+                .read(&mut buf)
+                .map_err(|e| format!("read probe: {e}"))?;
+            let head = String::from_utf8_lossy(&buf[..n]);
+            let status_line = head.lines().next().unwrap_or("");
+            if !status_line.contains(" 200 ") {
+                return Err(format!("health probe failed: {status_line:?}"));
+            }
+            Ok(format!(
+                "{{\"probe\":\"ok\",\"addr\":\"{addr_s}\",\"status_line\":\"{status_line}\"}}"
+            ))
+        }
         "diagnostics" => serde_json::to_string_pretty(&serde_json::json!({
             "runtime": "hbllm-node",
             "build_sha": env!("HBLLM_BUILD_SHA"),

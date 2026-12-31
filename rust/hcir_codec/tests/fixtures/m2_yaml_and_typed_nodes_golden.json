@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "generator": "rust/hcir_codec/scripts/generate_yaml_golden.py",
+  "pyyaml_version": "6.0.3",
+  "vectors": [
+    {
+      "name": "text_simple",
+      "yaml": "text: \"hello world\"\n",
+      "expected_canonical": "(map (\"text\" \"hello world\"))"
+    },
+    {
+      "name": "text_special_chars",
+      "yaml": "text: \"line1\\n\\\"quoted\\\"\\\\slash\\ttab\"\n",
+      "expected_canonical": "(map (\"text\" \"line1\\n\\\"quoted\\\"\\\\slash\\ttab\"))"
+    },
+    {
+      "name": "numeric_types",
+      "yaml": "zero: 0\nneg: -42\nmax_i64: 9223372036854775807\nmin_i64: -9223372036854775808\nbigint: 123456789012345678901234567890\nflt: 1.5\nneg_zero: -0.0\npos_inf: .inf\nneg_inf: -.inf\n",
+      "expected_canonical": "(map (\"bigint\" 123456789012345678901234567890) (\"flt\" 1.5) (\"max_i64\" 9223372036854775807) (\"min_i64\" -9223372036854775808) (\"neg\" -42) (\"neg_inf\" -inf) (\"neg_zero\" 0.0) (\"pos_inf\" +inf) (\"zero\" 0))"
+    },
+    {
+      "name": "booleans_and_null",
+      "yaml": "t: true\nf: false\nn1: null\nn2: ~\n",
+      "expected_canonical": "(map (\"f\" false) (\"n1\" nil) (\"n2\" nil) (\"t\" true))"
+    },
+    {
+      "name": "list_block_and_flow",
+      "yaml": "flow: [1, \"two\", true, null]\nblock:\n  - alpha\n  - beta\n  - 3\n",
+      "expected_canonical": "(map (\"block\" (list \"alpha\" \"beta\" 3)) (\"flow\" (list 1 \"two\" true nil)))"
+    },
+    {
+      "name": "map_nested",
+      "yaml": "outer:\n  z: 1\n  a: \"දොර\"\n  inner:\n    flag: true\n    items: [10, 20]\n",
+      "expected_canonical": "(map (\"outer\" (map (\"a\" \"දොර\") (\"inner\" (map (\"flag\" true) (\"items\" (list 10 20)))) (\"z\" 1))))"
+    },
+    {
+      "name": "multilingual_utf8",
+      "yaml": "en: \"open the door\"\nsi: \"දොර අරින්න\"\nta: \"கதவை திறக்கவும்\"\nja: \"朝食は何時ですか\"\nar: \"موعد تسجيل الدخول\"\n",
+      "expected_canonical": "(map (\"ar\" \"موعد تسجيل الدخول\") (\"en\" \"open the door\") (\"ja\" \"朝食は何時ですか\") (\"si\" \"දොර අරින්න\") (\"ta\" \"கதவை திறக்கவும்\"))"
+    },
+    {
+      "name": "empty_values",
+      "yaml": "empty_str: \"\"\nempty_list: []\nempty_map: {}\nnil_val:\n",
+      "expected_canonical": "(map (\"empty_list\" (list)) (\"empty_map\" (map)) (\"empty_str\" \"\") (\"nil_val\" nil))"
+    },
+    {
+      "name": "inline_map_in_sequence",
+      "yaml": "cases:\n  - id: sp_1\n    tags: [\"a\", \"b\"]\n    meta: {subject: \"prism\", ok: true}\n  - id: sp_2\n    utterance: \"Where is it?\"\n    score: 0.75\n",
+      "expected_canonical": "(map (\"cases\" (list (map (\"id\" \"sp_1\") (\"meta\" (map (\"ok\" true) (\"subject\" \"prism\"))) (\"tags\" (list \"a\" \"b\"))) (map (\"id\" \"sp_2\") (\"score\" 0.75) (\"utterance\" \"Where is it?\")))))"
+    },
+    {
+      "name": "block_scalar_literal",
+      "yaml": "note: |\n  line one\n  line two\n",
+      "expected_canonical": "(map (\"note\" \"line one\\nline two\\n\"))"
+    },
+    {
+      "name": "single_quoted_escape",
+      "yaml": "msg: 'it''s fine'\n",
+      "expected_canonical": "(map (\"msg\" \"it's fine\"))"
+    },
+    {
+      "name": "large_payload",
+      "yaml": "items:\n  - \"entry_0000_දොර\"\n  - \"entry_0001_දොර\"\n  - \"entry_0002_දොර\"\n  - \"entry_0003_දොර\"\n  - \"entry_0004_දොර\"\n  - \"entry_0005_දොර\"\n  - \"entry_0006_දොර\"\n  - \"entry_0007_දොර\"\n  - \"entry_0008_දොර\"\n  - \"entry_0009_දොර\"\n  - \"entry_0010_දොර\"\n  - \"entry_0011_දොර\"\n  - \"entry_0012_දොර\"\n  - \"entry_0013_දොර\"\n  - \"entry_0014_දොර\"\n  - \"entry_0015_දොර\"\n  - \"entry_0016_දොර\"\n  - \"entry_0017_දොර\"\n  - \"entry_0018_දොර\"\n  - \"entry_0019_දොර\"\n  - \"entry_0020_දොර\"\n  - \"entry_0021_දොර\"\n  - \"entry_0022_දොර\"\n  - \"entry_0023_දොර\"\n  - \"entry_0024_දොර\"\n  - \"entry_0025_දොර\"\n  - \"entry_0026_දොර\"\n  - \"entry_0027_දොර\"\n  - \"entry_0028_දොර\"\n  - \"entry_0029_දොර\"\n  - \"entry_0030_දොර\"\n  - \"entry_0031_දොර\"\n  - \"entry_0032_දොර\"\n  - \"entry_0033_දොර\"\n  - \"entry_0034_දොර\"\n  - \"entry_0035_දොර\"\n  - \"entry_0036_දොර\"\n  - \"entry_0037_දොර\"\n  - \"entry_0038_දොර\"\n  - \"entry_0039_දොර\"\n  - \"entry_0040_දොර\"\n  - \"entry_0041_දොර\"\n  - \"entry_0042_දොර\"\n  - \"entry_0043_දොර\"\n  - \"entry_0044_දොර\"\n  - \"entry_0045_දොර\"\n  - \"entry_0046_දොර\"\n  - \"entry_0047_දොර\"\n  - \"entry_0048_දොර\"\n  - \"entry_0049_දොර\"\n  - \"entry_0050_දොර\"\n  - \"entry_0051_දොර\"\n  - \"entry_0052_දොර\"\n  - \"entry_0053_දොර\"\n  - \"entry_0054_දොර\"\n  - \"entry_0055_දොර\"\n  - \"entry_0056_දොර\"\n  - \"entry_0057_දොර\"\n  - \"entry_0058_දොර\"\n  - \"entry_0059_දොර\"\n  - \"entry_0060_දොර\"\n  - \"entry_0061_දොර\"\n  - \"entry_0062_දොර\"\n  - \"entry_0063_දොර\"\n  - \"entry_0064_දොර\"\n  - \"entry_0065_දොර\"\n  - \"entry_0066_දොර\"\n  - \"entry_0067_දොර\"\n  - \"entry_0068_දොර\"\n  - \"entry_0069_දොර\"\n  - \"entry_0070_දොර\"\n  - \"entry_0071_දොර\"\n  - \"entry_0072_දොර\"\n  - \"entry_0073_දොර\"\n  - \"entry_0074_දොර\"\n  - \"entry_0075_දොර\"\n  - \"entry_0076_දොර\"\n  - \"entry_0077_දොර\"\n  - \"entry_0078_දොර\"\n  - \"entry_0079_දොර\"\n  - \"entry_0080_දොර\"\n  - \"entry_0081_දොර\"\n  - \"entry_0082_දොර\"\n  - \"entry_0083_දොර\"\n  - \"entry_0084_දොර\"\n  - \"entry_0085_දොර\"\n  - \"entry_0086_දොර\"\n  - \"entry_0087_දොර\"\n  - \"entry_0088_දොර\"\n  - \"entry_0089_දොර\"\n  - \"entry_0090_දොර\"\n  - \"entry_0091_දොර\"\n  - \"entry_0092_දොර\"\n  - \"entry_0093_දොර\"\n  - \"entry_0094_දොර\"\n  - \"entry_0095_දොර\"\n  - \"entry_0096_දොර\"\n  - \"entry_0097_දොර\"\n  - \"entry_0098_දොර\"\n  - \"entry_0099_දොර\"\n  - \"entry_0100_දොර\"\n  - \"entry_0101_දොර\"\n  - \"entry_0102_දොර\"\n  - \"entry_0103_දොර\"\n  - \"entry_0104_දොර\"\n  - \"entry_0105_දොර\"\n  - \"entry_0106_දොර\"\n  - \"entry_0107_දොර\"\n  - \"entry_0108_දොර\"\n  - \"entry_0109_දොර\"\n  - \"entry_0110_දොර\"\n  - \"entry_0111_දොර\"\n  - \"entry_0112_දොර\"\n  - \"entry_0113_දොර\"\n  - \"entry_0114_දොර\"\n  - \"entry_0115_දොර\"\n  - \"entry_0116_දොර\"\n  - \"entry_0117_දොර\"\n  - \"entry_0118_දොර\"\n  - \"entry_0119_දොර\"\n  - \"entry_0120_දොර\"\n  - \"entry_0121_දොර\"\n  - \"entry_0122_දොර\"\n  - \"entry_0123_දොර\"\n  - \"entry_0124_දොර\"\n  - \"entry_0125_දොර\"\n  - \"entry_0126_දොර\"\n  - \"entry_0127_දොර\"\n  - \"entry_0128_දොර\"\n  - \"entry_0129_දොර\"\n  - \"entry_0130_දොර\"\n  - \"entry_0131_දොර\"\n  - \"entry_0132_දොර\"\n  - \"entry_0133_දොර\"\n  - \"entry_0134_දොර\"\n  - \"entry_0135_දොර\"\n  - \"entry_0136_දොර\"\n  - \"entry_0137_දොර\"\n  - \"entry_0138_දොර\"\n  - \"entry_0139_දොර\"\n  - \"entry_0140_දොර\"\n  - \"entry_0141_දොර\"\n  - \"entry_0142_දොර\"\n  - \"entry_0143_දොර\"\n  - \"entry_0144_දොර\"\n  - \"entry_0145_දොර\"\n  - \"entry_0146_දොර\"\n  - \"entry_0147_දොර\"\n  - \"entry_0148_දොර\"\n  - \"entry_0149_දොර\"\n  - \"entry_0150_දොර\"\n  - \"entry_0151_දොර\"\n  - \"entry_0152_දොර\"\n  - \"entry_0153_දොර\"\n  - \"entry_0154_දොර\"\n  - \"entry_0155_දොර\"\n  - \"entry_0156_දොර\"\n  - \"entry_0157_දොර\"\n  - \"entry_0158_දොර\"\n  - \"entry_0159_දොර\"\n  - \"entry_0160_දොර\"\n  - \"entry_0161_දොර\"\n  - \"entry_0162_දොර\"\n  - \"entry_0163_දොර\"\n  - \"entry_0164_දොර\"\n  - \"entry_0165_දොර\"\n  - \"entry_0166_දොර\"\n  - \"entry_0167_දොර\"\n  - \"entry_0168_දොර\"\n  - \"entry_0169_දොර\"\n  - \"entry_0170_දොර\"\n  - \"entry_0171_දොර\"\n  - \"entry_0172_දොර\"\n  - \"entry_0173_දොර\"\n  - \"entry_0174_දොර\"\n  - \"entry_0175_දොර\"\n  - \"entry_0176_දොර\"\n  - \"entry_0177_දොර\"\n  - \"entry_0178_දොර\"\n  - \"entry_0179_දොර\"\n  - \"entry_0180_දොර\"\n  - \"entry_0181_දොර\"\n  - \"entry_0182_දොර\"\n  - \"entry_0183_දොර\"\n  - \"entry_0184_දොර\"\n  - \"entry_0185_දොර\"\n  - \"entry_0186_දොර\"\n  - \"entry_0187_දොර\"\n  - \"entry_0188_දොර\"\n  - \"entry_0189_දොර\"\n  - \"entry_0190_දොර\"\n  - \"entry_0191_දොර\"\n  - \"entry_0192_දොර\"\n  - \"entry_0193_දොර\"\n  - \"entry_0194_දොර\"\n  - \"entry_0195_දොර\"\n  - \"entry_0196_දොර\"\n  - \"entry_0197_දොර\"\n  - \"entry_0198_දොර\"\n  - \"entry_0199_දොර\"\n  - \"entry_0200_දොර\"\n  - \"entry_0201_දොර\"\n  - \"entry_0202_දොර\"\n  - \"entry_0203_දොර\"\n  - \"entry_0204_දොර\"\n  - \"entry_0205_දොර\"\n  - \"entry_0206_දොර\"\n  - \"entry_0207_දොර\"\n  - \"entry_0208_දොර\"\n  - \"entry_0209_දොර\"\n  - \"entry_0210_දොර\"\n  - \"entry_0211_දොර\"\n  - \"entry_0212_දොර\"\n  - \"entry_0213_දොර\"\n  - \"entry_0214_දොර\"\n  - \"entry_0215_දොර\"\n  - \"entry_0216_දොර\"\n  - \"entry_0217_දොර\"\n  - \"entry_0218_දොර\"\n  - \"entry_0219_දොර\"\n  - \"entry_0220_දොර\"\n  - \"entry_0221_දොර\"\n  - \"entry_0222_දොර\"\n  - \"entry_0223_දොර\"\n  - \"entry_0224_දොර\"\n  - \"entry_0225_දොර\"\n  - \"entry_0226_දොර\"\n  - \"entry_0227_දොර\"\n  - \"entry_0228_දොර\"\n  - \"entry_0229_දොර\"\n  - \"entry_0230_දොර\"\n  - \"entry_0231_දොර\"\n  - \"entry_0232_දොර\"\n  - \"entry_0233_දොර\"\n  - \"entry_0234_දොර\"\n  - \"entry_0235_දොර\"\n  - \"entry_0236_දොර\"\n  - \"entry_0237_දොර\"\n  - \"entry_0238_දොර\"\n  - \"entry_0239_දොර\"\n  - \"entry_0240_දොර\"\n  - \"entry_0241_දොර\"\n  - \"entry_0242_දොර\"\n  - \"entry_0243_දොර\"\n  - \"entry_0244_දොර\"\n  - \"entry_0245_දොර\"\n  - \"entry_0246_දොර\"\n  - \"entry_0247_දොර\"\n  - \"entry_0248_දොර\"\n  - \"entry_0249_දොර\"\n",
+      "expected_canonical": "(map (\"items\" (list \"entry_0000_දොර\" \"entry_0001_දොර\" \"entry_0002_දොර\" \"entry_0003_දොර\" \"entry_0004_දොර\" \"entry_0005_දොර\" \"entry_0006_දොර\" \"entry_0007_දොර\" \"entry_0008_දොර\" \"entry_0009_දොර\" \"entry_0010_දොර\" \"entry_0011_දොර\" \"entry_0012_දොර\" \"entry_0013_දොර\" \"entry_0014_දොර\" \"entry_0015_දොර\" \"entry_0016_දොර\" \"entry_0017_දොර\" \"entry_0018_දොර\" \"entry_0019_දොර\" \"entry_0020_දොර\" \"entry_0021_දොර\" \"entry_0022_දොර\" \"entry_0023_දොර\" \"entry_0024_දොර\" \"entry_0025_දොර\" \"entry_0026_දොර\" \"entry_0027_දොර\" \"entry_0028_දොර\" \"entry_0029_දොර\" \"entry_0030_දොර\" \"entry_0031_දොර\" \"entry_0032_දොර\" \"entry_0033_දොර\" \"entry_0034_දොර\" \"entry_0035_දොර\" \"entry_0036_දොර\" \"entry_0037_දොර\" \"entry_0038_දොර\" \"entry_0039_දොර\" \"entry_0040_දොර\" \"entry_0041_දොර\" \"entry_0042_දොර\" \"entry_0043_දොර\" \"entry_0044_දොර\" \"entry_0045_දොර\" \"entry_0046_දොර\" \"entry_0047_දොර\" \"entry_0048_දොර\" \"entry_0049_දොර\" \"entry_0050_දොර\" \"entry_0051_දොර\" \"entry_0052_දොර\" \"entry_0053_දොර\" \"entry_0054_දොර\" \"entry_0055_දොර\" \"entry_0056_දොර\" \"entry_0057_දොර\" \"entry_0058_දොර\" \"entry_0059_දොර\" \"entry_0060_දොර\" \"entry_0061_දොර\" \"entry_0062_දොර\" \"entry_0063_දොර\" \"entry_0064_දොර\" \"entry_0065_දොර\" \"entry_0066_දොර\" \"entry_0067_දොර\" \"entry_0068_දොර\" \"entry_0069_දොර\" \"entry_0070_දොර\" \"entry_0071_දොර\" \"entry_0072_දොර\" \"entry_0073_දොර\" \"entry_0074_දොර\" \"entry_0075_දොර\" \"entry_0076_දොර\" \"entry_0077_දොර\" \"entry_0078_දොර\" \"entry_0079_දොර\" \"entry_0080_දොර\" \"entry_0081_දොර\" \"entry_0082_දොර\" \"entry_0083_දොර\" \"entry_0084_දොර\" \"entry_0085_දොර\" \"entry_0086_දොර\" \"entry_0087_දොර\" \"entry_0088_දොර\" \"entry_0089_දොර\" \"entry_0090_දොර\" \"entry_0091_දොර\" \"entry_0092_දොර\" \"entry_0093_දොර\" \"entry_0094_දොර\" \"entry_0095_දොර\" \"entry_0096_දොර\" \"entry_0097_දොර\" \"entry_0098_දොර\" \"entry_0099_දොර\" \"entry_0100_දොර\" \"entry_0101_දොර\" \"entry_0102_දොර\" \"entry_0103_දොර\" \"entry_0104_දොර\" \"entry_0105_දොර\" \"entry_0106_දොර\" \"entry_0107_දොර\" \"entry_0108_දොර\" \"entry_0109_දොර\" \"entry_0110_දොර\" \"entry_0111_දොර\" \"entry_0112_දොර\" \"entry_0113_දොර\" \"entry_0114_දොර\" \"entry_0115_දොර\" \"entry_0116_දොර\" \"entry_0117_දොර\" \"entry_0118_දොර\" \"entry_0119_දොර\" \"entry_0120_දොර\" \"entry_0121_දොර\" \"entry_0122_දොර\" \"entry_0123_දොර\" \"entry_0124_දොර\" \"entry_0125_දොර\" \"entry_0126_දොර\" \"entry_0127_දොර\" \"entry_0128_දොර\" \"entry_0129_දොර\" \"entry_0130_දොර\" \"entry_0131_දොර\" \"entry_0132_දොර\" \"entry_0133_දොර\" \"entry_0134_දොර\" \"entry_0135_දොර\" \"entry_0136_දොර\" \"entry_0137_දොර\" \"entry_0138_දොර\" \"entry_0139_දොර\" \"entry_0140_දොර\" \"entry_0141_දොර\" \"entry_0142_දොර\" \"entry_0143_දොර\" \"entry_0144_දොර\" \"entry_0145_දොර\" \"entry_0146_දොර\" \"entry_0147_දොර\" \"entry_0148_දොර\" \"entry_0149_දොර\" \"entry_0150_දොර\" \"entry_0151_දොර\" \"entry_0152_දොර\" \"entry_0153_දොර\" \"entry_0154_දොර\" \"entry_0155_දොර\" \"entry_0156_දොර\" \"entry_0157_දොර\" \"entry_0158_දොර\" \"entry_0159_දොර\" \"entry_0160_දොර\" \"entry_0161_දොර\" \"entry_0162_දොර\" \"entry_0163_දොර\" \"entry_0164_දොර\" \"entry_0165_දොර\" \"entry_0166_දොර\" \"entry_0167_දොර\" \"entry_0168_දොර\" \"entry_0169_දොර\" \"entry_0170_දොර\" \"entry_0171_දොර\" \"entry_0172_දොර\" \"entry_0173_දොර\" \"entry_0174_දොර\" \"entry_0175_දොර\" \"entry_0176_දොර\" \"entry_0177_දොර\" \"entry_0178_දොර\" \"entry_0179_දොර\" \"entry_0180_දොර\" \"entry_0181_දොර\" \"entry_0182_දොර\" \"entry_0183_දොර\" \"entry_0184_දොර\" \"entry_0185_දොර\" \"entry_0186_දොර\" \"entry_0187_දොර\" \"entry_0188_දොර\" \"entry_0189_දොර\" \"entry_0190_දොර\" \"entry_0191_දොර\" \"entry_0192_දොර\" \"entry_0193_දොර\" \"entry_0194_දොර\" \"entry_0195_දොර\" \"entry_0196_දොර\" \"entry_0197_දොර\" \"entry_0198_දොර\" \"entry_0199_දොර\" \"entry_0200_දොර\" \"entry_0201_දොර\" \"entry_0202_දොර\" \"entry_0203_දොර\" \"entry_0204_දොර\" \"entry_0205_දොර\" \"entry_0206_දොර\" \"entry_0207_දොර\" \"entry_0208_දොර\" \"entry_0209_දොර\" \"entry_0210_දොර\" \"entry_0211_දොර\" \"entry_0212_දොර\" \"entry_0213_දොර\" \"entry_0214_දොර\" \"entry_0215_දොර\" \"entry_0216_දොර\" \"entry_0217_දොර\" \"entry_0218_දොර\" \"entry_0219_දොර\" \"entry_0220_දොර\" \"entry_0221_දොර\" \"entry_0222_දොර\" \"entry_0223_දොර\" \"entry_0224_දොර\" \"entry_0225_දොර\" \"entry_0226_දොර\" \"entry_0227_දොර\" \"entry_0228_දොර\" \"entry_0229_දොර\" \"entry_0230_දොර\" \"entry_0231_දොර\" \"entry_0232_දොර\" \"entry_0233_දොර\" \"entry_0234_දොර\" \"entry_0235_දොර\" \"entry_0236_දොර\" \"entry_0237_දොර\" \"entry_0238_දොර\" \"entry_0239_දොර\" \"entry_0240_දොර\" \"entry_0241_දොර\" \"entry_0242_දොර\" \"entry_0243_දොර\" \"entry_0244_දොර\" \"entry_0245_දොර\" \"entry_0246_දොර\" \"entry_0247_දොර\" \"entry_0248_දොර\" \"entry_0249_දොර\")))"
+    }
+  ],
+  "invalid_yaml": [
+    {
+      "name": "tab_indent",
+      "yaml": "a:\n\tb: 1\n"
+    },
+    {
+      "name": "anchor_forbidden",
+      "yaml": "a: &x 1\nb: *x\n"
+    },
+    {
+      "name": "custom_tag_forbidden",
+      "yaml": "a: !!python/object/apply:os.system [ls]\n"
+    },
+    {
+      "name": "unclosed_flow_seq",
+      "yaml": "a: [1, 2\n"
+    },
+    {
+      "name": "unterminated_quote",
+      "yaml": "a: \"oops\n"
+    },
+    {
+      "name": "duplicate_key",
+      "yaml": "a: 1\na: 2\n"
+    }
+  ],
+  "nan_yaml": "bad: .nan\n",
+  "nan_rejected": true
+}

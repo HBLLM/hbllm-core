@@ -12,6 +12,7 @@ pub mod seed;
 pub mod text;
 pub mod uscr;
 pub mod value;
+pub mod yaml;
 
 pub use ast::{
     format_canonical, format_float, is_bare_ident, is_valid_kw_body, is_valid_var,
@@ -46,3 +47,7 @@ pub use uscr::{
     SurfaceForm, UscrSense, UscrSymbol,
 };
 pub use value::{exact_bytes_digest, snode_semantic_digest, HcirValue};
+pub use yaml::{
+    emit_yaml_canonical, parse_yaml_to_hcir, parse_yaml_to_hcir_with_limits, validate_allowed_keys,
+    yaml_to_hcir_canonical, YamlLimits, MAX_YAML_BYTES, MAX_YAML_DEPTH, MAX_YAML_NODES,
+};

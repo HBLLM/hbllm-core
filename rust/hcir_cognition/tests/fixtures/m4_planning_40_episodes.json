@@ -1,0 +1,3092 @@
+{
+  "schema_version": 1,
+  "generator": "rust/hcir_cognition/scripts/generate_planning_40_episodes.py",
+  "episode_count": 40,
+  "oracle": "python_strips_dijkstra_delete_before_add",
+  "episodes": [
+    {
+      "id": "decomp_chain_2",
+      "category": "goal_decomposition",
+      "initial": [
+        "f0"
+      ],
+      "goal": [
+        "f2"
+      ],
+      "ops": [
+        {
+          "id": "s0",
+          "capability": "plan.step",
+          "preconditions": [
+            "f0"
+          ],
+          "add_effects": [
+            "f1"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s1",
+          "capability": "plan.step",
+          "preconditions": [
+            "f1"
+          ],
+          "add_effects": [
+            "f2"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        }
+      ],
+      "budget": 4,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 2,
+        "order": [
+          "s0",
+          "s1"
+        ]
+      }
+    },
+    {
+      "id": "decomp_chain_3",
+      "category": "goal_decomposition",
+      "initial": [
+        "f0"
+      ],
+      "goal": [
+        "f3"
+      ],
+      "ops": [
+        {
+          "id": "s0",
+          "capability": "plan.step",
+          "preconditions": [
+            "f0"
+          ],
+          "add_effects": [
+            "f1"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s1",
+          "capability": "plan.step",
+          "preconditions": [
+            "f1"
+          ],
+          "add_effects": [
+            "f2"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s2",
+          "capability": "plan.step",
+          "preconditions": [
+            "f2"
+          ],
+          "add_effects": [
+            "f3"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        }
+      ],
+      "budget": 5,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 3,
+        "order": [
+          "s0",
+          "s1",
+          "s2"
+        ]
+      }
+    },
+    {
+      "id": "decomp_chain_4",
+      "category": "goal_decomposition",
+      "initial": [
+        "f0"
+      ],
+      "goal": [
+        "f4"
+      ],
+      "ops": [
+        {
+          "id": "s0",
+          "capability": "plan.step",
+          "preconditions": [
+            "f0"
+          ],
+          "add_effects": [
+            "f1"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s1",
+          "capability": "plan.step",
+          "preconditions": [
+            "f1"
+          ],
+          "add_effects": [
+            "f2"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s2",
+          "capability": "plan.step",
+          "preconditions": [
+            "f2"
+          ],
+          "add_effects": [
+            "f3"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s3",
+          "capability": "plan.step",
+          "preconditions": [
+            "f3"
+          ],
+          "add_effects": [
+            "f4"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        }
+      ],
+      "budget": 6,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 4,
+        "order": [
+          "s0",
+          "s1",
+          "s2",
+          "s3"
+        ]
+      }
+    },
+    {
+      "id": "decomp_chain_5",
+      "category": "goal_decomposition",
+      "initial": [
+        "f0"
+      ],
+      "goal": [
+        "f5"
+      ],
+      "ops": [
+        {
+          "id": "s0",
+          "capability": "plan.step",
+          "preconditions": [
+            "f0"
+          ],
+          "add_effects": [
+            "f1"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s1",
+          "capability": "plan.step",
+          "preconditions": [
+            "f1"
+          ],
+          "add_effects": [
+            "f2"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s2",
+          "capability": "plan.step",
+          "preconditions": [
+            "f2"
+          ],
+          "add_effects": [
+            "f3"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s3",
+          "capability": "plan.step",
+          "preconditions": [
+            "f3"
+          ],
+          "add_effects": [
+            "f4"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s4",
+          "capability": "plan.step",
+          "preconditions": [
+            "f4"
+          ],
+          "add_effects": [
+            "f5"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        }
+      ],
+      "budget": 7,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 5,
+        "order": [
+          "s0",
+          "s1",
+          "s2",
+          "s3",
+          "s4"
+        ]
+      }
+    },
+    {
+      "id": "decomp_chain_6",
+      "category": "goal_decomposition",
+      "initial": [
+        "f0"
+      ],
+      "goal": [
+        "f6"
+      ],
+      "ops": [
+        {
+          "id": "s0",
+          "capability": "plan.step",
+          "preconditions": [
+            "f0"
+          ],
+          "add_effects": [
+            "f1"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s1",
+          "capability": "plan.step",
+          "preconditions": [
+            "f1"
+          ],
+          "add_effects": [
+            "f2"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s2",
+          "capability": "plan.step",
+          "preconditions": [
+            "f2"
+          ],
+          "add_effects": [
+            "f3"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s3",
+          "capability": "plan.step",
+          "preconditions": [
+            "f3"
+          ],
+          "add_effects": [
+            "f4"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s4",
+          "capability": "plan.step",
+          "preconditions": [
+            "f4"
+          ],
+          "add_effects": [
+            "f5"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s5",
+          "capability": "plan.step",
+          "preconditions": [
+            "f5"
+          ],
+          "add_effects": [
+            "f6"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        }
+      ],
+      "budget": 8,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 6,
+        "order": [
+          "s0",
+          "s1",
+          "s2",
+          "s3",
+          "s4",
+          "s5"
+        ]
+      }
+    },
+    {
+      "id": "decomp_chain_7",
+      "category": "goal_decomposition",
+      "initial": [
+        "f0"
+      ],
+      "goal": [
+        "f7"
+      ],
+      "ops": [
+        {
+          "id": "s0",
+          "capability": "plan.step",
+          "preconditions": [
+            "f0"
+          ],
+          "add_effects": [
+            "f1"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s1",
+          "capability": "plan.step",
+          "preconditions": [
+            "f1"
+          ],
+          "add_effects": [
+            "f2"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s2",
+          "capability": "plan.step",
+          "preconditions": [
+            "f2"
+          ],
+          "add_effects": [
+            "f3"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s3",
+          "capability": "plan.step",
+          "preconditions": [
+            "f3"
+          ],
+          "add_effects": [
+            "f4"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s4",
+          "capability": "plan.step",
+          "preconditions": [
+            "f4"
+          ],
+          "add_effects": [
+            "f5"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s5",
+          "capability": "plan.step",
+          "preconditions": [
+            "f5"
+          ],
+          "add_effects": [
+            "f6"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s6",
+          "capability": "plan.step",
+          "preconditions": [
+            "f6"
+          ],
+          "add_effects": [
+            "f7"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        }
+      ],
+      "budget": 9,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 7,
+        "order": [
+          "s0",
+          "s1",
+          "s2",
+          "s3",
+          "s4",
+          "s5",
+          "s6"
+        ]
+      }
+    },
+    {
+      "id": "decomp_chain_8",
+      "category": "goal_decomposition",
+      "initial": [
+        "f0"
+      ],
+      "goal": [
+        "f8"
+      ],
+      "ops": [
+        {
+          "id": "s0",
+          "capability": "plan.step",
+          "preconditions": [
+            "f0"
+          ],
+          "add_effects": [
+            "f1"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s1",
+          "capability": "plan.step",
+          "preconditions": [
+            "f1"
+          ],
+          "add_effects": [
+            "f2"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s2",
+          "capability": "plan.step",
+          "preconditions": [
+            "f2"
+          ],
+          "add_effects": [
+            "f3"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s3",
+          "capability": "plan.step",
+          "preconditions": [
+            "f3"
+          ],
+          "add_effects": [
+            "f4"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s4",
+          "capability": "plan.step",
+          "preconditions": [
+            "f4"
+          ],
+          "add_effects": [
+            "f5"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s5",
+          "capability": "plan.step",
+          "preconditions": [
+            "f5"
+          ],
+          "add_effects": [
+            "f6"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s6",
+          "capability": "plan.step",
+          "preconditions": [
+            "f6"
+          ],
+          "add_effects": [
+            "f7"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s7",
+          "capability": "plan.step",
+          "preconditions": [
+            "f7"
+          ],
+          "add_effects": [
+            "f8"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        }
+      ],
+      "budget": 10,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 8,
+        "order": [
+          "s0",
+          "s1",
+          "s2",
+          "s3",
+          "s4",
+          "s5",
+          "s6",
+          "s7"
+        ]
+      }
+    },
+    {
+      "id": "decomp_chain_9",
+      "category": "goal_decomposition",
+      "initial": [
+        "f0"
+      ],
+      "goal": [
+        "f9"
+      ],
+      "ops": [
+        {
+          "id": "s0",
+          "capability": "plan.step",
+          "preconditions": [
+            "f0"
+          ],
+          "add_effects": [
+            "f1"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s1",
+          "capability": "plan.step",
+          "preconditions": [
+            "f1"
+          ],
+          "add_effects": [
+            "f2"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s2",
+          "capability": "plan.step",
+          "preconditions": [
+            "f2"
+          ],
+          "add_effects": [
+            "f3"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s3",
+          "capability": "plan.step",
+          "preconditions": [
+            "f3"
+          ],
+          "add_effects": [
+            "f4"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s4",
+          "capability": "plan.step",
+          "preconditions": [
+            "f4"
+          ],
+          "add_effects": [
+            "f5"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s5",
+          "capability": "plan.step",
+          "preconditions": [
+            "f5"
+          ],
+          "add_effects": [
+            "f6"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s6",
+          "capability": "plan.step",
+          "preconditions": [
+            "f6"
+          ],
+          "add_effects": [
+            "f7"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s7",
+          "capability": "plan.step",
+          "preconditions": [
+            "f7"
+          ],
+          "add_effects": [
+            "f8"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "s8",
+          "capability": "plan.step",
+          "preconditions": [
+            "f8"
+          ],
+          "add_effects": [
+            "f9"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        }
+      ],
+      "budget": 11,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 9,
+        "order": [
+          "s0",
+          "s1",
+          "s2",
+          "s3",
+          "s4",
+          "s5",
+          "s6",
+          "s7",
+          "s8"
+        ]
+      }
+    },
+    {
+      "id": "dep_diamond_0",
+      "category": "dependency_ordering",
+      "initial": [
+        "start"
+      ],
+      "goal": [
+        "done"
+      ],
+      "ops": [
+        {
+          "id": "prep_a",
+          "capability": "plan.step",
+          "preconditions": [
+            "start"
+          ],
+          "add_effects": [
+            "a"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "prep_b",
+          "capability": "plan.step",
+          "preconditions": [
+            "start"
+          ],
+          "add_effects": [
+            "b"
+          ],
+          "delete_effects": [],
+          "cost": 2
+        },
+        {
+          "id": "join",
+          "capability": "plan.step",
+          "preconditions": [
+            "a",
+            "b"
+          ],
+          "add_effects": [
+            "done"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        }
+      ],
+      "budget": 20,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 4,
+        "order": [
+          "prep_a",
+          "prep_b",
+          "join"
+        ]
+      }
+    },
+    {
+      "id": "dep_diamond_1",
+      "category": "dependency_ordering",
+      "initial": [
+        "start"
+      ],
+      "goal": [
+        "done"
+      ],
+      "ops": [
+        {
+          "id": "prep_a",
+          "capability": "plan.step",
+          "preconditions": [
+            "start"
+          ],
+          "add_effects": [
+            "a"
+          ],
+          "delete_effects": [],
+          "cost": 2
+        },
+        {
+          "id": "prep_b",
+          "capability": "plan.step",
+          "preconditions": [
+            "start"
+          ],
+          "add_effects": [
+            "b"
+          ],
+          "delete_effects": [],
+          "cost": 2
+        },
+        {
+          "id": "join",
+          "capability": "plan.step",
+          "preconditions": [
+            "a",
+            "b"
+          ],
+          "add_effects": [
+            "done"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        }
+      ],
+      "budget": 20,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 5,
+        "order": [
+          "prep_a",
+          "prep_b",
+          "join"
+        ]
+      }
+    },
+    {
+      "id": "dep_diamond_2",
+      "category": "dependency_ordering",
+      "initial": [
+        "start"
+      ],
+      "goal": [
+        "done"
+      ],
+      "ops": [
+        {
+          "id": "prep_a",
+          "capability": "plan.step",
+          "preconditions": [
+            "start"
+          ],
+          "add_effects": [
+            "a"
+          ],
+          "delete_effects": [],
+          "cost": 3
+        },
+        {
+          "id": "prep_b",
+          "capability": "plan.step",
+          "preconditions": [
+            "start"
+          ],
+          "add_effects": [
+            "b"
+          ],
+          "delete_effects": [],
+          "cost": 2
+        },
+        {
+          "id": "join",
+          "capability": "plan.step",
+          "preconditions": [
+            "a",
+            "b"
+          ],
+          "add_effects": [
+            "done"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        }
+      ],
+      "budget": 20,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 6,
+        "order": [
+          "prep_b",
+          "prep_a",
+          "join"
+        ]
+      }
+    },
+    {
+      "id": "dep_diamond_3",
+      "category": "dependency_ordering",
+      "initial": [
+        "start"
+      ],
+      "goal": [
+        "done"
+      ],
+      "ops": [
+        {
+          "id": "prep_a",
+          "capability": "plan.step",
+          "preconditions": [
+            "start"
+          ],
+          "add_effects": [
+            "a"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        },
+        {
+          "id": "prep_b",
+          "capability": "plan.step",
+          "preconditions": [
+            "start"
+          ],
+          "add_effects": [
+            "b"
+          ],
+          "delete_effects": [],
+          "cost": 2
+        },
+        {
+          "id": "join",
+          "capability": "plan.step",
+          "preconditions": [
+            "a",
+            "b"
+          ],
+          "add_effects": [
+            "done"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        }
+      ],
+      "budget": 20,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 4,
+        "order": [
+          "prep_a",
+          "prep_b",
+          "join"
+        ]
+      }
+    },
+    {
+      "id": "dep_diamond_4",
+      "category": "dependency_ordering",
+      "initial": [
+        "start"
+      ],
+      "goal": [
+        "done"
+      ],
+      "ops": [
+        {
+          "id": "prep_a",
+          "capability": "plan.step",
+          "preconditions": [
+            "start"
+          ],
+          "add_effects": [
+            "a"
+          ],
+          "delete_effects": [],
+          "cost": 2
+        },
+        {
+          "id": "prep_b",
+          "capability": "plan.step",
+          "preconditions": [
+            "start"
+          ],
+          "add_effects": [
+            "b"
+          ],
+          "delete_effects": [],
+          "cost": 2
+        },
+        {
+          "id": "join",
+          "capability": "plan.step",
+          "preconditions": [
+            "a",
+            "b"
+          ],
+          "add_effects": [
+            "done"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        }
+      ],
+      "budget": 20,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 5,
+        "order": [
+          "prep_a",
+          "prep_b",
+          "join"
+        ]
+      }
+    },
+    {
+      "id": "dep_diamond_5",
+      "category": "dependency_ordering",
+      "initial": [
+        "start"
+      ],
+      "goal": [
+        "done"
+      ],
+      "ops": [
+        {
+          "id": "prep_a",
+          "capability": "plan.step",
+          "preconditions": [
+            "start"
+          ],
+          "add_effects": [
+            "a"
+          ],
+          "delete_effects": [],
+          "cost": 3
+        },
+        {
+          "id": "prep_b",
+          "capability": "plan.step",
+          "preconditions": [
+            "start"
+          ],
+          "add_effects": [
+            "b"
+          ],
+          "delete_effects": [],
+          "cost": 2
+        },
+        {
+          "id": "join",
+          "capability": "plan.step",
+          "preconditions": [
+            "a",
+            "b"
+          ],
+          "add_effects": [
+            "done"
+          ],
+          "delete_effects": [],
+          "cost": 1
+        }
+      ],
+      "budget": 20,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 6,
+        "order": [
+          "prep_b",
+          "prep_a",
+          "join"
+        ]
+      }
+    },
+    {
+      "id": "alt_select_0",
+      "category": "alternative_planning",
+      "initial": [
+        "at_a"
+      ],
+      "goal": [
+        "at_z"
+      ],
+      "ops": [
+        {
+          "id": "direct_fast",
+          "capability": "plan.step",
+          "preconditions": [
+            "at_a"
+          ],
+          "add_effects": [
+            "at_z"
+          ],
+          "delete_effects": [
+            "at_a"
+          ],
+          "cost": 2
+        },
+        {
+          "id": "via_b_1",
+          "capability": "plan.step",
+          "preconditions": [
+            "at_a"
+          ],
+          "add_effects": [
+            "at_b"
+          ],
+          "delete_effects": [
+            "at_a"
+          ],
+          "cost": 2
+        },
+        {
+          "id": "via_b_2",
+          "capability": "plan.step",
+          "preconditions": [
+            "at_b"
+          ],
+          "add_effects": [
+            "at_z"
+          ],
+          "delete_effects": [
+            "at_b"
+          ],
+          "cost": 3
+        }
+      ],
+      "budget": 20,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 2,
+        "order": [
+          "direct_fast"
+        ]
+      }
+    },
+    {
+      "id": "alt_select_1",
+      "category": "alternative_planning",
+      "initial": [
+        "at_a"
+      ],
+      "goal": [
+        "at_z"
+      ],
+      "ops": [
+        {
+          "id": "direct_fast",
+          "capability": "plan.step",
+          "preconditions": [
+            "at_a"
+          ],
+          "add_effects": [
+            "at_z"
+          ],
+          "delete_effects": [
+            "at_a"
+          ],
+          "cost": 3
+        },
+        {
+          "id": "via_b_1",
+          "capability": "plan.step",
+          "preconditions": [
+            "at_a"
+          ],
+          "add_effects": [
+            "at_b"
+          ],
+          "delete_effects": [
+            "at_a"
+          ],
+          "cost": 2
+        },
+        {
+          "id": "via_b_2",
+          "capability": "plan.step",
+          "preconditions": [
+            "at_b"
+          ],
+          "add_effects": [
+            "at_z"
+          ],
+          "delete_effects": [
+            "at_b"
+          ],
+          "cost": 3
+        }
+      ],
+      "budget": 20,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 3,
+        "order": [
+          "direct_fast"
+        ]
+      }
+    },
+    {
+      "id": "alt_select_2",
+      "category": "alternative_planning",
+      "initial": [
+        "at_a"
+      ],
+      "goal": [
+        "at_z"
+      ],
+      "ops": [
+        {
+          "id": "direct_fast",
+          "capability": "plan.step",
+          "preconditions": [
+            "at_a"
+          ],
+          "add_effects": [
+            "at_z"
+          ],
+          "delete_effects": [
+            "at_a"
+          ],
+          "cost": 4
+        },
+        {
+          "id": "via_b_1",
+          "capability": "plan.step",
+          "preconditions": [
+            "at_a"
+          ],
+          "add_effects": [
+            "at_b"
+          ],
+          "delete_effects": [
+            "at_a"
+          ],
+          "cost": 2
+        },
+        {
+          "id": "via_b_2",
+          "capability": "plan.step",
+          "preconditions": [
+            "at_b"
+          ],
+          "add_effects": [
+            "at_z"
+          ],
+          "delete_effects": [
+            "at_b"
+          ],
+          "cost": 3
+        }
+      ],
+      "budget": 20,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 4,
+        "order": [
+          "direct_fast"
+        ]
+      }
+    },
+    {
+      "id": "alt_select_3",
+      "category": "alternative_planning",
+      "initial": [
+        "at_a"
+      ],
+      "goal": [
+        "at_z"
+      ],
+      "ops": [
+        {
+          "id": "direct_fast",
+          "capability": "plan.step",
+          "preconditions": [
+            "at_a"
+          ],
+          "add_effects": [
+            "at_z"
+          ],
+          "delete_effects": [
+            "at_a"
+          ],
+          "cost": 5
+        },
+        {
+          "id": "via_b_1",
+          "capability": "plan.step",
+          "preconditions": [
+            "at_a"
+          ],
+          "add_effects": [
+            "at_b"
+          ],
+          "delete_effects": [
+            "at_a"
+          ],
+          "cost": 2
+        },
+        {
+          "id": "via_b_2",
+          "capability": "plan.step",
+          "preconditions": [
+            "at_b"
+          ],
+          "add_effects": [
+            "at_z"
+          ],
+          "delete_effects": [
+            "at_b"
+          ],
+          "cost": 3
+        }
+      ],
+      "budget": 20,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 5,
+        "order": [
+          "direct_fast"
+        ]
+      }
+    },
+    {
+      "id": "alt_select_4",
+      "category": "alternative_planning",
+      "initial": [
+        "at_a"
+      ],
+      "goal": [
+        "at_z"
+      ],
+      "ops": [
+        {
+          "id": "direct_fast",
+          "capability": "plan.step",
+          "preconditions": [
+            "at_a"
+          ],
+          "add_effects": [
+            "at_z"
+          ],
+          "delete_effects": [
+            "at_a"
+          ],
+          "cost": 6
+        },
+        {
+          "id": "via_b_1",
+          "capability": "plan.step",
+          "preconditions": [
+            "at_a"
+          ],
+          "add_effects": [
+            "at_b"
+          ],
+          "delete_effects": [
+            "at_a"
+          ],
+          "cost": 2
+        },
+        {
+          "id": "via_b_2",
+          "capability": "plan.step",
+          "preconditions": [
+            "at_b"
+          ],
+          "add_effects": [
+            "at_z"
+          ],
+          "delete_effects": [
+            "at_b"
+          ],
+          "cost": 3
+        }
+      ],
+      "budget": 20,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 5,
+        "order": [
+          "via_b_1",
+          "via_b_2"
+        ]
+      }
+    },
+    {
+      "id": "alt_select_5",
+      "category": "alternative_planning",
+      "initial": [
+        "at_a"
+      ],
+      "goal": [
+        "at_z"
+      ],
+      "ops": [
+        {
+          "id": "direct_fast",
+          "capability": "plan.step",
+          "preconditions": [
+            "at_a"
+          ],
+          "add_effects": [
+            "at_z"
+          ],
+          "delete_effects": [
+            "at_a"
+          ],
+          "cost": 7
+        },
+        {
+          "id": "via_b_1",
+          "capability": "plan.step",
+          "preconditions": [
+            "at_a"
+          ],
+          "add_effects": [
+            "at_b"
+          ],
+          "delete_effects": [
+            "at_a"
+          ],
+          "cost": 2
+        },
+        {
+          "id": "via_b_2",
+          "capability": "plan.step",
+          "preconditions": [
+            "at_b"
+          ],
+          "add_effects": [
+            "at_z"
+          ],
+          "delete_effects": [
+            "at_b"
+          ],
+          "cost": 3
+        }
+      ],
+      "budget": 20,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 5,
+        "order": [
+          "via_b_1",
+          "via_b_2"
+        ]
+      }
+    },
+    {
+      "id": "constraint_dba_0",
+      "category": "constraint_satisfaction",
+      "initial": [
+        "locked",
+        "at_hall",
+        "has_coin"
+      ],
+      "goal": [
+        "inside",
+        "door_relocked"
+      ],
+      "ops": [
+        {
+          "id": "buy_key",
+          "capability": "plan.step",
+          "preconditions": [
+            "has_coin"
+          ],
+          "add_effects": [
+            "has_key"
+          ],
+          "delete_effects": [
+            "has_coin"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "unlock",
+          "capability": "plan.step",
+          "preconditions": [
+            "locked",
+            "has_key"
+          ],
+          "add_effects": [
+            "unlocked"
+          ],
+          "delete_effects": [
+            "locked"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "enter",
+          "capability": "plan.step",
+          "preconditions": [
+            "unlocked",
+            "at_hall"
+          ],
+          "add_effects": [
+            "inside"
+          ],
+          "delete_effects": [
+            "at_hall"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "relock",
+          "capability": "plan.step",
+          "preconditions": [
+            "unlocked",
+            "inside"
+          ],
+          "add_effects": [
+            "door_relocked"
+          ],
+          "delete_effects": [
+            "unlocked"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "bad_reenter",
+          "capability": "plan.step",
+          "preconditions": [
+            "inside"
+          ],
+          "add_effects": [
+            "inside"
+          ],
+          "delete_effects": [
+            "has_key"
+          ],
+          "cost": 1
+        }
+      ],
+      "budget": 15,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 4,
+        "order": [
+          "buy_key",
+          "unlock",
+          "enter",
+          "relock"
+        ]
+      }
+    },
+    {
+      "id": "constraint_dba_1",
+      "category": "constraint_satisfaction",
+      "initial": [
+        "locked",
+        "at_hall",
+        "has_coin"
+      ],
+      "goal": [
+        "inside",
+        "door_relocked"
+      ],
+      "ops": [
+        {
+          "id": "buy_key",
+          "capability": "plan.step",
+          "preconditions": [
+            "has_coin"
+          ],
+          "add_effects": [
+            "has_key"
+          ],
+          "delete_effects": [
+            "has_coin"
+          ],
+          "cost": 2
+        },
+        {
+          "id": "unlock",
+          "capability": "plan.step",
+          "preconditions": [
+            "locked",
+            "has_key"
+          ],
+          "add_effects": [
+            "unlocked"
+          ],
+          "delete_effects": [
+            "locked"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "enter",
+          "capability": "plan.step",
+          "preconditions": [
+            "unlocked",
+            "at_hall"
+          ],
+          "add_effects": [
+            "inside"
+          ],
+          "delete_effects": [
+            "at_hall"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "relock",
+          "capability": "plan.step",
+          "preconditions": [
+            "unlocked",
+            "inside"
+          ],
+          "add_effects": [
+            "door_relocked"
+          ],
+          "delete_effects": [
+            "unlocked"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "bad_reenter",
+          "capability": "plan.step",
+          "preconditions": [
+            "inside"
+          ],
+          "add_effects": [
+            "inside"
+          ],
+          "delete_effects": [
+            "has_key"
+          ],
+          "cost": 1
+        }
+      ],
+      "budget": 15,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 5,
+        "order": [
+          "buy_key",
+          "unlock",
+          "enter",
+          "relock"
+        ]
+      }
+    },
+    {
+      "id": "constraint_dba_2",
+      "category": "constraint_satisfaction",
+      "initial": [
+        "locked",
+        "at_hall",
+        "has_coin"
+      ],
+      "goal": [
+        "inside",
+        "door_relocked"
+      ],
+      "ops": [
+        {
+          "id": "buy_key",
+          "capability": "plan.step",
+          "preconditions": [
+            "has_coin"
+          ],
+          "add_effects": [
+            "has_key"
+          ],
+          "delete_effects": [
+            "has_coin"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "unlock",
+          "capability": "plan.step",
+          "preconditions": [
+            "locked",
+            "has_key"
+          ],
+          "add_effects": [
+            "unlocked"
+          ],
+          "delete_effects": [
+            "locked"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "enter",
+          "capability": "plan.step",
+          "preconditions": [
+            "unlocked",
+            "at_hall"
+          ],
+          "add_effects": [
+            "inside"
+          ],
+          "delete_effects": [
+            "at_hall"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "relock",
+          "capability": "plan.step",
+          "preconditions": [
+            "unlocked",
+            "inside"
+          ],
+          "add_effects": [
+            "door_relocked"
+          ],
+          "delete_effects": [
+            "unlocked"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "bad_reenter",
+          "capability": "plan.step",
+          "preconditions": [
+            "inside"
+          ],
+          "add_effects": [
+            "inside"
+          ],
+          "delete_effects": [
+            "has_key"
+          ],
+          "cost": 1
+        }
+      ],
+      "budget": 15,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 4,
+        "order": [
+          "buy_key",
+          "unlock",
+          "enter",
+          "relock"
+        ]
+      }
+    },
+    {
+      "id": "constraint_dba_3",
+      "category": "constraint_satisfaction",
+      "initial": [
+        "locked",
+        "at_hall",
+        "has_coin"
+      ],
+      "goal": [
+        "inside",
+        "door_relocked"
+      ],
+      "ops": [
+        {
+          "id": "buy_key",
+          "capability": "plan.step",
+          "preconditions": [
+            "has_coin"
+          ],
+          "add_effects": [
+            "has_key"
+          ],
+          "delete_effects": [
+            "has_coin"
+          ],
+          "cost": 2
+        },
+        {
+          "id": "unlock",
+          "capability": "plan.step",
+          "preconditions": [
+            "locked",
+            "has_key"
+          ],
+          "add_effects": [
+            "unlocked"
+          ],
+          "delete_effects": [
+            "locked"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "enter",
+          "capability": "plan.step",
+          "preconditions": [
+            "unlocked",
+            "at_hall"
+          ],
+          "add_effects": [
+            "inside"
+          ],
+          "delete_effects": [
+            "at_hall"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "relock",
+          "capability": "plan.step",
+          "preconditions": [
+            "unlocked",
+            "inside"
+          ],
+          "add_effects": [
+            "door_relocked"
+          ],
+          "delete_effects": [
+            "unlocked"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "bad_reenter",
+          "capability": "plan.step",
+          "preconditions": [
+            "inside"
+          ],
+          "add_effects": [
+            "inside"
+          ],
+          "delete_effects": [
+            "has_key"
+          ],
+          "cost": 1
+        }
+      ],
+      "budget": 15,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 5,
+        "order": [
+          "buy_key",
+          "unlock",
+          "enter",
+          "relock"
+        ]
+      }
+    },
+    {
+      "id": "constraint_dba_4",
+      "category": "constraint_satisfaction",
+      "initial": [
+        "locked",
+        "at_hall",
+        "has_coin"
+      ],
+      "goal": [
+        "inside",
+        "door_relocked"
+      ],
+      "ops": [
+        {
+          "id": "buy_key",
+          "capability": "plan.step",
+          "preconditions": [
+            "has_coin"
+          ],
+          "add_effects": [
+            "has_key"
+          ],
+          "delete_effects": [
+            "has_coin"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "unlock",
+          "capability": "plan.step",
+          "preconditions": [
+            "locked",
+            "has_key"
+          ],
+          "add_effects": [
+            "unlocked"
+          ],
+          "delete_effects": [
+            "locked"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "enter",
+          "capability": "plan.step",
+          "preconditions": [
+            "unlocked",
+            "at_hall"
+          ],
+          "add_effects": [
+            "inside"
+          ],
+          "delete_effects": [
+            "at_hall"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "relock",
+          "capability": "plan.step",
+          "preconditions": [
+            "unlocked",
+            "inside"
+          ],
+          "add_effects": [
+            "door_relocked"
+          ],
+          "delete_effects": [
+            "unlocked"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "bad_reenter",
+          "capability": "plan.step",
+          "preconditions": [
+            "inside"
+          ],
+          "add_effects": [
+            "inside"
+          ],
+          "delete_effects": [
+            "has_key"
+          ],
+          "cost": 1
+        }
+      ],
+      "budget": 15,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 4,
+        "order": [
+          "buy_key",
+          "unlock",
+          "enter",
+          "relock"
+        ]
+      }
+    },
+    {
+      "id": "constraint_dba_5",
+      "category": "constraint_satisfaction",
+      "initial": [
+        "locked",
+        "at_hall",
+        "has_coin"
+      ],
+      "goal": [
+        "inside",
+        "door_relocked"
+      ],
+      "ops": [
+        {
+          "id": "buy_key",
+          "capability": "plan.step",
+          "preconditions": [
+            "has_coin"
+          ],
+          "add_effects": [
+            "has_key"
+          ],
+          "delete_effects": [
+            "has_coin"
+          ],
+          "cost": 2
+        },
+        {
+          "id": "unlock",
+          "capability": "plan.step",
+          "preconditions": [
+            "locked",
+            "has_key"
+          ],
+          "add_effects": [
+            "unlocked"
+          ],
+          "delete_effects": [
+            "locked"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "enter",
+          "capability": "plan.step",
+          "preconditions": [
+            "unlocked",
+            "at_hall"
+          ],
+          "add_effects": [
+            "inside"
+          ],
+          "delete_effects": [
+            "at_hall"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "relock",
+          "capability": "plan.step",
+          "preconditions": [
+            "unlocked",
+            "inside"
+          ],
+          "add_effects": [
+            "door_relocked"
+          ],
+          "delete_effects": [
+            "unlocked"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "bad_reenter",
+          "capability": "plan.step",
+          "preconditions": [
+            "inside"
+          ],
+          "add_effects": [
+            "inside"
+          ],
+          "delete_effects": [
+            "has_key"
+          ],
+          "cost": 1
+        }
+      ],
+      "budget": 15,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 5,
+        "order": [
+          "buy_key",
+          "unlock",
+          "enter",
+          "relock"
+        ]
+      }
+    },
+    {
+      "id": "recovery_0",
+      "category": "failed_action_recovery",
+      "initial": [
+        "ready"
+      ],
+      "goal": [
+        "goal"
+      ],
+      "ops": [
+        {
+          "id": "primary",
+          "capability": "plan.step",
+          "preconditions": [
+            "ready"
+          ],
+          "add_effects": [
+            "goal"
+          ],
+          "delete_effects": [],
+          "cost": 11
+        },
+        {
+          "id": "recover_step",
+          "capability": "plan.step",
+          "preconditions": [
+            "ready"
+          ],
+          "add_effects": [
+            "safe_mode"
+          ],
+          "delete_effects": [],
+          "cost": 2
+        },
+        {
+          "id": "recover_finish",
+          "capability": "plan.step",
+          "preconditions": [
+            "safe_mode"
+          ],
+          "add_effects": [
+            "goal"
+          ],
+          "delete_effects": [],
+          "cost": 2
+        }
+      ],
+      "budget": 30,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 4,
+        "order": [
+          "recover_step",
+          "recover_finish"
+        ]
+      }
+    },
+    {
+      "id": "recovery_1",
+      "category": "failed_action_recovery",
+      "initial": [
+        "ready"
+      ],
+      "goal": [
+        "goal"
+      ],
+      "ops": [
+        {
+          "id": "primary",
+          "capability": "plan.step",
+          "preconditions": [
+            "ready"
+          ],
+          "add_effects": [
+            "goal"
+          ],
+          "delete_effects": [],
+          "cost": 21
+        },
+        {
+          "id": "recover_step",
+          "capability": "plan.step",
+          "preconditions": [
+            "ready"
+          ],
+          "add_effects": [
+            "safe_mode"
+          ],
+          "delete_effects": [],
+          "cost": 2
+        },
+        {
+          "id": "recover_finish",
+          "capability": "plan.step",
+          "preconditions": [
+            "safe_mode"
+          ],
+          "add_effects": [
+            "goal"
+          ],
+          "delete_effects": [],
+          "cost": 3
+        }
+      ],
+      "budget": 30,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 5,
+        "order": [
+          "recover_step",
+          "recover_finish"
+        ]
+      }
+    },
+    {
+      "id": "recovery_2",
+      "category": "failed_action_recovery",
+      "initial": [
+        "ready"
+      ],
+      "goal": [
+        "goal"
+      ],
+      "ops": [
+        {
+          "id": "primary",
+          "capability": "plan.step",
+          "preconditions": [
+            "ready"
+          ],
+          "add_effects": [
+            "goal"
+          ],
+          "delete_effects": [],
+          "cost": 31
+        },
+        {
+          "id": "recover_step",
+          "capability": "plan.step",
+          "preconditions": [
+            "ready"
+          ],
+          "add_effects": [
+            "safe_mode"
+          ],
+          "delete_effects": [],
+          "cost": 2
+        },
+        {
+          "id": "recover_finish",
+          "capability": "plan.step",
+          "preconditions": [
+            "safe_mode"
+          ],
+          "add_effects": [
+            "goal"
+          ],
+          "delete_effects": [],
+          "cost": 2
+        }
+      ],
+      "budget": 30,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 4,
+        "order": [
+          "recover_step",
+          "recover_finish"
+        ]
+      }
+    },
+    {
+      "id": "recovery_3",
+      "category": "failed_action_recovery",
+      "initial": [
+        "ready"
+      ],
+      "goal": [
+        "goal"
+      ],
+      "ops": [
+        {
+          "id": "primary",
+          "capability": "plan.step",
+          "preconditions": [
+            "ready"
+          ],
+          "add_effects": [
+            "goal"
+          ],
+          "delete_effects": [],
+          "cost": 41
+        },
+        {
+          "id": "recover_step",
+          "capability": "plan.step",
+          "preconditions": [
+            "ready"
+          ],
+          "add_effects": [
+            "safe_mode"
+          ],
+          "delete_effects": [],
+          "cost": 2
+        },
+        {
+          "id": "recover_finish",
+          "capability": "plan.step",
+          "preconditions": [
+            "safe_mode"
+          ],
+          "add_effects": [
+            "goal"
+          ],
+          "delete_effects": [],
+          "cost": 3
+        }
+      ],
+      "budget": 30,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 5,
+        "order": [
+          "recover_step",
+          "recover_finish"
+        ]
+      }
+    },
+    {
+      "id": "recovery_4",
+      "category": "failed_action_recovery",
+      "initial": [
+        "ready"
+      ],
+      "goal": [
+        "goal"
+      ],
+      "ops": [
+        {
+          "id": "primary",
+          "capability": "plan.step",
+          "preconditions": [
+            "ready"
+          ],
+          "add_effects": [
+            "goal"
+          ],
+          "delete_effects": [],
+          "cost": 51
+        },
+        {
+          "id": "recover_step",
+          "capability": "plan.step",
+          "preconditions": [
+            "ready"
+          ],
+          "add_effects": [
+            "safe_mode"
+          ],
+          "delete_effects": [],
+          "cost": 2
+        },
+        {
+          "id": "recover_finish",
+          "capability": "plan.step",
+          "preconditions": [
+            "safe_mode"
+          ],
+          "add_effects": [
+            "goal"
+          ],
+          "delete_effects": [],
+          "cost": 2
+        }
+      ],
+      "budget": 30,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 4,
+        "order": [
+          "recover_step",
+          "recover_finish"
+        ]
+      }
+    },
+    {
+      "id": "neg_unreachable_missing_key",
+      "category": "unreachable",
+      "initial": [
+        "locked"
+      ],
+      "goal": [
+        "open"
+      ],
+      "ops": [
+        {
+          "id": "unlock",
+          "capability": "plan.step",
+          "preconditions": [
+            "locked",
+            "key"
+          ],
+          "add_effects": [
+            "open"
+          ],
+          "delete_effects": [
+            "locked"
+          ],
+          "cost": 1
+        }
+      ],
+      "budget": 10,
+      "python_oracle": {
+        "feasible": false,
+        "reason": "unreachable"
+      }
+    },
+    {
+      "id": "neg_unreachable_cycle",
+      "category": "unreachable",
+      "initial": [
+        "a"
+      ],
+      "goal": [
+        "z"
+      ],
+      "ops": [
+        {
+          "id": "ab",
+          "capability": "plan.step",
+          "preconditions": [
+            "a"
+          ],
+          "add_effects": [
+            "b"
+          ],
+          "delete_effects": [
+            "a"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "ba",
+          "capability": "plan.step",
+          "preconditions": [
+            "b"
+          ],
+          "add_effects": [
+            "a"
+          ],
+          "delete_effects": [
+            "b"
+          ],
+          "cost": 1
+        }
+      ],
+      "budget": 10,
+      "python_oracle": {
+        "feasible": false,
+        "reason": "unreachable"
+      }
+    },
+    {
+      "id": "neg_budget_too_tight",
+      "category": "constraint_satisfaction",
+      "initial": [
+        "s0"
+      ],
+      "goal": [
+        "s3"
+      ],
+      "ops": [
+        {
+          "id": "t1",
+          "capability": "plan.step",
+          "preconditions": [
+            "s0"
+          ],
+          "add_effects": [
+            "s1"
+          ],
+          "delete_effects": [],
+          "cost": 2
+        },
+        {
+          "id": "t2",
+          "capability": "plan.step",
+          "preconditions": [
+            "s1"
+          ],
+          "add_effects": [
+            "s2"
+          ],
+          "delete_effects": [],
+          "cost": 2
+        },
+        {
+          "id": "t3",
+          "capability": "plan.step",
+          "preconditions": [
+            "s2"
+          ],
+          "add_effects": [
+            "s3"
+          ],
+          "delete_effects": [],
+          "cost": 2
+        }
+      ],
+      "budget": 5,
+      "python_oracle": {
+        "feasible": false,
+        "reason": "unreachable"
+      }
+    },
+    {
+      "id": "neg_delete_clobbers_goal",
+      "category": "constraint_satisfaction",
+      "initial": [
+        "p"
+      ],
+      "goal": [
+        "p",
+        "q"
+      ],
+      "ops": [
+        {
+          "id": "make_q_del_p",
+          "capability": "plan.step",
+          "preconditions": [
+            "p"
+          ],
+          "add_effects": [
+            "q"
+          ],
+          "delete_effects": [
+            "p"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "restore_p",
+          "capability": "plan.step",
+          "preconditions": [
+            "q"
+          ],
+          "add_effects": [
+            "p"
+          ],
+          "delete_effects": [],
+          "cost": 2
+        }
+      ],
+      "budget": 10,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 3,
+        "order": [
+          "make_q_del_p",
+          "restore_p"
+        ]
+      }
+    },
+    {
+      "id": "long_horizon_logistics_0",
+      "category": "long_horizon",
+      "initial": [
+        "truck_depot",
+        "pkg0_depot",
+        "pkg1_depot"
+      ],
+      "goal": [
+        "pkg0_site",
+        "pkg1_site"
+      ],
+      "ops": [
+        {
+          "id": "drive_to_site",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_depot"
+          ],
+          "add_effects": [
+            "truck_site"
+          ],
+          "delete_effects": [
+            "truck_depot"
+          ],
+          "cost": 2
+        },
+        {
+          "id": "drive_to_depot",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_site"
+          ],
+          "add_effects": [
+            "truck_depot"
+          ],
+          "delete_effects": [
+            "truck_site"
+          ],
+          "cost": 2
+        },
+        {
+          "id": "load_0",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_depot",
+            "pkg0_depot"
+          ],
+          "add_effects": [
+            "in_0"
+          ],
+          "delete_effects": [
+            "pkg0_depot"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "load_1",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_depot",
+            "pkg1_depot"
+          ],
+          "add_effects": [
+            "in_1"
+          ],
+          "delete_effects": [
+            "pkg1_depot"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "unload_0",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_site",
+            "in_0"
+          ],
+          "add_effects": [
+            "pkg0_site"
+          ],
+          "delete_effects": [
+            "in_0"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "unload_1",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_site",
+            "in_1"
+          ],
+          "add_effects": [
+            "pkg1_site"
+          ],
+          "delete_effects": [
+            "in_1"
+          ],
+          "cost": 1
+        }
+      ],
+      "budget": 16,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 6,
+        "order": [
+          "load_0",
+          "load_1",
+          "drive_to_site",
+          "unload_0",
+          "unload_1"
+        ]
+      }
+    },
+    {
+      "id": "long_horizon_logistics_1",
+      "category": "long_horizon",
+      "initial": [
+        "truck_depot",
+        "pkg0_depot",
+        "pkg1_depot"
+      ],
+      "goal": [
+        "pkg0_site",
+        "pkg1_site"
+      ],
+      "ops": [
+        {
+          "id": "drive_to_site",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_depot"
+          ],
+          "add_effects": [
+            "truck_site"
+          ],
+          "delete_effects": [
+            "truck_depot"
+          ],
+          "cost": 3
+        },
+        {
+          "id": "drive_to_depot",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_site"
+          ],
+          "add_effects": [
+            "truck_depot"
+          ],
+          "delete_effects": [
+            "truck_site"
+          ],
+          "cost": 2
+        },
+        {
+          "id": "load_0",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_depot",
+            "pkg0_depot"
+          ],
+          "add_effects": [
+            "in_0"
+          ],
+          "delete_effects": [
+            "pkg0_depot"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "load_1",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_depot",
+            "pkg1_depot"
+          ],
+          "add_effects": [
+            "in_1"
+          ],
+          "delete_effects": [
+            "pkg1_depot"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "unload_0",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_site",
+            "in_0"
+          ],
+          "add_effects": [
+            "pkg0_site"
+          ],
+          "delete_effects": [
+            "in_0"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "unload_1",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_site",
+            "in_1"
+          ],
+          "add_effects": [
+            "pkg1_site"
+          ],
+          "delete_effects": [
+            "in_1"
+          ],
+          "cost": 1
+        }
+      ],
+      "budget": 16,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 7,
+        "order": [
+          "load_0",
+          "load_1",
+          "drive_to_site",
+          "unload_0",
+          "unload_1"
+        ]
+      }
+    },
+    {
+      "id": "long_horizon_logistics_2",
+      "category": "long_horizon",
+      "initial": [
+        "truck_depot",
+        "pkg0_depot",
+        "pkg1_depot"
+      ],
+      "goal": [
+        "pkg0_site",
+        "pkg1_site"
+      ],
+      "ops": [
+        {
+          "id": "drive_to_site",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_depot"
+          ],
+          "add_effects": [
+            "truck_site"
+          ],
+          "delete_effects": [
+            "truck_depot"
+          ],
+          "cost": 2
+        },
+        {
+          "id": "drive_to_depot",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_site"
+          ],
+          "add_effects": [
+            "truck_depot"
+          ],
+          "delete_effects": [
+            "truck_site"
+          ],
+          "cost": 2
+        },
+        {
+          "id": "load_0",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_depot",
+            "pkg0_depot"
+          ],
+          "add_effects": [
+            "in_0"
+          ],
+          "delete_effects": [
+            "pkg0_depot"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "load_1",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_depot",
+            "pkg1_depot"
+          ],
+          "add_effects": [
+            "in_1"
+          ],
+          "delete_effects": [
+            "pkg1_depot"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "unload_0",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_site",
+            "in_0"
+          ],
+          "add_effects": [
+            "pkg0_site"
+          ],
+          "delete_effects": [
+            "in_0"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "unload_1",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_site",
+            "in_1"
+          ],
+          "add_effects": [
+            "pkg1_site"
+          ],
+          "delete_effects": [
+            "in_1"
+          ],
+          "cost": 1
+        }
+      ],
+      "budget": 16,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 6,
+        "order": [
+          "load_0",
+          "load_1",
+          "drive_to_site",
+          "unload_0",
+          "unload_1"
+        ]
+      }
+    },
+    {
+      "id": "long_horizon_logistics_3",
+      "category": "long_horizon",
+      "initial": [
+        "truck_depot",
+        "pkg0_depot",
+        "pkg1_depot"
+      ],
+      "goal": [
+        "pkg0_site",
+        "pkg1_site"
+      ],
+      "ops": [
+        {
+          "id": "drive_to_site",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_depot"
+          ],
+          "add_effects": [
+            "truck_site"
+          ],
+          "delete_effects": [
+            "truck_depot"
+          ],
+          "cost": 3
+        },
+        {
+          "id": "drive_to_depot",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_site"
+          ],
+          "add_effects": [
+            "truck_depot"
+          ],
+          "delete_effects": [
+            "truck_site"
+          ],
+          "cost": 2
+        },
+        {
+          "id": "load_0",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_depot",
+            "pkg0_depot"
+          ],
+          "add_effects": [
+            "in_0"
+          ],
+          "delete_effects": [
+            "pkg0_depot"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "load_1",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_depot",
+            "pkg1_depot"
+          ],
+          "add_effects": [
+            "in_1"
+          ],
+          "delete_effects": [
+            "pkg1_depot"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "unload_0",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_site",
+            "in_0"
+          ],
+          "add_effects": [
+            "pkg0_site"
+          ],
+          "delete_effects": [
+            "in_0"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "unload_1",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_site",
+            "in_1"
+          ],
+          "add_effects": [
+            "pkg1_site"
+          ],
+          "delete_effects": [
+            "in_1"
+          ],
+          "cost": 1
+        }
+      ],
+      "budget": 16,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 7,
+        "order": [
+          "load_0",
+          "load_1",
+          "drive_to_site",
+          "unload_0",
+          "unload_1"
+        ]
+      }
+    },
+    {
+      "id": "long_horizon_logistics_4",
+      "category": "long_horizon",
+      "initial": [
+        "truck_depot",
+        "pkg0_depot",
+        "pkg1_depot"
+      ],
+      "goal": [
+        "pkg0_site",
+        "pkg1_site"
+      ],
+      "ops": [
+        {
+          "id": "drive_to_site",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_depot"
+          ],
+          "add_effects": [
+            "truck_site"
+          ],
+          "delete_effects": [
+            "truck_depot"
+          ],
+          "cost": 2
+        },
+        {
+          "id": "drive_to_depot",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_site"
+          ],
+          "add_effects": [
+            "truck_depot"
+          ],
+          "delete_effects": [
+            "truck_site"
+          ],
+          "cost": 2
+        },
+        {
+          "id": "load_0",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_depot",
+            "pkg0_depot"
+          ],
+          "add_effects": [
+            "in_0"
+          ],
+          "delete_effects": [
+            "pkg0_depot"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "load_1",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_depot",
+            "pkg1_depot"
+          ],
+          "add_effects": [
+            "in_1"
+          ],
+          "delete_effects": [
+            "pkg1_depot"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "unload_0",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_site",
+            "in_0"
+          ],
+          "add_effects": [
+            "pkg0_site"
+          ],
+          "delete_effects": [
+            "in_0"
+          ],
+          "cost": 1
+        },
+        {
+          "id": "unload_1",
+          "capability": "plan.step",
+          "preconditions": [
+            "truck_site",
+            "in_1"
+          ],
+          "add_effects": [
+            "pkg1_site"
+          ],
+          "delete_effects": [
+            "in_1"
+          ],
+          "cost": 1
+        }
+      ],
+      "budget": 16,
+      "python_oracle": {
+        "feasible": true,
+        "cost": 6,
+        "order": [
+          "load_0",
+          "load_1",
+          "drive_to_site",
+          "unload_0",
+          "unload_1"
+        ]
+      }
+    }
+  ]
+}

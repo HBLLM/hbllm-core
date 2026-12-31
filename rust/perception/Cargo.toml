@@ -12,8 +12,8 @@ crate-type = ["cdylib", "rlib"]
 # Python bindings
 pyo3 = { version = "0.25", features = ["abi3-py311"], optional = true }
 
-# ONNX Runtime
-ort = { version = "2.0.0-rc.9", features = ["load-dynamic", "ndarray"] }
+# ONNX Runtime (dynamic loading only: zero build-time download, zero OpenSSL/native-tls/ureq)
+ort = { version = "2.0.0-rc.9", default-features = false, features = ["std", "api-24", "load-dynamic", "ndarray"] }
 
 # Image processing (pure Rust, no system deps)
 image = { version = "0.25.0", default-features = false, features = ["png", "jpeg"] }
