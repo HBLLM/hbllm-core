@@ -2072,14 +2072,29 @@ fn now_ms() -> u64 {
 }
 
 fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(), String> {
+    const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
+    const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+    const MAX_HEADER_COUNT: usize = 128;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
+
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut request_line = String::new();
-    if reader
+    let req_n = reader
+        .by_ref()
+        .take((MAX_REQUEST_LINE_BYTES + 1) as u64)
         .read_line(&mut request_line)
-        .map_err(|e| e.to_string())?
-        == 0
-    {
+        .map_err(|e| e.to_string())?;
+    if req_n == 0 {
         return Ok(());
+    }
+    if req_n > MAX_REQUEST_LINE_BYTES {
+        return write_json(
+            &mut stream,
+            414,
+            "URI Too Long",
+            &serde_json::json!({"error": "request line exceeds limit"}),
+        );
     }
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
@@ -2096,26 +2111,71 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
         Some((p, q)) => (p, Some(q)),
         None => (raw_target, None),
     };
+    let path_lo = path.to_ascii_lowercase();
+    if path.contains('\0')
+        || path.contains('\\')
+        || path_lo.contains("%2e%2e")
+        || path_lo.contains("%5c")
+        || path.split('/').any(|seg| seg == "..")
+    {
+        return write_json(
+            &mut stream,
+            400,
+            "Bad Request",
+            &serde_json::json!({"error": "unsafe request path"}),
+        );
+    }
 
     let mut content_length = 0usize;
+    let mut seen_content_length: Option<usize> = None;
     let mut bearer: Option<String> = None;
     let mut upgrade_hdr: Option<String> = None;
     let mut ws_key: Option<String> = None;
     let mut content_type_hdr: Option<String> = None;
+    let mut header_count = 0usize;
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+        let hn = reader
+            .by_ref()
+            .take((MAX_HEADER_LINE_BYTES + 1) as u64)
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?;
+        if hn == 0 {
             break;
+        }
+        if hn > MAX_HEADER_LINE_BYTES {
+            return write_json(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                &serde_json::json!({"error": "header line exceeds limit"}),
+            );
         }
         let trimmed = line.trim_end();
         if trimmed.is_empty() {
             break;
         }
+        header_count += 1;
+        if header_count > MAX_HEADER_COUNT {
+            return write_json(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                &serde_json::json!({"error": "too many request headers"}),
+            );
+        }
         if let Some((k, v)) = trimmed.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
             let val = v.trim();
-            if kl == "content-length" {
-                content_length = match val.parse::<usize>() {
+            if kl == "transfer-encoding" {
+                return write_json(
+                    &mut stream,
+                    501,
+                    "Not Implemented",
+                    &serde_json::json!({"error": "transfer-encoding not supported"}),
+                );
+            } else if kl == "content-length" {
+                let parsed = match val.parse::<usize>() {
                     Ok(n) => n,
                     Err(_) => {
                         return write_json(
@@ -2126,6 +2186,18 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                         );
                     }
                 };
+                if let Some(prev) = seen_content_length {
+                    if prev != parsed {
+                        return write_json(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &serde_json::json!({"error": "conflicting content-length headers"}),
+                        );
+                    }
+                }
+                seen_content_length = Some(parsed);
+                content_length = parsed;
             } else if kl == "content-type" {
                 content_type_hdr = Some(val.to_string());
             } else if kl == "authorization" {

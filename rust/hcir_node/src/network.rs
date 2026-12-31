@@ -44,6 +44,9 @@ pub enum SignalingState {
     Closed,
 }
 
+/// Bounded ceiling on live WebRTC signaling sessions tracked per `FederationNode`.
+pub const MAX_SIGNALING_SESSIONS: usize = 1024;
+
 /// Bounded, deduplicating federation router enforcing scope narrowing on every hop.
 pub struct FederationNode {
     peer_id: String,
@@ -111,6 +114,19 @@ impl FederationNode {
         session_id: &str,
         next: SignalingState,
     ) -> Result<SignalingState, String> {
+        if !self.signaling.contains_key(session_id)
+            && self.signaling.len() >= MAX_SIGNALING_SESSIONS
+        {
+            if let Some(evict) = self
+                .signaling
+                .iter()
+                .find_map(|(k, v)| (*v == SignalingState::Closed).then(|| k.clone()))
+            {
+                self.signaling.remove(&evict);
+            } else {
+                return Err("signaling session limit reached".to_string());
+            }
+        }
         let cur = self
             .signaling
             .get(session_id)

@@ -2562,46 +2562,80 @@ pub fn dispatch_catalog_http_real_with_content_type(
         ("POST", "/v1/synapse/webrtc/offer") => {
             let sid = extract_str(&payload, &["session_id"]).unwrap_or("default-rtc");
             let op = extract_str(&payload, &["op"]).unwrap_or("offer");
+            // Injective tenant+workspace scoping prevents cross-tenant signaling collisions.
+            let scoped_sid = format!(
+                "{}:{}:{}:{}:{}",
+                key.tenant_id.len(),
+                key.tenant_id,
+                key.workspace_id.len(),
+                key.workspace_id,
+                sid
+            );
+            let err_reply = |e: String| {
+                if e.contains("limit reached") {
+                    HttpReply::json(429, "Too Many Requests", &serde_json::json!({"error": e}))
+                } else {
+                    HttpReply::json(409, "Conflict", &serde_json::json!({"error": e}))
+                }
+            };
             let mut fed = state.federation.lock().unwrap_or_else(|e| e.into_inner());
             match op {
-                "answer" => match fed
-                    .signaling_transition(sid, crate::network::SignalingState::AnswerReceived)
-                {
+                "answer" => match fed.signaling_transition(
+                    &scoped_sid,
+                    crate::network::SignalingState::AnswerReceived,
+                ) {
                     Ok(st) => HttpReply::json(
                         200,
                         "OK",
                         &serde_json::json!({"session_id": sid, "state": st, "transport_mode": "loopback_controlled"}),
                     ),
-                    Err(e) => HttpReply::json(409, "Conflict", &serde_json::json!({"error": e})),
+                    Err(e) => err_reply(e),
                 },
                 "connect" => match fed
-                    .signaling_transition(sid, crate::network::SignalingState::Connected)
+                    .signaling_transition(&scoped_sid, crate::network::SignalingState::Connected)
                 {
                     Ok(st) => HttpReply::json(
                         200,
                         "OK",
                         &serde_json::json!({"session_id": sid, "state": st, "transport_mode": "loopback_controlled"}),
                     ),
-                    Err(e) => HttpReply::json(409, "Conflict", &serde_json::json!({"error": e})),
+                    Err(e) => err_reply(e),
                 },
                 "close" => match fed
-                    .signaling_transition(sid, crate::network::SignalingState::Closed)
+                    .signaling_transition(&scoped_sid, crate::network::SignalingState::Closed)
                 {
                     Ok(st) => HttpReply::json(
                         200,
                         "OK",
                         &serde_json::json!({"session_id": sid, "state": st}),
                     ),
-                    Err(e) => HttpReply::json(409, "Conflict", &serde_json::json!({"error": e})),
+                    Err(e) => err_reply(e),
                 },
                 "loopback_transfer" => {
                     let offer = extract_str(&payload, &["offer_sdp", "sdp"]).unwrap_or("");
                     let answer = extract_str(&payload, &["answer_sdp"]).unwrap_or("");
                     let data = extract_str(&payload, &["payload"]).unwrap_or("");
-                    match fed.negotiate_loopback(sid, offer, answer, data.as_bytes()) {
-                        Ok(res) => HttpReply::json(200, "OK", &res),
+                    match fed.negotiate_loopback(&scoped_sid, offer, answer, data.as_bytes()) {
+                        Ok(mut res) => {
+                            if let Some(obj) = res.as_object_mut() {
+                                obj.insert("session_id".to_string(), serde_json::json!(sid));
+                            }
+                            HttpReply::json(200, "OK", &res)
+                        }
                         Err(e) => {
-                            HttpReply::json(400, "Bad Request", &serde_json::json!({"error": e}))
+                            if e.contains("limit reached") {
+                                HttpReply::json(
+                                    429,
+                                    "Too Many Requests",
+                                    &serde_json::json!({"error": e}),
+                                )
+                            } else {
+                                HttpReply::json(
+                                    400,
+                                    "Bad Request",
+                                    &serde_json::json!({"error": e}),
+                                )
+                            }
                         }
                     }
                 }
@@ -2610,14 +2644,15 @@ pub fn dispatch_catalog_http_real_with_content_type(
                     "Not Implemented",
                     &serde_json::json!({"error": "external ICE/TURN WebRTC provider unavailable", "status": "unavailable_provider"}),
                 ),
-                _ => match fed.signaling_transition(sid, crate::network::SignalingState::OfferSent)
+                _ => match fed
+                    .signaling_transition(&scoped_sid, crate::network::SignalingState::OfferSent)
                 {
                     Ok(st) => HttpReply::json(
                         200,
                         "OK",
                         &serde_json::json!({"session_id": sid, "state": st, "transport_mode": "loopback_controlled"}),
                     ),
-                    Err(e) => HttpReply::json(409, "Conflict", &serde_json::json!({"error": e})),
+                    Err(e) => err_reply(e),
                 },
             }
         }
