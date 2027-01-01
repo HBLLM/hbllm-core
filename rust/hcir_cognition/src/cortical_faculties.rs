@@ -125,12 +125,20 @@ impl AccConflictMonitor {
     }
 }
 
-/// Empirical hazard tracker storing Beta posteriors per feature and decaying cell risks.
+/// Single canonical Pattern-D guard shared by `RemoteCausalTracker` and `TransitionKnowledgeBase`:
+/// only verified remote mechanisms that are neither avatar features nor walkable terrain
+/// may enter `actuator_features`.
+pub fn is_valid_remote_mechanism(is_remote: bool, is_avatar: bool, is_walkable: bool) -> bool {
+    is_remote && !is_avatar && !is_walkable
+}
+
+/// Empirical hazard tracker reusing [`crate::planning::DirichletRiskPosterior`] per feature
+/// and decaying cell risks (zero duplicate Beta-Dirichlet arithmetic).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HazardTracker {
     prior_safe: f64,
     prior_lethal: f64,
-    feature_counts: BTreeMap<String, (f64, f64)>,
+    feature_counts: BTreeMap<String, crate::planning::DirichletRiskPosterior>,
     cell_risk: BTreeMap<(i32, i32), f64>,
     decay_factor: f64,
 }
@@ -156,23 +164,25 @@ impl HazardTracker {
         let entry = self
             .feature_counts
             .entry(feature.to_string())
-            .or_insert((self.prior_safe, self.prior_lethal));
+            .or_insert_with(|| {
+                crate::planning::DirichletRiskPosterior::new(self.prior_safe, self.prior_lethal)
+                    .unwrap_or(crate::planning::DirichletRiskPosterior {
+                        alpha_safe: 1.0,
+                        alpha_lethal: 0.25,
+                    })
+            });
+        let _ = entry.observe_outcome(lethal, 1.0);
         if lethal {
-            entry.1 += 1.0;
             let prev = self.cell_risk.get(&cell).copied().unwrap_or(0.0);
             self.cell_risk.insert(cell, (prev + 0.75).clamp(0.0, 1.0));
-        } else {
-            entry.0 += 1.0;
         }
     }
 
     pub fn feature_risk(&self, feature: &str) -> f64 {
-        let (safe, lethal) = self
-            .feature_counts
+        self.feature_counts
             .get(feature)
-            .copied()
-            .unwrap_or((self.prior_safe, self.prior_lethal));
-        lethal / (safe + lethal)
+            .map(crate::planning::DirichletRiskPosterior::posterior_lethal_prob)
+            .unwrap_or_else(|| self.prior_lethal / (self.prior_safe + self.prior_lethal))
     }
 
     pub fn cell_risk(&self, cell: (i32, i32)) -> f64 {
@@ -279,10 +289,11 @@ impl RemoteCausalTracker {
         is_remote: bool,
         body_schema: &BodySchema,
     ) -> bool {
-        if !is_remote
-            || body_schema.is_avatar_feature(premise_feature)
-            || body_schema.is_walkable(premise_feature)
-        {
+        if !is_valid_remote_mechanism(
+            is_remote,
+            body_schema.is_avatar_feature(premise_feature),
+            body_schema.is_walkable(premise_feature),
+        ) {
             return false;
         }
         self.actuator_features.insert(premise_feature.to_string());

@@ -20,7 +20,13 @@ impl ToolHandler for EchoTool {
 
 #[test]
 fn w4_action_risk_classifier_confirmation_gate_and_idempotent_transport() {
-    let clf = ActionRiskClassifier::default();
+    let clf = ActionRiskClassifier::new(
+        BTreeMap::from([
+            ("thermostat.set_temp".to_string(), 2),
+            ("lock.unlock".to_string(), 3),
+        ]),
+        1,
+    );
     assert_eq!(clf.classify("read.file", 12).tier, 0);
     assert!(clf.classify("read.file", 12).auto_approve);
     // Night-hour escalation: Tier 2 thermostat escalates to Tier 3 at 23:00.

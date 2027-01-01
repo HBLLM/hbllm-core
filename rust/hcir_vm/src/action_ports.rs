@@ -32,6 +32,8 @@ impl Default for ActionRiskClassifier {
 
 impl ActionRiskClassifier {
     pub fn new(custom_overrides: BTreeMap<String, u8>, auto_approve_tier: u8) -> Self {
+        // Strictly domain-agnostic universal defaults (`AGENTS.md` Rule 1.7);
+        // domain/device-specific tiers belong in caller/plugin `custom_overrides`.
         let defaults = [
             ("read", 0u8),
             ("query", 0),
@@ -40,15 +42,7 @@ impl ActionRiskClassifier {
             ("get", 0),
             ("status", 0),
             ("check", 0),
-            ("light.on", 1),
-            ("light.off", 1),
-            ("volume.set", 1),
-            ("notification.send", 1),
-            ("thermostat.set_temp", 2),
-            ("blinds.open", 2),
             ("file.create", 2),
-            ("lock.unlock", 3),
-            ("lock.lock", 3),
             ("file.delete", 3),
             ("shell.execute", 3),
             ("system.shutdown", 3),

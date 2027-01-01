@@ -4,12 +4,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hbllm_hcir_codec::LanguageProfileDoc;
+use hbllm_hcir_codec::{LanguageProfileDoc, LexicalIndex, LexicalSenseEntry};
 use hbllm_hcir_cognition::{
     analyze_disagreement, extract_declarative_clauses, forward_chain_deduction,
     rank_abductive_candidates, AbductiveCandidate, BayesianOddsUpdater, DiscourseStructure,
-    EvidenceBundle, EvidenceItem, HornRule, MultilingualLexiconIndex, NavigatorTaskMode,
-    PredictorOutput,
+    EvidenceBundle, EvidenceItem, HornRule, NavigatorTaskMode, PredictorOutput,
 };
 
 #[test]
@@ -141,18 +140,56 @@ fn w4_discourse_multilingual_lexicon_and_profile_clause_extraction() {
     assert!(disc.salience_of("pump_a") < disc.salience_of("valve_b"));
     assert_eq!(disc.turn_index(), 2);
 
-    let mut lex = MultilingualLexiconIndex::new();
-    lex.bind_form("en", "pump", "c_pump");
-    lex.bind_form("si", "පොම්පය", "c_pump");
-    lex.bind_form("ta", "பம்ப்", "c_pump");
-    lex.bind_hypernym("c_pump", "c_machine");
-    lex.bind_hypernym("c_machine", "c_device");
-    lex.bind_hypernym("c_device", "c_pump"); // cycle guard
-    assert_eq!(lex.lookup("si", "පොම්පය"), vec!["c_pump"]);
-    assert_eq!(lex.lookup("ta", "பம்ப்"), vec!["c_pump"]);
+    let mut lex = LexicalIndex::new();
+    lex.try_insert_sense(LexicalSenseEntry {
+        language_tag: "en".into(),
+        surface_normalized: "pump".into(),
+        sense_id: "s_en_pump".into(),
+        symbol_id: "c_pump".into(),
+        hypernyms: vec!["s_machine".into()],
+        ..Default::default()
+    })
+    .unwrap();
+    lex.try_insert_sense(LexicalSenseEntry {
+        language_tag: "en".into(),
+        surface_normalized: "machine".into(),
+        sense_id: "s_machine".into(),
+        symbol_id: "c_machine".into(),
+        hypernyms: vec!["s_device".into()],
+        ..Default::default()
+    })
+    .unwrap();
+    lex.try_insert_sense(LexicalSenseEntry {
+        language_tag: "en".into(),
+        surface_normalized: "device".into(),
+        sense_id: "s_device".into(),
+        symbol_id: "c_device".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    lex.try_insert_sense(LexicalSenseEntry {
+        language_tag: "si".into(),
+        surface_normalized: "පොම්පය".into(),
+        sense_id: "s_si_pump".into(),
+        symbol_id: "c_pump".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    lex.try_insert_sense(LexicalSenseEntry {
+        language_tag: "ta".into(),
+        surface_normalized: "பம்ப்".into(),
+        sense_id: "s_ta_pump".into(),
+        symbol_id: "c_pump".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    // Canonical LexicalIndex rejects hypernym cycles fail-closed.
+    assert!(lex.add_hypernym("s_device", "s_en_pump").is_err());
+    assert_eq!(lex.lookup_senses("si", "පොම්පය")[0].symbol_id, "c_pump");
+    assert_eq!(lex.lookup_senses("ta", "பம்ப்")[0].symbol_id, "c_pump");
     assert_eq!(
-        lex.hypernym_closure("c_pump"),
-        BTreeSet::from(["c_machine".to_string(), "c_device".to_string()])
+        lex.hypernym_closure("s_en_pump"),
+        BTreeSet::from(["s_machine".to_string(), "s_device".to_string()])
     );
 
     // Load bundled declarative profile from rust/assets/language_profiles/.

@@ -31,7 +31,8 @@ fn w5_declarative_tamil_adposition_synonym_and_language_runtime() {
     let facts =
         rt.ingest_declarative_text("Valve controls pressure.", en, &[("controls", "controls")]);
     assert_eq!(facts.len(), 1);
-    assert!(rt.discourse.salience_of("pressure") > 0.0);
+    assert!(rt.dialogue.discourse.salience_of("pressure") > 0.0);
+    assert_eq!(rt.dialogue.salient_referent(), Some("pressure"));
 }
 
 #[test]

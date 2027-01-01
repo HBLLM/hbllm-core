@@ -894,6 +894,10 @@ pub struct NodeServerState {
     pub max_inflight_proposals: usize,
     pub proposal_idem_cache: Mutex<crate::cognition_api::ProposalIdemCache>,
     pub language_pack: Option<Arc<crate::language_pack::LanguagePackStore>>,
+    pub language_profiles: &'static BTreeMap<String, hbllm_hcir_codec::LanguageProfileDoc>,
+    pub peer_breakers: Mutex<BTreeMap<String, crate::network_core::CircuitBreaker>>,
+    pub network_registry: Mutex<crate::network_core::NetworkCapabilityRegistry>,
+    pub outbound_http_policy: crate::network_core::OutboundHttpPolicy,
     seq_counter: AtomicU64,
 }
 
@@ -965,8 +969,40 @@ impl NodeServerState {
                 .unwrap_or(16),
             proposal_idem_cache: Mutex::new(crate::cognition_api::ProposalIdemCache::default()),
             language_pack,
+            language_profiles: hbllm_hcir_codec::LanguageProfileDoc::builtin_profiles(),
+            peer_breakers: Mutex::new(BTreeMap::new()),
+            network_registry: Mutex::new(crate::network_core::NetworkCapabilityRegistry::new(60.0)),
+            outbound_http_policy: crate::network_core::OutboundHttpPolicy::default(),
             seq_counter: AtomicU64::new(1),
         })
+    }
+
+    /// Gate an outbound peer call through the per-peer [`crate::network_core::CircuitBreaker`].
+    /// Returns `Some(generation)` when admitted, `None` when the circuit is open or saturated.
+    pub fn allow_peer_request(&self, peer_id: &str, now_sec: f64) -> Option<u64> {
+        let mut map = self.peer_breakers.lock().unwrap_or_else(|e| e.into_inner());
+        let breaker = map.entry(peer_id.to_string()).or_insert_with(|| {
+            crate::network_core::CircuitBreaker::new(peer_id, 3, 5.0, 60.0, 1)
+                .expect("valid default circuit breaker parameters")
+        });
+        breaker.allow_request(now_sec)
+    }
+
+    /// Record the outcome of an outbound peer call against its generation-fenced circuit breaker.
+    pub fn record_peer_outcome(&self, peer_id: &str, gen: u64, ok: bool, now_sec: f64) {
+        let mut map = self.peer_breakers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(breaker) = map.get_mut(peer_id) {
+            if ok {
+                breaker.record_success(gen);
+            } else {
+                breaker.record_failure(gen, now_sec);
+            }
+        }
+    }
+
+    /// Authorize an outbound URL against the fail-closed [`crate::network_core::OutboundHttpPolicy`].
+    pub fn authorize_outbound_url(&self, raw_url: &str) -> Result<String, &'static str> {
+        self.outbound_http_policy.authorize_url(raw_url)
     }
 
     pub fn new(auth: AuthService, docs: AtomicDocumentStore, data_dir: std::path::PathBuf) -> Self {

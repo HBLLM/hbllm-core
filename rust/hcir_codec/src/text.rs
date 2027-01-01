@@ -1044,6 +1044,32 @@ impl LexicalIndex {
         Ok(())
     }
 
+    /// Return the transitive hypernym closure of `sense_id` with cycle guarding.
+    pub fn hypernym_closure(&self, sense_id: &str) -> BTreeSet<String> {
+        let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for list in self.entries.values() {
+            for e in list {
+                let slot = adj.entry(e.sense_id.as_str()).or_default();
+                for h in &e.hypernyms {
+                    slot.push(h.as_str());
+                }
+            }
+        }
+        let mut out = BTreeSet::new();
+        let mut stack: Vec<&str> = adj.get(sense_id).cloned().unwrap_or_default();
+        while let Some(cur) = stack.pop() {
+            if cur == sense_id || !out.insert(cur.to_string()) {
+                continue;
+            }
+            if let Some(parents) = adj.get(cur) {
+                for &p in parents {
+                    stack.push(p);
+                }
+            }
+        }
+        out
+    }
+
     /// Lookup senses matching a pronunciation key within `language_tag` (zero English pivot).
     pub fn lookup_by_pronunciation(
         &self,

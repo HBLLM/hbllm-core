@@ -420,6 +420,67 @@ impl CorticalPipeline {
             proposed_ops,
         })
     }
+
+    /// Execute the full 5-stage active inference cycle paired with the named
+    /// cortical faculty ALUs (`AGENTS.md` §2) and ensemble disagreement analysis
+    /// (`predictive_reality.py`), preserving pure stage outputs (zero direct graph mutations).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_cycle_with_faculties(
+        &self,
+        input: &CorticalInput,
+        vision: &mut VisionPipeline,
+        world: &mut WorldModel,
+        reasoning: &ReasoningEngine,
+        budget: &mut ScopedBudgetEnforcer,
+        faculties: &mut CorticalFaculties,
+        predictor_outputs: &BTreeMap<String, crate::reasoning_ops::PredictorOutput>,
+    ) -> Result<
+        (
+            CorticalCycleResult,
+            crate::reasoning_ops::DisagreementReport,
+        ),
+        &'static str,
+    > {
+        let cycle = self.run_cycle(input, vision, world, reasoning, budget)?;
+        let _acc_conflict = faculties
+            .acc_conflict_monitor
+            .observe_error(cycle.assimilation.prediction_error);
+        for &cell in &cycle.assimilation.hazard_barriers {
+            faculties.hazard_tracker.observe_outcome(
+                "dynamic_hazard",
+                (cell.0 as i32, cell.1 as i32),
+                true,
+            );
+        }
+        let _ = faculties.prediction_budget.consume(1);
+        let _ = faculties.budget_governor.try_spend(1, false);
+        let disagreement = crate::reasoning_ops::analyze_disagreement(predictor_outputs);
+        Ok((cycle, disagreement))
+    }
+}
+
+/// Named cortical faculty ALU state bundle matching `AGENTS.md` §2 (zero ad-hoc engine attributes).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CorticalFaculties {
+    pub body_schema: crate::cortical_faculties::BodySchema,
+    pub acc_conflict_monitor: crate::cortical_faculties::AccConflictMonitor,
+    pub hazard_tracker: crate::cortical_faculties::HazardTracker,
+    pub budget_governor: crate::cortical_faculties::BudgetGovernor,
+    pub prediction_budget: crate::cortical_faculties::PredictionBudget,
+    pub remote_causal: crate::cortical_faculties::RemoteCausalTracker,
+}
+
+impl Default for CorticalFaculties {
+    fn default() -> Self {
+        Self {
+            body_schema: crate::cortical_faculties::BodySchema::new(),
+            acc_conflict_monitor: crate::cortical_faculties::AccConflictMonitor::new(0.3, 0.5),
+            hazard_tracker: crate::cortical_faculties::HazardTracker::default(),
+            budget_governor: crate::cortical_faculties::BudgetGovernor::new(1000, 100),
+            prediction_budget: crate::cortical_faculties::PredictionBudget::new(64),
+            remote_causal: crate::cortical_faculties::RemoteCausalTracker::new(),
+        }
+    }
 }
 
 // ── Pattern D: TransitionKnowledgeBase, HabenularIOR, & SubgoalStack ────────
@@ -478,15 +539,16 @@ impl TransitionKnowledgeBase {
         (hit + 1.0) / (total as f64 + k)
     }
 
-    /// Admit a hypothesis strictly enforcing Pattern D:
+    /// Admit a hypothesis strictly enforcing Pattern D via the single canonical guard:
     /// ONLY verified `RemoteMechanism` features that are neither avatar nor walkable
     /// may enter `actuator_features`.
     pub fn admit_hypothesis(&mut self, hyp: &TransitionHypothesis) -> bool {
-        if !hyp.verified || hyp.hypothesis_type != HypothesisType::RemoteMechanism {
-            return false;
-        }
-        if self.avatar_features.contains(&hyp.premise_feature)
-            || self.walkable_features.contains(&hyp.premise_feature)
+        if !hyp.verified
+            || !crate::cortical_faculties::is_valid_remote_mechanism(
+                hyp.hypothesis_type == HypothesisType::RemoteMechanism,
+                self.avatar_features.contains(&hyp.premise_feature),
+                self.walkable_features.contains(&hyp.premise_feature),
+            )
         {
             return false;
         }

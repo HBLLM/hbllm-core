@@ -1584,7 +1584,7 @@ reports/m1-m5-finalization/migration_check.json,1b6a0e621b8b2998d845f5a84518dc2c
 reports/m1-m5-finalization/multimodal-validation.md,8a55772df2205d8fd398952d209ce3c1abbdd902,docs,docs,false,post_audit_addition,git_ls_files_inventory,INVENTORIED,,,
 reports/m1-m5-finalization/oci-validation.md,5c679e8d122301a9359e4e84130aa0f41c323d29,docs,docs,false,post_audit_addition,git_ls_files_inventory,INVENTORIED,,,
 reports/m1-m5-finalization/parity_report.json,ac2e0272e5b436ebae1f01dfad060d86101de4a9,docs,docs,false,post_audit_addition,git_ls_files_inventory,INVENTORIED,,,
-reports/m1-m5-finalization/python-rust-coverage.tsv,552035c485ad281913f2d451ecf4fc41e4658796,docs,docs,false,post_audit_addition,git_ls_files_inventory,INVENTORIED,,,
+reports/m1-m5-finalization/python-rust-coverage.tsv,353aac7a6fa3230fa904dba43bb04f379ea2ceb7,docs,docs,false,post_audit_addition,git_ls_files_inventory,INVENTORIED,,,
 reports/m1-m5-finalization/route-approval-register.tsv,a20e330509d623e530110f97c247d57233d11f12,docs,docs,false,post_audit_addition,git_ls_files_inventory,INVENTORIED,,,
 reports/migration-current/capability_closure_84.tsv,ec4801d7f2df1c9817745345db56dda548199f37,report,migration_audit,false,additive_migration_closure_report,git_ls_files_inventory,INVENTORIED,,,
 reports/migration-current/discovery_summary_51680.tsv,d70bd5dd90384869615f0264fe73d82b9f5d7d62,report,migration_audit,false,additive_migration_closure_report,git_ls_files_inventory,INVENTORIED,,,
@@ -1755,11 +1755,11 @@ rust/hcir_codec/src/bytecode.rs,2ad161ddfdf0536ccf322eb35bccbea697ffe6c3,rust_so
 rust/hcir_codec/src/hcir_ir.rs,1078421b03cb76815bdc8d69f63fc808c5127d4b,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 2 M2/R1 tracked addition
 rust/hcir_codec/src/lib.rs,c16fb67fe512ebfef2dccd19ede2812a7ec2aaa3,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_codec/src/package.rs,583b14d24abd27a1c73b6a469ab0b3f8c8192f23,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
-rust/hcir_codec/src/profile_doc.rs,8ec80e8326866c31412f7c4acfa2a2ca79c6ded9,code,core,true,core implementation,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_codec/src/profile_doc.rs,c04930e783a3cdee383b5963f4f045d8571037bc,code,core,true,core implementation,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_codec/src/seed.rs,54c615aefcb38c55dd8ff70869fb301c6019593a,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_codec/src/skill_installer.rs,3dcf196526a2872718870b0b5100ba5efbeb0550,code,core,true,core implementation,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_codec/src/skill_md.rs,95157f67fd8d3805602f3c019c4b645ad23e4773,code,core,true,core implementation,git_ls_files_inventory,INVENTORIED,,,
-rust/hcir_codec/src/text.rs,2772d7657047885d896754c0d53f29232487715c,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_codec/src/text.rs,6874b4ad13dc6ed12ff56bf2edbd4c47c0f65dd5,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_codec/src/uscr.rs,7447459d5dfff09fc93e34d80a9b27d0c701ab45,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 2 M2/R1 tracked addition
 rust/hcir_codec/src/value.rs,9ba573ca4e13be3e95a2b2a83778fc8bb8213500,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_codec/src/yaml.rs,f9e73891a23a25d0129927ce88f448f3c2d09b27,rust,hcir_codec,false,post_audit_addition,git_ls_files_inventory,INVENTORIED,,,
@@ -1774,24 +1774,25 @@ rust/hcir_codec/tests/w2_hbpkg_parity.rs,18fe2d75bd8ec7d105b84131cacf691876fa2f9
 rust/hcir_codec/tests/w4_skill_installer_parity.rs,7be94a0cebdb0c14db727e1cb07edffbf87b9cd2,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/Cargo.toml,4e853082658ea62de4b0d75260aabc966a507be1,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/scripts/generate_planning_40_episodes.py,16ddf0ba491ccafa45def5e89b373d407e036a4e,rust,hcir_cognition,false,post_audit_addition,git_ls_files_inventory,INVENTORIED,,,
-rust/hcir_cognition/src/cortical.rs,908d63a4620c50940c67357b86e5d13f53c81d20,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Pure-Rust closure pass tracked addition
-rust/hcir_cognition/src/cortical_faculties.rs,59bc67f900e28ed3f54fdd6463188d2f346f5c83,code,core,true,core implementation,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_cognition/src/cortical.rs,a78542ab4a82a36fa4a7eadc3948fe6c15c4e4b9,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Pure-Rust closure pass tracked addition
+rust/hcir_cognition/src/cortical_faculties.rs,2e14a3f9571fd46b57c9d86c565a3ddafd8d84c8,code,core,true,core implementation,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/src/experiments.rs,a1d2e95067d24363fabe505d5c36f00f766ded7f,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 4 M4/R3 tracked addition
-rust/hcir_cognition/src/fuzzy.rs,58b651e502018477f3f743f0a34859b65fc894e6,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_cognition/src/fuzzy.rs,4e6e8ba3507bfa369f375a70f80a63eb510e5f79,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/src/general_learner.rs,39a56557092d87d46d9ddcd0ad1eee56c30c9f6e,rust,hcir_cognition,false,post_audit_addition,git_ls_files_inventory,INVENTORIED,,,
-rust/hcir_cognition/src/grounding_core.rs,8d9cdb47e7c5d250f277135a3a08439faba671fe,code,core,true,core implementation,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_cognition/src/grounding_core.rs,243767e4fcb4f355ebede993256f8b26dc3fa1b2,code,core,true,core implementation,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/src/hand_eye.rs,45667e17bed332947df57a4da118b47096466630,rust,hcir_cognition,false,post_audit_addition,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/src/integrated.rs,fd015379b2a96b0ac77c588144814702ab224aa1,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
-rust/hcir_cognition/src/language.rs,99a04a29af1ff4ee1179b9fdccd61caa1dc762e4,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 4 M4/R3 tracked addition
-rust/hcir_cognition/src/language_core.rs,30511f00426299053ca952942c143a374c059a5a,code,core,true,core implementation,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_cognition/src/language.rs,96bd33c5f992f2fe0a89a1ed594ab171606bde01,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 4 M4/R3 tracked addition
+rust/hcir_cognition/src/language_core.rs,f52ecd41006499784f7ad39017ceb309e65a1c31,code,core,true,core implementation,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/src/learning.rs,98c3cec766da819a1b7d6a8a88bb4ad60b1993a8,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
-rust/hcir_cognition/src/lib.rs,f277af51d8f024a1cd6e2a2e4fa83fdf1d2352cd,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_cognition/src/lib.rs,0f4271cd812209cd2ddc152c04310aa0c71766d7,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/src/mind_graph.rs,eb4f6bf72423eb70305158e5e77663e1b3bfd4d0,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Zero-tenant_id homoiconic graph codecs & hydrators
 rust/hcir_cognition/src/modalities.rs,395be1ad1b82648b01bf782441f4a99ce0252355,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 4 M4/R3 tracked addition
 rust/hcir_cognition/src/multimodal_cycle.rs,2d571571fe99d0564ae9550853c5852fe04a508d,rust_source,rust,true,native Rust implementation/test,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/src/planning.rs,3f066dd9f51075cbfef7fb92977478957c5ac3b5,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/src/planning_alus.rs,e2e67bb804f1a5dcc3dd3e9da19e9f82dca02b71,code,core,true,core implementation,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/src/planning_w5.rs,fe72c8be8d165b292bb4f0bb04af14974aad8fff,code,core,true,core implementation,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_cognition/src/planning_w7.rs,faacf935aea1a17b89bdd42df5250111a934a401,code,core,true,pure-rust core module,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/src/reasoning_ops.rs,d0340c1dbd5f78c4ea3557e9dd69f8ae7451bc10,code,core,true,core implementation,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/src/video_decoder.rs,ef56e4e40f0b16a51eaf209d154565622711a5d8,rust,rust_migration,false,added_in_80076271_remediation_pass,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/src/video_motion.rs,6304b938f03ddcd6883cf2a29a4aa304fe4566e4,rust,rust_migration,false,added_in_80076271_remediation_pass,git_ls_files_inventory,INVENTORIED,,,
@@ -1814,10 +1815,11 @@ rust/hcir_cognition/tests/multimodal_e2e_and_motion.rs,caa42c94ae70083afdc40bf11
 rust/hcir_cognition/tests/multimodal_fusion_and_language.rs,cec47e0e6bc233417f67f36ab8ba0e8d2a6888c9,rust,rust_migration,true,phases1_9_addition,git_ls_tree_inventory,INVENTORIED,,,added in Phases 1-9 (ce410c17..e169c95e)
 rust/hcir_cognition/tests/semantics_and_calibration.rs,0289137214ca45cc92b388290a2b21361db6da19,rust,rust_migration,false,added_in_80076271_remediation_pass,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/tests/video_motion_pipeline.rs,2960b234b379c27fe1f23399cbc2ebd7e3aeb192,rust,rust_migration,false,added_in_80076271_remediation_pass,git_ls_files_inventory,INVENTORIED,,,
-rust/hcir_cognition/tests/w2_fuzzy_parity.rs,a95d6d677f6afb724b3f13048164f97c6c339f33,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
-rust/hcir_cognition/tests/w3_cortical_and_planning_parity.rs,70949580a4319e518960c0491e48550feb1d33c2,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
-rust/hcir_cognition/tests/w4_reasoning_and_language_parity.rs,b00e9391177e57fd71849772c043e5905d2a1ad0,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
-rust/hcir_cognition/tests/w5_language_grounding_planning_parity.rs,7150ab64907313763a46524055483b9b4cf371fa,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_cognition/tests/w2_fuzzy_parity.rs,bbb5d2ed93924f427e35df29a8bb8b282b9ba964,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_cognition/tests/w3_cortical_and_planning_parity.rs,4a7f3580f7552902604a4da33cddd9a08ccb1484,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_cognition/tests/w4_reasoning_and_language_parity.rs,18418605ae4d526c3a0f2e96d4aec16dbdb90b76,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_cognition/tests/w5_language_grounding_planning_parity.rs,8752a315ac9915d5fec629e9496ac6e583b4ef1a,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_cognition/tests/w7_tamp_and_dynamics_parity.rs,2e900e5857a517d65d47e8f336092e3fbeed096f,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_graph/Cargo.toml,eba4b37794d0aac99aaa75189af8d1b97481bbc0,rust_native,rust,true,native ALU/substrate,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_graph/src/algorithms.rs,801711e873012bbeadd3cb7f0c5c5aaedfa77d72,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_graph/src/chunk.rs,aca8198c64547b2c479d081d62ca1d9650a146a6,rust_native,rust,true,native ALU/substrate,git_ls_files_inventory,INVENTORIED,,,
@@ -1898,12 +1900,13 @@ rust/hcir_node/src/collection_handlers.rs,4d9c4bed182b3aae2c6a83ca79c510b57c8fb2
 rust/hcir_node/src/config.rs,fe3c2fefbd6bb241b810abd3d5bdab53db544360,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_node/src/doc_extract.rs,9577e39fe60ea6308b222e25820b128cf9e76e69,code,rust_node,true,W01-W10 pure-Rust implementation or acceptance test,cargo_test_and_clippy_no_default_features,REVIEWED,,w02_profile_memory_collections_sqlite,W02 bounded multipart & text/PDF extraction
 rust/hcir_node/src/entrypoints.rs,d3467cfc12238bab10d72a9b35c2d44d392140c6,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Pure-Rust closure pass tracked addition
+rust/hcir_node/src/federation_security.rs,9f4557d0925151fd6297ae867680698ef4b96326,code,core,true,pure-rust core module,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_node/src/ffi_bridge.rs,5d9f4d2a9118df9887c825cdcb8b2ae80c0ff480,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,HCIR endpoint audit & pure-Rust closure tracked addition
-rust/hcir_node/src/hcir_handlers.rs,64a0d708e8cf0a348168aa2553e5a464b6ea6b72,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,HCIR endpoint audit & pure-Rust closure tracked addition; synced W01-W10 @ 7d1d50f9
+rust/hcir_node/src/hcir_handlers.rs,0c676b249d441a896aea3c6e230c28e456d41a75,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,HCIR endpoint audit & pure-Rust closure tracked addition; synced W01-W10 @ 7d1d50f9
 rust/hcir_node/src/language_pack.rs,1a32fe5d1b8b5fce2ae4292fd5db9ba94787c593,rust,hcir_node,false,post_audit_addition,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_node/src/large_io.rs,8523ce3c5b15e0ade73e5e60fb4210bf78abb227,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 5 M5/R4 tracked addition
 rust/hcir_node/src/learning_api.rs,853a3cf0da92823fd732aad8220a7e65bc8c3127,rust,hcir_node,false,post_audit_addition,git_ls_files_inventory,INVENTORIED,,,
-rust/hcir_node/src/lib.rs,ede84192a6fff1f5995207a4621093fb66905b57,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 5 M5/R4 tracked addition; synced W01-W10 @ 7d1d50f9
+rust/hcir_node/src/lib.rs,8ed73dfd2de87677622b65341f94f34282c7aff2,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 5 M5/R4 tracked addition; synced W01-W10 @ 7d1d50f9
 rust/hcir_node/src/main.rs,8a64f4222a33c5453cad55de0ea98de90eee261b,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_node/src/mcp_handler.rs,f8b3983b91352c6bd4a247f289d89143dbae7f8f,code,rust_node,true,W01-W10 pure-Rust implementation or acceptance test,cargo_test_and_clippy_no_default_features,REVIEWED,,w03_delegate_network_ws_mcp,W03 canonical 8 hbllm_* MCP tool schemas
 rust/hcir_node/src/migration.rs,e06c51babf7ffa8293719e3261ed64bd48e3d823,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 5 M5/R4 tracked addition; synced W01-W10 @ 7d1d50f9
@@ -1911,7 +1914,7 @@ rust/hcir_node/src/network.rs,160e8bd9f0f1bc9e3cddced3d19f1dab369e98c2,code,rust
 rust/hcir_node/src/network_core.rs,01ff4fa8f43b2ed04ba1e5586b7a1420c6234420,code,core,true,core implementation,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_node/src/plugins.rs,87f0dae42f9ab623959b93e869ffcc636402ee79,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 5 M5/R4 tracked addition; synced W01-W10 @ 7d1d50f9
 rust/hcir_node/src/presence_registry.rs,a663636aeba5c89856a947a6bb738838919c7dd0,code,rust_node,true,W01-W10 pure-Rust implementation or acceptance test,cargo_test_and_clippy_no_default_features,REVIEWED,,w04_speech_multimodal_presence_motor,W04 expiring device presence leases & handoff
-rust/hcir_node/src/server.rs,a4f6107e63a8dff71b47632d75fbbc7d8fba8434,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 5 M5/R4 tracked addition; synced W01-W10 @ 7d1d50f9
+rust/hcir_node/src/server.rs,748bc99b21d8ca6c2ba2e65bb27fd703376288bb,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 5 M5/R4 tracked addition; synced W01-W10 @ 7d1d50f9
 rust/hcir_node/src/sqlite_reader.rs,2208aaf0b3e8d26aa29317aa3d00c5671e670a8f,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Priority-3 pure-Rust SQLite WAL reader tracked addition
 rust/hcir_node/src/state_persist.rs,10c250c2259992b6c3b15d200dcf49f8c62b2fe8,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Priority-1/2 durable NodeServerState persistence tracked addition; synced W01-W10 @ 7d1d50f9
 rust/hcir_node/tests/chat_sse_aliases_plugins.rs,0360c286f265764fede03b54182780cea14e97d6,test,rust_test,true,W01-W10 pure-Rust implementation or acceptance test,cargo_test_and_clippy_no_default_features,REVIEWED,,chat_sse_aliases_plugins,W06-W09 acceptance test
@@ -1932,7 +1935,7 @@ rust/hcir_node/tests/learning_and_dialogue.rs,87c9e9c707e2e56664cb3d1cc156c83ff4
 rust/hcir_node/tests/learning_eval_harness.rs,e8f69b3cb982e79df3f69446733aafd7916f40f1,rust,hcir_node,false,post_audit_addition,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_node/tests/learning_lifecycle_and_security.rs,c267904eb1a756e2f0d69058a356f866235881e0,rust,hcir_node,false,post_audit_addition,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_node/tests/ledger_closure_acceptance.rs,74da741aa021b1cab337f921031fd77b36d3c8d4,test,rust_core,false,rust_test,git_ls_files_inventory,INVENTORIED,,,Ledger closure wave
-rust/hcir_node/tests/m4_pack05_conversational_parity.rs,f760f93418ff70f2546a91b2b9debb632b641b9b,rust,hcir_node,false,post_audit_addition,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_node/tests/m4_pack05_conversational_parity.rs,74274598449ebecbb9e606d36b0a44fbc48fba70,rust,hcir_node,false,post_audit_addition,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_node/tests/m5_doc_extract_and_planning.rs,1d88513560b183e1e253de399c79682b4db89622,rust,hcir_node,false,post_audit_addition,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_node/tests/m5_production_runtime_and_security.rs,f1fc561db22aab1d1b30a1f698c2f70259fb83a4,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_node/tests/multimodal_ingress_and_auth.rs,0f3406ea3b52b8867940573c8ec8e44808320a49,rust,rust_migration,true,phases1_9_addition,git_ls_tree_inventory,INVENTORIED,,,added in Phases 1-9 (ce410c17..e169c95e)
@@ -1949,12 +1952,13 @@ rust/hcir_node/tests/speech_multimodal_presence_motor.rs,bf2566dba67b8a0f14efb66
 rust/hcir_node/tests/standalone_node_acceptance.rs,b1dfdccc78d97d386ea0cdae4153c6c3e873ace8,test,qa,true,automated Rust test/fixture,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_node/tests/standalone_node_full_acceptance.rs,4c39a74483a9816d3e028ecf1677d92efc16c47a,test,rust_core,false,rust_test,git_ls_files_inventory,INVENTORIED,,,Wave 5 M5/R4 tracked addition; synced W01-W10 @ 7d1d50f9
 rust/hcir_node/tests/v02_multimodal_correction_recall.rs,f04093c8946ffa96da654067adb4c9848981b083,test,rust_migration,false,pure_rust_node_test,git_ls_files_inventory,INVENTORIED,,,
-rust/hcir_node/tests/w6_network_providers_and_sandbox_parity.rs,4883944ffb20d71d464301587d5aaf96bf2f6dc3,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_node/tests/w6_network_providers_and_sandbox_parity.rs,010c36c79ee460388b1bb785de505ac1eb361834,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_node/tests/w7_federation_security_parity.rs,9bb76c17abf856b02203b336d10220f2c90569a7,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_node/tests/world_planner_dialogue_stream.rs,0417e65b690006ba9d78543711de1db744e7c7d9,test,rust_test,true,P0/P1 hardening regression suite @ dce075bc,cargo_test_and_clippy_no_default_features,REVIEWED,,world_planner_dialogue_stream,"P1.1 contested predict/goal planner, P1.2 contextual chat/frozen replay/SSE"
 rust/hcir_node/tests/world_planner_sleep.rs,c14c1f575fb2f5532b268109f2ebe55426b62142,test,rust_test,true,W01-W10 pure-Rust implementation or acceptance test,cargo_test_and_clippy_no_default_features,REVIEWED,,world_planner_sleep,W05 acceptance test
 rust/hcir_vm/Cargo.toml,1aec38bfbe1fc5d6e3b2600957b038d3fb1376cd,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_vm/src/abi.rs,bdb31b5b31704b3cd53f12ed5995f409cd94b281,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 3 M3/R2 tracked addition
-rust/hcir_vm/src/action_ports.rs,17e064d7779695bc0fa5b968541c1bae98946d62,code,core,true,core implementation,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_vm/src/action_ports.rs,5c44c5cace966cbeeacaf5214ebc61ec83fc3a6b,code,core,true,core implementation,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_vm/src/capabilities.rs,4889a8ed29bb047b0f681820a0e053049afd6095,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Capability/finding ledger closure; synced W01-W10 @ 7d1d50f9
 rust/hcir_vm/src/capability_context.rs,4ac08f0d33887974b75cd253d05385f5bac6166e,code,rust_vm,true,W01-W10 pure-Rust implementation or acceptance test,cargo_test_and_clippy_no_default_features,REVIEWED,,hbllm_hcir_vm,W01/W04/W05 ScopedCapabilityPort contract
 rust/hcir_vm/src/capability_handlers.rs,3838ceda11abf5006ac2ed45b34bace081211eed,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,HCIR endpoint audit & pure-Rust closure tracked addition; synced W01-W10 @ 7d1d50f9
@@ -1969,7 +1973,7 @@ rust/hcir_vm/tests/capability_matrix_84_acceptance.rs,5d9640576197b3374be4502035
 rust/hcir_vm/tests/vm_effects_and_executive.rs,2e89e6dcace11e2932c4756f6bd442ea28f3a02b,test,rust_core,false,rust_test,git_ls_files_inventory,INVENTORIED,,,Wave 3 M3/R2 tracked addition
 rust/hcir_vm/tests/vm_turn_acceptance.rs,c6a13f8d171d9b56ae46fdfb02c518fd800ad9c7,test,qa,true,automated Rust test/fixture,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_vm/tests/w2_vm_and_capabilities_parity.rs,9cbfd7815d640a2beabd87cc72a5cf6a4a4d4fcf,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
-rust/hcir_vm/tests/w4_actions_and_tools_parity.rs,8c69bb32d509dee081e38931bb4589a8e276bc62,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_vm/tests/w4_actions_and_tools_parity.rs,acad89b49d968d4475518efc711d2ee1fb9c2103,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
 rust/knowledge_graph/Cargo.toml,df65039531a7a5e0fefb801ad8ca5a6f4a2ef889,rust_native,rust,true,native ALU/substrate,git_ls_files_inventory,INVENTORIED,,,
 rust/knowledge_graph/src/lib.rs,4a960c492c476a1682e32893c8cc56e587d9e8cc,rust_native,rust,true,native ALU/substrate,git_ls_files_inventory,INVENTORIED,,,
 rust/knowledge_graph/src/quantity_alu.rs,de3e954f03d230db00b463618de7a9cea47e568b,rust_native,rust,true,native ALU/substrate,git_ls_files_inventory,INVENTORIED,,,

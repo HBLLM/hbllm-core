@@ -135,3 +135,38 @@ fn w6_provider_provenance_and_fail_closed_http_command_sandboxes() {
     assert!(cmd.validate_invocation(&["ffmpeg", "a\0b"], 1000).is_err());
     assert!(cmd.validate_invocation(&["ffmpeg"], 99_999).is_err());
 }
+
+#[test]
+fn w6_node_server_state_wires_profiles_circuit_breaker_and_outbound_policy() {
+    use hbllm_node::{AtomicDocumentStore, AuthService, NodeServerState};
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("hbllm_w6_live_{nanos}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let auth = AuthService::new("0123456789abcdef0123456789abcdef");
+    let docs = AtomicDocumentStore::open_or_create(dir.join("documents.json")).unwrap();
+    let state = NodeServerState::new(auth, docs, dir.clone());
+
+    assert_eq!(state.language_profiles.len(), 5);
+    assert_eq!(
+        state.language_profiles["ta"].preferred_adposition_surface("மேல்"),
+        Some("மீது")
+    );
+    // Outbound HTTP fails closed by default.
+    assert!(state
+        .authorize_outbound_url("https://evil.example.org/")
+        .is_err());
+    // Per-peer circuit breaker opens after 3 failures and re-opens after recovery.
+    for t in [0.0, 1.0, 2.0] {
+        let g = state.allow_peer_request("peer-x", t).unwrap();
+        state.record_peer_outcome("peer-x", g, false, t);
+    }
+    assert!(state.allow_peer_request("peer-x", 3.0).is_none());
+    let gh = state.allow_peer_request("peer-x", 10.0).unwrap();
+    state.record_peer_outcome("peer-x", gh, true, 10.0);
+    assert!(state.allow_peer_request("peer-x", 11.0).is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

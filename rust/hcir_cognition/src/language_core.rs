@@ -1,18 +1,38 @@
-//! Pure-Rust, language-blind discourse salience, multilingual lexicon index,
-//! and profile-parameterized declarative clause extractor (zero hardcoded English verb lists).
+//! Pure-Rust, language-blind discourse salience and profile-parameterized declarative
+//! clause extraction (zero hardcoded English verb lists).
+//!
+//! Lexicon storage reuses the single canonical `hbllm_hcir_codec::LexicalIndex`
+//! (homonyms, lifecycle status, cycle checks, deterministic ordering, audit log).
+//! Dialogue persistence reuses the single canonical `crate::language::DialogueState`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hbllm_hcir_codec::LanguageProfileDoc;
+use hbllm_hcir_codec::{LanguageProfileDoc, LexicalIndex};
 use serde::{Deserialize, Serialize};
 
+use crate::language::DialogueState;
+
+fn default_salience_decay() -> f64 {
+    0.7
+}
+
 /// Salience-decaying discourse entity tracker for language-blind referent resolution.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DiscourseStructure {
+    #[serde(default)]
     salience: BTreeMap<String, f64>,
+    #[serde(default)]
     turn_index: u64,
+    #[serde(default = "default_salience_decay")]
     decay: f64,
+    #[serde(default)]
     last_mentioned: Vec<String>,
+}
+
+impl Default for DiscourseStructure {
+    fn default() -> Self {
+        Self::new(default_salience_decay())
+    }
 }
 
 impl DiscourseStructure {
@@ -57,67 +77,6 @@ impl DiscourseStructure {
 
     pub fn turn_index(&self) -> u64 {
         self.turn_index
-    }
-}
-
-/// Script-agnostic multilingual lexicon index mapping `(lang, surface)` -> concept IDs & hypernyms.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct MultilingualLexiconIndex {
-    forms: BTreeMap<(String, String), BTreeSet<String>>,
-    hypernyms: BTreeMap<String, BTreeSet<String>>,
-}
-
-impl MultilingualLexiconIndex {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn bind_form(&mut self, lang: &str, surface: &str, concept_id: &str) {
-        let key = (
-            lang.trim().to_ascii_lowercase(),
-            surface.trim().to_lowercase(),
-        );
-        self.forms
-            .entry(key)
-            .or_default()
-            .insert(concept_id.to_string());
-    }
-
-    pub fn bind_hypernym(&mut self, child_concept: &str, parent_concept: &str) {
-        self.hypernyms
-            .entry(child_concept.to_string())
-            .or_default()
-            .insert(parent_concept.to_string());
-    }
-
-    pub fn lookup(&self, lang: &str, surface: &str) -> Vec<String> {
-        let key = (
-            lang.trim().to_ascii_lowercase(),
-            surface.trim().to_lowercase(),
-        );
-        self.forms
-            .get(&key)
-            .map(|s| s.iter().cloned().collect())
-            .unwrap_or_default()
-    }
-
-    /// Transitive hypernym closure with cycle guard.
-    pub fn hypernym_closure(&self, concept_id: &str) -> BTreeSet<String> {
-        let mut out = BTreeSet::new();
-        let mut stack: Vec<String> = self
-            .hypernyms
-            .get(concept_id)
-            .map(|s| s.iter().cloned().collect())
-            .unwrap_or_default();
-        while let Some(cur) = stack.pop() {
-            if cur == concept_id || !out.insert(cur.clone()) {
-                continue;
-            }
-            if let Some(parents) = self.hypernyms.get(&cur) {
-                stack.extend(parents.iter().cloned());
-            }
-        }
-        out
     }
 }
 
@@ -186,19 +145,21 @@ pub fn expand_tokens_with_profile_synonyms(
     expanded
 }
 
-/// Unified pure-Rust declarative language runtime combining discourse salience,
-/// script-agnostic lexicon lookup, and profile-backed clause extraction.
+/// Thin coordinator pairing the canonical [`DialogueState`] and canonical [`LexicalIndex`]
+/// with declarative profile-backed clause extraction (zero duplicate stores).
 #[derive(Clone, Debug, Default)]
 pub struct LanguageRuntime {
-    pub discourse: DiscourseStructure,
-    pub lexicon: MultilingualLexiconIndex,
+    pub dialogue: DialogueState,
+    pub lexicon: LexicalIndex,
 }
 
 impl LanguageRuntime {
     pub fn new(salience_decay: f64) -> Self {
+        let mut dialogue = DialogueState::new();
+        dialogue.discourse = DiscourseStructure::new(salience_decay);
         Self {
-            discourse: DiscourseStructure::new(salience_decay),
-            lexicon: MultilingualLexiconIndex::new(),
+            dialogue,
+            lexicon: LexicalIndex::new(),
         }
     }
 
@@ -210,7 +171,8 @@ impl LanguageRuntime {
     ) -> Vec<ExtractedClauseFact> {
         let facts = extract_declarative_clauses(text, profile, relation_markers);
         for f in &facts {
-            self.discourse
+            self.dialogue
+                .discourse
                 .observe_turn(&[f.subject.as_str(), f.object.as_str()]);
         }
         facts

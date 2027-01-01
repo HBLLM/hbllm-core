@@ -1,8 +1,11 @@
-//! Pure-Rust Wave 5 symbol grounding primitives covering:
+//! Pure-Rust Wave 5 Layer-0 symbol grounding ALU primitives covering:
 //! - Allen interval algebra (`AllenRelation`, `classify_allen_relation`).
 //! - Bounded observation ring buffer (`RingObservationBuffer`).
-//! - Tenant-isolated online concept prototype store with merge/split (`GroundedConceptStore`).
-//! - Object permanence tracklet registry across occlusion (`TrackletRegistry`).
+//! - Ephemeral tenant-isolated online cosine prototype ALU (`GroundedConceptStore`) —
+//!   NOT a competing persistent store; commit consolidated concepts transactionally to
+//!   `mind_graph.rs` via [`GroundedConceptStore::to_graph_properties`].
+//! - Kinematic dead-reckoning helper (`TrackletRegistry`) consuming canonical
+//!   `modalities::TrackedObject` centroids from `VisionPipeline`.
 //!
 //! Zero Python, zero PyO3, zero LLM dependencies, `#![forbid(unsafe_code)]`.
 
@@ -259,6 +262,26 @@ impl GroundedConceptStore {
         }
         Ok(())
     }
+
+    /// Export a prototype's summary as graph node properties for transactional commit to `mind_graph.rs`.
+    pub fn to_graph_properties(
+        &self,
+        tenant_id: &str,
+        concept_id: &str,
+    ) -> Option<BTreeMap<String, String>> {
+        let proto = self
+            .prototypes
+            .get(&(tenant_id.to_string(), concept_id.to_string()))?;
+        let mut props = BTreeMap::new();
+        props.insert("concept_id".to_string(), proto.concept_id.clone());
+        props.insert("tenant_id".to_string(), proto.tenant_id.clone());
+        props.insert("sample_count".to_string(), proto.sample_count.to_string());
+        props.insert("centroid_dim".to_string(), proto.centroid.len().to_string());
+        if let Some(ref target) = proto.merged_into {
+            props.insert("merged_into".to_string(), target.clone());
+        }
+        Some(props)
+    }
 }
 
 /// Permanence-aware object tracklet state across temporary occlusion.
@@ -315,6 +338,17 @@ impl TrackletRegistry {
                     lifecycle: TrackletLifecycle::Visible,
                 },
             );
+        }
+    }
+
+    /// Update kinematic dead-reckoning directly from a canonical `VisionPipeline` `TrackedObject`.
+    pub fn observe_tracked_object(&mut self, obj: &crate::modalities::TrackedObject) {
+        if obj.occluded {
+            self.mark_unseen(obj.last_seen_frame.saturating_add(1));
+        } else {
+            let cx = ((obj.bbox[0] + obj.bbox[2]) * 0.5) as f64;
+            let cy = ((obj.bbox[1] + obj.bbox[3]) * 0.5) as f64;
+            self.observe(&obj.object_id, (cx, cy), obj.last_seen_frame);
         }
     }
 

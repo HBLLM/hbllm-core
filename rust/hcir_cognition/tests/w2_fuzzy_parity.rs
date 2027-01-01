@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use hbllm_hcir_cognition::{
     aggregate_bipolar_evidence, apply_hedge, evaluate_membership_kernel,
     evaluate_membership_kernel_batch, normalize_by_reference_scale, AdaptiveMembershipModel,
-    BipolarObservation, BipolarPolarity, FuzzyAssertion, FuzzyExpr, FuzzyLogicProfile, Hedge,
+    BipolarObservation, BipolarPolarity, FuzzyAssertion, FuzzyEvalExpr, FuzzyLogicProfile, Hedge,
     MembershipKernelFamily, NegationMode, ReferenceScaleKind, RelationCompositionPolicy, TNorm,
 };
 
@@ -192,27 +192,41 @@ fn w2_kernels_hedges_expr_adaptive_evolution_and_relation_composition() {
     assert!((m2.evaluate_version(1, 1.5, &ctx).unwrap() - 0.5).abs() < 1e-12);
     assert!((m2.evaluate(1.5, &ctx).unwrap() - 1.0).abs() < 1e-12);
 
-    // FuzzyExpr AST.
-    let expr = FuzzyExpr {
+    // FuzzyEvalExpr AST (and lossless bridge from canonical codec wire AST).
+    let expr = FuzzyEvalExpr {
         op: "and".to_string(),
         args: BTreeMap::new(),
         children: vec![
-            FuzzyExpr {
+            FuzzyEvalExpr {
                 op: "hedge".to_string(),
                 args: BTreeMap::from([("hedge".to_string(), serde_json::json!("very"))]),
-                children: vec![FuzzyExpr {
+                children: vec![FuzzyEvalExpr {
                     op: "var".to_string(),
                     args: BTreeMap::from([("name".to_string(), serde_json::json!("near"))]),
                     children: vec![],
                 }],
             },
-            FuzzyExpr {
+            FuzzyEvalExpr {
                 op: "var".to_string(),
                 args: BTreeMap::from([("name".to_string(), serde_json::json!("large"))]),
                 children: vec![],
             },
         ],
     };
+    let ir_expr = hbllm_hcir_codec::FuzzyExpr::And {
+        args: vec![
+            hbllm_hcir_codec::FuzzyExpr::Hedge {
+                hedge: "very".to_string(),
+                arg: Box::new(hbllm_hcir_codec::FuzzyExpr::Atom {
+                    name: "near".to_string(),
+                }),
+            },
+            hbllm_hcir_codec::FuzzyExpr::Atom {
+                name: "large".to_string(),
+            },
+        ],
+    };
+    assert_eq!(FuzzyEvalExpr::from(&ir_expr), expr);
     let bindings = BTreeMap::from([("near".to_string(), 0.8), ("large".to_string(), 0.5)]);
     assert!(
         (expr

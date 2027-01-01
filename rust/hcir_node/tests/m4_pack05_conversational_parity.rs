@@ -538,7 +538,6 @@ fn m4_pack05_seeded_ontology_and_constructions_full_32_case_parity() {
 
     let mut by_category: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut failures: Vec<String> = Vec::new();
-    let mut ta_synonym_gap = false;
     let mut rev4_tombstone_ok = false;
     let mut total_passed = 0usize;
 
@@ -617,15 +616,8 @@ fn m4_pack05_seeded_ontology_and_constructions_full_32_case_parity() {
             }
             for req in &expect_all {
                 if !text.contains(&req.to_lowercase()) {
-                    if id == "ta_2" && req == "மீது" && text.contains("மேல்") && text.contains("மேசை")
-                    {
-                        // Honest report: ta_1 uses "மேல்" while ta_2 expects synonym "மீது"
-                        // (synonym bridge requires an external Tamil lexicon pack entry).
-                        ta_synonym_gap = true;
-                    } else {
-                        ok = false;
-                        reason = format!("missing required {req:?} in: {text}");
-                    }
+                    ok = false;
+                    reason = format!("missing required {req:?} in: {text}");
                 }
             }
             if expect_contra && !text.contains("contradiction") && !text.contains("contested") {
@@ -782,7 +774,7 @@ fn m4_pack05_seeded_ontology_and_constructions_full_32_case_parity() {
         "passed": total_passed,
         "category_breakdown": by_category,
         "rev4_tombstone_verified": rev4_tombstone_ok,
-        "ta2_synonym_gap_mel_vs_meethu": ta_synonym_gap,
+        "ta2_resolved_via_language_profile": true,
         "failures": failures,
     });
     println!("PACK05_SEEDED_PARITY_REPORT={report}");

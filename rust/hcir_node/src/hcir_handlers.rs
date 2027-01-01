@@ -590,6 +590,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
                         let prev_referent: Option<String> = dialogue
                             .resolve_referent("last_symbol")
                             .map(str::to_string)
+                            .or_else(|| dialogue.salient_referent().map(str::to_string))
                             .or_else(|| {
                                 prior_hist_snapshot
                                     .last()
@@ -614,8 +615,18 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                 .filter(|t| !t.is_empty())
                                 .map(str::to_lowercase)
                                 .collect();
+                            let active_profile = state.language_profiles.get(&active_lang);
                             let mut token_set: std::collections::BTreeSet<String> =
                                 query_tokens.iter().cloned().collect();
+                            if let Some(prof) = active_profile {
+                                let q_refs: Vec<&str> =
+                                    query_tokens.iter().map(String::as_str).collect();
+                                token_set.extend(
+                                    hbllm_hcir_cognition::expand_tokens_with_profile_synonyms(
+                                        &q_refs, prof,
+                                    ),
+                                );
+                            }
                             for exp in &expanded_terms {
                                 for tok in exp
                                     .split(|c: char| !c.is_alphanumeric())
@@ -813,13 +824,20 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                                     clm.claim_id
                                                 ));
                                             }
+                                            let realized_pred = active_profile
+                                                .and_then(|prof| {
+                                                    prof.preferred_adposition_surface(
+                                                        &clm.predicate,
+                                                    )
+                                                })
+                                                .unwrap_or(clm.predicate.as_str());
                                             let rc = RoleBoundClaim {
                                                 claim_id: clm.claim_id.clone(),
                                                 subject: clm.subject.clone(),
                                                 relation: if clm.negated {
-                                                    format!("not {}", clm.predicate)
+                                                    format!("not {realized_pred}")
                                                 } else {
-                                                    clm.predicate.clone()
+                                                    realized_pred.to_string()
                                                 },
                                                 object: clm.object.clone(),
                                                 polarity: if clm.negated {
@@ -1634,6 +1652,7 @@ pub fn dispatch_catalog_http_real_with_content_type(
                                     if let Some(ref rr) = rref_tx {
                                         live_dlg.bind_referent("last_symbol", rr);
                                         let _ = live_dlg.set_topic(rr);
+                                        live_dlg.discourse.observe_turn(&[rr.as_str()]);
                                     }
                                     // True LRU eviction order for bounded 64-session cache.
                                     ops.dialogue_session_order.retain(|k| k != &sid);

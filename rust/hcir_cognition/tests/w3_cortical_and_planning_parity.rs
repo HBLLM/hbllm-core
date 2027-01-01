@@ -155,3 +155,84 @@ fn w3_spacetime_astar_avoids_moving_hazard_and_prevents_headon_swap() {
         );
     }
 }
+
+#[test]
+fn w3_cortical_pipeline_runs_with_faculties_and_disagreement() {
+    use hbllm_hcir_cognition::{
+        CorticalFaculties, CorticalInput, CorticalPipeline, ObservationEnvelope, PredictorOutput,
+        ReasoningEngine, VisionPipeline, WorldModel,
+    };
+    use hbllm_hcir_vm::ScopedBudgetEnforcer;
+
+    let raw = b"frame0".to_vec();
+    let digest = blake3::hash(&raw).to_hex().to_string();
+    let input = CorticalInput {
+        frame_index: 1,
+        height: 4,
+        width: 4,
+        start: (0, 0),
+        goal: (0, 2),
+        static_barriers: vec![],
+        hazard_tracks: vec![(2, 1, 0, 1)],
+        hazard_horizon: 2,
+        hazard_threshold: 0.5,
+        observed_objects: vec![("obj_a".into(), [0.0, 0.0, 1.0, 1.0], false)],
+        raw_observation: raw.clone(),
+        envelope: ObservationEnvelope {
+            observation_id: "obs1".into(),
+            source_id: "cam0".into(),
+            modality: "vision".into(),
+            sequence: 1,
+            timestamp_ms: 1000,
+            clock_domain: "mono".into(),
+            payload_digest: digest,
+            payload_bytes_len: raw.len(),
+            allowed_use: "perception".into(),
+            metadata: BTreeMap::new(),
+        },
+        principal: Some("eval".into()),
+        granted_scopes: BTreeSet::from(["motor.actuate".into()]),
+        now_ms: 1000,
+        deadline_ms: 5000,
+    };
+    let pipe = CorticalPipeline::default();
+    let mut vision = VisionPipeline::new(16, 16);
+    let mut world = WorldModel::new();
+    let reasoning = ReasoningEngine::new();
+    let mut budget = ScopedBudgetEnforcer::new(16, 16, 4096, 5000, false);
+    let mut faculties = CorticalFaculties::default();
+    let predictors = BTreeMap::from([
+        (
+            "m1".into(),
+            PredictorOutput {
+                effects: BTreeSet::from(["ok".into()]),
+                scalars: BTreeMap::new(),
+                confidence: 0.9,
+            },
+        ),
+        (
+            "m2".into(),
+            PredictorOutput {
+                effects: BTreeSet::from(["halt".into()]),
+                scalars: BTreeMap::new(),
+                confidence: 0.2,
+            },
+        ),
+    ]);
+    let (cycle, diag) = pipe
+        .run_cycle_with_faculties(
+            &input,
+            &mut vision,
+            &mut world,
+            &reasoning,
+            &mut budget,
+            &mut faculties,
+            &predictors,
+        )
+        .unwrap();
+    assert!(cycle.deliberation.approved);
+    assert!(diag.high_disagreement);
+    assert_eq!(faculties.prediction_budget.used_rollouts, 1);
+    assert_eq!(faculties.budget_governor.spent, 1);
+    assert!(faculties.hazard_tracker.feature_risk("dynamic_hazard") > 0.2);
+}

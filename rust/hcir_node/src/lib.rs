@@ -10,6 +10,7 @@ pub mod collection_handlers;
 pub mod config;
 pub mod doc_extract;
 pub mod entrypoints;
+pub mod federation_security;
 pub mod ffi_bridge;
 pub mod hcir_handlers;
 pub mod language_pack;

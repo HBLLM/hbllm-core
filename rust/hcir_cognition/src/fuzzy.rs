@@ -700,17 +700,58 @@ impl AdaptiveMembershipModel {
     }
 }
 
-/// Serializable homoiconic fuzzy expression AST evaluated under a [`FuzzyLogicProfile`].
+/// Serializable homoiconic fuzzy evaluation tree evaluated under a [`FuzzyLogicProfile`].
+///
+/// Distinct from the canonical wire/S-expression AST `hbllm_hcir_codec::FuzzyExpr`
+/// (which converts losslessly into [`FuzzyEvalExpr`] via `From<&hbllm_hcir_codec::FuzzyExpr>`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct FuzzyExpr {
+pub struct FuzzyEvalExpr {
     pub op: String,
     #[serde(default)]
     pub args: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
-    pub children: Vec<FuzzyExpr>,
+    pub children: Vec<FuzzyEvalExpr>,
 }
 
-impl FuzzyExpr {
+impl From<&hbllm_hcir_codec::FuzzyExpr> for FuzzyEvalExpr {
+    fn from(expr: &hbllm_hcir_codec::FuzzyExpr) -> Self {
+        use hbllm_hcir_codec::FuzzyExpr as IrFuzzy;
+        match expr {
+            IrFuzzy::Literal { degree } => Self {
+                op: "const".to_string(),
+                args: BTreeMap::from([("value".to_string(), serde_json::json!(degree))]),
+                children: Vec::new(),
+            },
+            IrFuzzy::Atom { name } => Self {
+                op: "var".to_string(),
+                args: BTreeMap::from([("name".to_string(), serde_json::json!(name))]),
+                children: Vec::new(),
+            },
+            IrFuzzy::Not { arg } => Self {
+                op: "not".to_string(),
+                args: BTreeMap::new(),
+                children: vec![Self::from(arg.as_ref())],
+            },
+            IrFuzzy::And { args } => Self {
+                op: "and".to_string(),
+                args: BTreeMap::new(),
+                children: args.iter().map(Self::from).collect(),
+            },
+            IrFuzzy::Or { args } => Self {
+                op: "or".to_string(),
+                args: BTreeMap::new(),
+                children: args.iter().map(Self::from).collect(),
+            },
+            IrFuzzy::Hedge { hedge, arg } => Self {
+                op: "hedge".to_string(),
+                args: BTreeMap::from([("hedge".to_string(), serde_json::json!(hedge))]),
+                children: vec![Self::from(arg.as_ref())],
+            },
+        }
+    }
+}
+
+impl FuzzyEvalExpr {
     pub fn evaluate(
         &self,
         bindings: &BTreeMap<String, f64>,

@@ -52,6 +52,9 @@ pub struct DialogueState {
     /// Conflicting claim clusters (claim_id -> opposing claim_ids).
     #[serde(default)]
     pub conflicted_claims: BTreeMap<String, Vec<String>>,
+    /// Decaying entity salience tracker folded into the single canonical dialogue state.
+    #[serde(default)]
+    pub discourse: crate::language_core::DiscourseStructure,
 }
 
 impl DialogueState {
@@ -68,6 +71,7 @@ impl DialogueState {
         let mws = lower_with_lexicon(text, lang_hint, lexicon);
         self.active_language = Some(mws.ir.language_tag.clone());
         self.turns.push(text.to_string());
+        let mut observed = Vec::new();
         for (tok, senses) in mws.ir.tokens.iter().zip(mws.token_senses.iter()) {
             if senses.len() > 1 {
                 if !self.unresolved_ambiguities.contains(&tok.surface) {
@@ -75,10 +79,19 @@ impl DialogueState {
                 }
             } else if let Some(only) = senses.first() {
                 self.bind_referent("last_symbol", &only.symbol_id);
+                observed.push(only.symbol_id.clone());
                 self.unresolved_ambiguities.retain(|a| a != &tok.surface);
             }
         }
+        if !observed.is_empty() {
+            let refs: Vec<&str> = observed.iter().map(String::as_str).collect();
+            self.discourse.observe_turn(&refs);
+        }
         mws
+    }
+
+    pub fn salient_referent(&self) -> Option<&str> {
+        self.discourse.resolve_salient_referent()
     }
 
     pub fn bind_referent(&mut self, slot: &str, symbol_id: &str) {

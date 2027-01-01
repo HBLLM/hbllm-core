@@ -591,6 +591,51 @@ impl LanguageProfileDoc {
         out
     }
 
+    /// Return the canonical preferred surface adposition for either a surface synonym or
+    /// canonical relation tag (shortest by char count, then deterministic lexicographical order).
+    /// Zero hardcoded natural-language strings: derived purely from `closed_class.adpositions`.
+    pub fn preferred_adposition_surface(&self, surface_or_canon: &str) -> Option<&str> {
+        let key = surface_or_canon.trim();
+        let canon = self.canonical_adposition(key).unwrap_or(key);
+        self.closed_class
+            .adpositions
+            .iter()
+            .filter(|(_, v)| v.as_str() == canon)
+            .map(|(k, _)| k.as_str())
+            .min_by(|a, b| {
+                a.chars()
+                    .count()
+                    .cmp(&b.chars().count())
+                    .then_with(|| a.cmp(b))
+            })
+    }
+
+    /// Load and validate all bundled declarative language profiles embedded inside `rust/assets/`.
+    /// Standalone-safe: works from any working directory with zero Python or filesystem dependency.
+    pub fn builtin_profiles() -> &'static BTreeMap<String, LanguageProfileDoc> {
+        static BUILTIN: std::sync::OnceLock<BTreeMap<String, LanguageProfileDoc>> =
+            std::sync::OnceLock::new();
+        BUILTIN.get_or_init(|| {
+            let sources: &[(&str, &str)] = &[
+                ("en", include_str!("../../assets/language_profiles/en.json")),
+                ("si", include_str!("../../assets/language_profiles/si.json")),
+                ("ta", include_str!("../../assets/language_profiles/ta.json")),
+                ("fr", include_str!("../../assets/language_profiles/fr.json")),
+                ("de", include_str!("../../assets/language_profiles/de.json")),
+            ];
+            let mut map = BTreeMap::new();
+            for &(iso, raw) in sources {
+                let doc: LanguageProfileDoc = serde_json::from_str(raw)
+                    .unwrap_or_else(|e| panic!("bundled language profile {iso}.json invalid: {e}"));
+                doc.validate().unwrap_or_else(|e| {
+                    panic!("bundled language profile {iso}.json failed validation: {e}")
+                });
+                map.insert(iso.to_string(), doc);
+            }
+            map
+        })
+    }
+
     /// Strip longest matching leading or trailing declarative `polite_wrappers` (up to 2 passes).
     pub fn strip_polite_wrappers(&self, utterance: &str) -> String {
         let mut cur = utterance.trim().to_string();

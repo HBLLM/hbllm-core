@@ -24,6 +24,7 @@ pub mod multimodal_cycle;
 pub mod planning;
 pub mod planning_alus;
 pub mod planning_w5;
+pub mod planning_w7;
 pub mod reasoning_ops;
 pub mod video_decoder;
 pub mod video_motion;
@@ -31,13 +32,13 @@ pub mod video_pattern;
 pub mod world;
 
 pub use cortical::{
-    AssimilationOutput, CorticalCycleResult, CorticalInput, CorticalPipeline, DeliberationOutput,
-    HabenularIOR, HypothesisType, MotorProposal, PerceptionOutput, ProposedGraphOp,
-    SimulationOutput, SubgoalStack, TransitionHypothesis, TransitionKnowledgeBase,
+    AssimilationOutput, CorticalCycleResult, CorticalFaculties, CorticalInput, CorticalPipeline,
+    DeliberationOutput, HabenularIOR, HypothesisType, MotorProposal, PerceptionOutput,
+    ProposedGraphOp, SimulationOutput, SubgoalStack, TransitionHypothesis, TransitionKnowledgeBase,
 };
 pub use cortical_faculties::{
-    AccConflictMonitor, BodySchema, BudgetGovernor, HazardTracker, PredictionBudget,
-    RemoteCausalTracker,
+    is_valid_remote_mechanism, AccConflictMonitor, BodySchema, BudgetGovernor, HazardTracker,
+    PredictionBudget, RemoteCausalTracker,
 };
 pub use experiments::{
     run_all_section7_experiments, run_exp1_prelinguistic_learning, run_exp2_literacy,
@@ -48,9 +49,9 @@ pub use fuzzy::{
     aggregate_bipolar_evidence, apply_hedge, clamp01, evaluate_membership_kernel,
     evaluate_membership_kernel_batch, fuzzy_and, fuzzy_or, normalize_by_reference_scale,
     validate_grade, AdaptiveMembershipModel, BipolarEvidenceState, BipolarObservation,
-    BipolarPolarity, FuzzyAssertion, FuzzyExpr, FuzzyLogicProfile, Hedge, MembershipKernelFamily,
-    NegationMode, ReferenceScaleKind, RelationCompositionPolicy, RelationCompositionResult,
-    RelationCompositionRule, TNorm,
+    BipolarPolarity, FuzzyAssertion, FuzzyEvalExpr, FuzzyLogicProfile, Hedge,
+    MembershipKernelFamily, NegationMode, ReferenceScaleKind, RelationCompositionPolicy,
+    RelationCompositionResult, RelationCompositionRule, TNorm,
 };
 pub use general_learner::{
     anti_unify_lcs, char_ngrams, dice_similarity, is_permitted_experience_source,
@@ -83,7 +84,7 @@ pub use language::{
 };
 pub use language_core::{
     expand_tokens_with_profile_synonyms, extract_declarative_clauses, DiscourseStructure,
-    ExtractedClauseFact, LanguageRuntime, MultilingualLexiconIndex,
+    ExtractedClauseFact, LanguageRuntime,
 };
 pub use learning::{
     anti_unify_tokens, fold_trace_with_library, induce_repeated_skills, DurableReceiptInbox,
@@ -152,6 +153,10 @@ pub use planning_alus::{
 pub use planning_w5::{
     build_plan_evaluation, resolve_causal_precondition_boosts, solve_linear_assignment_min_cost,
     CausalUnlockRule, OutcomeBucket, PlanEvaluationContract, StochasticTransitionModel,
+};
+pub use planning_w7::{
+    rotation_matrix_zyx, solve_cem_mppi_action, wrap_angle_rad, ContinuousRRTStarPlanner,
+    ContinuousWorkspaceGeometry, LocalAffineDynamics, RrtStarConfig,
 };
 pub use reasoning_ops::{
     analyze_disagreement, forward_chain_deduction, rank_abductive_candidates, AbductiveCandidate,
