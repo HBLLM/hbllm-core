@@ -12,6 +12,7 @@ pub mod cortical_faculties;
 pub mod experiments;
 pub mod fuzzy;
 pub mod general_learner;
+pub mod grounding_core;
 pub mod hand_eye;
 pub mod integrated;
 pub mod language;
@@ -22,6 +23,7 @@ pub mod modalities;
 pub mod multimodal_cycle;
 pub mod planning;
 pub mod planning_alus;
+pub mod planning_w5;
 pub mod reasoning_ops;
 pub mod video_decoder;
 pub mod video_motion;
@@ -59,6 +61,10 @@ pub use general_learner::{
     MAX_INDUCED_TEMPLATES, MAX_LCS_TOKENS, MAX_MATCH_STEPS, MAX_MATCH_TOKENS, MAX_NGRAM_CHARS,
     MAX_REWARD_SUM_ABS,
 };
+pub use grounding_core::{
+    classify_allen_relation, AllenRelation, ConceptPrototype, GroundedConceptStore,
+    GroundedTracklet, RingObservationBuffer, TrackletLifecycle, TrackletRegistry,
+};
 pub use hand_eye::{
     ActionAuthorizationGate, CrossModalAuthorizationGate, CrossModalCycleTrace,
     CrossModalLoopCoordinator, CrossModalTransport, EmergencyStop, HandEyeCommand,
@@ -76,7 +82,8 @@ pub use language::{
     LearnedConstructionCommit, RoleBoundClaim, TemplatePart, UnknownResolution,
 };
 pub use language_core::{
-    extract_declarative_clauses, DiscourseStructure, ExtractedClauseFact, MultilingualLexiconIndex,
+    expand_tokens_with_profile_synonyms, extract_declarative_clauses, DiscourseStructure,
+    ExtractedClauseFact, LanguageRuntime, MultilingualLexiconIndex,
 };
 pub use learning::{
     anti_unify_tokens, fold_trace_with_library, induce_repeated_skills, DurableReceiptInbox,
@@ -141,6 +148,10 @@ pub use planning_alus::{
     plan_spacetime_reach, predict_dynamic_tracks, ContractKind, ContractRegistry,
     ContractVerificationResult, ContractViolation, DynamicTrack, OccupancyTimeline, OutputContract,
     SimpleTemporalNetwork,
+};
+pub use planning_w5::{
+    build_plan_evaluation, resolve_causal_precondition_boosts, solve_linear_assignment_min_cost,
+    CausalUnlockRule, OutcomeBucket, PlanEvaluationContract, StochasticTransitionModel,
 };
 pub use reasoning_ops::{
     analyze_disagreement, forward_chain_deduction, rank_abductive_candidates, AbductiveCandidate,

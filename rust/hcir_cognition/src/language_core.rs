@@ -165,3 +165,54 @@ pub fn extract_declarative_clauses(
     }
     facts
 }
+
+/// Expand tokens using declarative adposition equivalence groups from a `LanguageProfileDoc`.
+/// Strictly language-blind: zero hardcoded words in Rust core.
+pub fn expand_tokens_with_profile_synonyms(
+    tokens: &[&str],
+    profile: &LanguageProfileDoc,
+) -> BTreeSet<String> {
+    let mut expanded = BTreeSet::new();
+    for &tok in tokens {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        expanded.insert(t.to_lowercase());
+        for syn in profile.adposition_synonyms(t) {
+            expanded.insert(syn.to_lowercase());
+        }
+    }
+    expanded
+}
+
+/// Unified pure-Rust declarative language runtime combining discourse salience,
+/// script-agnostic lexicon lookup, and profile-backed clause extraction.
+#[derive(Clone, Debug, Default)]
+pub struct LanguageRuntime {
+    pub discourse: DiscourseStructure,
+    pub lexicon: MultilingualLexiconIndex,
+}
+
+impl LanguageRuntime {
+    pub fn new(salience_decay: f64) -> Self {
+        Self {
+            discourse: DiscourseStructure::new(salience_decay),
+            lexicon: MultilingualLexiconIndex::new(),
+        }
+    }
+
+    pub fn ingest_declarative_text(
+        &mut self,
+        text: &str,
+        profile: &LanguageProfileDoc,
+        relation_markers: &[(&str, &str)],
+    ) -> Vec<ExtractedClauseFact> {
+        let facts = extract_declarative_clauses(text, profile, relation_markers);
+        for f in &facts {
+            self.discourse
+                .observe_turn(&[f.subject.as_str(), f.object.as_str()]);
+        }
+        facts
+    }
+}

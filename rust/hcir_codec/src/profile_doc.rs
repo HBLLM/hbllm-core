@@ -559,6 +559,38 @@ impl LanguageProfileDoc {
         cur
     }
 
+    /// Map a surface adposition/postposition token to its canonical relation label (if declared).
+    pub fn canonical_adposition(&self, surface: &str) -> Option<&str> {
+        let key = surface.trim();
+        if let Some(canon) = self.closed_class.adpositions.get(key) {
+            return Some(canon.as_str());
+        }
+        let lower = key.to_lowercase();
+        self.closed_class
+            .adpositions
+            .iter()
+            .find(|(k, _)| k.to_lowercase() == lower)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Return all declarative surface adposition synonyms sharing the same canonical relation tag
+    /// (language-blind equivalence class, e.g., `ta.json` maps both `மீது` and `மேல்` -> `located_on`).
+    pub fn adposition_synonyms(&self, surface: &str) -> Vec<String> {
+        let Some(canon) = self.canonical_adposition(surface) else {
+            return Vec::new();
+        };
+        let mut out: Vec<String> = self
+            .closed_class
+            .adpositions
+            .iter()
+            .filter(|(_, v)| v.as_str() == canon)
+            .map(|(k, _)| k.clone())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// Strip longest matching leading or trailing declarative `polite_wrappers` (up to 2 passes).
     pub fn strip_polite_wrappers(&self, utterance: &str) -> String {
         let mut cur = utterance.trim().to_string();
