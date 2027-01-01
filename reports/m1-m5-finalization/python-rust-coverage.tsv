@@ -5,14 +5,14 @@ hbllm/actions/__init__.py	NOT_APPLICABLE		package_init_or_test
 hbllm/actions/api_node.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/actions/browser_node.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/actions/causal_planner.py	PYTHON_ONLY		unmigrated_python_module_open_m6
-hbllm/actions/confirmation.py	PYTHON_ONLY		unmigrated_python_module_open_m6
+hbllm/actions/confirmation.py	RUST_PARITY_VERIFIED	rust/hcir_vm/src/action_ports.rs	w4_actions_and_tools_parity:2/2_risk_tiers_night_escalation_timeout_fail_closed
 hbllm/actions/execution_node.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/actions/iot_mqtt_node.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/actions/logic_node.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/actions/sandbox.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/actions/shell_node.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/actions/tool_memory.py	PYTHON_ONLY		unmigrated_python_module_open_m6
-hbllm/actions/tool_registry.py	PYTHON_ONLY		unmigrated_python_module_open_m6
+hbllm/actions/tool_registry.py	RUST_PARITY_VERIFIED	rust/hcir_vm/src/action_ports.rs	w4_actions_and_tools_parity:2/2_tool_registry_availability_lifecycle_verified
 hbllm/benchmarks/__init__.py	NOT_APPLICABLE		package_init_or_test
 hbllm/benchmarks/bench_cognitive.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/benchmarks/bench_dual_router.py	PYTHON_ONLY		unmigrated_python_module_open_m6
@@ -55,7 +55,7 @@ hbllm/drivers/node.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/drivers/serial_driver.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/drivers/spatial_planner.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/hbpkg/__init__.py	NOT_APPLICABLE		package_init_or_test
-hbllm/hbpkg/installer.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_codec/src/package.rs	in_memory_package_store_verified;fs_installer_and_symlink_install_open
+hbllm/hbpkg/installer.py	RUST_PARITY_VERIFIED	rust/hcir_codec/src/skill_installer.rs	w4_skill_installer_parity:1/1_hbpkg_4of4_complete_symlink_rollback_verified
 hbllm/hbpkg/manifest.py	RUST_PARITY_VERIFIED	rust/hcir_codec/src/package.rs	w2_hbpkg_parity:4/4_manifest_semver_traversal_ext_verified
 hbllm/hbpkg/packager.py	RUST_PARITY_VERIFIED	rust/hcir_codec/src/package.rs	w2_hbpkg_parity:4/4_quarantine_dryrun_commit_undo_export_verified
 hbllm/hbpkg/parser.py	RUST_PARITY_VERIFIED	rust/hcir_codec/src/skill_md.rs	w2_hbpkg_parity:4/4_skill_md_frontmatter_and_sections_verified
@@ -79,7 +79,7 @@ hbllm/hcir/algorithms/cycles.py	RUST_PARITY_VERIFIED	rust/hcir_graph/src/algorit
 hbllm/hcir/algorithms/flow.py	RUST_PARITY_VERIFIED	rust/hcir_graph/src/algorithms.rs	w2_algorithms_and_graph_parity:3/3_edmonds_karp_min_cut_verified
 hbllm/hcir/algorithms/geodesic.py	RUST_PARITY_VERIFIED	rust/hcir_graph/src/algorithms.rs	w2_algorithms_and_graph_parity:3/3_and_pure_graph_geodesic_astar_verified
 hbllm/hcir/algorithms/optimization.py	RUST_PARITY_VERIFIED	rust/hcir_graph/src/algorithms.rs	w2_algorithms_and_graph_parity:3/3_mds_mis_mvc_edge_color_verified
-hbllm/hcir/algorithms/paths.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_graph/src/;rust/knowledge_graph/src/	bfs_dijkstra_apsp_rad_diam_topo_euler_verified;chinese_postman_tour_open
+hbllm/hcir/algorithms/paths.py	RUST_PARITY_VERIFIED	rust/hcir_graph/src/algorithms.rs	w4_chinese_postman_parity:1/1_and_w2_algorithms:3/3_complete
 hbllm/hcir/algorithms/protocol.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_graph/src/;rust/knowledge_graph/src/	native_graph_and_algos_present;exhaustive_row_parity_open
 hbllm/hcir/algorithms/spans_and_trees.py	RUST_PARITY_VERIFIED	rust/hcir_graph/src/algorithms.rs	w2_algorithms_and_graph_parity:3/3_kruskal_mst_tr_tc_verified
 hbllm/hcir/bytecode.py	RUST_PARITY_VERIFIED	rust/hcir_codec/src/bytecode.rs	codec_acceptance+codec_roundtrip_and_limits
@@ -352,7 +352,7 @@ hbllm/hcir/query.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/hcir/reasoning/__init__.py	NOT_APPLICABLE		package_init_or_test
 hbllm/hcir/reasoning/context_fusion.py	RUST_PARTIAL	rust/hcir_cognition/src/world.rs;rust/concept_extract/	claims_contradictions_quantities_present;math_corpus_16_ops_row_port_open
 hbllm/hcir/reasoning/contradiction_utils.py	RUST_PARTIAL	rust/hcir_cognition/src/world.rs;rust/concept_extract/	claims_contradictions_quantities_present;math_corpus_16_ops_row_port_open
-hbllm/hcir/reasoning/evidence_bundle.py	RUST_PARTIAL	rust/hcir_cognition/src/world.rs;rust/concept_extract/	claims_contradictions_quantities_present;math_corpus_16_ops_row_port_open
+hbllm/hcir/reasoning/evidence_bundle.py	RUST_PARTIAL	rust/hcir_cognition/src/reasoning_ops.rs	bounded_evidence_bundle_verified_w4;graph_commit_bridge_open
 hbllm/hcir/reasoning/mathematical_corpus_bridge.py	RUST_PARTIAL	rust/hcir_cognition/src/world.rs;rust/concept_extract/	claims_contradictions_quantities_present;math_corpus_16_ops_row_port_open
 hbllm/hcir/reasoning/operators/__init__.py	NOT_APPLICABLE		package_init_or_test
 hbllm/hcir/reasoning/operators/abduction.py	RUST_PARTIAL	rust/hcir_cognition/src/world.rs;rust/concept_extract/	claims_contradictions_quantities_present;math_corpus_16_ops_row_port_open
@@ -423,13 +423,13 @@ hbllm/hcir/stores/__init__.py	NOT_APPLICABLE		package_init_or_test
 hbllm/hcir/stores/claim_store.py	RUST_PARTIAL	rust/hcir_kernel/src/store.rs;rust/hcir_node/src/large_io.rs	redb_and_snapshot_stores_present;postgres_adapter_python_only
 hbllm/hcir/stores/effect_operation_ledger.py	RUST_PARTIAL	rust/hcir_kernel/src/store.rs;rust/hcir_node/src/large_io.rs	redb_and_snapshot_stores_present;postgres_adapter_python_only
 hbllm/hcir/stores/evidence_audit_store.py	RUST_PARTIAL	rust/hcir_kernel/src/store.rs;rust/hcir_node/src/large_io.rs	redb_and_snapshot_stores_present;postgres_adapter_python_only
-hbllm/hcir/stores/hybrid_span_index.py	RUST_PARITY_VERIFIED	rust/semantic_search/src/{hybrid_index.rs,redb_store.rs,vector_index.rs}	hbllm_semantic_search_22+hb095_verified
+hbllm/hcir/stores/hybrid_span_index.py	RUST_PARITY_VERIFIED	rust/semantic_search/src/hybrid_index.rs	w4_hybrid_span_index_parity:1/1_redb_tenant_isolation_verified
 hbllm/hcir/stores/json_graph_store.py	RUST_PARTIAL	rust/hcir_kernel/src/store.rs;rust/hcir_node/src/large_io.rs	redb_and_snapshot_stores_present;postgres_adapter_python_only
 hbllm/hcir/stores/learner_inbox_store.py	RUST_PARTIAL	rust/hcir_kernel/src/store.rs;rust/hcir_node/src/large_io.rs	redb_and_snapshot_stores_present;postgres_adapter_python_only
 hbllm/hcir/stores/ontology_store.py	RUST_PARTIAL	rust/hcir_kernel/src/store.rs;rust/hcir_node/src/large_io.rs	redb_and_snapshot_stores_present;postgres_adapter_python_only
 hbllm/hcir/stores/postgres_event_store.py	RUST_PARTIAL	rust/hcir_kernel/src/store.rs;rust/hcir_node/src/large_io.rs	redb_and_snapshot_stores_present;postgres_adapter_python_only
 hbllm/hcir/stores/postgres_span_store.py	RUST_PARTIAL	rust/hcir_kernel/src/store.rs;rust/hcir_node/src/large_io.rs	redb_and_snapshot_stores_present;postgres_adapter_python_only
-hbllm/hcir/stores/span_store.py	RUST_PARTIAL	rust/hcir_kernel/src/store.rs;rust/hcir_node/src/large_io.rs	redb_and_snapshot_stores_present;postgres_adapter_python_only
+hbllm/hcir/stores/span_store.py	RUST_PARTIAL	rust/semantic_search/src/hybrid_index.rs	w4_hybrid_span_index_parity:1/1_redb_tenant_isolation_verified
 hbllm/hcir/stores/sql_adapters.py	RUST_PARTIAL	rust/hcir_kernel/src/store.rs;rust/hcir_node/src/large_io.rs	redb_and_snapshot_stores_present;postgres_adapter_python_only
 hbllm/hcir/stores/sqlite_event_store.py	RUST_PARTIAL	rust/hcir_kernel/src/store.rs;rust/hcir_node/src/large_io.rs	redb_and_snapshot_stores_present;postgres_adapter_python_only
 hbllm/hcir/stores/task_idempotency_store.py	RUST_PARTIAL	rust/hcir_kernel/src/store.rs;rust/hcir_node/src/large_io.rs	redb_and_snapshot_stores_present;postgres_adapter_python_only
@@ -476,7 +476,7 @@ hbllm/hcir/world/option_discovery.py	RUST_PARTIAL	rust/hcir_cognition/src/{corti
 hbllm/hcir/world/percept.py	RUST_PARTIAL	rust/hcir_cognition/src/{cortical.rs,world.rs,planning.rs}	core_5stage_present;full_python_world_faculties_row_port_open
 hbllm/hcir/world/prediction_error.py	RUST_PARTIAL	rust/hcir_cognition/src/{cortical.rs,world.rs,planning.rs}	core_5stage_present;full_python_world_faculties_row_port_open
 hbllm/hcir/world/prediction_promotion.py	RUST_PARTIAL	rust/hcir_cognition/src/{cortical.rs,world.rs,planning.rs}	core_5stage_present;full_python_world_faculties_row_port_open
-hbllm/hcir/world/predictive_reality.py	RUST_PARTIAL	rust/hcir_cognition/src/{cortical.rs,world.rs,planning.rs}	core_5stage_present;full_python_world_faculties_row_port_open
+hbllm/hcir/world/predictive_reality.py	RUST_PARTIAL	rust/hcir_cognition/src/reasoning_ops.rs	disagreement_analyzer_verified_w4;full_ensemble_world_kernel_open
 hbllm/hcir/world/surprise_engine.py	RUST_PARTIAL	rust/hcir_cognition/src/{cortical.rs,world.rs,planning.rs}	core_5stage_present;full_python_world_faculties_row_port_open
 hbllm/hcir/world/symbolic_rule_planner.py	RUST_PARTIAL	rust/hcir_cognition/src/{cortical.rs,world.rs,planning.rs}	core_5stage_present;full_python_world_faculties_row_port_open
 hbllm/hcir/world/verification_gate.py	RUST_PARTIAL	rust/hcir_cognition/src/{cortical.rs,world.rs,planning.rs}	core_5stage_present;full_python_world_faculties_row_port_open

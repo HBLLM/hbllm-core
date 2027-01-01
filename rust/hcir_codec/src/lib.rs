@@ -10,6 +10,7 @@ pub mod hcir_ir;
 pub mod package;
 pub mod profile_doc;
 pub mod seed;
+pub mod skill_installer;
 pub mod skill_md;
 pub mod text;
 pub mod uscr;
@@ -41,6 +42,10 @@ pub use profile_doc::{
     ALLOWED_TEMPLATE_PLACEHOLDERS, MAX_PROFILE_JSON_BYTES,
 };
 pub use seed::{validate_seed_bundle, SeedSummary};
+pub use skill_installer::{
+    is_valid_skill_name, BatchInstallResult, CapabilityRegistrationPort, InMemorySkillRegistry,
+    InstallResult, SkillInstaller, SkillRegistryPort,
+};
 pub use skill_md::{ParsedSkill, SkillParser};
 pub use text::{
     detect_unicode_script_name, is_allowed_direct_transition, is_combining_mark,

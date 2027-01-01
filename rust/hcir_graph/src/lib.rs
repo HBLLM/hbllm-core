@@ -17,12 +17,12 @@ pub use algorithms::{
     all_pairs_shortest_paths, articulation_points_and_bridges, betweenness_centrality,
     bfs_shortest_path, blake3_hash, closeness_centrality, compute_transitive_closure_pairs,
     compute_transitive_reduction_pairs, condense_scc_metagraph, connected_components_graph,
-    dijkstra_shortest_paths, edmonds_karp_max_flow, fast_collision_cone_sweep, fast_geodesic_astar,
-    feedback_arc_set, feedback_vertex_set, find_eulerian_path_or_circuit, fundamental_cycle_basis,
-    graph_radius_and_diameter, greedy_edge_coloring, is_biconnected, kruskal_mst_indices,
-    max_flow_min_cut, maximum_independent_set, min_st_cut, minimum_dominating_set,
-    minimum_vertex_cover, strongly_connected_components, topological_connected_components,
-    topological_sort_kahn,
+    dijkstra_shortest_paths, directed_chinese_postman, edmonds_karp_max_flow,
+    fast_collision_cone_sweep, fast_geodesic_astar, feedback_arc_set, feedback_vertex_set,
+    find_eulerian_path_or_circuit, fundamental_cycle_basis, graph_radius_and_diameter,
+    greedy_edge_coloring, is_biconnected, kruskal_mst_indices, max_flow_min_cut,
+    maximum_independent_set, min_st_cut, minimum_dominating_set, minimum_vertex_cover,
+    strongly_connected_components, topological_connected_components, topological_sort_kahn,
 };
 pub use graph::{FastEdge, FastNode, GraphState, StateDelta};
 pub use hash::{compute_canonical_hash, CANONICAL_HASH_VERSION};

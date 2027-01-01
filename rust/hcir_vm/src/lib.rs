@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod abi;
+pub mod action_ports;
 pub mod capabilities;
 pub mod capability_context;
 pub mod capability_handlers;
@@ -21,6 +22,10 @@ pub use abi::{
     intersect_modes, BranchMode, CapabilityClass, CapabilityCompiler, CapabilityManifest,
     CognitiveMode, CognitiveStatus, CompiledCapabilityRoute, ProviderRegistry,
     ScopedBudgetEnforcer,
+};
+pub use action_ports::{
+    ActionPort, ActionRequest, ActionRiskClassifier, ConfirmationDecision, ConfirmationGate,
+    MockActionTransport, RiskAssessment, ToolHandler, ToolRegistry, ToolResult,
 };
 pub use capabilities::{
     CapabilityOutcome, CapabilitySyscallRouter, NativeCapabilityRegistry, ALL_84_CAPABILITY_NAMES,

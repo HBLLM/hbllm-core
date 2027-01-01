@@ -1987,6 +1987,243 @@ pub fn find_eulerian_path_or_circuit(
     (true, path_edges)
 }
 
+/// Directed Chinese Postman Problem solver (strong-connectivity check, Dijkstra deficit pairs,
+/// SPFA min-cost max-flow balancing, and Hierholzer circuit).
+/// Matches `hbllm/hcir/algorithms/paths.py::_solve_directed_chinese_postman`.
+pub fn directed_chinese_postman(
+    directed_edges: &[(String, String, f64)],
+) -> Result<(f64, Vec<(String, String)>), String> {
+    if directed_edges.is_empty() {
+        return Ok((0.0, Vec::new()));
+    }
+    let mut in_deg: BTreeMap<String, isize> = BTreeMap::new();
+    let mut out_deg: BTreeMap<String, isize> = BTreeMap::new();
+    let mut min_cost: BTreeMap<(String, String), f64> = BTreeMap::new();
+    let mut fwd: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut rev: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut active: BTreeSet<String> = BTreeSet::new();
+    let mut base_cost = 0.0_f64;
+
+    for (u, v, w) in directed_edges {
+        if !w.is_finite() || *w < 0.0 {
+            return Err(format!("CPP edge weights must be finite >= 0, got {w}"));
+        }
+        base_cost += *w;
+        active.insert(u.clone());
+        active.insert(v.clone());
+        *out_deg.entry(u.clone()).or_insert(0) += 1;
+        *in_deg.entry(v.clone()).or_insert(0) += 1;
+        fwd.entry(u.clone()).or_default().insert(v.clone());
+        rev.entry(v.clone()).or_default().insert(u.clone());
+        min_cost
+            .entry((u.clone(), v.clone()))
+            .and_modify(|cur| {
+                if *w < *cur {
+                    *cur = *w;
+                }
+            })
+            .or_insert(*w);
+    }
+
+    let ordered: Vec<String> = active.into_iter().collect();
+    let root = ordered[0].as_str();
+    let bfs_reach = |adj: &BTreeMap<String, BTreeSet<String>>| -> usize {
+        let mut seen = BTreeSet::from([root.to_string()]);
+        let mut q = VecDeque::from([root.to_string()]);
+        while let Some(u) = q.pop_front() {
+            if let Some(nbrs) = adj.get(&u) {
+                for v in nbrs {
+                    if seen.insert(v.clone()) {
+                        q.push_back(v.clone());
+                    }
+                }
+            }
+        }
+        seen.len()
+    };
+    if bfs_reach(&fwd) != ordered.len() || bfs_reach(&rev) != ordered.len() {
+        return Ok((f64::INFINITY, Vec::new()));
+    }
+
+    let mut demand: Vec<(String, isize)> = Vec::new();
+    let mut supply: Vec<(String, isize)> = Vec::new();
+    for v in &ordered {
+        let diff = in_deg.get(v).copied().unwrap_or(0) - out_deg.get(v).copied().unwrap_or(0);
+        if diff > 0 {
+            demand.push((v.clone(), diff));
+        } else if diff < 0 {
+            supply.push((v.clone(), -diff));
+        }
+    }
+
+    let mut augmented: Vec<(String, String)> = directed_edges
+        .iter()
+        .map(|(u, v, _)| (u.clone(), v.clone()))
+        .collect();
+    let mut added_cost = 0.0_f64;
+
+    if !demand.is_empty() || !supply.is_empty() {
+        let sp_edges: Vec<(String, String, f64)> = min_cost
+            .iter()
+            .map(|((u, v), &w)| (u.clone(), v.clone(), w))
+            .collect();
+        type PairPaths = BTreeMap<(usize, usize), (f64, Vec<(String, String)>)>;
+        let mut pair_paths: PairPaths = BTreeMap::new();
+        for (i, (d, _)) in demand.iter().enumerate() {
+            let (dist_map, prev_map) = dijkstra_shortest_paths(&sp_edges, d, None)?;
+            for (j, (s, _)) in supply.iter().enumerate() {
+                let Some(&cost_ds) = dist_map.get(s) else {
+                    return Ok((f64::INFINITY, Vec::new()));
+                };
+                let mut pe = Vec::new();
+                let mut cur = s.as_str();
+                while cur != d.as_str() {
+                    let p = prev_map[cur].as_str();
+                    pe.push((p.to_string(), cur.to_string()));
+                    cur = p;
+                }
+                pe.reverse();
+                pair_paths.insert((i, j), (cost_ds, pe));
+            }
+        }
+
+        #[derive(Clone)]
+        struct FlowEdge {
+            to: usize,
+            cap: isize,
+            cost: f64,
+            rev: usize,
+            flow: isize,
+        }
+        let n_d = demand.len();
+        let n_s = supply.len();
+        let src = 0usize;
+        let snk = 1 + n_d + n_s;
+        let n_nodes = snk + 1;
+        let mut g: Vec<Vec<FlowEdge>> = vec![Vec::new(); n_nodes];
+        let add_edge = |g: &mut Vec<Vec<FlowEdge>>, u: usize, v: usize, cap: isize, cost: f64| {
+            let rev_u = g[v].len();
+            let rev_v = g[u].len();
+            g[u].push(FlowEdge {
+                to: v,
+                cap,
+                cost,
+                rev: rev_u,
+                flow: 0,
+            });
+            g[v].push(FlowEdge {
+                to: u,
+                cap: 0,
+                cost: -cost,
+                rev: rev_v,
+                flow: 0,
+            });
+        };
+
+        let total_req: isize = demand.iter().map(|(_, q)| *q).sum();
+        for (i, &(_, dq)) in demand.iter().enumerate() {
+            add_edge(&mut g, src, 1 + i, dq, 0.0);
+        }
+        let mut bip_refs: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for (i, &(_, dq)) in demand.iter().enumerate() {
+            for (j, &(_, sq)) in supply.iter().enumerate() {
+                let (c, _) = &pair_paths[&(i, j)];
+                let e_idx = g[1 + i].len();
+                add_edge(&mut g, 1 + i, 1 + n_d + j, dq.min(sq), *c);
+                bip_refs.push((i, j, 1 + i, e_idx));
+            }
+        }
+        for (j, &(_, sq)) in supply.iter().enumerate() {
+            add_edge(&mut g, 1 + n_d + j, snk, sq, 0.0);
+        }
+
+        let mut sent = 0isize;
+        while sent < total_req {
+            let mut dist_f = vec![f64::INFINITY; n_nodes];
+            let mut par_v = vec![usize::MAX; n_nodes];
+            let mut par_e = vec![usize::MAX; n_nodes];
+            let mut in_q = vec![false; n_nodes];
+            dist_f[src] = 0.0;
+            let mut q = VecDeque::from([src]);
+            in_q[src] = true;
+            while let Some(u) = q.pop_front() {
+                in_q[u] = false;
+                for (ei, e) in g[u].iter().enumerate() {
+                    if e.cap > 0 && dist_f[u] + e.cost < dist_f[e.to] - 1e-12 {
+                        dist_f[e.to] = dist_f[u] + e.cost;
+                        par_v[e.to] = u;
+                        par_e[e.to] = ei;
+                        if !in_q[e.to] {
+                            q.push_back(e.to);
+                            in_q[e.to] = true;
+                        }
+                    }
+                }
+            }
+            if !dist_f[snk].is_finite() {
+                return Ok((f64::INFINITY, Vec::new()));
+            }
+            let mut aug = total_req - sent;
+            let mut cv = snk;
+            while cv != src {
+                let pv = par_v[cv];
+                aug = aug.min(g[pv][par_e[cv]].cap);
+                cv = pv;
+            }
+            cv = snk;
+            while cv != src {
+                let pv = par_v[cv];
+                let pe = par_e[cv];
+                let rev_i = g[pv][pe].rev;
+                g[pv][pe].cap -= aug;
+                g[pv][pe].flow += aug;
+                g[cv][rev_i].cap += aug;
+                g[cv][rev_i].flow -= aug;
+                cv = pv;
+            }
+            sent += aug;
+        }
+
+        for (i, j, u, e_idx) in bip_refs {
+            let units = g[u][e_idx].flow;
+            if units > 0 {
+                let (c, pe) = &pair_paths[&(i, j)];
+                for _ in 0..units {
+                    augmented.extend(pe.iter().cloned());
+                    added_cost += *c;
+                }
+            }
+        }
+    }
+
+    let mut sorted = augmented.clone();
+    sorted.sort_by(|a, b| b.cmp(a));
+    let mut adj_aug: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (u, v) in &sorted {
+        adj_aug.entry(u.as_str()).or_default().push(v.as_str());
+    }
+    let mut curr = vec![root];
+    let mut circuit = Vec::new();
+    while let Some(&u) = curr.last() {
+        if let Some(nbrs) = adj_aug.get_mut(u) {
+            if let Some(nxt) = nbrs.pop() {
+                curr.push(nxt);
+                continue;
+            }
+        }
+        circuit.push(curr.pop().unwrap());
+    }
+    circuit.reverse();
+    let tour: Vec<(String, String)> = circuit
+        .windows(2)
+        .map(|w| (w[0].to_string(), w[1].to_string()))
+        .collect();
+    if tour.len() != augmented.len() || tour.is_empty() || tour[0].0 != tour[tour.len() - 1].1 {
+        return Ok((f64::INFINITY, Vec::new()));
+    }
+    Ok((base_cost + added_cost, tour))
+}
+
 #[cfg(test)]
 mod geodesic_tests {
     use super::fast_geodesic_astar;

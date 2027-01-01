@@ -15,12 +15,14 @@ pub mod general_learner;
 pub mod hand_eye;
 pub mod integrated;
 pub mod language;
+pub mod language_core;
 pub mod learning;
 pub mod mind_graph;
 pub mod modalities;
 pub mod multimodal_cycle;
 pub mod planning;
 pub mod planning_alus;
+pub mod reasoning_ops;
 pub mod video_decoder;
 pub mod video_motion;
 pub mod video_pattern;
@@ -72,6 +74,9 @@ pub use integrated::{
 pub use language::{
     AnswerPlanner, ConstructionGrammar, ConstructionTemplate, DialogueState, EvidenceRetriever,
     LearnedConstructionCommit, RoleBoundClaim, TemplatePart, UnknownResolution,
+};
+pub use language_core::{
+    extract_declarative_clauses, DiscourseStructure, ExtractedClauseFact, MultilingualLexiconIndex,
 };
 pub use learning::{
     anti_unify_tokens, fold_trace_with_library, induce_repeated_skills, DurableReceiptInbox,
@@ -134,8 +139,13 @@ pub use planning::{
 };
 pub use planning_alus::{
     plan_spacetime_reach, predict_dynamic_tracks, ContractKind, ContractRegistry,
-    ContractVerificationResult, ContractViolation, DynamicTrack, OutputContract,
+    ContractVerificationResult, ContractViolation, DynamicTrack, OccupancyTimeline, OutputContract,
     SimpleTemporalNetwork,
+};
+pub use reasoning_ops::{
+    analyze_disagreement, forward_chain_deduction, rank_abductive_candidates, AbductiveCandidate,
+    BayesianOddsUpdater, DisagreementReport, EvidenceBundle, EvidenceItem, HornRule,
+    NavigatorTaskMode, PredictorOutput,
 };
 pub use video_decoder::{decode_video_streaming_for_stream, decode_video_streaming_with_mode};
 pub use video_motion::{
