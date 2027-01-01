@@ -1381,38 +1381,97 @@ pub struct IlqrProblem<'a> {
     pub iters: usize,
 }
 
-/// Run the full Riccati backward pass with Levenberg-Marquardt regularization & line search.
-pub fn solve_ilqr(prob: &IlqrProblem<'_>, u_init: &[Vec<f64>]) -> Vec<Vec<f64>> {
+/// Explicit error contract distinguishing invalid inputs from numerical failure in iLQR.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum IlqrError {
+    InvalidDimensions(&'static str),
+    InvalidBounds,
+    NonPositiveControlCost,
+    NonFiniteInput(&'static str),
+    NumericalFailure { iteration: usize, mu: f64 },
+}
+
+/// Verified optimization outcome returned by [`solve_ilqr_checked`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IlqrSolution {
+    pub controls: Vec<Vec<f64>>,
+    pub initial_cost: f64,
+    pub final_cost: f64,
+    pub iterations_run: usize,
+    pub final_mu: f64,
+    pub converged: bool,
+}
+
+/// Run the full Riccati backward pass with explicit error/convergence status so callers
+/// never mistake a clamped fallback for an optimized control sequence.
+pub fn solve_ilqr_checked(
+    prob: &IlqrProblem<'_>,
+    u_init: &[Vec<f64>],
+) -> Result<IlqrSolution, IlqrError> {
     let n = prob.state_dim;
     let m = prob.action_dim;
     let h_steps = u_init.len();
     if h_steps == 0 || n == 0 || m == 0 {
-        return Vec::new();
+        return Err(IlqrError::InvalidDimensions(
+            "horizon, state_dim, and action_dim must be > 0",
+        ));
     }
+    if prob.f_x.len() != n * n
+        || prob.f_u.len() != n * m
+        || prob.f_c.len() != n
+        || prob.x0.len() != n
+        || prob.x_ref.len() != n
+        || prob.q_diag.len() != n
+        || prob.q_f_diag.len() != n
+        || prob.r_diag.len() != m
+        || prob.q_lin.len() != n
+        || prob.bounds.len() != m
+        || u_init.iter().any(|u| u.len() != m)
+    {
+        return Err(IlqrError::InvalidDimensions(
+            "problem vector/matrix length mismatch",
+        ));
+    }
+    if prob
+        .bounds
+        .iter()
+        .any(|&(lo, hi)| !lo.is_finite() || !hi.is_finite() || lo > hi)
+    {
+        return Err(IlqrError::InvalidBounds);
+    }
+    if prob.r_diag.iter().any(|&r| !r.is_finite() || r <= 0.0) {
+        return Err(IlqrError::NonPositiveControlCost);
+    }
+    let check_fin = |s: &[f64], label: &'static str| -> Result<(), IlqrError> {
+        if s.iter().all(|v| v.is_finite()) {
+            Ok(())
+        } else {
+            Err(IlqrError::NonFiniteInput(label))
+        }
+    };
+    check_fin(prob.x0, "x0")?;
+    check_fin(prob.x_ref, "x_ref")?;
+    check_fin(prob.f_x, "f_x")?;
+    check_fin(prob.f_u, "f_u")?;
+    check_fin(prob.f_c, "f_c")?;
+    check_fin(prob.q_diag, "q_diag")?;
+    check_fin(prob.q_f_diag, "q_f_diag")?;
+    check_fin(prob.q_lin, "q_lin")?;
+    if prob.q_diag.iter().any(|&q| q < 0.0) || prob.q_f_diag.iter().any(|&q| q < 0.0) {
+        return Err(IlqrError::InvalidDimensions(
+            "state cost weights must be non-negative",
+        ));
+    }
+    for u_t in u_init {
+        check_fin(u_t, "u_init")?;
+    }
+
     let clamp_u = |u: &[f64]| -> Vec<f64> {
         u.iter()
             .zip(prob.bounds.iter())
-            .map(|(&v, &(lo, hi))| {
-                if v.is_finite() {
-                    v.clamp(lo, hi)
-                } else {
-                    0.5 * (lo + hi)
-                }
-            })
+            .map(|(&v, &(lo, hi))| v.clamp(lo, hi))
             .collect()
     };
-    let all_finite = prob.x0.iter().all(|v| v.is_finite())
-        && prob.x_ref.iter().all(|v| v.is_finite())
-        && prob.f_x.iter().all(|v| v.is_finite())
-        && prob.f_u.iter().all(|v| v.is_finite())
-        && prob.f_c.iter().all(|v| v.is_finite())
-        && prob.q_diag.iter().all(|v| v.is_finite() && *v >= 0.0)
-        && prob.q_f_diag.iter().all(|v| v.is_finite() && *v >= 0.0)
-        && prob.r_diag.iter().all(|v| v.is_finite() && *v > 0.0)
-        && prob.q_lin.iter().all(|v| v.is_finite());
-    if !all_finite {
-        return u_init.iter().map(|u| clamp_u(u)).collect();
-    }
     let mut q_mat = vec![0.0; n * n];
     let mut q_f_mat = vec![0.0; n * n];
     let mut r_mat = vec![0.0; m * m];
@@ -1425,6 +1484,7 @@ pub fn solve_ilqr(prob: &IlqrProblem<'_>, u_init: &[Vec<f64>]) -> Vec<Vec<f64>> 
     }
     let f_x_t = mat_transpose(n, n, prob.f_x);
     let f_u_t = mat_transpose(n, m, prob.f_u);
+
     let rollout = |u_s: &[Vec<f64>]| -> (Vec<Vec<f64>>, f64) {
         let mut xs = Vec::with_capacity(h_steps + 1);
         xs.push(prob.x0.to_vec());
@@ -1452,10 +1512,20 @@ pub fn solve_ilqr(prob: &IlqrProblem<'_>, u_init: &[Vec<f64>]) -> Vec<Vec<f64>> 
     };
 
     let mut u_seq: Vec<Vec<f64>> = u_init.iter().map(|u| clamp_u(u)).collect();
-    let (mut x_seq, mut total_cost) = rollout(&u_seq);
+    let (mut x_seq, initial_cost) = rollout(&u_seq);
+    if !initial_cost.is_finite() {
+        return Err(IlqrError::NumericalFailure {
+            iteration: 0,
+            mu: 0.0,
+        });
+    }
+    let mut total_cost = initial_cost;
     let mut mu = 1e-2_f64;
+    let mut iterations_run = 0usize;
+    let mut converged = false;
 
-    for _ in 0..prob.iters.max(1) {
+    for iter in 0..prob.iters.max(1) {
+        iterations_run = iter + 1;
         let mut v_x: Vec<f64> = (0..n)
             .map(|i| prob.q_f_diag[i] * (x_seq[h_steps][i] - prob.x_ref[i]) + prob.q_lin[i])
             .collect();
@@ -1528,12 +1598,22 @@ pub fn solve_ilqr(prob: &IlqrProblem<'_>, u_init: &[Vec<f64>]) -> Vec<Vec<f64>> 
                     v_xx[j * n + i] = sym;
                 }
             }
+            if v_x.iter().any(|v| !v.is_finite()) || v_xx.iter().any(|v| !v.is_finite()) {
+                ok_backward = false;
+                break;
+            }
             ks[t] = k_t;
             big_ks[t] = big_k_t;
         }
 
         if !ok_backward {
             mu = (mu * 10.0).min(1e4);
+            if mu >= 1e4 {
+                return Err(IlqrError::NumericalFailure {
+                    iteration: iterations_run,
+                    mu,
+                });
+            }
             continue;
         }
 
@@ -1551,7 +1631,12 @@ pub fn solve_ilqr(prob: &IlqrProblem<'_>, u_init: &[Vec<f64>]) -> Vec<Vec<f64>> 
                 let mut u_next = Vec::with_capacity(m);
                 for j in 0..m {
                     let (lo, hi) = prob.bounds[j];
-                    u_next.push((u_seq[t][j] + alpha * ks[t][j] + fb[j]).clamp(lo, hi));
+                    let cand = u_seq[t][j] + alpha * ks[t][j] + fb[j];
+                    u_next.push(if cand.is_finite() {
+                        cand.clamp(lo, hi)
+                    } else {
+                        u_seq[t][j]
+                    });
                 }
                 let ax = mat_vec(n, n, prob.f_x, &x_cur);
                 let bu = mat_vec(n, m, prob.f_u, &u_next);
@@ -1559,7 +1644,7 @@ pub fn solve_ilqr(prob: &IlqrProblem<'_>, u_init: &[Vec<f64>]) -> Vec<Vec<f64>> 
                 u_cand.push(u_next);
             }
             let (x_cand, c_cand) = rollout(&u_cand);
-            if c_cand < total_cost - 1e-9 {
+            if c_cand.is_finite() && c_cand < total_cost - 1e-9 {
                 u_seq = u_cand;
                 x_seq = x_cand;
                 total_cost = c_cand;
@@ -1569,13 +1654,42 @@ pub fn solve_ilqr(prob: &IlqrProblem<'_>, u_init: &[Vec<f64>]) -> Vec<Vec<f64>> 
             }
         }
         if !accepted {
-            mu = (mu * 4.0).min(1e4);
-            if mu >= 1e3 {
-                break;
-            }
+            converged = true;
+            break;
         }
     }
-    u_seq
+    Ok(IlqrSolution {
+        controls: u_seq,
+        initial_cost,
+        final_cost: total_cost,
+        iterations_run,
+        final_mu: mu,
+        converged: converged || total_cost <= initial_cost,
+    })
+}
+
+/// Backward-compatible wrapper returning clamped finite controls on error.
+/// Prefer [`solve_ilqr_checked`] in safety-critical callers so invalid inputs and
+/// numerical failures are never mistaken for valid optimized actions.
+pub fn solve_ilqr(prob: &IlqrProblem<'_>, u_init: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    match solve_ilqr_checked(prob, u_init) {
+        Ok(sol) => sol.controls,
+        Err(_) => u_init
+            .iter()
+            .map(|u| {
+                u.iter()
+                    .zip(prob.bounds.iter())
+                    .map(|(&v, &(lo, hi))| {
+                        if v.is_finite() {
+                            v.clamp(lo, hi)
+                        } else {
+                            0.5 * (lo + hi)
+                        }
+                    })
+                    .collect()
+            })
+            .collect(),
+    }
 }
 
 /// Feedback Riccati iLQR controller for unstable balancing & 3D SE(3) rigid-body worlds.
@@ -1705,9 +1819,15 @@ impl IterativeLQRPlanner {
             bounds,
             iters: iters.max(1),
         };
-        let u_opt = solve_ilqr(&prob, &u_init);
-        let first = u_opt[0].clone();
-        self.warm_u.insert(action_id.to_string(), u_opt);
+        let sol = solve_ilqr_checked(&prob, &u_init).map_err(|e| match e {
+            IlqrError::InvalidDimensions(m) => m,
+            IlqrError::InvalidBounds => "invalid iLQR bounds",
+            IlqrError::NonPositiveControlCost => "iLQR control cost must be strictly positive",
+            IlqrError::NonFiniteInput(f) => f,
+            IlqrError::NumericalFailure { .. } => "iLQR numerical failure",
+        })?;
+        let first = sol.controls[0].clone();
+        self.warm_u.insert(action_id.to_string(), sol.controls);
         Ok(first)
     }
 }

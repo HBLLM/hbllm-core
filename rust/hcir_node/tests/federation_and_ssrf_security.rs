@@ -141,4 +141,100 @@ fn outbound_http_policy_blocks_ipv6_obfuscated_ssrf_redirects_and_oversize() {
         .validate_invocation(&["ffmpeg", "-version"], 1000)
         .is_ok());
     assert!(cmd.validate_invocation(&["../ffmpeg"], 1000).is_err());
+
+    // Connection-boundary multi-answer DNS pinning & redirect-chain DNS-rebinding defense.
+    let ok_ip: IpAddr = "93.184.216.34".parse().unwrap();
+    let pub_target = policy
+        .resolve_and_authorize_connect("https://api.example.com:8443/v1", &|_, _| Ok(vec![ok_ip]))
+        .unwrap();
+    assert_eq!(pub_target.pinned_ip, ok_ip);
+    assert_eq!(pub_target.port, 8443);
+
+    // Multi-answer DNS returning ANY private/loopback/IPv4-mapped IPv6 fails closed!
+    assert!(policy
+        .resolve_and_authorize_connect("https://api.example.com/v1", &|_, _| {
+            Ok(vec![ok_ip, "127.0.0.1".parse().unwrap()])
+        })
+        .is_err());
+    assert!(policy
+        .resolve_and_authorize_connect("https://api.example.com/v1", &|_, _| {
+            Ok(vec![ok_ip, "::ffff:10.0.0.1".parse().unwrap()])
+        })
+        .is_err());
+
+    // Redirect-chain DNS rebinding: first resolution public, second resolution 169.254.169.254!
+    let calls = std::cell::Cell::new(0usize);
+    assert!(policy
+        .follow_and_authorize_redirects(
+            "https://api.example.com/start",
+            &["https://api.example.com/rebound"],
+            3,
+            &|_, _| {
+                let n = calls.get();
+                calls.set(n + 1);
+                if n == 0 {
+                    Ok(vec![ok_ip])
+                } else {
+                    Ok(vec!["169.254.169.254".parse().unwrap()])
+                }
+            },
+        )
+        .is_err());
+    // Invalid ports fail closed instead of silently defaulting to 443.
+    for bad_port in [
+        "https://api.example.com:0/v1",
+        "https://api.example.com:99999/v1",
+        "https://api.example.com:abc/v1",
+    ] {
+        assert!(
+            policy
+                .resolve_and_authorize_connect(bad_port, &|_, _| Ok(vec![ok_ip]))
+                .is_err(),
+            "must reject invalid port: {bad_port}"
+        );
+    }
+
+    // Scheme downgrade & loop & hop limit all fail closed.
+    assert!(policy
+        .follow_and_authorize_redirects(
+            "https://api.example.com/a",
+            &["http://api.example.com/b"],
+            3,
+            &|_, _| Ok(vec![ok_ip]),
+        )
+        .is_err());
+    assert!(policy
+        .follow_and_authorize_redirects(
+            "https://api.example.com/a",
+            &["https://api.example.com/b", "https://api.example.com/a"],
+            3,
+            &|_, _| Ok(vec![ok_ip]),
+        )
+        .is_err());
+    assert!(policy
+        .follow_and_authorize_redirects(
+            "https://api.example.com/a",
+            &["https://api.example.com/b", "https://api.example.com/c",],
+            1,
+            &|_, _| Ok(vec![ok_ip]),
+        )
+        .is_err());
+
+    // Caller-level NodeServerState::authorize_outbound_connect enforces default-deny!
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("hbllm_w9_ssrf_{nanos}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let docs = hbllm_node::AtomicDocumentStore::open_or_create(dir.join("docs.json")).unwrap();
+    let state = hbllm_node::NodeServerState::new(
+        hbllm_node::AuthService::new("0123456789abcdef0123456789abcdef"),
+        docs,
+        dir.clone(),
+    );
+    assert!(state
+        .authorize_outbound_connect("https://api.example.com/v1", &|_, _| Ok(vec![ok_ip]))
+        .is_err());
+    let _ = std::fs::remove_dir_all(&dir);
 }

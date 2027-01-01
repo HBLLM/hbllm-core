@@ -1005,6 +1005,16 @@ impl NodeServerState {
         self.outbound_http_policy.authorize_url(raw_url)
     }
 
+    /// Resolve and authorize an IP-pinned outbound connection target (multi-answer DNS fail-closed).
+    pub fn authorize_outbound_connect(
+        &self,
+        raw_url: &str,
+        resolver: crate::network_core::DnsResolverFn<'_>,
+    ) -> Result<crate::network_core::AuthorizedConnectTarget, &'static str> {
+        self.outbound_http_policy
+            .resolve_and_authorize_connect(raw_url, resolver)
+    }
+
     pub fn new(auth: AuthService, docs: AtomicDocumentStore, data_dir: std::path::PathBuf) -> Self {
         Self::try_new(auth, docs, data_dir)
             .unwrap_or_else(|e| panic!("NodeServerState init failed closed: {e}"))

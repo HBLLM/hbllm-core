@@ -463,6 +463,107 @@ impl OutboundHttpPolicy {
         }
         Ok(())
     }
+
+    /// Resolve DNS answers and enforce strict IP pinning at the connection boundary:
+    /// if **ANY** returned A/AAAA answer is restricted (private/loopback/link-local/ULA/
+    /// IPv4-mapped IPv6/CGNAT), fails closed so dual-A round-robin DNS rebinding cannot bypass SSRF checks.
+    pub fn resolve_and_authorize_connect(
+        &self,
+        raw_url: &str,
+        resolver: DnsResolverFn<'_>,
+    ) -> Result<AuthorizedConnectTarget, &'static str> {
+        let host = self.authorize_url(raw_url)?;
+        let lower = raw_url.trim().to_ascii_lowercase();
+        let is_https = lower.starts_with("https://");
+        let default_port = if is_https { 443 } else { 80 };
+        let rest = lower
+            .strip_prefix("https://")
+            .or_else(|| lower.strip_prefix("http://"))
+            .unwrap_or("");
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host_port = authority.rsplit('@').next().unwrap_or("");
+        let port = if let Some(b) = host_port.strip_prefix('[') {
+            let (_, after_bracket) = b.split_once(']').ok_or("malformed ipv6 authority")?;
+            if after_bracket.is_empty() {
+                default_port
+            } else if let Some(p_str) = after_bracket.strip_prefix(':') {
+                let p = p_str.parse::<u16>().map_err(|_| "invalid port")?;
+                if p == 0 {
+                    return Err("invalid port");
+                }
+                p
+            } else {
+                return Err("malformed ipv6 authority");
+            }
+        } else if let Some((_, p_str)) = host_port.split_once(':') {
+            if p_str.contains(':') {
+                return Err("malformed host:port authority");
+            }
+            let p = p_str.parse::<u16>().map_err(|_| "invalid port")?;
+            if p == 0 {
+                return Err("invalid port");
+            }
+            p
+        } else {
+            default_port
+        };
+        let addrs = resolver(&host, port)?;
+        if addrs.is_empty() {
+            return Err("dns returned no addresses");
+        }
+        for &ip in &addrs {
+            self.authorize_resolved_ip(ip)?;
+        }
+        Ok(AuthorizedConnectTarget {
+            scheme: if is_https { "https" } else { "http" },
+            host,
+            port,
+            pinned_ip: addrs[0],
+        })
+    }
+
+    /// Re-resolve and validate an entire redirect chain hop-by-hop, rejecting redirect loops,
+    /// scheme downgrades (`https` -> `http`), excessive hops, allowlist escapes, and DNS rebinding.
+    pub fn follow_and_authorize_redirects(
+        &self,
+        start_url: &str,
+        hops: &[&str],
+        max_redirects: usize,
+        resolver: DnsResolverFn<'_>,
+    ) -> Result<AuthorizedConnectTarget, &'static str> {
+        if hops.len() > max_redirects {
+            return Err("redirect limit exceeded");
+        }
+        let mut seen = BTreeSet::new();
+        let mut cur_url = start_url.trim().to_ascii_lowercase();
+        seen.insert(cur_url.clone());
+        let mut target = self.resolve_and_authorize_connect(&cur_url, resolver)?;
+        for &next in hops {
+            let next_lo = next.trim().to_ascii_lowercase();
+            if cur_url.starts_with("https://") && next_lo.starts_with("http://") {
+                return Err("https to http redirect downgrade denied");
+            }
+            if !seen.insert(next_lo.clone()) {
+                return Err("redirect loop detected");
+            }
+            target = self.resolve_and_authorize_connect(&next_lo, resolver)?;
+            cur_url = next_lo;
+        }
+        Ok(target)
+    }
+}
+
+/// Pluggable DNS resolution callback returning candidate IP addresses for `(host, port)`.
+pub type DnsResolverFn<'a> = &'a dyn Fn(&str, u16) -> Result<Vec<std::net::IpAddr>, &'static str>;
+
+/// IP-pinned outbound connection target emitted by [`OutboundHttpPolicy::resolve_and_authorize_connect`].
+/// Callers must dial `SocketAddr::new(pinned_ip, port)` directly to eliminate DNS TOCTOU rebinding.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuthorizedConnectTarget {
+    pub scheme: &'static str,
+    pub host: String,
+    pub port: u16,
+    pub pinned_ip: std::net::IpAddr,
 }
 
 /// Fail-closed subprocess argv & resource policy (zero ambient shell execution).

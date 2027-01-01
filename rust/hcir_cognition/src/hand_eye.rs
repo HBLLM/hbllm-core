@@ -132,9 +132,146 @@ pub struct CrossModalLoopCoordinator {
     executed_keys: BTreeSet<String>,
 }
 
+/// Temporal freshness & confidence guard for closed-loop sensorimotor cycles.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TemporalAlignmentPolicy {
+    pub now_ms: u64,
+    pub max_observation_age_ms: u64,
+    pub min_confidence: f64,
+    pub max_feedback_lag_ms: u64,
+}
+
+/// Audit summary returned by [`CrossModalLoopCoordinator::execute_cross_modal_cycle_timed`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TemporalCycleReport {
+    pub trace: CrossModalCycleTrace,
+    pub stale_observations_rejected: usize,
+    pub low_confidence_rejected: usize,
+    pub command_sent_ms: Option<u64>,
+    pub feedback_received_ms: Option<u64>,
+    pub temporal_alignment_ok: bool,
+}
+
 impl CrossModalLoopCoordinator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Export learned failure penalties for durable persistence across restarts.
+    pub fn export_failure_penalties(&self) -> BTreeMap<String, u64> {
+        self.failure_penalties.clone()
+    }
+
+    /// Restore previously persisted failure penalties after process restart.
+    pub fn restore_failure_penalties(&mut self, penalties: BTreeMap<String, u64>) {
+        self.failure_penalties = penalties;
+    }
+
+    /// Temporally gated cross-modal cycle rejecting stale/future/low-confidence observations
+    /// before actuation and verifying feedback ordering (`feedback_ms >= command_sent_ms`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_cross_modal_cycle_timed(
+        &mut self,
+        inputs: &[SensoryInputEvent],
+        output_modality: ModalityKind,
+        goal_facts: &BTreeSet<String>,
+        operators: &[StripsOperator],
+        initial_facts: &BTreeSet<String>,
+        target_id: &str,
+        output_params: &BTreeMap<String, f64>,
+        max_error_tolerance: f64,
+        auth_token: &str,
+        policy: &TemporalAlignmentPolicy,
+        feedback_received_ms: u64,
+        auth_gate: &dyn CrossModalAuthorizationGate,
+        transport: &mut dyn CrossModalTransport,
+        max_replans: usize,
+    ) -> TemporalCycleReport {
+        let mut stale_rejected = 0usize;
+        let mut low_conf_rejected = 0usize;
+        let mut fresh_inputs = Vec::with_capacity(inputs.len());
+        for ev in inputs {
+            if !ev.confidence.is_finite() || ev.confidence < policy.min_confidence {
+                low_conf_rejected += 1;
+                continue;
+            }
+            if ev.timestamp_ms > policy.now_ms
+                || policy.now_ms.saturating_sub(ev.timestamp_ms) > policy.max_observation_age_ms
+            {
+                stale_rejected += 1;
+                continue;
+            }
+            fresh_inputs.push(ev.clone());
+        }
+        let command_sent_ms = Some(policy.now_ms);
+        // Reject out-of-order (pre-command) or excessively delayed feedback BEFORE dispatching.
+        let temporal_ok = feedback_received_ms >= policy.now_ms
+            && feedback_received_ms.saturating_sub(policy.now_ms) <= policy.max_feedback_lag_ms;
+        if !temporal_ok {
+            let trace = CrossModalCycleTrace {
+                validation_level: if transport.is_simulated() {
+                    "SIMULATED_TRANSPORT_HARDWARE_BLOCKED".to_string()
+                } else {
+                    "LIVE_DEVICE_OR_CHANNEL".to_string()
+                },
+                input_modalities: fresh_inputs
+                    .iter()
+                    .map(|e| e.modality)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+                output_modality,
+                feedback_modalities: Vec::new(),
+                observed_subjects: fresh_inputs
+                    .iter()
+                    .map(|e| e.subject_id.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+                derived_relations: Vec::new(),
+                selected_target: target_id.into(),
+                planned_actions: Vec::new(),
+                executed_commands: Vec::new(),
+                corrective_replan_count: 0,
+                learned_failure_penalties: self.failure_penalties.clone(),
+                goal_achieved: false,
+                aborted_reason: Some(if feedback_received_ms < policy.now_ms {
+                    "feedback_precedes_command_dispatch".into()
+                } else {
+                    "feedback_latency_exceeded".into()
+                }),
+            };
+            return TemporalCycleReport {
+                trace,
+                stale_observations_rejected: stale_rejected,
+                low_confidence_rejected: low_conf_rejected,
+                command_sent_ms,
+                feedback_received_ms: Some(feedback_received_ms),
+                temporal_alignment_ok: false,
+            };
+        }
+        let trace = self.execute_cross_modal_cycle(
+            &fresh_inputs,
+            output_modality,
+            goal_facts,
+            operators,
+            initial_facts,
+            target_id,
+            output_params,
+            max_error_tolerance,
+            auth_token,
+            auth_gate,
+            transport,
+            max_replans,
+        );
+        TemporalCycleReport {
+            trace,
+            stale_observations_rejected: stale_rejected,
+            low_confidence_rejected: low_conf_rejected,
+            command_sent_ms,
+            feedback_received_ms: Some(feedback_received_ms),
+            temporal_alignment_ok: true,
+        }
     }
 
     /// Execute the 9-step closed loop for any `(inputs -> output_modality -> feedback_modality)`.

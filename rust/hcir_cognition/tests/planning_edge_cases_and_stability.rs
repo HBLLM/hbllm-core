@@ -4,9 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hbllm_hcir_cognition::{
-    rotation_matrix_zyx, solve_ilqr, wrap_angle_rad, BilevelTAMPPlanner, ContinuousRRTStarPlanner,
-    ContinuousWorkspaceGeometry, GeneralMPCPlanner, IlqrProblem, LocalAffineDynamics, MpcConfig,
-    MpcObjective, RrtStarConfig, SimpleTemporalNetwork, SymbolicOperatorSpec, TampDecision,
+    rotation_matrix_zyx, solve_ilqr, solve_ilqr_checked, wrap_angle_rad, BilevelTAMPPlanner,
+    ContinuousRRTStarPlanner, ContinuousWorkspaceGeometry, GeneralMPCPlanner, IlqrError,
+    IlqrProblem, LocalAffineDynamics, MpcConfig, MpcObjective, RrtStarConfig,
+    SimpleTemporalNetwork, SymbolicOperatorSpec, TampDecision,
 };
 
 #[test]
@@ -191,6 +192,49 @@ fn ilqr_handles_nan_singular_inputs_and_randomized_se3_orthonormality() {
         num_elites: 6,
         cem_iters: 2,
     };
+    // Explicit checked contract distinguishes invalid inputs from valid optimization.
+    assert!(matches!(
+        solve_ilqr_checked(&nan_prob, &[vec![0.0]]),
+        Err(IlqrError::NonFiniteInput("x0"))
+    ));
+    let zero_r = IlqrProblem {
+        x0: &[1.0],
+        r_diag: &[0.0],
+        ..nan_prob
+    };
+    assert_eq!(
+        solve_ilqr_checked(&zero_r, &[vec![0.0]]),
+        Err(IlqrError::NonPositiveControlCost)
+    );
+    let bad_bounds = IlqrProblem {
+        x0: &[1.0],
+        bounds: &[(2.0, -2.0)],
+        ..nan_prob
+    };
+    assert_eq!(
+        solve_ilqr_checked(&bad_bounds, &[vec![0.0]]),
+        Err(IlqrError::InvalidBounds)
+    );
+    let bad_dim = IlqrProblem {
+        x0: &[1.0, 2.0],
+        ..nan_prob
+    };
+    assert!(matches!(
+        solve_ilqr_checked(&bad_dim, &[vec![0.0]]),
+        Err(IlqrError::InvalidDimensions(_))
+    ));
+    let valid = IlqrProblem {
+        x0: &[2.0],
+        f_x: &[1.1],
+        q_diag: &[4.0],
+        q_f_diag: &[12.0],
+        ..nan_prob
+    };
+    let sol = solve_ilqr_checked(&valid, &vec![vec![0.0]; 6]).expect("valid iLQR");
+    assert!(sol.final_cost < sol.initial_cost);
+    assert!(sol.iterations_run >= 1 && sol.converged);
+    assert!(sol.controls[0][0] < -1.0);
+
     // Repeated identical rank-deficient updates keep predictions finite & actions bounded.
     for _ in 0..8 {
         mpc.assimilate("act", &bounds, &[0.0], &[0.5], &[0.25])

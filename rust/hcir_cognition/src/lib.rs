@@ -70,7 +70,8 @@ pub use hand_eye::{
     ActionAuthorizationGate, CrossModalAuthorizationGate, CrossModalCycleTrace,
     CrossModalLoopCoordinator, CrossModalTransport, EmergencyStop, HandEyeCommand,
     HandEyeCoordinator, HandEyeCycleTrace, HandEyeFeedback, HandEyeTransport, ModalityKind,
-    OutputCommand, OutputFeedback, SensoryInputEvent, SpatialRelation, WorkspaceObservation,
+    OutputCommand, OutputFeedback, SensoryInputEvent, SpatialRelation, TemporalAlignmentPolicy,
+    TemporalCycleReport, WorkspaceObservation,
 };
 pub use hbllm_hcir_kernel::ReceiptFusedSummary;
 pub use integrated::{
@@ -151,10 +152,10 @@ pub use planning_alus::{
     SimpleTemporalNetwork,
 };
 pub use planning_continuous::{
-    rotation_matrix_zyx, solve_cem_mppi_action, solve_ilqr, wrap_angle_rad, BilevelTAMPPlanner,
-    ContinuousRRTStarPlanner, ContinuousWorkspaceGeometry, GeneralMPCPlanner, IlqrProblem,
-    IterativeLQRPlanner, LocalAffineDynamics, MpcConfig, MpcObjective, RrtStarConfig,
-    SE3BodyDynamics, SE3Pose, SymbolicOperatorSpec, TampDecision,
+    rotation_matrix_zyx, solve_cem_mppi_action, solve_ilqr, solve_ilqr_checked, wrap_angle_rad,
+    BilevelTAMPPlanner, ContinuousRRTStarPlanner, ContinuousWorkspaceGeometry, GeneralMPCPlanner,
+    IlqrError, IlqrProblem, IlqrSolution, IterativeLQRPlanner, LocalAffineDynamics, MpcConfig,
+    MpcObjective, RrtStarConfig, SE3BodyDynamics, SE3Pose, SymbolicOperatorSpec, TampDecision,
 };
 pub use planning_evaluation::{
     build_plan_evaluation, resolve_causal_precondition_boosts, solve_linear_assignment_min_cost,
