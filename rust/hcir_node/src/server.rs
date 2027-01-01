@@ -1005,7 +1005,10 @@ impl NodeServerState {
         self.outbound_http_policy.authorize_url(raw_url)
     }
 
-    /// Resolve and authorize an IP-pinned outbound connection target (multi-answer DNS fail-closed).
+    /// Available SSRF authorization gate returning an IP-pinned outbound target (multi-answer DNS
+    /// fail-closed). Not yet wired to a live production HTTP/TLS client transport; callers must dial
+    /// `SocketAddr::new(target.pinned_ip, target.port)` without performing a second DNS lookup and
+    /// preserve `target.host` for TLS SNI / certificate verification and the HTTP `Host` header.
     pub fn authorize_outbound_connect(
         &self,
         raw_url: &str,

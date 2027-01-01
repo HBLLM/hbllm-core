@@ -154,8 +154,9 @@ pub use planning_alus::{
 pub use planning_continuous::{
     rotation_matrix_zyx, solve_cem_mppi_action, solve_ilqr, solve_ilqr_checked, wrap_angle_rad,
     BilevelTAMPPlanner, ContinuousRRTStarPlanner, ContinuousWorkspaceGeometry, GeneralMPCPlanner,
-    IlqrError, IlqrProblem, IlqrSolution, IterativeLQRPlanner, LocalAffineDynamics, MpcConfig,
-    MpcObjective, RrtStarConfig, SE3BodyDynamics, SE3Pose, SymbolicOperatorSpec, TampDecision,
+    IlqrError, IlqrProblem, IlqrSolution, IlqrTerminationReason, IterativeLQRPlanner,
+    LocalAffineDynamics, MpcConfig, MpcObjective, RrtStarConfig, SE3BodyDynamics, SE3Pose,
+    SymbolicOperatorSpec, TampDecision,
 };
 pub use planning_evaluation::{
     build_plan_evaluation, resolve_causal_precondition_boosts, solve_linear_assignment_min_cost,

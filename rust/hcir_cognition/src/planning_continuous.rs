@@ -1391,6 +1391,18 @@ pub enum IlqrError {
     NumericalFailure { iteration: usize, mu: f64 },
 }
 
+/// Explicit stopping reason returned by [`solve_ilqr_checked`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum IlqrTerminationReason {
+    /// Line search terminated with projected feedforward step within convergence tolerance (`<= 1e-6`).
+    Converged,
+    /// Line search accepted no improving step while the projected feedforward step remained above tolerance
+    /// (possible conditioning issue, step-size stall, or active constraint).
+    LineSearchStalled,
+    /// Exhausted `prob.iters` while still accepting improving steps (not verified converged).
+    IterationBudgetExhausted,
+}
+
 /// Verified optimization outcome returned by [`solve_ilqr_checked`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IlqrSolution {
@@ -1399,6 +1411,8 @@ pub struct IlqrSolution {
     pub final_cost: f64,
     pub iterations_run: usize,
     pub final_mu: f64,
+    pub max_projected_step: f64,
+    pub termination_reason: IlqrTerminationReason,
     pub converged: bool,
 }
 
@@ -1519,10 +1533,12 @@ pub fn solve_ilqr_checked(
             mu: 0.0,
         });
     }
+    const STEP_TOL: f64 = 1e-6;
     let mut total_cost = initial_cost;
     let mut mu = 1e-2_f64;
     let mut iterations_run = 0usize;
-    let mut converged = false;
+    let mut last_max_proj_step = f64::INFINITY;
+    let mut termination_reason = IlqrTerminationReason::IterationBudgetExhausted;
 
     for iter in 0..prob.iters.max(1) {
         iterations_run = iter + 1;
@@ -1598,7 +1614,11 @@ pub fn solve_ilqr_checked(
                     v_xx[j * n + i] = sym;
                 }
             }
-            if v_x.iter().any(|v| !v.is_finite()) || v_xx.iter().any(|v| !v.is_finite()) {
+            if v_x.iter().any(|v| !v.is_finite())
+                || v_xx.iter().any(|v| !v.is_finite())
+                || k_t.iter().any(|v| !v.is_finite())
+                || big_k_t.iter().any(|v| !v.is_finite())
+            {
                 ok_backward = false;
                 break;
             }
@@ -1616,6 +1636,19 @@ pub fn solve_ilqr_checked(
             }
             continue;
         }
+
+        let mut max_projected_step = 0.0_f64;
+        for t in 0..h_steps {
+            for j in 0..m {
+                let (lo, hi) = prob.bounds[j];
+                let proj = (u_seq[t][j] + ks[t][j]).clamp(lo, hi);
+                let step = (proj - u_seq[t][j]).abs();
+                if step.is_finite() && step > max_projected_step {
+                    max_projected_step = step;
+                }
+            }
+        }
+        last_max_proj_step = max_projected_step;
 
         let mut accepted = false;
         for alpha in [1.0, 0.5, 0.25, 0.1] {
@@ -1644,7 +1677,9 @@ pub fn solve_ilqr_checked(
                 u_cand.push(u_next);
             }
             let (x_cand, c_cand) = rollout(&u_cand);
-            if c_cand.is_finite() && c_cand < total_cost - 1e-9 {
+            // Strict cost decrease avoids blocking O(delta^2) quadratic convergence near optimum
+            // while still rejecting zero-progress floating-point stalls (reported as LineSearchStalled).
+            if c_cand.is_finite() && c_cand < total_cost {
                 u_seq = u_cand;
                 x_seq = x_cand;
                 total_cost = c_cand;
@@ -1654,7 +1689,11 @@ pub fn solve_ilqr_checked(
             }
         }
         if !accepted {
-            converged = true;
+            termination_reason = if max_projected_step <= STEP_TOL {
+                IlqrTerminationReason::Converged
+            } else {
+                IlqrTerminationReason::LineSearchStalled
+            };
             break;
         }
     }
@@ -1664,13 +1703,35 @@ pub fn solve_ilqr_checked(
         final_cost: total_cost,
         iterations_run,
         final_mu: mu,
-        converged: converged || total_cost <= initial_cost,
+        max_projected_step: last_max_proj_step,
+        termination_reason,
+        converged: termination_reason == IlqrTerminationReason::Converged,
     })
 }
 
-/// Backward-compatible wrapper returning clamped finite controls on error.
-/// Prefer [`solve_ilqr_checked`] in safety-critical callers so invalid inputs and
-/// numerical failures are never mistaken for valid optimized actions.
+fn safe_clamp_control(v: f64, lo: f64, hi: f64) -> f64 {
+    if lo.is_finite() && hi.is_finite() && lo <= hi {
+        if v.is_finite() {
+            v.clamp(lo, hi)
+        } else {
+            // Avoid intermediate overflow on extreme finite bounds such as (-f64::MAX, f64::MAX).
+            0.5 * lo + 0.5 * hi
+        }
+    } else {
+        // Malformed bounds (NaN, Inf, or lo > hi): never call f64::clamp, which panics.
+        0.0
+    }
+}
+
+/// Backward-compatible wrapper returning a panic-free finite fallback on error:
+/// - Entries with valid finite bounds (`lo <= hi`) clamp finite controls to `[lo, hi]`
+///   and replace non-finite controls with the overflow-safe midpoint `0.5 * lo + 0.5 * hi`.
+/// - Entries with malformed bounds (`NaN`, `Inf`, or `lo > hi`) return `0.0` without panicking.
+/// - Mismatched row/bound lengths truncate cleanly to `u.len().min(prob.bounds.len())`.
+///
+/// Prefer [`solve_ilqr_checked`] in safety-critical callers so invalid inputs,
+/// stalled line searches, and exhausted iteration budgets are never mistaken for
+/// converged optimized actions.
 pub fn solve_ilqr(prob: &IlqrProblem<'_>, u_init: &[Vec<f64>]) -> Vec<Vec<f64>> {
     match solve_ilqr_checked(prob, u_init) {
         Ok(sol) => sol.controls,
@@ -1679,13 +1740,7 @@ pub fn solve_ilqr(prob: &IlqrProblem<'_>, u_init: &[Vec<f64>]) -> Vec<Vec<f64>> 
             .map(|u| {
                 u.iter()
                     .zip(prob.bounds.iter())
-                    .map(|(&v, &(lo, hi))| {
-                        if v.is_finite() {
-                            v.clamp(lo, hi)
-                        } else {
-                            0.5 * (lo + hi)
-                        }
-                    })
+                    .map(|(&v, &(lo, hi))| safe_clamp_control(v, lo, hi))
                     .collect()
             })
             .collect(),

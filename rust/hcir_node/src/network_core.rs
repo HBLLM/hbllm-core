@@ -464,9 +464,13 @@ impl OutboundHttpPolicy {
         Ok(())
     }
 
-    /// Resolve DNS answers and enforce strict IP pinning at the connection boundary:
+    /// Available SSRF policy gate that resolves DNS answers and enforces strict IP pinning:
     /// if **ANY** returned A/AAAA answer is restricted (private/loopback/link-local/ULA/
-    /// IPv4-mapped IPv6/CGNAT), fails closed so dual-A round-robin DNS rebinding cannot bypass SSRF checks.
+    /// IPv4-mapped IPv6/CGNAT), fails closed so dual-A round-robin DNS rebinding cannot bypass checks.
+    ///
+    /// Note: no live outbound HTTP/TLS client is currently wired to this gate in `hbllm_node`;
+    /// future clients must dial `SocketAddr::new(pinned_ip, port)` without a second DNS lookup
+    /// and preserve `host` for TLS SNI / certificate verification and HTTP `Host`.
     pub fn resolve_and_authorize_connect(
         &self,
         raw_url: &str,

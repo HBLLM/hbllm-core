@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use hbllm_hcir_cognition::{
     rotation_matrix_zyx, solve_ilqr, solve_ilqr_checked, wrap_angle_rad, BilevelTAMPPlanner,
     ContinuousRRTStarPlanner, ContinuousWorkspaceGeometry, GeneralMPCPlanner, IlqrError,
-    IlqrProblem, LocalAffineDynamics, MpcConfig, MpcObjective, RrtStarConfig,
-    SimpleTemporalNetwork, SymbolicOperatorSpec, TampDecision,
+    IlqrProblem, IlqrTerminationReason, LocalAffineDynamics, MpcConfig, MpcObjective,
+    RrtStarConfig, SimpleTemporalNetwork, SymbolicOperatorSpec, TampDecision,
 };
 
 #[test]
@@ -223,16 +223,93 @@ fn ilqr_handles_nan_singular_inputs_and_randomized_se3_orthonormality() {
         solve_ilqr_checked(&bad_dim, &[vec![0.0]]),
         Err(IlqrError::InvalidDimensions(_))
     ));
+    // Backward-compatible wrapper must never panic on inverted, NaN, Inf, extreme, or empty bounds.
+    let inv_b = IlqrProblem {
+        x0: &[1.0],
+        bounds: &[(2.0, -2.0)],
+        ..nan_prob
+    };
+    assert_eq!(solve_ilqr(&inv_b, &[vec![5.0]]), vec![vec![0.0]]);
+    let nan_b = IlqrProblem {
+        x0: &[1.0],
+        bounds: &[(f64::NAN, 1.0)],
+        ..nan_prob
+    };
+    assert_eq!(solve_ilqr(&nan_b, &[vec![0.5]]), vec![vec![0.0]]);
+    let inf_b = IlqrProblem {
+        x0: &[1.0],
+        bounds: &[(-f64::INFINITY, f64::INFINITY)],
+        ..nan_prob
+    };
+    assert_eq!(solve_ilqr(&inf_b, &[vec![1.0]]), vec![vec![0.0]]);
+    let huge_b = IlqrProblem {
+        x0: &[f64::NAN],
+        bounds: &[(-f64::MAX, f64::MAX)],
+        ..nan_prob
+    };
+    assert_eq!(solve_ilqr(&huge_b, &[vec![f64::NAN]]), vec![vec![0.0]]);
+    let empty_b = IlqrProblem {
+        x0: &[1.0],
+        bounds: &[],
+        ..nan_prob
+    };
+    assert_eq!(solve_ilqr(&empty_b, &[vec![1.0]]), vec![Vec::<f64>::new()]);
+    assert_eq!(solve_ilqr(&bad_bounds, &[vec![1.0, 2.0]]), vec![vec![0.0]]);
+
+    // Exhausted iteration budget must NOT report converged even when final_cost < initial_cost.
+    let one_iter = IlqrProblem {
+        x0: &[2.0],
+        f_x: &[1.1],
+        q_diag: &[4.0],
+        q_f_diag: &[12.0],
+        iters: 1,
+        ..nan_prob
+    };
+    let sol_1 = solve_ilqr_checked(&one_iter, &vec![vec![0.0]; 6]).expect("1-iter iLQR");
+    assert!(sol_1.final_cost < sol_1.initial_cost);
+    assert!(!sol_1.converged);
+    assert_eq!(
+        sol_1.termination_reason,
+        IlqrTerminationReason::IterationBudgetExhausted
+    );
+
+    // Line-search stall with non-trivial projected feedforward step must NOT report converged.
+    let stalled = IlqrProblem {
+        x0: &[1e5],
+        f_x: &[1.0],
+        f_u: &[1e-12],
+        q_diag: &[1.0],
+        q_f_diag: &[1.0],
+        r_diag: &[1e-9],
+        bounds: &[(-1.0, 1.0)],
+        iters: 4,
+        ..nan_prob
+    };
+    let sol_stall = solve_ilqr_checked(&stalled, &[vec![0.0]]).expect("stalled iLQR");
+    assert!(!sol_stall.converged);
+    assert_eq!(
+        sol_stall.termination_reason,
+        IlqrTerminationReason::LineSearchStalled
+    );
+    assert!(sol_stall.max_projected_step > 1e-6);
+
+    // Sufficient budget genuinely converges within projected-step tolerance.
     let valid = IlqrProblem {
         x0: &[2.0],
         f_x: &[1.1],
         q_diag: &[4.0],
         q_f_diag: &[12.0],
+        iters: 40,
         ..nan_prob
     };
     let sol = solve_ilqr_checked(&valid, &vec![vec![0.0]; 6]).expect("valid iLQR");
     assert!(sol.final_cost < sol.initial_cost);
-    assert!(sol.iterations_run >= 1 && sol.converged);
+    assert!(
+        sol.iterations_run >= 1 && sol.converged,
+        "expected converged, got: {sol:?}"
+    );
+    assert_eq!(sol.termination_reason, IlqrTerminationReason::Converged);
+    assert!(sol.max_projected_step <= 1e-6);
     assert!(sol.controls[0][0] < -1.0);
 
     // Repeated identical rank-deficient updates keep predictions finite & actions bounded.
