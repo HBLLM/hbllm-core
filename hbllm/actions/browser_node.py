@@ -51,7 +51,7 @@ class BrowserNode(Node):
         """
         payload = message.payload
         query = payload.get("query")
-        max_results = int(payload.get("max_results", 1))
+        max_results = max(1, min(int(payload.get("max_results", 1)), 10))
 
         if not query:
             return message.create_error("Missing 'query' payload parameter")
@@ -61,16 +61,37 @@ class BrowserNode(Node):
 
             def _search_and_scrape() -> list[dict[str, Any]]:
                 import concurrent.futures
+                from urllib.parse import urljoin
 
-                import requests  # type: ignore
                 from bs4 import BeautifulSoup  # type: ignore
                 from lxml.html import document_fromstring  # type: ignore
 
+                from hbllm.security.outbound_http import (
+                    OutboundHttpError,
+                    OutboundHttpPolicy,
+                    encode_form_urlencoded,
+                    pinned_http_request,
+                )
+
                 logger.info("Executing Web Search for: '%s'", query)
 
-                # Bypass the duckduckgo_search DDGS library which has a bug
-                # that hardcodes the 'bing' backend and returns empty results.
-                # POST directly to the DDG HTML endpoint instead.
+                # Fail-closed SSRF policy: DDG POST pinned to html.duckduckgo.com only;
+                # scraped URLs allow public HTTPS only (zero private/loopback/link-local/
+                # IPv6-mapped IPs, proxy env ignored, redirects re-authorized, bounded body).
+                ddg_policy = OutboundHttpPolicy(
+                    allowed_hosts=frozenset({"html.duckduckgo.com"}),
+                    allow_loopback=False,
+                    max_redirects=2,
+                    max_response_bytes=1_048_576,
+                    timeout_seconds=10.0,
+                )
+                scrape_policy = OutboundHttpPolicy(
+                    allowed_hosts=None,
+                    allow_loopback=False,
+                    max_redirects=3,
+                    max_response_bytes=1_048_576,
+                    timeout_seconds=4.0,
+                )
                 search_headers = {
                     "User-Agent": (
                         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -78,12 +99,14 @@ class BrowserNode(Node):
                         "Chrome/120.0.0.0 Safari/537.36"
                     ),
                     "Referer": "https://html.duckduckgo.com/",
+                    "Content-Type": "application/x-www-form-urlencoded",
                 }
-                search_resp = requests.post(
+                search_resp = pinned_http_request(
+                    ddg_policy,
+                    "POST",
                     "https://html.duckduckgo.com/html",
-                    data={"q": query, "b": ""},
                     headers=search_headers,
-                    timeout=10,
+                    body=encode_form_urlencoded({"q": str(query), "b": ""}),
                 )
                 search_resp.raise_for_status()
 
@@ -114,18 +137,17 @@ class BrowserNode(Node):
                         break
 
                 def scrape_url(result: dict[str, Any]) -> dict[str, Any]:
-                    url = str(result.get("href", ""))
+                    raw_url = str(result.get("href", ""))
+                    url = urljoin("https://html.duckduckgo.com/html", raw_url)
                     title = str(result.get("title", ""))
                     snippet = str(result.get("body", ""))
                     logger.info("Scraping URL: %s", url)
 
                     try:
-                        # Fetch page content with a generic browser user-agent
                         headers = {
                             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
                         }
-                        # Use 4 second timeout to fail fast and fallback to snippet rather than blocking the pipeline
-                        resp = requests.get(url, headers=headers, timeout=4)
+                        resp = pinned_http_request(scrape_policy, "GET", url, headers=headers)
                         resp.raise_for_status()
 
                         soup = BeautifulSoup(resp.content, "html.parser")
@@ -146,19 +168,19 @@ class BrowserNode(Node):
 
                         return {
                             "title": title,
-                            "url": url,
+                            "url": resp.final_url,
                             "search_snippet": snippet,
                             "page_content": text,
                         }
 
                     except (
+                        OutboundHttpError,
                         RuntimeError,
                         ValueError,
                         TypeError,
                         OSError,
                         KeyError,
                         ConnectionError,
-                        requests.RequestException,
                     ) as e:
                         logger.warning("Failed to scrape %s: %s", url, e)
                         # Fallback to just the snippet

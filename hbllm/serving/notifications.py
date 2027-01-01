@@ -105,26 +105,51 @@ class InMemoryNotificationBackend(DeliveryBackend):
 
 
 class WebhookBackend(DeliveryBackend):
-    """Delivers notifications via HTTP webhook POST."""
+    """Delivers notifications via SSRF-gated, DNS-pinned HTTP/HTTPS webhook POST."""
 
-    def __init__(self, url: str, headers: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+        *,
+        policy: Any | None = None,
+    ) -> None:
+        from hbllm.security.outbound_http import OutboundHttpPolicy
+
         self.url = url
         self.headers = headers or {}
+        # Fail closed by default: HTTPS only, no restricted IPs, no redirects (prevents header/body leakage).
+        self.policy: OutboundHttpPolicy = policy or OutboundHttpPolicy(
+            allowed_hosts=None,
+            allow_loopback=False,
+            max_redirects=0,
+            max_response_bytes=65_536,
+            timeout_seconds=10.0,
+        )
 
     async def deliver(self, notification: Notification) -> bool:
-        try:
-            import httpx
+        import asyncio
+        import json
 
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                response = await client.post(
-                    self.url,
-                    json=notification.to_dict(),
-                    headers=self.headers,
-                )
-                notification.delivered = response.is_success
-                return response.is_success
-        except Exception as e:
+        from hbllm.security.outbound_http import OutboundHttpError, pinned_http_request
+
+        try:
+            body = json.dumps(notification.to_dict()).encode("utf-8")
+            send_headers = {"Content-Type": "application/json", **self.headers}
+            response = await asyncio.to_thread(
+                pinned_http_request,
+                self.policy,
+                "POST",
+                self.url,
+                headers=send_headers,
+                body=body,
+            )
+            ok = 200 <= response.status < 300
+            notification.delivered = ok
+            return ok
+        except (OutboundHttpError, OSError, ValueError, TypeError) as e:
             logger.warning("Webhook delivery failed for %s: %s", notification.id, e)
+            notification.delivered = False
             return False
 
 

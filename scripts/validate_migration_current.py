@@ -562,6 +562,7 @@ def validate_all(
         missing_tests = 0
         unpassed_tests = 0
         unresolved_rows = 0
+        deep_audit_unresolved_rows = 0
         for row in cur_rows:
             owner = row.get("current_rust_owner", "")
             if owner and "::" in owner:
@@ -597,6 +598,9 @@ def validate_all(
             )
             if "OPEN" in disp_val or "BLOCKED" in disp_val or "OWNER_REVIEW" in disp_val:
                 unresolved_rows += 1
+            deep_val = row.get("deep_wire_parity", "") or row.get("deep_parity", "")
+            if any(tok in deep_val for tok in ("OPEN", "BLOCKED", "OWNER_REVIEW")):
+                deep_audit_unresolved_rows += 1
         if missing_owners:
             errors.append(
                 f"{cur_name}: {missing_owners} rows reference nonexistent Rust owner file"
@@ -612,6 +616,10 @@ def validate_all(
         if strict_release and unresolved_rows > 0:
             errors.append(
                 f"{cur_name}: strict_release rejected {unresolved_rows} unresolved/open/blocked rows"
+            )
+        if strict_release and deep_audit_unresolved_rows > 0:
+            errors.append(
+                f"{cur_name}: strict_release rejected {deep_audit_unresolved_rows} unresolved deep-audit rows"
             )
 
         disp_counts: dict[str, int] = {}
@@ -631,6 +639,7 @@ def validate_all(
             "missing_owners": missing_owners,
             "missing_tests": missing_tests,
             "unpassed_tests": unpassed_tests,
+            "deep_audit_unresolved_rows": deep_audit_unresolved_rows,
             "dispositions": disp_counts,
         }
 

@@ -315,6 +315,14 @@ def test_post_generation_manifest_tamper_rejected(tmp_path: pathlib.Path) -> Non
     assert any(
         "manifest digest mismatch: source/entrypoint_closure_211.tsv" in e for e in report["errors"]
     )
+    assert any(
+        "entrypoint_closure_211.tsv: strict_release rejected 103 unresolved deep-audit rows" in e
+        for e in report["errors"]
+    )
+    assert any(
+        "capability_closure_84.tsv: strict_release rejected 83 unresolved deep-audit rows" in e
+        for e in report["errors"]
+    )
     assert json.dumps(report["errors"])
 
 
