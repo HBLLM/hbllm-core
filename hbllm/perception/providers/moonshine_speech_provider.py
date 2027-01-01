@@ -387,31 +387,35 @@ class MoonshineSpeechProvider:
         samples: np.ndarray,
         api_key: str,
     ) -> str | None:
-        """Transcribe via NVIDIA Cloud Whisper API (requires HTTPS endpoint and explicit opt-in)."""
-        from urllib.parse import urlparse
-
-        import httpx
-
-        nvidia_url = os.getenv(
-            "NVIDIA_ASR_URL",
-            "https://integrate.api.nvidia.com/v1/audio/transcriptions",
+        """Transcribe via NVIDIA Cloud Whisper API through the DNS-pinned outbound gate."""
+        from hbllm.perception.nvidia_asr import (
+            DEFAULT_NVIDIA_ASR_POLICY,
+            MAX_NVIDIA_AUDIO_BYTES,
+            resolve_nvidia_asr_url,
+            transcribe_nvidia_audio_bytes,
         )
-        parsed = urlparse(nvidia_url)
-        if parsed.scheme != "https" and not (
-            parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
-        ):
-            raise ValueError(f"Unsafe NVIDIA_ASR_URL scheme/host: {nvidia_url!r}")
+        from hbllm.security.outbound_http import validate_outbound_url
+
+        nvidia_url = resolve_nvidia_asr_url()
+        # Reject unsafe URL schemes/hosts before creating a temporary WAV file.
+        validate_outbound_url(DEFAULT_NVIDIA_ASR_POLICY, nvidia_url)
 
         tmp_name = await asyncio.to_thread(self._write_temp_wav, samples)
         try:
-            wav_bytes = await asyncio.to_thread(lambda p: open(p, "rb").read(), tmp_name)
-            async with httpx.AsyncClient(timeout=60) as client:
-                headers = {"Authorization": f"Bearer {api_key}"}
-                files = {"file": ("audio.wav", wav_bytes, "audio/wav")}
-                data = {"model": "openai/whisper-large-v3"}
-                resp = await client.post(nvidia_url, headers=headers, files=files, data=data)
-                resp.raise_for_status()
-                return str(resp.json().get("text", "")).strip()
+
+            def _read_wav(path: str) -> bytes:
+                with open(path, "rb") as fh:
+                    return fh.read(MAX_NVIDIA_AUDIO_BYTES + 1)
+
+            wav_bytes = await asyncio.to_thread(_read_wav, tmp_name)
+            return await asyncio.to_thread(
+                transcribe_nvidia_audio_bytes,
+                wav_bytes,
+                api_key,
+                filename="audio.wav",
+                url=nvidia_url,
+                policy=DEFAULT_NVIDIA_ASR_POLICY,
+            )
         except Exception as e:
             logger.warning("NVIDIA Cloud ASR failed: %s", e)
             return None

@@ -6,8 +6,10 @@ AuthorizedConnectTarget, PinnedOutboundTransport}`` using Python stdlib only
 (zero external HTTP dependencies):
 
 1. Scheme & authority validation: HTTPS only outside explicit ``allow_loopback``
-   mode; rejects control bytes, userinfo spoofing (``@``), trailing-dot bypasses,
-   decimal/octal/hex obfuscated IPv4 literals, malformed IPv6, and ``:0`` / invalid ports.
+   mode (which permits **only** loopback IPs in addition to public IPs — never
+   metadata/private/link-local/ULA); rejects control bytes, userinfo spoofing (``@``),
+   trailing-dot hosts, decimal/octal/hex obfuscated IPv4 literals, malformed IPv6,
+   and ``:0`` / invalid ports.
 2. Optional host allowlist enforcement (default-deny when ``allowed_hosts`` is set).
 3. Single-shot DNS resolution with fail-closed IP checks: rejects the target if
    **any** returned A/AAAA record is loopback, private (RFC 1918), link-local
@@ -22,7 +24,9 @@ AuthorizedConnectTarget, PinnedOutboundTransport}`` using Python stdlib only
    ``verify_mode=ssl.CERT_REQUIRED``.
 6. Hop-by-hop redirect re-authorization: rejects ``https -> http`` downgrades,
    redirect loops, hop overflows, and DNS rebinding before opening the next socket;
-   strips ``Authorization`` / ``Cookie`` headers on cross-origin redirects.
+   strips sensitive credential headers (``Authorization``, ``Proxy-Authorization``,
+   ``Cookie``, ``X-Api-Key``, and ``*token*``/``*secret*``/``*key*``/``*auth*``/
+   ``*signature*``) on cross-origin redirects.
 7. Streaming response-size cap: aborts incrementally as soon as cumulative body
    bytes exceed ``max_response_bytes``.
 """
@@ -111,6 +115,16 @@ def _is_restricted_ipv4(ip: ipaddress.IPv4Address) -> bool:
         or ip in _BENCHMARK_NET
         or str(ip) == "255.255.255.255"
     )
+
+
+def is_loopback_ip(raw_ip: str) -> bool:
+    """Return True if ``raw_ip`` is loopback (including IPv4-mapped loopback)."""
+    ip = ipaddress.ip_address(raw_ip)
+    if isinstance(ip, ipaddress.IPv4Address):
+        return bool(ip.is_loopback)
+    if ip.ipv4_mapped is not None:
+        return bool(ip.ipv4_mapped.is_loopback)
+    return bool(ip.is_loopback)
 
 
 def is_restricted_ip(raw_ip: str) -> bool:
@@ -216,7 +230,9 @@ def _parse_url_parts(policy: OutboundHttpPolicy, raw_url: str) -> tuple[str, str
     if port < 1 or port > 65535:
         raise OutboundHttpError("port out of range")
 
-    host = raw_host.lower().rstrip(".")
+    if raw_host.endswith("."):
+        raise OutboundHttpError("trailing dot host denied")
+    host = raw_host.lower()
     if not host:
         raise OutboundHttpError("missing host")
 
@@ -230,15 +246,32 @@ def _parse_url_parts(policy: OutboundHttpPolicy, raw_url: str) -> tuple[str, str
                 raise OutboundHttpError("private/loopback SSRF IP denied")
         except ValueError:
             pass
+    else:
+        if host.endswith(".local"):
+            raise OutboundHttpError("private/link-local SSRF target denied")
+        if _looks_like_obfuscated_ipv4(host):
+            raise OutboundHttpError("obfuscated numeric IP host denied")
+        try:
+            if is_restricted_ip(host) and not is_loopback_ip(host):
+                raise OutboundHttpError("non-loopback restricted SSRF IP denied")
+        except ValueError:
+            pass
 
     if policy.allowed_hosts is not None:
-        allowed_norm = {h.lower().rstrip(".") for h in policy.allowed_hosts}
-        if host not in allowed_norm:
+        allowed_raw = [h.lower() for h in policy.allowed_hosts]
+        if any(h.endswith(".") for h in allowed_raw):
+            raise OutboundHttpError("trailing dot in allowlist denied")
+        if host not in set(allowed_raw):
             raise OutboundHttpError(f"host not in outbound allowlist: {host}")
 
     path = parts.path or "/"
     path_and_query = f"{path}?{parts.query}" if parts.query else path
     return scheme, host, port, path_and_query
+
+
+def validate_outbound_url(policy: OutboundHttpPolicy, raw_url: str) -> None:
+    """Validate URL scheme, authority, port, trailing dots, literals, and allowlist without DNS."""
+    _parse_url_parts(policy, raw_url)
 
 
 def resolve_and_authorize_connect(
@@ -265,9 +298,10 @@ def resolve_and_authorize_connect(
     for raw_ip in addrs:
         try:
             restricted = is_restricted_ip(raw_ip)
+            loopback = is_loopback_ip(raw_ip)
         except ValueError as exc:
             raise OutboundHttpError(f"invalid resolved IP {raw_ip!r}") from exc
-        if not policy.allow_loopback and restricted:
+        if restricted and not (policy.allow_loopback and loopback):
             raise OutboundHttpError(f"private/loopback SSRF IP denied: {raw_ip}")
 
     return AuthorizedConnectTarget(
@@ -314,8 +348,31 @@ def _read_bounded_body(resp: http.client.HTTPResponse, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
+_SENSITIVE_HEADER_SUBSTRINGS = ("token", "secret", "key", "auth", "signature")
+_SENSITIVE_HEADERS_EXACT = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-api-key",
+        "x-auth-token",
+        "x-hook-secret",
+        "x-webhook-secret",
+        "x-access-token",
+        "x-csrf-token",
+        "x-session-id",
+    }
+)
+
+
 def _strip_sensitive_headers_cross_origin(headers: dict[str, str]) -> dict[str, str]:
-    return {k: v for k, v in headers.items() if k.lower() not in ("authorization", "cookie")}
+    out: dict[str, str] = {}
+    for k, v in headers.items():
+        kl = k.lower()
+        if kl in _SENSITIVE_HEADERS_EXACT or any(s in kl for s in _SENSITIVE_HEADER_SUBSTRINGS):
+            continue
+        out[k] = v
+    return out
 
 
 def pinned_http_request(
@@ -358,7 +415,12 @@ def pinned_http_request(
         send_headers["Host"] = target.host_header
         send_headers["Connection"] = "close"
 
-        conn = _open_pinned_connection(target, policy.timeout_seconds, ssl_context)
+        try:
+            conn = _open_pinned_connection(target, policy.timeout_seconds, ssl_context)
+        except OSError as exc:
+            raise OutboundHttpError(
+                f"outbound connect/TLS failed for {target.host}: {exc}"
+            ) from exc
         try:
             conn.request(req_method, target.path_and_query, body=req_body, headers=send_headers)
             resp = conn.getresponse()
@@ -372,13 +434,19 @@ def pinned_http_request(
                 if any(ch in location for ch in ("\r", "\n", "\0")):
                     raise OutboundHttpError("control byte in redirect Location denied")
                 next_url = urljoin(cur_url, location)
-                if target.scheme == "https" and urlsplit(next_url).scheme.lower() == "http":
+                try:
+                    next_parts = urlsplit(next_url)
+                    next_port = next_parts.port or (
+                        443 if next_parts.scheme.lower() == "https" else 80
+                    )
+                except ValueError as exc:
+                    raise OutboundHttpError(f"malformed redirect URL: {exc}") from exc
+                if target.scheme == "https" and next_parts.scheme.lower() == "http":
                     raise OutboundHttpError("https to http redirect downgrade denied")
-                next_parts = urlsplit(next_url)
                 next_origin = (
                     next_parts.scheme.lower(),
-                    (next_parts.hostname or "").lower().rstrip("."),
-                    next_parts.port or (443 if next_parts.scheme.lower() == "https" else 80),
+                    (next_parts.hostname or "").lower(),
+                    next_port,
                 )
                 cur_origin = (target.scheme, target.host, target.port)
                 if next_origin != cur_origin:
@@ -427,7 +495,9 @@ __all__: list[str] = [
     "default_dns_resolver",
     "encode_form_urlencoded",
     "extract_http_header_value",
+    "is_loopback_ip",
     "is_restricted_ip",
     "pinned_http_request",
     "resolve_and_authorize_connect",
+    "validate_outbound_url",
 ]

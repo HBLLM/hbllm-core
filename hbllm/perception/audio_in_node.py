@@ -706,25 +706,26 @@ class AudioInputNode(Node):
                 logger.debug("[AudioInNode] non-critical error: %s", e)
 
     async def _transcribe_nvidia(self, file_path: str, api_key: str) -> str | None:
-        """Transcribe via NVIDIA Cloud Whisper API."""
+        """Transcribe via NVIDIA Cloud Whisper API through the DNS-pinned outbound gate."""
         import os
 
-        import httpx
-
-        nvidia_asr_url = os.getenv(
-            "NVIDIA_ASR_URL", "https://integrate.api.nvidia.com/v1/audio/transcriptions"
+        from hbllm.perception.nvidia_asr import (
+            MAX_NVIDIA_AUDIO_BYTES,
+            resolve_nvidia_asr_url,
+            transcribe_nvidia_audio_bytes,
         )
+
+        nvidia_asr_url = resolve_nvidia_asr_url()
         try:
-            async with httpx.AsyncClient(timeout=60, trust_env=False) as client:
-                headers = {"Authorization": f"Bearer {api_key}"}
-                with open(file_path, "rb") as f:
-                    files = {"file": (os.path.basename(file_path), f, "audio/wav")}
-                    data = {"model": "openai/whisper-large-v3"}
-                    resp = await client.post(
-                        nvidia_asr_url, headers=headers, files=files, data=data
-                    )
-                    resp.raise_for_status()
-                    return str(resp.json().get("text", "")).strip()
+            with open(file_path, "rb") as f:
+                audio_bytes = f.read(MAX_NVIDIA_AUDIO_BYTES + 1)
+            return await asyncio.to_thread(
+                transcribe_nvidia_audio_bytes,
+                audio_bytes,
+                api_key,
+                filename=os.path.basename(file_path) or "audio.wav",
+                url=nvidia_asr_url,
+            )
         except Exception as e:
             logger.warning("NVIDIA Cloud ASR failed: %s", e)
             return None

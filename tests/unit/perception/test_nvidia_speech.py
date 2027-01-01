@@ -1,6 +1,6 @@
 import os
 import sys
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 # Dynamically mock riva/riva.client module if not installed or broken to prevent import errors in CI
 try:
@@ -40,15 +40,23 @@ async def bus():
 
 
 @pytest.mark.asyncio
-async def test_audio_in_nvidia_rest_success(bus):
-    """Verify that AudioInputNode makes the correct REST POST request to NVIDIA."""
+async def test_audio_in_nvidia_rest_success(bus, tmp_path):
+    """Verify AudioInputNode uses the shared DNS-pinned NVIDIA ASR helper."""
+    from hbllm.security.outbound_http import (
+        AuthorizedConnectTarget,
+        OutboundHttpPolicy,
+        PinnedHttpResponse,
+    )
+
+    wav_path = tmp_path / "dummy.wav"
+    wav_path.write_bytes(b"RIFF\x00\x00\x00\x00WAVEfmt ")
+
     node = AudioInputNode(
         node_id="test_audio_in",
         config=AudioPipelineConfig(asr_backend=ASRBackend.NVIDIA, allow_cloud_fallback=True),
     )
     await node.start(bus)
 
-    # Set up environment variables
     with patch.dict(
         os.environ,
         {
@@ -56,38 +64,53 @@ async def test_audio_in_nvidia_rest_success(bus):
             "NVIDIA_ASR_URL": "https://test.nvidia.com/v1/audio/transcriptions",
         },
     ):
-        # Mock httpx AsyncClient
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {"text": "Hello world from NVIDIA ASR"}
-        mock_response.raise_for_status = MagicMock()
+        target = AuthorizedConnectTarget(
+            scheme="https",
+            host="test.nvidia.com",
+            port=443,
+            pinned_ip="93.184.216.34",
+            path_and_query="/v1/audio/transcriptions",
+        )
+        mock_response = PinnedHttpResponse(
+            status=200,
+            headers={"content-type": "application/json"},
+            content=b'{"text": "Hello world from NVIDIA ASR"}',
+            final_url="https://test.nvidia.com/v1/audio/transcriptions",
+            target=target,
+        )
+        mock_req = MagicMock(return_value=mock_response)
 
-        mock_post = AsyncMock(return_value=mock_response)
-
-        with patch("httpx.AsyncClient.post", mock_post), patch("builtins.open", MagicMock()):
-            # We create a dummy wav file path
-            transcription = await node._transcribe_file("dummy.wav")
+        with patch("hbllm.perception.nvidia_asr.pinned_http_request", mock_req):
+            transcription = await node._transcribe_file(str(wav_path))
 
             assert transcription == "Hello world from NVIDIA ASR"
-            mock_post.assert_called_once()
+            mock_req.assert_called_once()
 
-            # Check arguments
-            url, kwargs = mock_post.call_args
-            assert url[0] == "https://test.nvidia.com/v1/audio/transcriptions"
+            policy, method, url = mock_req.call_args.args
+            kwargs = mock_req.call_args.kwargs
+            assert isinstance(policy, OutboundHttpPolicy)
+            assert policy.allow_loopback is False
+            assert policy.max_redirects == 0
+            assert method == "POST"
+            assert url == "https://test.nvidia.com/v1/audio/transcriptions"
             assert kwargs["headers"]["Authorization"] in ("Bearer test-key-123", "***")
-            assert kwargs["data"]["model"] == "openai/whisper-large-v3"
+            assert kwargs["headers"]["Content-Type"].startswith("multipart/form-data; boundary=")
+            assert b"openai/whisper-large-v3" in kwargs["body"]
+            assert b"RIFF\x00\x00\x00\x00WAVEfmt " in kwargs["body"]
 
 
 @pytest.mark.asyncio
-async def test_audio_in_nvidia_rest_fallback(bus):
-    """Verify that AudioInputNode falls back to local Moonshine on REST failure."""
+async def test_audio_in_nvidia_rest_fallback(bus, tmp_path):
+    """Verify AudioInputNode falls back to local Moonshine on pinned REST failure."""
+    wav_path = tmp_path / "dummy.wav"
+    wav_path.write_bytes(b"RIFF\x00\x00\x00\x00WAVEfmt ")
+
     node = AudioInputNode(
         node_id="test_audio_in",
         config=AudioPipelineConfig(asr_backend=ASRBackend.NVIDIA, allow_cloud_fallback=True),
     )
     await node.start(bus)
 
-    # Set up environment variables
     with patch.dict(
         os.environ,
         {
@@ -95,20 +118,18 @@ async def test_audio_in_nvidia_rest_fallback(bus):
             "NVIDIA_ASR_URL": "https://test.nvidia.com/v1/audio/transcriptions",
         },
     ):
-        # Mock httpx client post to raise an error (NVIDIA fails)
-        mock_post = AsyncMock(side_effect=Exception("Connection Refused"))
+        mock_req = MagicMock(side_effect=Exception("Connection Refused"))
 
-        # Mock the Moonshine fallback transcription
         async def mock_moonshine(file_path):
             return "local transcription fallback"
 
         node._transcribe_file_moonshine = mock_moonshine
 
-        with patch("httpx.AsyncClient.post", mock_post), patch("builtins.open", MagicMock()):
-            transcription = await node._transcribe_file("dummy.wav")
+        with patch("hbllm.perception.nvidia_asr.pinned_http_request", mock_req):
+            transcription = await node._transcribe_file(str(wav_path))
 
             assert transcription == "local transcription fallback"
-            mock_post.assert_called_once()
+            mock_req.assert_called_once()
 
 
 @pytest.mark.asyncio

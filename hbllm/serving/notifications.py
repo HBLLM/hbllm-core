@@ -105,19 +105,25 @@ class InMemoryNotificationBackend(DeliveryBackend):
 
 
 class WebhookBackend(DeliveryBackend):
-    """Delivers notifications via SSRF-gated, DNS-pinned HTTP/HTTPS webhook POST."""
+    """Delivers notifications via tenant-authorized, SSRF-gated, DNS-pinned HTTP/HTTPS POST."""
 
     def __init__(
         self,
         url: str,
         headers: dict[str, str] | None = None,
         *,
+        allowed_tenants: frozenset[str] | None = None,
         policy: Any | None = None,
     ) -> None:
         from hbllm.security.outbound_http import OutboundHttpPolicy
 
         self.url = url
         self.headers = headers or {}
+        # Fail closed unless the caller explicitly authorizes which tenant_id(s) may use
+        # this webhook destination and credentials.
+        self.allowed_tenants: frozenset[str] = (
+            frozenset(allowed_tenants) if allowed_tenants is not None else frozenset()
+        )
         # Fail closed by default: HTTPS only, no restricted IPs, no redirects (prevents header/body leakage).
         self.policy: OutboundHttpPolicy = policy or OutboundHttpPolicy(
             allowed_hosts=None,
@@ -132,6 +138,15 @@ class WebhookBackend(DeliveryBackend):
         import json
 
         from hbllm.security.outbound_http import OutboundHttpError, pinned_http_request
+
+        if not notification.tenant_id or notification.tenant_id not in self.allowed_tenants:
+            logger.warning(
+                "Webhook delivery denied for %s: tenant %r not authorized for destination",
+                notification.id,
+                notification.tenant_id,
+            )
+            notification.delivered = False
+            return False
 
         try:
             body = json.dumps(notification.to_dict()).encode("utf-8")
