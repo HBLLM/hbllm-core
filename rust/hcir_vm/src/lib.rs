@@ -45,8 +45,8 @@ pub use effects::{
 };
 pub use executive::{
     BusEvent, ConsolidationBatch, ConsolidationRun, ConsolidationState, EpistemicSupport, EventBus,
-    ExecutiveRuntime, ResponseClaim, ResponsePlan, ResponseStreamChunk, ScheduledJob, Scheduler,
-    StreamSession,
+    ExecutiveRuntime, MessageClass, PublishOutcome, ResponseClaim, ResponsePlan,
+    ResponseStreamChunk, ScheduledJob, Scheduler, StreamSession, DEFAULT_MAX_SEEN_EVENTS,
 };
 pub use registers::{CallFrame, CallStack, RegisterFile};
 pub use turn::{

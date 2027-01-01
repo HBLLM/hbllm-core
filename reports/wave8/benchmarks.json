@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "date": "2027-01-01",
+  "baseline_head": "caa1f428494a14f20a1eafca6414bb0d05be3a0e",
+  "toolchain": {
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+    "cargo": "cargo 1.101.0 (6b5fa4792 2026-12-16)",
+    "profile": "release",
+    "features": "--no-default-features"
+  },
+  "hardware": {
+    "arch": "x86_64",
+    "cpu_cores": 4,
+    "memory_bytes": 8589934592,
+    "os": "macOS (APFS)"
+  },
+  "suite": "rust/hcir_cognition/tests/release_benchmarks.rs",
+  "notes": "durable_integrated_turn_apfs includes fsync + directory sync on macOS APFS; 0% failure rate across all 9 workloads.",
+  "results": {
+    "cortical_5stage_8x8": {
+      "samples": 30,
+      "min_us": 9,
+      "p50_us": 9,
+      "p95_us": 10,
+      "p99_us": 13,
+      "max_us": 107,
+      "failure_rate": 0.0
+    },
+    "durable_integrated_turn_apfs": {
+      "samples": 10,
+      "min_us": 205634,
+      "p50_us": 416612,
+      "p95_us": 1228848,
+      "p99_us": 1228848,
+      "max_us": 1366529,
+      "failure_rate": 0.0
+    },
+    "event_bus_10cmd_burst": {
+      "samples": 200,
+      "min_us": 16,
+      "p50_us": 17,
+      "p95_us": 32,
+      "p99_us": 85,
+      "max_us": 98,
+      "failure_rate": 0.0
+    },
+    "graph_lookup_ns": {
+      "samples": 200,
+      "p50_ns": 457,
+      "p95_ns": 654,
+      "p99_ns": 990,
+      "failure_rate": 0.0
+    },
+    "ilqr_riccati_2d_h12": {
+      "samples": 50,
+      "min_us": 215,
+      "p50_us": 233,
+      "p95_us": 335,
+      "p99_us": 532,
+      "max_us": 908,
+      "failure_rate": 0.0
+    },
+    "language_profile_and_extract": {
+      "samples": 200,
+      "min_us": 10,
+      "p50_us": 11,
+      "p95_us": 18,
+      "p99_us": 64,
+      "max_us": 117,
+      "failure_rate": 0.0
+    },
+    "mpc_cem_mppi_h8_k64": {
+      "samples": 30,
+      "min_us": 326,
+      "p50_us": 354,
+      "p95_us": 606,
+      "p99_us": 611,
+      "max_us": 992,
+      "failure_rate": 0.0
+    },
+    "rrt_star_2d_obstacle": {
+      "samples": 30,
+      "min_us": 512,
+      "p50_us": 604,
+      "p95_us": 777,
+      "p99_us": 834,
+      "max_us": 2094,
+      "failure_rate": 0.0
+    },
+    "snn_lif_100steps": {
+      "samples": 200,
+      "min_us": 3,
+      "p50_us": 3,
+      "p95_us": 3,
+      "p99_us": 18,
+      "max_us": 25,
+      "failure_rate": 0.0
+    }
+  }
+}

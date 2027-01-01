@@ -107,6 +107,9 @@ impl SimpleTemporalNetwork {
                         continue;
                     }
                     let nd = dist[i][k] + dist[k][j];
+                    if nd.is_nan() {
+                        return None;
+                    }
                     if nd < dist[i][j] {
                         dist[i][j] = nd;
                     }

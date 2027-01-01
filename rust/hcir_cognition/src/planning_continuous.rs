@@ -236,17 +236,24 @@ impl ContinuousRRTStarPlanner {
         if !sx.is_finite() || !sy.is_finite() || !gx.is_finite() || !gy.is_finite() {
             return None;
         }
-        if (gx - sx).hypot(gy - sy) <= 1e-4 {
-            return Some(vec![(gx, gy)]);
-        }
-        if geom.segment_free((sx, sy), (gx, gy), None) {
-            return Some(vec![(sx, sy), (gx, gy)]);
-        }
         let c_eff = if geom.point_free(sx, sy, None) {
             geom.clearance
         } else {
             0.05
         };
+        if !geom.point_free(gx, gy, Some(c_eff)) {
+            return None;
+        }
+        if (gx - sx).hypot(gy - sy) <= 1e-4 {
+            return if geom.point_free(sx, sy, Some(c_eff)) {
+                Some(vec![(gx, gy)])
+            } else {
+                None
+            };
+        }
+        if geom.segment_free((sx, sy), (gx, gy), None) {
+            return Some(vec![(sx, sy), (gx, gy)]);
+        }
         let (x0, y0, x1, y1) = geom.bounds_xy;
         if x1 - x0 <= 2.0 * c_eff || y1 - y0 <= 2.0 * c_eff {
             return None;
@@ -1382,6 +1389,30 @@ pub fn solve_ilqr(prob: &IlqrProblem<'_>, u_init: &[Vec<f64>]) -> Vec<Vec<f64>> 
     if h_steps == 0 || n == 0 || m == 0 {
         return Vec::new();
     }
+    let clamp_u = |u: &[f64]| -> Vec<f64> {
+        u.iter()
+            .zip(prob.bounds.iter())
+            .map(|(&v, &(lo, hi))| {
+                if v.is_finite() {
+                    v.clamp(lo, hi)
+                } else {
+                    0.5 * (lo + hi)
+                }
+            })
+            .collect()
+    };
+    let all_finite = prob.x0.iter().all(|v| v.is_finite())
+        && prob.x_ref.iter().all(|v| v.is_finite())
+        && prob.f_x.iter().all(|v| v.is_finite())
+        && prob.f_u.iter().all(|v| v.is_finite())
+        && prob.f_c.iter().all(|v| v.is_finite())
+        && prob.q_diag.iter().all(|v| v.is_finite() && *v >= 0.0)
+        && prob.q_f_diag.iter().all(|v| v.is_finite() && *v >= 0.0)
+        && prob.r_diag.iter().all(|v| v.is_finite() && *v > 0.0)
+        && prob.q_lin.iter().all(|v| v.is_finite());
+    if !all_finite {
+        return u_init.iter().map(|u| clamp_u(u)).collect();
+    }
     let mut q_mat = vec![0.0; n * n];
     let mut q_f_mat = vec![0.0; n * n];
     let mut r_mat = vec![0.0; m * m];
@@ -1394,13 +1425,6 @@ pub fn solve_ilqr(prob: &IlqrProblem<'_>, u_init: &[Vec<f64>]) -> Vec<Vec<f64>> 
     }
     let f_x_t = mat_transpose(n, n, prob.f_x);
     let f_u_t = mat_transpose(n, m, prob.f_u);
-
-    let clamp_u = |u: &[f64]| -> Vec<f64> {
-        u.iter()
-            .zip(prob.bounds.iter())
-            .map(|(&v, &(lo, hi))| v.clamp(lo, hi))
-            .collect()
-    };
     let rollout = |u_s: &[Vec<f64>]| -> (Vec<Vec<f64>>, f64) {
         let mut xs = Vec::with_capacity(h_steps + 1);
         xs.push(prob.x0.to_vec());

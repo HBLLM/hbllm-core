@@ -332,15 +332,76 @@ impl PerceptionProviderPort for MockPerceptionProvider {
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// Fail-closed outbound HTTP allowlist and SSRF blocker.
+///
+/// Rejects non-HTTPS schemes outside loopback, trailing-dot bypasses, userinfo spoofing,
+/// private/reserved IPv4 & IPv6 literals (incl. IPv4-mapped IPv6, ULA, link-local, CGNAT,
+/// decimal/hex/octal obfuscated IPv4), unsafe redirects, and oversized response payloads.
+/// Note: live DNS-rebinding defense requires pinning the resolved IP via
+/// [`Self::authorize_resolved_ip`] inside the HTTP transport client.
 #[derive(Clone, Debug, Default)]
 pub struct OutboundHttpPolicy {
     pub allowed_hosts: BTreeSet<String>,
     pub allow_loopback: bool,
 }
 
+fn is_restricted_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        // RFC 6598 CGNAT 100.64.0.0/10
+        || (o[0] == 100 && (64..=127).contains(&o[1]))
+        // TEST-NET / benchmarking ranges
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+}
+
+fn is_restricted_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_restricted_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_restricted_ipv4(v4);
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // Unique Local Addresses fc00::/7
+                || (seg0 & 0xfe00) == 0xfc00
+                // Link-local fe80::/10
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn looks_like_obfuscated_ipv4(host: &str) -> bool {
+    if host.starts_with("0x") || host.parse::<u32>().is_ok() {
+        return true;
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() >= 2
+        && parts.len() <= 4
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit() || b == b'x'))
+    {
+        return parts
+            .iter()
+            .any(|p| p.starts_with("0x") || (p.len() > 1 && p.starts_with('0')));
+    }
+    false
+}
+
 impl OutboundHttpPolicy {
     pub fn authorize_url(&self, raw_url: &str) -> Result<String, &'static str> {
-        let lower = raw_url.trim().to_ascii_lowercase();
+        let trimmed = raw_url.trim();
+        if trimmed.contains(['\r', '\n', '\0']) {
+            return Err("control byte in URL denied");
+        }
+        let lower = trimmed.to_ascii_lowercase();
         let rest = if let Some(r) = lower.strip_prefix("https://") {
             r
         } else if self.allow_loopback {
@@ -351,34 +412,63 @@ impl OutboundHttpPolicy {
             return Err("non-https scheme denied");
         };
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        let host = authority
-            .rsplit('@')
-            .next()
-            .unwrap_or("")
-            .split(':')
-            .next()
-            .unwrap_or("");
+        let host_port = authority.rsplit('@').next().unwrap_or("");
+        let raw_host = if let Some(bracketed) = host_port.strip_prefix('[') {
+            bracketed.split(']').next().unwrap_or("")
+        } else {
+            host_port.split(':').next().unwrap_or("")
+        };
+        let host = raw_host.trim_end_matches('.');
         if host.is_empty() {
             return Err("missing host");
         }
-        let is_local = host == "localhost"
-            || host.starts_with("127.")
-            || host == "::1"
-            || host == "0.0.0.0"
-            || host.starts_with("169.254.")
-            || host.starts_with("10.")
-            || host.starts_with("192.168.");
-        if is_local && !self.allow_loopback {
-            return Err("private/loopback SSRF target denied");
+        if !self.allow_loopback {
+            if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+                return Err("private/loopback SSRF target denied");
+            }
+            if looks_like_obfuscated_ipv4(host) {
+                return Err("obfuscated numeric IP host denied");
+            }
+            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                self.authorize_resolved_ip(ip)?;
+            }
         }
         if !self.allowed_hosts.contains(host) {
             return Err("host not in outbound allowlist");
         }
         Ok(host.to_string())
     }
+
+    /// Pin & validate a DNS-resolved IP address to defend against DNS rebinding.
+    pub fn authorize_resolved_ip(&self, ip: std::net::IpAddr) -> Result<(), &'static str> {
+        if !self.allow_loopback && is_restricted_ip(ip) {
+            return Err("private/loopback SSRF IP denied");
+        }
+        Ok(())
+    }
+
+    /// Validate an HTTP redirect target against the same strict allowlist & SSRF checks.
+    pub fn authorize_redirect(
+        &self,
+        _from_url: &str,
+        to_url: &str,
+    ) -> Result<String, &'static str> {
+        self.authorize_url(to_url)
+    }
+
+    /// Fail-closed HTTP response body size ceiling check.
+    pub fn validate_response_size(bytes_len: usize, max_bytes: usize) -> Result<(), &'static str> {
+        if bytes_len > max_bytes {
+            return Err("response body exceeds max_bytes");
+        }
+        Ok(())
+    }
 }
 
 /// Fail-closed subprocess argv & resource policy (zero ambient shell execution).
+///
+/// NOTE: Policy validation alone does NOT provide OS-level process isolation
+/// (seccomp/namespaces/seatbelt/rlimits); pair with a platform sandbox runner.
 #[derive(Clone, Debug)]
 pub struct CommandSandboxPolicy {
     pub allowed_binaries: BTreeSet<String>,

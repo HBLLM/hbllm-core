@@ -367,6 +367,13 @@ impl IzhikevichNeuron {
     }
 
     pub fn step(&mut self, current: f64, timestamp: f64) -> SpikeEvent {
+        if !current.is_finite() || !timestamp.is_finite() {
+            return SpikeEvent {
+                fired: false,
+                strength: 0.0,
+                timestamp: self.last_update_time.unwrap_or(0.0),
+            };
+        }
         let last_t = match self.last_update_time {
             Some(t) => t,
             None => {
@@ -389,6 +396,8 @@ impl IzhikevichNeuron {
         let mut fired = false;
         let mut strength = 0.0_f64;
 
+        let v_min = self.config.c - 100.0;
+        let v_max = self.config.v_peak + 50.0;
         for _ in 0..n_sub {
             if self.v >= self.effective_v_peak {
                 fired = true;
@@ -398,11 +407,15 @@ impl IzhikevichNeuron {
             }
             let dv = 0.04 * self.v * self.v + 5.0 * self.v + 140.0 - self.u + current;
             let du = self.config.a * (self.config.b * self.v - self.u);
-            self.v += dv * sub_dt;
-            self.u += du * sub_dt;
-            if self.v > self.config.v_peak + 50.0 {
-                self.v = self.config.v_peak + 50.0;
+            let nv = self.v + dv * sub_dt;
+            let nu = self.u + du * sub_dt;
+            if !nv.is_finite() || !nu.is_finite() {
+                self.v = self.config.c;
+                self.u = self.config.b * self.config.c;
+                break;
             }
+            self.v = nv.clamp(v_min, v_max);
+            self.u = nu;
         }
         if self.v >= self.effective_v_peak {
             fired = true;

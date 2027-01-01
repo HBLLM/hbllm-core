@@ -5,12 +5,48 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::abi::CognitiveStatus;
 
+static NEXT_EXEC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 // ── Scoped EventBus ─────────────────────────────────────────────────────────
+
+/// Delivery class governing bounded-queue overflow behavior on [`EventBus`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageClass {
+    /// High-frequency lossy telemetry (drop-oldest allowed on full queue).
+    Telemetry,
+    /// Ordered state transition (reject newest on overflow; never punch holes).
+    StateTransition,
+    /// Command requiring explicit admission acknowledgement or rejection.
+    Command,
+    /// Safety-critical event (evict telemetry first; never silently discard).
+    Safety,
+    /// Learning feedback (durable admission or explicit rejection; never silently dropped).
+    LearningFeedback,
+}
+
+/// Structured admission outcome returned by [`EventBus::publish_classified`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PublishOutcome {
+    Delivered { subscribers: usize },
+    Duplicate,
+    NoSubscriber,
+    QueueFull { rejected_subscribers: usize },
+    SafetyOverflow { rejected_subscribers: usize },
+}
+
+/// Security-scoped deduplication key: `(tenant_id, principal_id, topic, event_id)`.
+type ScopedEventKey = (String, String, String, String);
+
+/// Default bounded cap on deduplicated event identities kept per [`EventBus`].
+pub const DEFAULT_MAX_SEEN_EVENTS: usize = 4096;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BusEvent {
@@ -28,22 +64,33 @@ struct Subscription {
     tenant_id: String,
     principal_id: String,
     active: bool,
-    queue: VecDeque<BusEvent>,
+    queue: VecDeque<(BusEvent, MessageClass)>,
 }
 
-/// Scoped, bounded-queue, deduplicating event bus enforcing audience isolation.
+/// Scoped, bounded-queue, security-scoped deduplicating event bus enforcing audience
+/// isolation and message-class-aware overflow policies.
 pub struct EventBus {
     max_queue_len: usize,
+    max_seen_events: usize,
     subs: BTreeMap<String, Subscription>,
-    seen_event_ids: BTreeSet<String>,
+    seen_event_keys: BTreeSet<ScopedEventKey>,
+    seen_order: VecDeque<ScopedEventKey>,
+    pub dropped_telemetry_count: u64,
 }
 
 impl EventBus {
     pub fn new(max_queue_len: usize) -> Self {
+        Self::with_dedup_limit(max_queue_len, DEFAULT_MAX_SEEN_EVENTS)
+    }
+
+    pub fn with_dedup_limit(max_queue_len: usize, max_seen_events: usize) -> Self {
         Self {
             max_queue_len: max_queue_len.max(1),
+            max_seen_events: max_seen_events.max(1),
             subs: BTreeMap::new(),
-            seen_event_ids: BTreeSet::new(),
+            seen_event_keys: BTreeSet::new(),
+            seen_order: VecDeque::new(),
+            dropped_telemetry_count: 0,
         }
     }
 
@@ -82,27 +129,114 @@ impl EventBus {
         })
     }
 
-    /// Publish an event strictly to active subscribers matching `(topic, tenant, principal)`.
-    /// Duplicate `event_id`s are silently ignored (late-event deduplication).
-    pub fn publish(&mut self, ev: BusEvent) -> usize {
-        if !self.seen_event_ids.insert(ev.event_id.clone()) {
-            return 0;
+    fn record_seen_scoped(&mut self, key: ScopedEventKey) -> bool {
+        if !self.seen_event_keys.insert(key.clone()) {
+            return false;
+        }
+        self.seen_order.push_back(key);
+        while self.seen_order.len() > self.max_seen_events {
+            if let Some(old) = self.seen_order.pop_front() {
+                self.seen_event_keys.remove(&old);
+            }
+        }
+        true
+    }
+
+    pub fn seen_count(&self) -> usize {
+        self.seen_event_keys.len()
+    }
+
+    /// Publish with explicit [`MessageClass`] overflow policy and tenant+principal-scoped dedup.
+    pub fn publish_classified(&mut self, ev: BusEvent, class: MessageClass) -> PublishOutcome {
+        let key = (
+            ev.tenant_id.clone(),
+            ev.principal_id.clone(),
+            ev.topic.clone(),
+            ev.event_id.clone(),
+        );
+        if self.seen_event_keys.contains(&key) {
+            return PublishOutcome::Duplicate;
+        }
+        let matching_ids: Vec<String> = self
+            .subs
+            .iter()
+            .filter(|(_, sub)| {
+                sub.active
+                    && sub.topic == ev.topic
+                    && sub.tenant_id == ev.tenant_id
+                    && sub.principal_id == ev.principal_id
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if matching_ids.is_empty() {
+            return PublishOutcome::NoSubscriber;
         }
         let mut delivered = 0usize;
-        for sub in self.subs.values_mut() {
-            if sub.active
-                && sub.topic == ev.topic
-                && sub.tenant_id == ev.tenant_id
-                && sub.principal_id == ev.principal_id
-            {
-                if sub.queue.len() >= self.max_queue_len {
-                    sub.queue.pop_front();
+        let mut rejected = 0usize;
+        for id in matching_ids {
+            let sub = self.subs.get_mut(&id).expect("sub exists");
+            if sub.queue.len() >= self.max_queue_len {
+                match class {
+                    MessageClass::Telemetry => {
+                        sub.queue.pop_front();
+                        self.dropped_telemetry_count =
+                            self.dropped_telemetry_count.saturating_add(1);
+                        sub.queue.push_back((ev.clone(), class));
+                        delivered += 1;
+                    }
+                    MessageClass::Safety => {
+                        if let Some(idx) = sub
+                            .queue
+                            .iter()
+                            .position(|(_, c)| *c == MessageClass::Telemetry)
+                        {
+                            sub.queue.remove(idx);
+                            self.dropped_telemetry_count =
+                                self.dropped_telemetry_count.saturating_add(1);
+                            sub.queue.push_back((ev.clone(), class));
+                            delivered += 1;
+                        } else {
+                            rejected += 1;
+                        }
+                    }
+                    MessageClass::StateTransition
+                    | MessageClass::Command
+                    | MessageClass::LearningFeedback => {
+                        rejected += 1;
+                    }
                 }
-                sub.queue.push_back(ev.clone());
+            } else {
+                sub.queue.push_back((ev.clone(), class));
                 delivered += 1;
             }
         }
-        delivered
+        if delivered > 0 {
+            self.record_seen_scoped(key);
+        }
+        if rejected > 0 {
+            if class == MessageClass::Safety {
+                PublishOutcome::SafetyOverflow {
+                    rejected_subscribers: rejected,
+                }
+            } else {
+                PublishOutcome::QueueFull {
+                    rejected_subscribers: rejected,
+                }
+            }
+        } else {
+            PublishOutcome::Delivered {
+                subscribers: delivered,
+            }
+        }
+    }
+
+    /// Publish an event strictly to active subscribers matching `(topic, tenant, principal)`.
+    /// Deduplicates within `(tenant_id, principal_id, topic, event_id)` (never cross-tenant).
+    pub fn publish(&mut self, ev: BusEvent) -> usize {
+        match self.publish_classified(ev, MessageClass::Telemetry) {
+            PublishOutcome::Delivered { subscribers } => subscribers,
+            _ => 0,
+        }
     }
 
     pub fn drain(&mut self, sub_id: &str) -> Vec<BusEvent> {
@@ -112,7 +246,7 @@ impl EventBus {
         if !sub.active {
             return Vec::new();
         }
-        sub.queue.drain(..).collect()
+        sub.queue.drain(..).map(|(ev, _)| ev).collect()
     }
 }
 
@@ -131,11 +265,22 @@ pub struct ScheduledJob {
     pub completed: bool,
 }
 
-/// Deterministic scoped job scheduler with revoke-while-queued and bounded retries.
+/// Deterministic scoped job scheduler with revoke-while-queued, bounded attempts,
+/// and non-idempotent uncertain-outcome hold.
+///
+/// **Contract for `ScheduledJob::max_retries`:** represents the **maximum total number
+/// of execution attempts** (`attempts <= max_retries`; e.g. `max_retries = 1` runs once,
+/// `max_retries = 2` allows 1 retry after failure, `max_retries = 0` runs zero times).
+/// Non-idempotent jobs registered via [`Self::enqueue_non_idempotent`] that return `Err`
+/// transition to `held_unknown` and are NEVER executed a second time.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Scheduler {
     jobs: BTreeMap<String, ScheduledJob>,
     executed_ids: BTreeSet<String>,
+    #[serde(default)]
+    non_idempotent_ids: BTreeSet<String>,
+    #[serde(default)]
+    held_unknown_ids: BTreeSet<String>,
 }
 
 impl Default for Scheduler {
@@ -149,6 +294,8 @@ impl Scheduler {
         Self {
             jobs: BTreeMap::new(),
             executed_ids: BTreeSet::new(),
+            non_idempotent_ids: BTreeSet::new(),
+            held_unknown_ids: BTreeSet::new(),
         }
     }
 
@@ -160,6 +307,19 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Enqueue a non-idempotent job: if an attempt returns `Err` (uncertain outcome),
+    /// the job is held permanently (`held_unknown`) rather than automatically retried.
+    pub fn enqueue_non_idempotent(&mut self, job: ScheduledJob) -> Result<(), String> {
+        let jid = job.job_id.clone();
+        self.enqueue(job)?;
+        self.non_idempotent_ids.insert(jid);
+        Ok(())
+    }
+
+    pub fn is_held_unknown(&self, job_id: &str) -> bool {
+        self.held_unknown_ids.contains(job_id)
+    }
+
     pub fn revoke_principal(&mut self, tenant_id: &str, principal_id: &str) {
         for job in self.jobs.values_mut() {
             if job.tenant_id == tenant_id && job.principal_id == principal_id && !job.completed {
@@ -168,7 +328,8 @@ impl Scheduler {
         }
     }
 
-    /// Run all due, non-cancelled jobs deterministically; never executes a completed job twice.
+    /// Run all due, non-cancelled jobs deterministically; never executes a completed
+    /// or non-idempotent `held_unknown` job twice.
     pub fn tick(
         &mut self,
         now_ms: u64,
@@ -177,7 +338,12 @@ impl Scheduler {
         let due_ids: Vec<String> = self
             .jobs
             .values()
-            .filter(|j| j.due_ms <= now_ms && !j.cancelled && !j.completed)
+            .filter(|j| {
+                j.due_ms <= now_ms
+                    && !j.cancelled
+                    && !j.completed
+                    && !self.held_unknown_ids.contains(&j.job_id)
+            })
             .map(|j| j.job_id.clone())
             .collect();
         let mut results = Vec::new();
@@ -196,7 +362,11 @@ impl Scheduler {
                         results.push((id, CognitiveStatus::Ok));
                     }
                     Err(_) => {
-                        if job.attempts >= job.max_retries {
+                        if self.non_idempotent_ids.contains(&id) {
+                            job.cancelled = true;
+                            self.held_unknown_ids.insert(id.clone());
+                            results.push((id, CognitiveStatus::UnknownOutcome));
+                        } else if job.attempts >= job.max_retries {
                             job.cancelled = true;
                             results.push((id, CognitiveStatus::Failed));
                         } else {
@@ -371,16 +541,25 @@ impl ExecutiveRuntime {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
         }
+        let seq = NEXT_EXEC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = self
             .path
-            .with_extension(format!("tmp.{}", std::process::id()));
+            .with_extension(format!("tmp.{}.{seq}", std::process::id()));
         let bytes = serde_json::to_vec_pretty(&self.runs).map_err(|e| e.to_string())?;
-        {
+        let write_res = (|| -> Result<(), String> {
             let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
             f.write_all(&bytes).map_err(|e| e.to_string())?;
             f.sync_all().map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
         }
-        fs::rename(&tmp, &self.path).map_err(|e| e.to_string())?;
+        if let Err(e) = fs::rename(&tmp, &self.path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
         sync_dir(&self.path);
         Ok(())
     }

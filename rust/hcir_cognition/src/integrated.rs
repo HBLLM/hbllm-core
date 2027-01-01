@@ -843,3 +843,71 @@ impl IntegratedRuntime {
         wrap_integrated_receipt(turn, &eval)
     }
 }
+
+/// Typed 13-stage cognitive cycle contract unifying request, security context,
+/// belief revision, planning, authorization, execution outcome, feedback, and learning
+/// over the single canonical [`IntegratedRuntime`] lifecycle (zero duplicate pipeline).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CognitiveCycleContract {
+    pub cycle_id: String,
+    pub tenant_principal: Option<String>,
+    pub authority_epoch: u64,
+    pub belief_revision_after: u64,
+    pub observation_present: bool,
+    pub selected_goals: Vec<String>,
+    pub reasoning_digest: String,
+    pub proposed_actions: Vec<String>,
+    pub cortical_proposed_ops: usize,
+    pub authorization_approved: bool,
+    pub execution_status: String,
+    pub feedback_summary: Option<String>,
+    pub learning_updated: bool,
+}
+
+impl CognitiveCycleContract {
+    pub fn from_integrated_cycle(
+        req: &IntegratedRequest,
+        env: &TrustedVerificationEnv,
+        receipt: &IntegratedReceipt,
+        selected_goals: Vec<String>,
+        feedback_summary: Option<String>,
+        learning_updated: bool,
+    ) -> Self {
+        let mut proposed_actions = Vec::new();
+        if let Some(ref act) = req.requested_actuator {
+            proposed_actions.push(act.clone());
+        }
+        proposed_actions.extend(receipt.plan_order.iter().cloned());
+        let cortical_proposed_ops = receipt
+            .fused
+            .as_ref()
+            .map(|f| f.cortical_proposed_ops)
+            .unwrap_or(0);
+        let authorization_approved = !env.grant_revoked
+            && !env.grant_expired
+            && receipt
+                .fused
+                .as_ref()
+                .and_then(|f| f.cortical_approved)
+                .unwrap_or(env.policy_allows);
+        Self {
+            cycle_id: req.idempotency_key.clone(),
+            tenant_principal: env.principal.clone(),
+            authority_epoch: env.authority_epoch,
+            belief_revision_after: receipt.turn.revision_after,
+            observation_present: req.sensor.is_some()
+                || req.vision_input.is_some()
+                || req.audio_input.is_some()
+                || req.cortical_input.is_some()
+                || !req.text_query.is_empty(),
+            selected_goals,
+            reasoning_digest: receipt.integrated_digest.clone(),
+            proposed_actions,
+            cortical_proposed_ops,
+            authorization_approved,
+            execution_status: format!("{:?}", receipt.turn.action_status),
+            feedback_summary,
+            learning_updated,
+        }
+    }
+}
