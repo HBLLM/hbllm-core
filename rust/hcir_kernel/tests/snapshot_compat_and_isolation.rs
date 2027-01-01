@@ -795,6 +795,8 @@ fn r30_07_deterministic_durable_concurrency_matrix() {
                 .env("HBLLM_S30_CONC_SNAP", &snap)
                 .env("HBLLM_S30_CONC_KEY", k)
                 .env("HBLLM_S30_CONC_DIG", d)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
                 .spawn()
                 .unwrap()
         };

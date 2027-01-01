@@ -456,6 +456,8 @@ fn r29_05_durable_concurrency_threads_hosts_and_processes() {
             "r29_05_durable_concurrency_threads_hosts_and_processes",
         ])
         .env(PROC_ENV, &snap)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     let p2 = Command::new(&exe)
@@ -464,6 +466,8 @@ fn r29_05_durable_concurrency_threads_hosts_and_processes() {
             "r29_05_durable_concurrency_threads_hosts_and_processes",
         ])
         .env(PROC_ENV, &snap)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     assert!(p1.wait_with_output().unwrap().status.success());

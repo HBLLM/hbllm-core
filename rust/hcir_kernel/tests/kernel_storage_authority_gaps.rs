@@ -1662,7 +1662,7 @@ fn section5_multiprocess_span_erasure_and_ontology_conflict_guards() {
 
     // Parent keeps long-lived handles open while child OS process erases p1/shared-doc
     // and verifies cross-process cycle + stale upsert rejections.
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
+    let child_out = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "section5_multiprocess_span_erasure_and_ontology_conflict_guards",
@@ -1670,9 +1670,13 @@ fn section5_multiprocess_span_erasure_and_ontology_conflict_guards() {
         ])
         .env("HBLLM_SEC5_CHILD_SPANS", &spath)
         .env("HBLLM_SEC5_CHILD_ONT", &opath)
-        .status()
+        .output()
         .unwrap();
-    assert!(status.success(), "child process failed: {status}");
+    assert!(
+        child_out.status.success(),
+        "child process failed: {:?}",
+        child_out
+    );
 
     // Without reopening parent handles, p1 erasure is immediately visible and p2 is untouched!
     assert!(ss_parent.search_spans(&p1, "alpha").unwrap().is_empty());

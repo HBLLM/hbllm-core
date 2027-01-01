@@ -915,6 +915,8 @@ fn r24_12_to_15_concurrent_recovery_staging_cleanup_and_lifecycle() {
                 "r24_12_to_15_concurrent_recovery_staging_cleanup_and_lifecycle",
             ])
             .env(WORKER_ENV, &dir)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         let p2 = Command::new(&exe)
@@ -923,6 +925,8 @@ fn r24_12_to_15_concurrent_recovery_staging_cleanup_and_lifecycle() {
                 "r24_12_to_15_concurrent_recovery_staging_cleanup_and_lifecycle",
             ])
             .env(WORKER_ENV, &dir)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         let s1 = p1.wait_with_output().unwrap();

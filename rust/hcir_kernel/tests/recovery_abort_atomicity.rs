@@ -657,6 +657,8 @@ fn r26_11_12_genuine_os_lock_contention_and_clean_lifecycle() {
             "r26_11_12_genuine_os_lock_contention_and_clean_lifecycle",
         ])
         .env(P1_ENV, &dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     wait_for_file(&dir.join("p1_inside.marker"), Duration::from_secs(60));
@@ -667,6 +669,8 @@ fn r26_11_12_genuine_os_lock_contention_and_clean_lifecycle() {
             "r26_11_12_genuine_os_lock_contention_and_clean_lifecycle",
         ])
         .env(P2_ENV, &dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     // Deterministic proof: Process 2's REAL `file.try_lock()` returned `WouldBlock`!

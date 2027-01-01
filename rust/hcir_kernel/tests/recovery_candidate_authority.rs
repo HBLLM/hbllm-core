@@ -740,6 +740,8 @@ fn r25_12_to_15_deterministic_concurrent_recovery_and_lifecycle() {
             "r25_12_to_15_deterministic_concurrent_recovery_and_lifecycle",
         ])
         .env(P1_ENV, &dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     // Wait until P1 is deterministically inside the OS-locked recovery critical section.
@@ -751,6 +753,8 @@ fn r25_12_to_15_deterministic_concurrent_recovery_and_lifecycle() {
             "r25_12_to_15_deterministic_concurrent_recovery_and_lifecycle",
         ])
         .env(P2_ENV, &dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     wait_for_file(&dir.join("p2_started.marker"), Duration::from_secs(60));
