@@ -431,6 +431,9 @@ impl ExecutiveRuntime {
     }
 
     pub fn begin_run(&mut self, run_id: &str, expected_batches: u64) -> Result<(), String> {
+        if expected_batches == 0 {
+            return Err("expected_batches must be > 0".to_string());
+        }
         if self.runs.contains_key(run_id) {
             return Ok(()); // idempotent across retries/restarts
         }

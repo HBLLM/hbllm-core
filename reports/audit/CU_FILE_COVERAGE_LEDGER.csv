@@ -1711,6 +1711,7 @@ reports/wave9/integration-safety-report.md,b1b27760e80573668e34cdc1094c803abb582
 reports/wave9/python-ssrf-migration-plan.md,1d28b6177d6bf319790b6a4a77518aae94bc6e73,docs,docs,true,python outbound http ssrf migration plan,git_ls_files_inventory,INVENTORIED,,,
 reports/wave9/p0-deep-audit-wave9-3.md,e0284102ada7bf07f2cdd427b778fc5a8941a273,docs,docs,true,wave 9.3 pure-rust p0 deep audit report,git_ls_files_inventory,INVENTORIED,,,
 reports/wave9/p0-deep-audit-wave9-4.md,beda90164d90461748ecd92589094cc77a6e8842,docs,docs,true,wave 9.4 pure-rust p0 deep audit report batch 2,git_ls_files_inventory,INVENTORIED,,,
+reports/wave9/p0-deep-audit-wave9-5.md,6894a454f0daa3d0cf2b30f19fa92c46cf30f278,docs,docs,true,wave 9.5 pure-rust p0 deep audit report batch 3,git_ls_files_inventory,INVENTORIED,,,
 reports/wave9/wave9-2-correctness-and-release-gate-report.md,def8602a9e1312af24960db211b0325b5da0d217,docs,docs,true,wave 9.2 strict gate diagnosis and correctness audit report,git_ls_files_inventory,INVENTORIED,,,
 rust/assets/language_profiles/de.json,b6f2cb7066e60db96148639ca18b01e2208bdede,docs,docs,false,bundled pure-rust asset,git_ls_files_inventory,INVENTORIED,,,
 rust/assets/language_profiles/en.json,bb9bd5c224ba586b615533ab1f69ea286ea5eaa9,docs,docs,false,bundled pure-rust asset,git_ls_files_inventory,INVENTORIED,,,
@@ -1956,7 +1957,7 @@ rust/hcir_node/tests/m5_production_runtime_and_security.rs,f1fc561db22aab1d1b30a
 rust/hcir_node/tests/multimodal_ingress_and_auth.rs,0f3406ea3b52b8867940573c8ec8e44808320a49,rust,rust_migration,true,phases1_9_addition,git_ls_tree_inventory,INVENTORIED,,,added in Phases 1-9 (ce410c17..e169c95e)
 rust/hcir_node/tests/multimodal_replay_noop.rs,14c4e3ff772e15ac3e6bcd285c9f29051dc174fc,test,rust_test,true,P0/P1 hardening regression suite @ dce075bc,cargo_test_and_clippy_no_default_features,REVIEWED,,multimodal_replay_noop,"P0.1 true no-op replay, FIFO window, concurrent race"
 rust/hcir_node/tests/network_providers_and_sandbox_parity.rs,212d49ff2b4e4f2c005e2b15b948994103c5de65,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
-rust/hcir_node/tests/node_authority_and_durability_regressions.rs,e12ee62f19cd758e0186219da00d7a569d739e52,rust_test,rust,true,native Rust implementation/test,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_node/tests/node_authority_and_durability_regressions.rs,23f48ef810b24c7a1c428cde9a7b304ebf6ec1ba,rust_test,rust,true,native Rust implementation/test,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_node/tests/node_concurrency_and_compat.rs,6f770a97cb7a86c7a38e3f62a0a9a5a3666d7aed,test,qa,true,automated Rust test/fixture,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_node/tests/node_crash_recovery_failpoints.rs,1c3d7c77e31d82d67aa191a5ab3d0a64e7402c1d,test,qa,true,automated Rust test/fixture,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_node/tests/node_security_audit_acceptance.rs,bac4e4fdc8c509a4fc0991e41ee0a16edf89efcf,rust_test,rust,true,native Rust implementation/test,git_ls_files_inventory,INVENTORIED,,,
@@ -1977,7 +1978,7 @@ rust/hcir_vm/src/capabilities.rs,4889a8ed29bb047b0f681820a0e053049afd6095,code,r
 rust/hcir_vm/src/capability_context.rs,4ac08f0d33887974b75cd253d05385f5bac6166e,code,rust_vm,true,W01-W10 pure-Rust implementation or acceptance test,cargo_test_and_clippy_no_default_features,REVIEWED,,hbllm_hcir_vm,W01/W04/W05 ScopedCapabilityPort contract
 rust/hcir_vm/src/capability_handlers.rs,3838ceda11abf5006ac2ed45b34bace081211eed,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,HCIR endpoint audit & pure-Rust closure tracked addition; synced W01-W10 @ 7d1d50f9
 rust/hcir_vm/src/effects.rs,237ab1ff8afe742728f816a7fe6774af60bef607,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 3 M3/R2 tracked addition
-rust/hcir_vm/src/executive.rs,4985971c9590cb6be56fdd543981a0f9c66f49a1,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 3 M3/R2 tracked addition
+rust/hcir_vm/src/executive.rs,a91a3edb289d104356290be3d7e1484830000a52,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 3 M3/R2 tracked addition
 rust/hcir_vm/src/lib.rs,f0f40f306ab9b0c25c7b7ecb92934e9f30f9246b,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,synced W01-W10 @ 7d1d50f9
 rust/hcir_vm/src/registers.rs,8abd46a41018b8b80ea744558e0764647ef062b8,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_vm/src/turn.rs,e85f8a80bc316cf1be21365d5b33e89a86872628,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,

@@ -912,9 +912,30 @@ fn p0_cu_r01() {
     let raw = fs::read_to_string(&summary_path).expect("summary.json must exist");
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(v["discovery_51680_total"], 51_680);
+    let ep_sum: u64 = v["entrypoint_211"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|x| x.as_u64().unwrap())
+        .sum();
+    let cap_sum: u64 = v["capability_84"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|x| x.as_u64().unwrap())
+        .sum();
+    let fr_sum: u64 = v["finding_register_99"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|x| x.as_u64().unwrap())
+        .sum();
+    assert_eq!(ep_sum, 211);
+    assert_eq!(cap_sum, 84);
+    assert_eq!(fr_sum, 99);
 }
 
-/// CU-R02: Retired studio endpoints fail closed with HTTP 410 Gone instead of unauthenticated bypass.
+/// CU-R02: Retired studio endpoints fail closed with HTTP 410 Gone (both authenticated & unauth).
 #[test]
 fn p0_cu_r02() {
     let dir = tmp_dir("cur02");
@@ -928,8 +949,14 @@ fn p0_cu_r02() {
         )
         .unwrap();
     let (ep, p) = find_entrypoint("HTTP", "GET", "/studio/multimodal/streams").unwrap();
-    let rep = dispatch_catalog_http_real(&state, ep, p, None, Some(&ro), b"{}", 1);
-    assert_eq!(rep.code, 410);
+    assert_eq!(
+        dispatch_catalog_http_real(&state, ep, p.clone(), None, Some(&ro), b"{}", 1).code,
+        410
+    );
+    assert_eq!(
+        dispatch_catalog_http_real(&state, ep, p, None, None, b"{}", 1).code,
+        410
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1037,7 +1064,8 @@ fn p0_cu_r06() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// CU-R07: Mismatched principal is denied on `DeviceDispatchOwner` with zero transport send.
+/// CU-R07: Mismatched principal is denied on `DeviceDispatchOwner` with zero transport send,
+/// and subsequent retry with the same `operation_id` preserves terminal prior denial.
 #[test]
 fn p0_cu_r07() {
     let dir = tmp_dir("cur07");
@@ -1058,32 +1086,64 @@ fn p0_cu_r07() {
         .dispatch(&bad_intent, 1, None, &|_| panic!("must not send"))
         .unwrap();
     assert_eq!(d.state, EffectLifecycleState::Denied);
+    // Retrying with the exact same denied intent stays Denied (zero send);
+    // reusing the same operation_id with a different principal fails closed with idempotency mismatch.
+    let d_same = owner
+        .dispatch(&bad_intent, 2, None, &|_| panic!("must not send"))
+        .unwrap();
+    assert_eq!(d_same.state, EffectLifecycleState::Denied);
+    let retry_ok = EffectIntent {
+        principal_id: "alice".into(),
+        ..bad_intent
+    };
+    assert!(owner
+        .dispatch(&retry_ok, 3, None, &|_| panic!("must not send"))
+        .is_err());
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// CU-R08: Interrupted consolidation quarantines incomplete batches as `QuarantinedUncertain`.
+/// CU-R08: Interrupted/empty/conflicting consolidation runs reject false promotion and persist
+/// `QuarantinedUncertain` across restart.
 #[test]
 fn p0_cu_r08() {
     let dir = tmp_dir("cur08");
-    let mut exec = ExecutiveRuntime::open_or_create(dir.join("exec.json")).unwrap();
-    exec.begin_run("run-1", 2).unwrap();
-    exec.record_batch(
-        "run-1",
-        ConsolidationBatch {
-            batch_seq: 1,
-            tx_digest: "tx1".into(),
-        },
-    )
-    .unwrap();
+    let p = dir.join("exec.json");
+    {
+        let mut exec = ExecutiveRuntime::open_or_create(&p).unwrap();
+        assert!(exec.begin_run("zero-batch", 0).is_err());
+        exec.begin_run("run-1", 2).unwrap();
+        exec.record_batch(
+            "run-1",
+            ConsolidationBatch {
+                batch_seq: 1,
+                tx_digest: "tx1".into(),
+            },
+        )
+        .unwrap();
+        // Conflicting digest on batch 1 quarantines run permanently.
+        exec.record_batch(
+            "run-1",
+            ConsolidationBatch {
+                batch_seq: 1,
+                tx_digest: "tx1-conflict".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            exec.finalize_run("run-1", &BTreeSet::from(["tx1".into()]))
+                .unwrap(),
+            ConsolidationState::QuarantinedUncertain
+        );
+    }
+    let exec2 = ExecutiveRuntime::open_or_create(&p).unwrap();
     assert_eq!(
-        exec.finalize_run("run-1", &BTreeSet::from(["tx1".into()]))
-            .unwrap(),
+        exec2.run_state("run-1").unwrap().state,
         ConsolidationState::QuarantinedUncertain
     );
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// CU-R09: Bare status string cannot establish `Verified`/reward on `DeviceDispatchOwner`.
+/// CU-R09: Bare status string, empty detail, and invalid target state cannot establish `Verified`/reward.
 #[test]
 fn p0_cu_r09() {
     let dir = tmp_dir("cur09");
@@ -1107,10 +1167,20 @@ fn p0_cu_r09() {
     assert!(owner
         .reconcile_unknown("cur09", EffectLifecycleState::Verified, "untyped ok")
         .is_err());
+    assert!(owner
+        .reconcile_unknown("cur09", EffectLifecycleState::Failed, "   ")
+        .is_err());
+    assert!(owner
+        .reconcile_unknown("cur09", EffectLifecycleState::Authorized, "bad state")
+        .is_err());
+    let failed = owner
+        .reconcile_unknown("cur09", EffectLifecycleState::Failed, "confirmed timeout")
+        .unwrap();
+    assert!(!failed.reward_emitted);
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// CU-R11: Empty-scope grants fail closed on admin, read, and write permissions.
+/// CU-R11: Empty-scope grants fail closed on permissions and live catalog routes (403).
 #[test]
 fn p0_cu_r11() {
     let dir = tmp_dir("cur11");
@@ -1122,5 +1192,15 @@ fn p0_cu_r11() {
     assert!(require_permission(&empty_g, OperationPermission::GraphWrite).is_err());
     assert!(require_permission(&empty_g, OperationPermission::LearningWrite).is_err());
     assert!(require_permission(&empty_g, OperationPermission::StateRead).is_err());
+    for (method, path) in [
+        ("GET", "/knowledge/stats"),
+        ("POST", "/v1/audio/transcribe"),
+    ] {
+        let (ep, p) = find_entrypoint("HTTP", method, path).unwrap();
+        assert_eq!(
+            dispatch_catalog_http_real(&state, ep, p, None, Some(&empty_g), b"{}", 1).code,
+            403
+        );
+    }
     let _ = fs::remove_dir_all(&dir);
 }
