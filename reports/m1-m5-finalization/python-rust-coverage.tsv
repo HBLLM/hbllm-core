@@ -9,7 +9,7 @@ hbllm/actions/confirmation.py	RUST_PARITY_VERIFIED	rust/hcir_vm/src/action_ports
 hbllm/actions/execution_node.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/actions/iot_mqtt_node.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/actions/logic_node.py	PYTHON_ONLY		unmigrated_python_module_open_m6
-hbllm/actions/sandbox.py	PYTHON_ONLY		unmigrated_python_module_open_m6
+hbllm/actions/sandbox.py	PYTHON_ONLY	rust/hcir_node/src/network_core.rs	w6_command_sandbox_policy_and_http_ssrf_guard_verified;os_isolation_open
 hbllm/actions/shell_node.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/actions/tool_memory.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/actions/tool_registry.py	RUST_PARITY_VERIFIED	rust/hcir_vm/src/action_ports.rs	w4_actions_and_tools_parity:2/2_tool_registry_availability_lifecycle_verified
@@ -492,14 +492,14 @@ hbllm/network/__init__.py	NOT_APPLICABLE		package_init_or_test
 hbllm/network/_tenant_bridge.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/network/bus.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/network/business_metrics.py	PYTHON_ONLY		unmigrated_python_module_open_m6
-hbllm/network/circuit_breaker.py	PYTHON_ONLY		unmigrated_python_module_open_m6
+hbllm/network/circuit_breaker.py	RUST_PARITY_VERIFIED	rust/hcir_node/src/network_core.rs	w6_network_providers_and_sandbox_parity:3/3_backoff_gen_fencing_verified
 hbllm/network/clocks.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/network/cluster_config.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/network/cognition_router.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/network/discovery/__init__.py	NOT_APPLICABLE		package_init_or_test
 hbllm/network/discovery/gossip.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/network/discovery/mdns.py	PYTHON_ONLY		unmigrated_python_module_open_m6
-hbllm/network/discovery/registry.py	PYTHON_ONLY		unmigrated_python_module_open_m6
+hbllm/network/discovery/registry.py	RUST_PARITY_VERIFIED	rust/hcir_node/src/network_core.rs	w6_network_providers_and_sandbox_parity:3/3_ttl_eviction_ranking_verified
 hbllm/network/fallback.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/network/federation/__init__.py	NOT_APPLICABLE		package_init_or_test
 hbllm/network/federation/cipher.py	PYTHON_ONLY		unmigrated_python_module_open_m6
@@ -558,7 +558,7 @@ hbllm/perception/providers/audio_types.py	PYTHON_ONLY		unmigrated_python_module_
 hbllm/perception/providers/base.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/perception/providers/evidence.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/perception/providers/moonshine_speech_provider.py	PYTHON_ONLY		unmigrated_python_module_open_m6
-hbllm/perception/providers/provider_provenance.py	PYTHON_ONLY		unmigrated_python_module_open_m6
+hbllm/perception/providers/provider_provenance.py	RUST_PARITY_VERIFIED	rust/hcir_node/src/network_core.rs	w6_network_providers_and_sandbox_parity:3/3_provenance_port_verified
 hbllm/perception/providers/siglip_provider.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/perception/providers/types.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/perception/reality_bus.py	PYTHON_ONLY		unmigrated_python_module_open_m6

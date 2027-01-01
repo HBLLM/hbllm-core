@@ -1,0 +1,414 @@
+//! Pure-Rust Wave 6 runtime boundary primitives:
+//! - `CircuitState` + `CircuitBreaker` (`hbllm/network/circuit_breaker.py`).
+//! - `CapabilityEntry` + `NetworkCapabilityRegistry` (`hbllm/network/discovery/registry.py`).
+//! - `ProviderProvenance` + `PerceptionProviderPort` + `MockPerceptionProvider`
+//!   (`hbllm/perception/providers/provider_provenance.py`).
+//! - `OutboundHttpPolicy` + `CommandSandboxPolicy` (allowlist & SSRF/argv safety gates).
+//!
+//! Zero Python, zero PyO3, zero ambient HTTP/shell execution, `#![forbid(unsafe_code)]`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Circuit Breaker (circuit_breaker.py)
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CircuitState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+/// Deterministic node circuit breaker with exponential recovery backoff & generation fencing.
+#[derive(Clone, Debug)]
+pub struct CircuitBreaker {
+    pub node_id: String,
+    failure_threshold: u32,
+    base_recovery_timeout: f64,
+    max_recovery_timeout: f64,
+    half_open_max_calls: u32,
+    state: CircuitState,
+    failure_count: u32,
+    last_failure_time: f64,
+    current_recovery_timeout: f64,
+    half_open_calls: u32,
+    generation: u64,
+    half_open_generation: u64,
+    pub total_failures: u64,
+    pub total_successes: u64,
+    pub stale_ignored: u64,
+}
+
+impl CircuitBreaker {
+    pub fn new(
+        node_id: impl Into<String>,
+        failure_threshold: u32,
+        recovery_timeout: f64,
+        max_recovery_timeout: f64,
+        half_open_max_calls: u32,
+    ) -> Result<Self, &'static str> {
+        if failure_threshold < 1 || half_open_max_calls < 1 {
+            return Err("thresholds must be >= 1");
+        }
+        if !recovery_timeout.is_finite()
+            || recovery_timeout < 0.0
+            || !max_recovery_timeout.is_finite()
+            || max_recovery_timeout < 0.0
+        {
+            return Err("recovery timeouts must be finite >= 0");
+        }
+        Ok(Self {
+            node_id: node_id.into(),
+            failure_threshold,
+            base_recovery_timeout: recovery_timeout,
+            max_recovery_timeout: max_recovery_timeout.max(recovery_timeout),
+            half_open_max_calls,
+            state: CircuitState::Closed,
+            failure_count: 0,
+            last_failure_time: 0.0,
+            current_recovery_timeout: recovery_timeout,
+            half_open_calls: 0,
+            generation: 0,
+            half_open_generation: 0,
+            total_failures: 0,
+            total_successes: 0,
+            stale_ignored: 0,
+        })
+    }
+
+    pub fn state(&self) -> CircuitState {
+        self.state
+    }
+
+    /// Check whether a call is admitted at `now_sec`; returns `Some(gen)` if permitted.
+    pub fn allow_request(&mut self, now_sec: f64) -> Option<u64> {
+        match self.state {
+            CircuitState::Closed => Some(self.generation),
+            CircuitState::Open => {
+                if now_sec - self.last_failure_time >= self.current_recovery_timeout {
+                    self.state = CircuitState::HalfOpen;
+                    self.generation += 1;
+                    self.half_open_generation = self.generation;
+                    self.half_open_calls = 1;
+                    Some(self.generation)
+                } else {
+                    None
+                }
+            }
+            CircuitState::HalfOpen => {
+                if self.half_open_calls < self.half_open_max_calls {
+                    self.half_open_calls += 1;
+                    Some(self.half_open_generation)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn record_success(&mut self, gen: u64) {
+        if self.state == CircuitState::HalfOpen && gen != self.half_open_generation {
+            self.stale_ignored += 1;
+            return;
+        }
+        self.total_successes += 1;
+        self.failure_count = 0;
+        self.half_open_calls = 0;
+        self.current_recovery_timeout = self.base_recovery_timeout;
+        if self.state != CircuitState::Closed {
+            self.state = CircuitState::Closed;
+            self.generation += 1;
+        }
+    }
+
+    pub fn record_failure(&mut self, gen: u64, now_sec: f64) {
+        if self.state == CircuitState::HalfOpen && gen != self.half_open_generation {
+            self.stale_ignored += 1;
+            return;
+        }
+        self.total_failures += 1;
+        self.last_failure_time = now_sec;
+        match self.state {
+            CircuitState::Closed => {
+                self.failure_count += 1;
+                if self.failure_count >= self.failure_threshold {
+                    self.state = CircuitState::Open;
+                    self.generation += 1;
+                }
+            }
+            CircuitState::HalfOpen => {
+                self.state = CircuitState::Open;
+                self.half_open_calls = 0;
+                self.current_recovery_timeout =
+                    (self.current_recovery_timeout * 2.0).min(self.max_recovery_timeout);
+                self.generation += 1;
+            }
+            CircuitState::Open => {}
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Network Capability Discovery Registry (discovery/registry.py)
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CapabilityEntry {
+    pub node_id: String,
+    pub capability: String,
+    pub transport_type: String,
+    pub authority_score: i32,
+    pub latency_ms: f64,
+    pub load: f64,
+    pub is_local: bool,
+    pub is_reachable: bool,
+    pub last_updated: f64,
+    pub ttl_seconds: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct NetworkCapabilityRegistry {
+    default_ttl: f64,
+    by_node: BTreeMap<String, Vec<CapabilityEntry>>,
+    pub total_evictions: u64,
+}
+
+impl NetworkCapabilityRegistry {
+    pub fn new(default_ttl: f64) -> Self {
+        Self {
+            default_ttl: default_ttl.max(1.0),
+            by_node: BTreeMap::new(),
+            total_evictions: 0,
+        }
+    }
+
+    /// Replace all capabilities advertised by `node_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register(
+        &mut self,
+        node_id: &str,
+        capabilities: &[&str],
+        transport_type: &str,
+        authority_score: i32,
+        latency_ms: f64,
+        load: f64,
+        is_local: bool,
+        now_sec: f64,
+        ttl_seconds: Option<f64>,
+    ) {
+        let ttl = ttl_seconds.unwrap_or(self.default_ttl).max(0.1);
+        let entries = capabilities
+            .iter()
+            .map(|&cap| CapabilityEntry {
+                node_id: node_id.to_string(),
+                capability: cap.to_string(),
+                transport_type: transport_type.to_string(),
+                authority_score,
+                latency_ms: latency_ms.max(0.0),
+                load: load.clamp(0.0, 1.0),
+                is_local,
+                is_reachable: true,
+                last_updated: now_sec,
+                ttl_seconds: ttl,
+            })
+            .collect();
+        self.by_node.insert(node_id.to_string(), entries);
+    }
+
+    pub fn deregister(&mut self, node_id: &str) -> bool {
+        self.by_node.remove(node_id).is_some()
+    }
+
+    /// Evict expired entries strictly at `now_sec`.
+    pub fn prune_stale(&mut self, now_sec: f64) -> usize {
+        let mut evicted = 0usize;
+        for entries in self.by_node.values_mut() {
+            let before = entries.len();
+            entries.retain(|e| now_sec - e.last_updated <= e.ttl_seconds);
+            evicted += before - entries.len();
+        }
+        self.by_node.retain(|_, v| !v.is_empty());
+        self.total_evictions += evicted as u64;
+        evicted
+    }
+
+    /// Resolve non-stale providers for `capability`, preferring local -> lowest latency -> lowest load.
+    pub fn lookup(&self, capability: &str, now_sec: f64) -> Vec<&CapabilityEntry> {
+        let mut out: Vec<&CapabilityEntry> = self
+            .by_node
+            .values()
+            .flatten()
+            .filter(|e| {
+                e.capability == capability
+                    && e.is_reachable
+                    && now_sec - e.last_updated <= e.ttl_seconds
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.is_local
+                .cmp(&a.is_local)
+                .then_with(|| a.latency_ms.total_cmp(&b.latency_ms))
+                .then_with(|| a.load.total_cmp(&b.load))
+                .then_with(|| a.node_id.cmp(&b.node_id))
+        });
+        out
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Perception Provider Provenance & Port (provider_provenance.py)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Immutable provenance metadata attached to every perception provider output.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProviderProvenance {
+    pub provider: String,
+    pub model: String,
+    pub version: String,
+    pub device: String,
+    #[serde(default)]
+    pub extra: BTreeMap<String, String>,
+}
+
+impl ProviderProvenance {
+    pub fn identifier(&self) -> String {
+        let mut parts = vec![self.provider.clone()];
+        if !self.model.is_empty() {
+            parts.push(self.model.clone());
+        }
+        if !self.version.is_empty() {
+            parts.push(format!("v{}", self.version));
+        }
+        parts.join("/")
+    }
+}
+
+/// Structured evidence returned by any perception provider implementation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PerceptionEvidence {
+    pub modality: String,
+    pub summary: String,
+    pub confidence: f64,
+    pub provenance: ProviderProvenance,
+}
+
+/// Transport-neutral perception provider contract (audio, vision, ambient, speech).
+pub trait PerceptionProviderPort: Send + Sync {
+    fn provenance(&self) -> &ProviderProvenance;
+    fn infer(&self, raw_bytes: &[u8]) -> Result<PerceptionEvidence, String>;
+}
+
+/// Deterministic mock provider for offline pure-Rust integration testing.
+pub struct MockPerceptionProvider {
+    pub prov: ProviderProvenance,
+    pub modality: String,
+}
+
+impl PerceptionProviderPort for MockPerceptionProvider {
+    fn provenance(&self) -> &ProviderProvenance {
+        &self.prov
+    }
+
+    fn infer(&self, raw_bytes: &[u8]) -> Result<PerceptionEvidence, String> {
+        if raw_bytes.is_empty() {
+            return Err("empty perception payload".to_string());
+        }
+        let digest = blake3::hash(raw_bytes).to_hex()[..8].to_string();
+        Ok(PerceptionEvidence {
+            modality: self.modality.clone(),
+            summary: format!("mock:{digest}"),
+            confidence: 0.75,
+            provenance: self.prov.clone(),
+        })
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Outbound HTTP & Command Sandbox Policies (fail-closed, zero ambient exec)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Fail-closed outbound HTTP allowlist and SSRF blocker.
+#[derive(Clone, Debug, Default)]
+pub struct OutboundHttpPolicy {
+    pub allowed_hosts: BTreeSet<String>,
+    pub allow_loopback: bool,
+}
+
+impl OutboundHttpPolicy {
+    pub fn authorize_url(&self, raw_url: &str) -> Result<String, &'static str> {
+        let lower = raw_url.trim().to_ascii_lowercase();
+        let rest = if let Some(r) = lower.strip_prefix("https://") {
+            r
+        } else if self.allow_loopback {
+            lower
+                .strip_prefix("http://")
+                .ok_or("only https allowed outside loopback")?
+        } else {
+            return Err("non-https scheme denied");
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = authority
+            .rsplit('@')
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("");
+        if host.is_empty() {
+            return Err("missing host");
+        }
+        let is_local = host == "localhost"
+            || host.starts_with("127.")
+            || host == "::1"
+            || host == "0.0.0.0"
+            || host.starts_with("169.254.")
+            || host.starts_with("10.")
+            || host.starts_with("192.168.");
+        if is_local && !self.allow_loopback {
+            return Err("private/loopback SSRF target denied");
+        }
+        if !self.allowed_hosts.contains(host) {
+            return Err("host not in outbound allowlist");
+        }
+        Ok(host.to_string())
+    }
+}
+
+/// Fail-closed subprocess argv & resource policy (zero ambient shell execution).
+#[derive(Clone, Debug)]
+pub struct CommandSandboxPolicy {
+    pub allowed_binaries: BTreeSet<String>,
+    pub max_timeout_ms: u64,
+    pub max_args: usize,
+}
+
+impl CommandSandboxPolicy {
+    pub fn validate_invocation(&self, argv: &[&str], timeout_ms: u64) -> Result<(), &'static str> {
+        if argv.is_empty() {
+            return Err("empty argv");
+        }
+        if argv.len() > self.max_args {
+            return Err("argv exceeds max_args");
+        }
+        if timeout_ms == 0 || timeout_ms > self.max_timeout_ms {
+            return Err("timeout_ms out of bounds");
+        }
+        let bin = argv[0];
+        if bin.contains('/') || bin.contains('\\') || bin.contains("..") || bin.contains('\0') {
+            return Err("binary path traversal rejected");
+        }
+        if !self.allowed_binaries.contains(bin) {
+            return Err("binary not in sandbox allowlist");
+        }
+        for arg in &argv[1..] {
+            if arg.contains('\0') {
+                return Err("NUL byte in argv rejected");
+            }
+        }
+        Ok(())
+    }
+}

@@ -18,6 +18,7 @@ pub mod learning_api;
 pub mod mcp_handler;
 pub mod migration;
 pub mod network;
+pub mod network_core;
 pub mod plugins;
 pub mod presence_registry;
 pub mod server;
