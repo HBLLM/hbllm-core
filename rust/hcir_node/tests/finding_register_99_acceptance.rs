@@ -136,6 +136,15 @@ fn cu_001_to_029_native_finding_probes() {
     assert!(cal
         .record_json_outcome("d", 0.5, &serde_json::json!("false"))
         .is_err());
+    assert!(cal
+        .record_json_outcome("d", 0.5, &serde_json::json!(1))
+        .is_err());
+    assert!(cal
+        .record_json_outcome("d", 0.5, &serde_json::json!(null))
+        .is_err());
+    assert!(cal.record("d", f64::NAN, true).is_err());
+    assert!(cal.record("d", 1.5, true).is_err());
+    assert!(cal.record("d", -0.1, true).is_err());
     let emo = ScopedEmotionState::new();
     assert!(emo
         .get(&SessionKey {
@@ -145,7 +154,31 @@ fn cu_001_to_029_native_finding_probes() {
         })
         .is_none());
     assert!(Rational::new(1, 0).is_err());
+    assert!(Rational::new(i128::MIN, 1).is_ok());
+    assert!(Rational::new(i128::MAX, 1)
+        .unwrap()
+        .add_exact(Rational::new(i128::MAX, 1).unwrap())
+        .is_err());
     let qr = QuantitativeReasoner::new();
+    let q_nan = Quantity {
+        value: f64::NAN,
+        unit: "Pa".into(),
+        entity_id: "v".into(),
+        attribute: "p".into(),
+        epistemic_confidence: 0.9,
+        fuzzy_grade: None,
+    };
+    let q_ok = Quantity {
+        value: 100_000.0,
+        unit: "Pa".into(),
+        entity_id: "v".into(),
+        attribute: "p".into(),
+        epistemic_confidence: 0.9,
+        fuzzy_grade: None,
+    };
+    assert!(qr.detect_conflict(&q_nan, &q_ok, 1e-6).is_err());
+    assert!(qr.detect_conflict(&q_ok, &q_ok, -1.0).is_err());
+    assert!(qr.detect_conflict(&q_ok, &q_ok, f64::NAN).is_err());
     assert!(!qr
         .detect_conflict(
             &Quantity {
@@ -156,14 +189,7 @@ fn cu_001_to_029_native_finding_probes() {
                 epistemic_confidence: 0.9,
                 fuzzy_grade: None,
             },
-            &Quantity {
-                value: 100_000.0,
-                unit: "Pa".into(),
-                entity_id: "v".into(),
-                attribute: "p".into(),
-                epistemic_confidence: 0.9,
-                fuzzy_grade: None,
-            },
+            &q_ok,
             1e-6,
         )
         .unwrap());
@@ -205,6 +231,19 @@ fn mm_001_to_048_native_multimodal_probes() {
     };
     assert!(env.verify(raw, 64, 1_050, 200).is_ok());
     assert!(env.verify(raw, 64, 5_000, 200).is_err());
+    // Negative max_clock_drift_ms, empty clock_domain, and extreme i64 timestamps must fail closed without panic.
+    assert!(env.verify(raw, 64, 1_050, -1).is_err());
+    let mut env_min = env.clone();
+    env_min.timestamp_ms = i64::MIN;
+    assert!(env_min.verify(raw, 64, i64::MAX, 200).is_err());
+    let mut env_no_dom = env;
+    env_no_dom.clock_domain = String::new();
+    assert!(env_no_dom.verify(raw, 64, 1_050, 200).is_err());
+
+    // MM-047: NativePerceptionCore honestly reports experimental non-stable C ABI status.
+    let core = hbllm_hcir_cognition::hbllm_perception_rs::ffi::NativePerceptionCore;
+    assert_eq!(core.abi_stability(), "experimental");
+    assert!(!core.is_stable_c_abi());
 }
 
 #[test]

@@ -800,8 +800,14 @@ impl QuantitativeReasoner {
         b: &Quantity,
         tolerance: f64,
     ) -> Result<bool, &'static str> {
+        if !tolerance.is_finite() || tolerance < 0.0 {
+            return Err("invalid tolerance");
+        }
         if a.entity_id != b.entity_id || a.attribute != b.attribute {
             return Ok(false);
+        }
+        if !a.value.is_finite() {
+            return Err("non-finite quantity");
         }
         let b_in_a = self.convert(b.value, &b.unit, &a.unit)?;
         Ok((a.value - b_in_a).abs() > tolerance)

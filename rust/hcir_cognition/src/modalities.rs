@@ -37,6 +37,15 @@ impl ObservationEnvelope {
         reference_now_ms: i64,
         max_clock_drift_ms: i64,
     ) -> Result<(), &'static str> {
+        if self.observation_id.trim().is_empty()
+            || self.source_id.trim().is_empty()
+            || self.clock_domain.trim().is_empty()
+        {
+            return Err("observation_id, source_id, and clock_domain must be non-empty");
+        }
+        if max_clock_drift_ms < 0 {
+            return Err("max_clock_drift_ms must be non-negative");
+        }
         if raw_payload.len() != self.payload_bytes_len || raw_payload.len() > max_payload_bytes {
             return Err("payload size mismatch or limit exceeded");
         }
@@ -44,7 +53,8 @@ impl ObservationEnvelope {
         if actual_digest != self.payload_digest {
             return Err("payload digest mismatch");
         }
-        if (reference_now_ms - self.timestamp_ms).abs() > max_clock_drift_ms {
+        let drift = (i128::from(reference_now_ms) - i128::from(self.timestamp_ms)).abs();
+        if drift > i128::from(max_clock_drift_ms) {
             return Err("clock drift exceeded");
         }
         Ok(())
