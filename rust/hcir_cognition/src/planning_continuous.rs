@@ -1394,10 +1394,11 @@ pub enum IlqrError {
 /// Explicit stopping reason returned by [`solve_ilqr_checked`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum IlqrTerminationReason {
-    /// Line search terminated with projected feedforward step within convergence tolerance (`<= 1e-6`).
+    /// Line search terminated with projected feedforward step within scale-aware tolerance
+    /// (`<= 1e-6 * (1.0 + max_abs_u)`).
     Converged,
     /// Line search accepted no improving step while the projected feedforward step remained above tolerance
-    /// (possible conditioning issue, step-size stall, or active constraint).
+    /// (possible conditioning issue, step-size stall, floating-point cancellation, or active constraint).
     LineSearchStalled,
     /// Exhausted `prob.iters` while still accepting improving steps (not verified converged).
     IterationBudgetExhausted,
@@ -1425,6 +1426,9 @@ pub fn solve_ilqr_checked(
     let n = prob.state_dim;
     let m = prob.action_dim;
     let h_steps = u_init.len();
+    if prob.iters == 0 {
+        return Err(IlqrError::InvalidDimensions("iters must be > 0"));
+    }
     if h_steps == 0 || n == 0 || m == 0 {
         return Err(IlqrError::InvalidDimensions(
             "horizon, state_dim, and action_dim must be > 0",
@@ -1537,10 +1541,11 @@ pub fn solve_ilqr_checked(
     let mut total_cost = initial_cost;
     let mut mu = 1e-2_f64;
     let mut iterations_run = 0usize;
-    let mut last_max_proj_step = f64::INFINITY;
+    let mut last_max_proj_step = 0.0_f64;
+    let mut had_valid_backward = false;
     let mut termination_reason = IlqrTerminationReason::IterationBudgetExhausted;
 
-    for iter in 0..prob.iters.max(1) {
+    for iter in 0..prob.iters {
         iterations_run = iter + 1;
         let mut v_x: Vec<f64> = (0..n)
             .map(|i| prob.q_f_diag[i] * (x_seq[h_steps][i] - prob.x_ref[i]) + prob.q_lin[i])
@@ -1637,18 +1642,29 @@ pub fn solve_ilqr_checked(
             continue;
         }
 
+        had_valid_backward = true;
         let mut max_projected_step = 0.0_f64;
+        let mut u_scale = 0.0_f64;
         for t in 0..h_steps {
             for j in 0..m {
                 let (lo, hi) = prob.bounds[j];
-                let proj = (u_seq[t][j] + ks[t][j]).clamp(lo, hi);
-                let step = (proj - u_seq[t][j]).abs();
-                if step.is_finite() && step > max_projected_step {
+                let u_tj = u_seq[t][j];
+                u_scale = u_scale.max(u_tj.abs());
+                let proj = (u_tj + ks[t][j]).clamp(lo, hi);
+                let step = (proj - u_tj).abs();
+                if !step.is_finite() {
+                    return Err(IlqrError::NumericalFailure {
+                        iteration: iterations_run,
+                        mu,
+                    });
+                }
+                if step > max_projected_step {
                     max_projected_step = step;
                 }
             }
         }
         last_max_proj_step = max_projected_step;
+        let step_tol = STEP_TOL * (1.0 + u_scale);
 
         let mut accepted = false;
         for alpha in [1.0, 0.5, 0.25, 0.1] {
@@ -1677,9 +1693,10 @@ pub fn solve_ilqr_checked(
                 u_cand.push(u_next);
             }
             let (x_cand, c_cand) = rollout(&u_cand);
-            // Strict cost decrease avoids blocking O(delta^2) quadratic convergence near optimum
-            // while still rejecting zero-progress floating-point stalls (reported as LineSearchStalled).
-            if c_cand.is_finite() && c_cand < total_cost {
+            // Reject 1-8 ULP floating-point noise while preserving quadratic O(delta^2) progress near optimum.
+            let noise_floor = 8.0 * f64::EPSILON * total_cost.abs().max(1.0);
+            let x_finite = x_cand.iter().all(|x| x.iter().all(|v| v.is_finite()));
+            if x_finite && c_cand.is_finite() && total_cost - c_cand > noise_floor {
                 u_seq = u_cand;
                 x_seq = x_cand;
                 total_cost = c_cand;
@@ -1689,13 +1706,19 @@ pub fn solve_ilqr_checked(
             }
         }
         if !accepted {
-            termination_reason = if max_projected_step <= STEP_TOL {
+            termination_reason = if max_projected_step <= step_tol {
                 IlqrTerminationReason::Converged
             } else {
                 IlqrTerminationReason::LineSearchStalled
             };
             break;
         }
+    }
+    if !had_valid_backward || !last_max_proj_step.is_finite() || !total_cost.is_finite() {
+        return Err(IlqrError::NumericalFailure {
+            iteration: iterations_run,
+            mu,
+        });
     }
     Ok(IlqrSolution {
         controls: u_seq,

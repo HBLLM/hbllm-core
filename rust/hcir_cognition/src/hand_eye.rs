@@ -122,6 +122,18 @@ pub struct CrossModalCycleTrace {
     pub aborted_reason: Option<String>,
 }
 
+/// Durable state exported across restarts so unresolved executions and clock monotonicity survive.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CrossModalCoordinatorState {
+    pub failure_penalties: BTreeMap<String, u64>,
+    pub executed_keys: BTreeSet<String>,
+    pub unresolved_keys: BTreeSet<String>,
+    #[serde(default)]
+    pub unresolved_actions: BTreeMap<String, String>,
+    pub seen_feedback_keys: BTreeSet<String>,
+    pub last_clock_ms: Option<u64>,
+}
+
 /// Universal closed-loop coordinator applying hand-eye coordination between EVERY input & output.
 #[derive(Clone, Debug, Default)]
 pub struct CrossModalLoopCoordinator {
@@ -130,6 +142,10 @@ pub struct CrossModalLoopCoordinator {
     pub estop: EmergencyStop,
     pub failure_penalties: BTreeMap<String, u64>,
     executed_keys: BTreeSet<String>,
+    unresolved_keys: BTreeSet<String>,
+    unresolved_actions: BTreeMap<String, String>,
+    seen_feedback_keys: BTreeSet<String>,
+    last_clock_ms: Option<u64>,
 }
 
 /// Temporal freshness & confidence guard for closed-loop sensorimotor cycles.
@@ -167,8 +183,51 @@ impl CrossModalLoopCoordinator {
         self.failure_penalties = penalties;
     }
 
-    /// Temporally gated cross-modal cycle rejecting stale/future/low-confidence observations
-    /// before actuation and verifying feedback ordering (`feedback_ms >= command_sent_ms`).
+    /// Export full coordinator state (penalties, executed/unresolved keys, feedback dedup, clock).
+    pub fn export_state(&self) -> CrossModalCoordinatorState {
+        CrossModalCoordinatorState {
+            failure_penalties: self.failure_penalties.clone(),
+            executed_keys: self.executed_keys.clone(),
+            unresolved_keys: self.unresolved_keys.clone(),
+            unresolved_actions: self.unresolved_actions.clone(),
+            seen_feedback_keys: self.seen_feedback_keys.clone(),
+            last_clock_ms: self.last_clock_ms,
+        }
+    }
+
+    /// Restore full coordinator state after restart so unresolved executions cannot be re-dispatched
+    /// and monotonic clock checks remain active.
+    pub fn restore_state(&mut self, state: CrossModalCoordinatorState) {
+        self.failure_penalties = state.failure_penalties;
+        self.executed_keys = state.executed_keys;
+        self.unresolved_keys = state.unresolved_keys;
+        self.unresolved_actions = state.unresolved_actions;
+        self.seen_feedback_keys = state.seen_feedback_keys;
+        self.last_clock_ms = state.last_clock_ms;
+    }
+
+    /// Keys whose execution outcome is uncertain and must not be blindly retried until reconciled.
+    pub fn unresolved_keys(&self) -> &BTreeSet<String> {
+        &self.unresolved_keys
+    }
+
+    /// Explicitly reconcile an uncertain command after external verification.
+    /// Increments the action's learned failure penalty only when `confirmed_failure` is `true`.
+    pub fn reconcile_unresolved_key(&mut self, idem_key: &str, confirmed_failure: bool) -> bool {
+        if !self.unresolved_keys.remove(idem_key) {
+            return false;
+        }
+        let action_opt = self.unresolved_actions.remove(idem_key);
+        if confirmed_failure {
+            if let Some(action) = action_opt {
+                *self.failure_penalties.entry(action).or_insert(0) += 1;
+            }
+        }
+        true
+    }
+
+    /// Temporally gated cross-modal cycle rejecting E-stop, clock rollback, timestamp overflow/sentinel,
+    /// stale/future/low-confidence observations before actuation, and pre-command or excessively delayed feedback.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_cross_modal_cycle_timed(
         &mut self,
@@ -187,6 +246,95 @@ impl CrossModalLoopCoordinator {
         transport: &mut dyn CrossModalTransport,
         max_replans: usize,
     ) -> TemporalCycleReport {
+        let validation_level = if transport.is_simulated() {
+            "SIMULATED_TRANSPORT_HARDWARE_BLOCKED".to_string()
+        } else {
+            "LIVE_DEVICE_OR_CHANNEL".to_string()
+        };
+        let abort_timed = |reason: String,
+                           stale: usize,
+                           low_conf: usize,
+                           sent: Option<u64>,
+                           recv: Option<u64>,
+                           penalties: &BTreeMap<String, u64>,
+                           fresh: &[SensoryInputEvent]| {
+            TemporalCycleReport {
+                trace: CrossModalCycleTrace {
+                    validation_level: validation_level.clone(),
+                    input_modalities: fresh
+                        .iter()
+                        .map(|e| e.modality)
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect(),
+                    output_modality,
+                    feedback_modalities: Vec::new(),
+                    observed_subjects: fresh
+                        .iter()
+                        .map(|e| e.subject_id.clone())
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect(),
+                    derived_relations: Vec::new(),
+                    selected_target: target_id.into(),
+                    planned_actions: Vec::new(),
+                    executed_commands: Vec::new(),
+                    corrective_replan_count: 0,
+                    learned_failure_penalties: penalties.clone(),
+                    goal_achieved: false,
+                    aborted_reason: Some(reason),
+                },
+                stale_observations_rejected: stale,
+                low_confidence_rejected: low_conf,
+                command_sent_ms: sent,
+                feedback_received_ms: recv,
+                temporal_alignment_ok: false,
+            }
+        };
+
+        if self.estop.is_latched() {
+            return abort_timed(
+                format!(
+                    "emergency_stop_latched: {}",
+                    self.estop.reason().unwrap_or("unknown")
+                ),
+                0,
+                0,
+                None,
+                None,
+                &self.failure_penalties,
+                &[],
+            );
+        }
+        if policy.now_ms == u64::MAX
+            || feedback_received_ms == u64::MAX
+            || inputs.iter().any(|e| e.timestamp_ms == u64::MAX)
+        {
+            return abort_timed(
+                "timestamp_overflow_or_sentinel".into(),
+                0,
+                0,
+                None,
+                Some(feedback_received_ms),
+                &self.failure_penalties,
+                &[],
+            );
+        }
+        if let Some(prev) = self.last_clock_ms {
+            if policy.now_ms < prev {
+                return abort_timed(
+                    "clock_rollback_detected".into(),
+                    0,
+                    0,
+                    None,
+                    Some(feedback_received_ms),
+                    &self.failure_penalties,
+                    &[],
+                );
+            }
+        }
+        self.last_clock_ms = Some(policy.now_ms);
+
         let mut stale_rejected = 0usize;
         let mut low_conf_rejected = 0usize;
         let mut fresh_inputs = Vec::with_capacity(inputs.len());
@@ -208,47 +356,19 @@ impl CrossModalLoopCoordinator {
         let temporal_ok = feedback_received_ms >= policy.now_ms
             && feedback_received_ms.saturating_sub(policy.now_ms) <= policy.max_feedback_lag_ms;
         if !temporal_ok {
-            let trace = CrossModalCycleTrace {
-                validation_level: if transport.is_simulated() {
-                    "SIMULATED_TRANSPORT_HARDWARE_BLOCKED".to_string()
-                } else {
-                    "LIVE_DEVICE_OR_CHANNEL".to_string()
-                },
-                input_modalities: fresh_inputs
-                    .iter()
-                    .map(|e| e.modality)
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect(),
-                output_modality,
-                feedback_modalities: Vec::new(),
-                observed_subjects: fresh_inputs
-                    .iter()
-                    .map(|e| e.subject_id.clone())
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect(),
-                derived_relations: Vec::new(),
-                selected_target: target_id.into(),
-                planned_actions: Vec::new(),
-                executed_commands: Vec::new(),
-                corrective_replan_count: 0,
-                learned_failure_penalties: self.failure_penalties.clone(),
-                goal_achieved: false,
-                aborted_reason: Some(if feedback_received_ms < policy.now_ms {
+            return abort_timed(
+                if feedback_received_ms < policy.now_ms {
                     "feedback_precedes_command_dispatch".into()
                 } else {
                     "feedback_latency_exceeded".into()
-                }),
-            };
-            return TemporalCycleReport {
-                trace,
-                stale_observations_rejected: stale_rejected,
-                low_confidence_rejected: low_conf_rejected,
+                },
+                stale_rejected,
+                low_conf_rejected,
                 command_sent_ms,
-                feedback_received_ms: Some(feedback_received_ms),
-                temporal_alignment_ok: false,
-            };
+                Some(feedback_received_ms),
+                &self.failure_penalties,
+                &fresh_inputs,
+            );
         }
         let trace = self.execute_cross_modal_cycle(
             &fresh_inputs,
@@ -550,12 +670,31 @@ impl CrossModalLoopCoordinator {
                         aborted_reason: Some(format!("authorization_denied: {e}")),
                     };
                 }
-                if !self.executed_keys.insert(idem_key) {
+                if self.unresolved_keys.contains(&idem_key) {
+                    return CrossModalCycleTrace {
+                        validation_level,
+                        input_modalities: input_mod_vec,
+                        output_modality,
+                        feedback_modalities: feedback_mods,
+                        observed_subjects: subject_vec,
+                        derived_relations: relations,
+                        selected_target: target_id.into(),
+                        planned_actions,
+                        executed_commands: executed,
+                        corrective_replan_count: replans,
+                        learned_failure_penalties: self.failure_penalties.clone(),
+                        goal_achieved: false,
+                        aborted_reason: Some("unresolved_command_pending_reconciliation".into()),
+                    };
+                }
+                if !self.executed_keys.insert(idem_key.clone()) {
                     continue;
                 }
                 let fb = match transport.dispatch(&cmd) {
                     Ok(f) => f,
                     Err(e) => {
+                        self.unresolved_keys.insert(idem_key.clone());
+                        self.unresolved_actions.insert(idem_key, step.id.clone());
                         return CrossModalCycleTrace {
                             validation_level,
                             input_modalities: input_mod_vec,
@@ -578,6 +717,8 @@ impl CrossModalLoopCoordinator {
                     feedback_mods.push(fb.feedback_modality);
                 }
                 if fb.lost_ack {
+                    self.unresolved_keys.insert(idem_key.clone());
+                    self.unresolved_actions.insert(idem_key, step.id.clone());
                     return CrossModalCycleTrace {
                         validation_level,
                         input_modalities: input_mod_vec,
@@ -592,6 +733,44 @@ impl CrossModalLoopCoordinator {
                         learned_failure_penalties: self.failure_penalties.clone(),
                         goal_achieved: false,
                         aborted_reason: Some("lost_ack_pending_reconciliation".into()),
+                    };
+                }
+                if fb.idempotency_key != cmd.idempotency_key {
+                    self.unresolved_keys.insert(idem_key.clone());
+                    self.unresolved_actions.insert(idem_key, step.id.clone());
+                    return CrossModalCycleTrace {
+                        validation_level,
+                        input_modalities: input_mod_vec,
+                        output_modality,
+                        feedback_modalities: feedback_mods,
+                        observed_subjects: subject_vec,
+                        derived_relations: relations,
+                        selected_target: target_id.into(),
+                        planned_actions,
+                        executed_commands: executed,
+                        corrective_replan_count: replans,
+                        learned_failure_penalties: self.failure_penalties.clone(),
+                        goal_achieved: false,
+                        aborted_reason: Some("feedback_command_id_mismatch".into()),
+                    };
+                }
+                if !self.seen_feedback_keys.insert(fb.idempotency_key.clone()) {
+                    self.unresolved_keys.insert(idem_key.clone());
+                    self.unresolved_actions.insert(idem_key, step.id.clone());
+                    return CrossModalCycleTrace {
+                        validation_level,
+                        input_modalities: input_mod_vec,
+                        output_modality,
+                        feedback_modalities: feedback_mods,
+                        observed_subjects: subject_vec,
+                        derived_relations: relations,
+                        selected_target: target_id.into(),
+                        planned_actions,
+                        executed_commands: executed,
+                        corrective_replan_count: replans,
+                        learned_failure_penalties: self.failure_penalties.clone(),
+                        goal_achieved: false,
+                        aborted_reason: Some("duplicate_feedback_rejected".into()),
                     };
                 }
                 let ok = fb.executed && fb.error_magnitude.is_finite() && fb.error_magnitude <= tol;

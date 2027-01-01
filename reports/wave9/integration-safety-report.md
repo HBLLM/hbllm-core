@@ -5,7 +5,7 @@
 - **Starting HEAD:** `2086b5ab9987ca8f73d9934f5c1df4f8152135dd`
 - **Toolchain:** `rustc 1.101.0 (4fe83d837 2026-12-22)`, `cargo 1.101.0 (6b5fa4792 2026-12-16)`
 - **Host:** `x86_64`, `4` CPU cores, `8 GiB` RAM, macOS (APFS)
-- **Production Readiness Decision:** **`NOT PRODUCTION-READY / M1–M5 NOT CLOSED`** (all targeted Wave 9 integration and safety validations pass locally; external blockers remain open — see §5).
+- **Production Readiness Decision:** **`NOT PRODUCTION-READY / M1–M5 NOT CLOSED`** (all targeted Wave 9 integration and safety validations pass locally; external blockers remain open — see §5). See also [wave9-2-correctness-and-release-gate-report.md](wave9-2-correctness-and-release-gate-report.md) for the Wave 9.2 strict-gate diagnosis, iLQR zero-iter/noise-floor/overflow fixes, hand-eye state/binding/clock-rollback hardening, and `PinnedOutboundTransport` boundary contract.
 
 ---
 

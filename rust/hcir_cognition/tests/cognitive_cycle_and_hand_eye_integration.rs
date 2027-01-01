@@ -710,3 +710,297 @@ fn full_single_runtime_multimodal_pipeline_temporal_gates_and_learned_restart_re
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn hand_eye_temporal_safety_clock_rollback_binding_duplicate_restart_and_estop() {
+    struct ScriptedFeedbackTransport {
+        calls: usize,
+        override_key: Option<String>,
+        lose_ack: bool,
+    }
+    impl CrossModalTransport for ScriptedFeedbackTransport {
+        fn is_simulated(&self) -> bool {
+            true
+        }
+        fn dispatch(&mut self, cmd: &OutputCommand) -> Result<OutputFeedback, String> {
+            self.calls += 1;
+            Ok(OutputFeedback {
+                idempotency_key: self
+                    .override_key
+                    .clone()
+                    .unwrap_or_else(|| cmd.idempotency_key.clone()),
+                feedback_modality: ModalityKind::Sensor,
+                executed: !self.lose_ack,
+                error_magnitude: if self.lose_ack { 1.0 } else { 0.01 },
+                achieved_facts: if self.lose_ack {
+                    BTreeSet::new()
+                } else {
+                    BTreeSet::from(["done".into()])
+                },
+                lost_ack: self.lose_ack,
+                detail: "scripted".into(),
+            })
+        }
+    }
+
+    let gate = TokenGate("tok");
+    let ops = vec![StripsOperator {
+        id: "act".into(),
+        capability: "do".into(),
+        preconditions: BTreeSet::from(["ready".into()]),
+        add_effects: BTreeSet::from(["done".into()]),
+        delete_effects: BTreeSet::new(),
+        cost: 1,
+    }];
+    let goal = BTreeSet::from(["done".into()]);
+    let init = BTreeSet::from(["ready".into()]);
+    let fresh = |ts| SensoryInputEvent {
+        event_id: "e1".into(),
+        modality: ModalityKind::Vision,
+        subject_id: "cup".into(),
+        features: BTreeMap::from([("x".into(), 1.0)]),
+        symbols: BTreeSet::from(["cup".into()]),
+        confidence: 0.95,
+        timestamp_ms: ts,
+    };
+
+    // 1. E-stop overrides temporal cycle before dispatch.
+    let mut c_estop = CrossModalLoopCoordinator::new();
+    c_estop.estop.trigger("manual_override");
+    let mut tr = ScriptedFeedbackTransport {
+        calls: 0,
+        override_key: None,
+        lose_ack: false,
+    };
+    let pol = TemporalAlignmentPolicy {
+        now_ms: 1000,
+        max_observation_age_ms: 500,
+        min_confidence: 0.5,
+        max_feedback_lag_ms: 500,
+    };
+    let rep_estop = c_estop.execute_cross_modal_cycle_timed(
+        &[fresh(900)],
+        ModalityKind::Actuator,
+        &goal,
+        &ops,
+        &init,
+        "cup",
+        &BTreeMap::new(),
+        0.05,
+        "tok",
+        &pol,
+        1100,
+        &gate,
+        &mut tr,
+        1,
+    );
+    assert!(rep_estop
+        .trace
+        .aborted_reason
+        .as_deref()
+        .unwrap_or("")
+        .starts_with("emergency_stop_latched"));
+    assert_eq!(tr.calls, 0);
+
+    // 2. Timestamp u64::MAX sentinel / overflow rejected before dispatch.
+    let mut c_clk = CrossModalLoopCoordinator::new();
+    let max_pol = TemporalAlignmentPolicy {
+        now_ms: u64::MAX,
+        ..pol
+    };
+    let rep_ovf = c_clk.execute_cross_modal_cycle_timed(
+        &[fresh(900)],
+        ModalityKind::Actuator,
+        &goal,
+        &ops,
+        &init,
+        "cup",
+        &BTreeMap::new(),
+        0.05,
+        "tok",
+        &max_pol,
+        u64::MAX,
+        &gate,
+        &mut tr,
+        1,
+    );
+    assert_eq!(
+        rep_ovf.trace.aborted_reason.as_deref(),
+        Some("timestamp_overflow_or_sentinel")
+    );
+    assert_eq!(tr.calls, 0);
+
+    // 3. Wrong-command feedback fails closed, marks unresolved, and does NOT learn penalty.
+    tr.override_key = Some("cm:actuator:other_obj:wrong:0".into());
+    let rep_mismatch = c_clk.execute_cross_modal_cycle_timed(
+        &[fresh(950)],
+        ModalityKind::Actuator,
+        &goal,
+        &ops,
+        &init,
+        "cup",
+        &BTreeMap::new(),
+        0.05,
+        "tok",
+        &pol,
+        1100,
+        &gate,
+        &mut tr,
+        2,
+    );
+    assert_eq!(
+        rep_mismatch.trace.aborted_reason.as_deref(),
+        Some("feedback_command_id_mismatch")
+    );
+    assert!(c_clk.failure_penalties.is_empty());
+    assert!(c_clk.unresolved_keys().contains("cm:actuator:cup:act:0"));
+
+    // 4. Clock rollback after accepted monotonic clock (1000 -> 900) rejected before dispatch.
+    let calls_before = tr.calls;
+    let rollback_pol = TemporalAlignmentPolicy { now_ms: 900, ..pol };
+    let rep_rb = c_clk.execute_cross_modal_cycle_timed(
+        &[fresh(850)],
+        ModalityKind::Actuator,
+        &goal,
+        &ops,
+        &init,
+        "cup",
+        &BTreeMap::new(),
+        0.05,
+        "tok",
+        &rollback_pol,
+        950,
+        &gate,
+        &mut tr,
+        1,
+    );
+    assert_eq!(
+        rep_rb.trace.aborted_reason.as_deref(),
+        Some("clock_rollback_detected")
+    );
+    assert_eq!(tr.calls, calls_before);
+
+    // 5. Full state export/restore across restart preserves unresolved_keys and refuses retry.
+    let saved_state = c_clk.export_state();
+    let json = serde_json::to_string(&saved_state).expect("serialize state");
+    let restored_state = serde_json::from_str(&json).expect("deserialize state");
+    let mut c_restarted = CrossModalLoopCoordinator::new();
+    c_restarted.restore_state(restored_state);
+    tr.override_key = None;
+    let rep_blocked = c_restarted.execute_cross_modal_cycle_timed(
+        &[fresh(1000)],
+        ModalityKind::Actuator,
+        &goal,
+        &ops,
+        &init,
+        "cup",
+        &BTreeMap::new(),
+        0.05,
+        "tok",
+        &TemporalAlignmentPolicy {
+            now_ms: 1200,
+            ..pol
+        },
+        1250,
+        &gate,
+        &mut tr,
+        2,
+    );
+    assert_eq!(
+        rep_blocked.trace.aborted_reason.as_deref(),
+        Some("unresolved_command_pending_reconciliation")
+    );
+    assert_eq!(tr.calls, calls_before);
+
+    // Explicit reconciliation with confirmed_failure=true increments penalty cleanly.
+    assert!(c_restarted.reconcile_unresolved_key("cm:actuator:cup:act:0", true));
+    assert_eq!(c_restarted.failure_penalties.get("act"), Some(&1));
+
+    // 6. Duplicate feedback rejected without double-applying effects or penalties.
+    let mut c_dup = CrossModalLoopCoordinator::new();
+    let mut tr_dup = ScriptedFeedbackTransport {
+        calls: 0,
+        override_key: None,
+        lose_ack: false,
+    };
+    let rep_first = c_dup.execute_cross_modal_cycle_timed(
+        &[fresh(950)],
+        ModalityKind::Actuator,
+        &goal,
+        &ops,
+        &init,
+        "cup",
+        &BTreeMap::new(),
+        0.05,
+        "tok",
+        &pol,
+        1100,
+        &gate,
+        &mut tr_dup,
+        1,
+    );
+    assert!(rep_first.trace.goal_achieved);
+    // Simulate a fresh coordinator whose seen_feedback_keys already contains this command's feedback key.
+    let mut dup_state = c_dup.export_state();
+    dup_state.executed_keys.clear();
+    let mut c_dup2 = CrossModalLoopCoordinator::new();
+    c_dup2.restore_state(dup_state);
+    let rep_dup = c_dup2.execute_cross_modal_cycle_timed(
+        &[fresh(1000)],
+        ModalityKind::Actuator,
+        &goal,
+        &ops,
+        &init,
+        "cup",
+        &BTreeMap::new(),
+        0.05,
+        "tok",
+        &TemporalAlignmentPolicy {
+            now_ms: 1200,
+            ..pol
+        },
+        1250,
+        &gate,
+        &mut tr_dup,
+        1,
+    );
+    assert_eq!(
+        rep_dup.trace.aborted_reason.as_deref(),
+        Some("duplicate_feedback_rejected")
+    );
+    assert!(c_dup2.failure_penalties.is_empty());
+
+    // 7. Lost acknowledgement preserves unresolved_keys across restart without penalizing uncertain outcome.
+    let mut c_lost = CrossModalLoopCoordinator::new();
+    let mut tr_lost = ScriptedFeedbackTransport {
+        calls: 0,
+        override_key: None,
+        lose_ack: true,
+    };
+    let rep_lost = c_lost.execute_cross_modal_cycle_timed(
+        &[fresh(950)],
+        ModalityKind::Actuator,
+        &goal,
+        &ops,
+        &init,
+        "cup",
+        &BTreeMap::new(),
+        0.05,
+        "tok",
+        &pol,
+        1100,
+        &gate,
+        &mut tr_lost,
+        2,
+    );
+    assert_eq!(
+        rep_lost.trace.aborted_reason.as_deref(),
+        Some("lost_ack_pending_reconciliation")
+    );
+    assert!(c_lost.failure_penalties.is_empty());
+    let mut c_lost_restarted = CrossModalLoopCoordinator::new();
+    c_lost_restarted.restore_state(c_lost.export_state());
+    assert!(c_lost_restarted
+        .unresolved_keys()
+        .contains("cm:actuator:cup:act:0"));
+}

@@ -238,3 +238,113 @@ fn outbound_http_policy_blocks_ipv6_obfuscated_ssrf_redirects_and_oversize() {
         .is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pinned_outbound_transport_boundary_enforces_socket_addr_sni_redirects_and_size() {
+    use hbllm_node::network_core::{
+        execute_pinned_request, AuthorizedConnectTarget, PinnedHttpOutcome, PinnedOutboundTransport,
+    };
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    struct MockPinnedTransport {
+        seen_addrs: Vec<SocketAddr>,
+        seen_sni: Vec<String>,
+        seen_hosts: Vec<String>,
+        script: Vec<PinnedHttpOutcome>,
+    }
+    impl PinnedOutboundTransport for MockPinnedTransport {
+        fn send_pinned(
+            &mut self,
+            target: &AuthorizedConnectTarget,
+            _max_response_bytes: usize,
+        ) -> Result<PinnedHttpOutcome, &'static str> {
+            self.seen_addrs.push(target.socket_addr());
+            self.seen_sni.push(target.tls_server_name().to_string());
+            self.seen_hosts.push(target.host_header());
+            Ok(self.script.remove(0))
+        }
+    }
+
+    let policy = OutboundHttpPolicy {
+        allowed_hosts: BTreeSet::from(["api.example.com".into(), "cdn.example.com".into()]),
+        allow_loopback: false,
+    };
+    let ip_api = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+    let ip_cdn = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 35));
+    let ip_priv = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 8));
+
+    // Legitimate hop preserves pinned SocketAddr, original TLS SNI, and HTTP Host header.
+    let mut tr = MockPinnedTransport {
+        seen_addrs: vec![],
+        seen_sni: vec![],
+        seen_hosts: vec![],
+        script: vec![
+            PinnedHttpOutcome::Redirect {
+                location: "https://cdn.example.com:8443/asset".into(),
+            },
+            PinnedHttpOutcome::Response { bytes_len: 128 },
+        ],
+    };
+    let (final_t, len) = execute_pinned_request(
+        &policy,
+        "https://api.example.com/start",
+        2,
+        256,
+        &|host, _| match host {
+            "api.example.com" => Ok(vec![ip_api]),
+            "cdn.example.com" => Ok(vec![ip_cdn]),
+            _ => Err("unexpected host"),
+        },
+        &mut tr,
+    )
+    .expect("legit pinned redirect");
+    assert_eq!(len, 128);
+    assert_eq!(final_t.socket_addr(), SocketAddr::new(ip_cdn, 8443));
+    assert_eq!(tr.seen_addrs[0], SocketAddr::new(ip_api, 443));
+    assert_eq!(tr.seen_sni, vec!["api.example.com", "cdn.example.com"]);
+    assert_eq!(
+        tr.seen_hosts,
+        vec!["api.example.com", "cdn.example.com:8443"]
+    );
+
+    // Redirect DNS rebinding is rejected BEFORE transport dials the rebound target.
+    let mut tr_rebind = MockPinnedTransport {
+        seen_addrs: vec![],
+        seen_sni: vec![],
+        seen_hosts: vec![],
+        script: vec![PinnedHttpOutcome::Redirect {
+            location: "https://cdn.example.com/evil".into(),
+        }],
+    };
+    assert!(execute_pinned_request(
+        &policy,
+        "https://api.example.com/start",
+        2,
+        256,
+        &|host, _| match host {
+            "api.example.com" => Ok(vec![ip_api]),
+            "cdn.example.com" => Ok(vec![ip_priv]),
+            _ => Err("unexpected host"),
+        },
+        &mut tr_rebind,
+    )
+    .is_err());
+    assert_eq!(tr_rebind.seen_addrs.len(), 1);
+
+    // Oversized response fails closed.
+    let mut tr_big = MockPinnedTransport {
+        seen_addrs: vec![],
+        seen_sni: vec![],
+        seen_hosts: vec![],
+        script: vec![PinnedHttpOutcome::Response { bytes_len: 512 }],
+    };
+    assert!(execute_pinned_request(
+        &policy,
+        "https://api.example.com/start",
+        2,
+        256,
+        &|_, _| Ok(vec![ip_api]),
+        &mut tr_big,
+    )
+    .is_err());
+}

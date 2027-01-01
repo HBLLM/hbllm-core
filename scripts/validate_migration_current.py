@@ -282,7 +282,9 @@ def parse_cargo_log(
             ordering_errors.append(f"line {lineno}: test_line_before_running_banner")
         left, right = s[5:].split(" ... ", 1)
         name = left.strip()
-        status_tok = right.strip().split()[0] if right.strip() else ""
+        raw_status_tok = right.strip().split()[0] if right.strip() else ""
+        # Rust prints `#[ignore = "reason"]` as `... ignored, <reason>`.
+        status_tok = "ignored" if raw_status_tok == "ignored," else raw_status_tok
         if not name or status_tok not in ("ok", "FAILED", "ignored", "bench"):
             unparseable_lines += 1
             continue

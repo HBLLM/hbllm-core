@@ -384,6 +384,35 @@ def test_parse_cargo_log_ordering_doctests_and_nested_runners(tmp_path: pathlib.
     assert diag["truncated"] is False, diag
     assert outcomes["parent_a::parent_1"] == "ok"
 
+    # Rust `#[ignore = "reason"]` emits `... ignored, <reason>` and must match footer count cleanly,
+    # while malformed `ok,` / `FAILED,` tokens remain rejected as unparseable.
+    ign_reason = tmp_path / "ignored_with_reason.log"
+    ign_reason.write_text(
+        "Running tests/bench_t.rs (target/debug/deps/bench_t-abcd1234)\n"
+        "running 2 tests\n"
+        "test ignored_with_msg ... ignored, run explicitly with --release\n"
+        "test normal_ok ... ok\n"
+        "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+        encoding="utf-8",
+    )
+    ign_out, ign_diag = parse_cargo_log(ign_reason)
+    assert ign_diag["unparseable_lines"] == 0, ign_diag
+    assert ign_diag["ignored_total"] == 1, ign_diag
+    assert ign_diag["count_mismatch"] is False, ign_diag
+    assert ign_out["bench_t::ignored_with_msg"] == "ignored"
+
+    bad_comma = tmp_path / "bad_ok_comma.log"
+    bad_comma.write_text(
+        "Running tests/bench_t.rs (target/debug/deps/bench_t-abcd1234)\n"
+        "running 1 test\n"
+        "test bogus_ok ... ok, reason\n"
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+        encoding="utf-8",
+    )
+    _, bad_diag = parse_cargo_log(bad_comma)
+    assert bad_diag["unparseable_lines"] == 1, bad_diag
+    assert bad_diag["count_mismatch"] is True, bad_diag
+
     # Interleaved output: long-running notice, compiler warning stderr, nested child between parent lines, and concatenation.
     interleaved = tmp_path / "interleaved.log"
     interleaved.write_text(

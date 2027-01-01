@@ -67,11 +67,11 @@ pub use grounding_core::{
     GroundedTracklet, RingObservationBuffer, TrackletLifecycle, TrackletRegistry,
 };
 pub use hand_eye::{
-    ActionAuthorizationGate, CrossModalAuthorizationGate, CrossModalCycleTrace,
-    CrossModalLoopCoordinator, CrossModalTransport, EmergencyStop, HandEyeCommand,
-    HandEyeCoordinator, HandEyeCycleTrace, HandEyeFeedback, HandEyeTransport, ModalityKind,
-    OutputCommand, OutputFeedback, SensoryInputEvent, SpatialRelation, TemporalAlignmentPolicy,
-    TemporalCycleReport, WorkspaceObservation,
+    ActionAuthorizationGate, CrossModalAuthorizationGate, CrossModalCoordinatorState,
+    CrossModalCycleTrace, CrossModalLoopCoordinator, CrossModalTransport, EmergencyStop,
+    HandEyeCommand, HandEyeCoordinator, HandEyeCycleTrace, HandEyeFeedback, HandEyeTransport,
+    ModalityKind, OutputCommand, OutputFeedback, SensoryInputEvent, SpatialRelation,
+    TemporalAlignmentPolicy, TemporalCycleReport, WorkspaceObservation,
 };
 pub use hbllm_hcir_kernel::ReceiptFusedSummary;
 pub use integrated::{

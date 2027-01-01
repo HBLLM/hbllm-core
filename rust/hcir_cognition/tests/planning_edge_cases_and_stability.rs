@@ -293,6 +293,101 @@ fn ilqr_handles_nan_singular_inputs_and_randomized_se3_orthonormality() {
     );
     assert!(sol_stall.max_projected_step > 1e-6);
 
+    // Zero iterations has explicit error semantics (never silently runs 1 iteration).
+    let zero_iter = IlqrProblem {
+        x0: &[1.0],
+        iters: 0,
+        ..nan_prob
+    };
+    assert_eq!(
+        solve_ilqr_checked(&zero_iter, &[vec![0.0]]),
+        Err(IlqrError::InvalidDimensions("iters must be > 0"))
+    );
+
+    // Already-optimal initial controls converge on iteration 1 with negligible projected step.
+    let optimal_init = IlqrProblem {
+        x0: &[0.0],
+        x_ref: &[0.0],
+        q_diag: &[4.0],
+        q_f_diag: &[12.0],
+        r_diag: &[0.1],
+        iters: 10,
+        ..nan_prob
+    };
+    let sol_opt = solve_ilqr_checked(&optimal_init, &vec![vec![0.0]; 4]).expect("optimal init");
+    assert!(sol_opt.converged);
+    assert_eq!(sol_opt.termination_reason, IlqrTerminationReason::Converged);
+    assert_eq!(sol_opt.iterations_run, 1);
+    assert!(sol_opt.max_projected_step <= 1e-6);
+
+    // Singular zero-control-effect dynamics (`f_u = 0`) still converge cleanly at u = 0.
+    let singular_fu = IlqrProblem {
+        x0: &[1.0],
+        f_u: &[0.0],
+        q_diag: &[1.0],
+        q_f_diag: &[1.0],
+        r_diag: &[1.0],
+        iters: 5,
+        ..nan_prob
+    };
+    let sol_sing = solve_ilqr_checked(&singular_fu, &[vec![0.0]]).expect("zero f_u");
+    assert!(sol_sing.converged && sol_sing.controls[0][0].abs() <= 1e-6);
+
+    // Intermediate overflow fails explicitly with NumericalFailure (no NaN/Inf leak).
+    let overflow_dyn = IlqrProblem {
+        x0: &[1e160],
+        f_x: &[1e160],
+        f_u: &[1.0],
+        q_diag: &[1.0],
+        q_f_diag: &[1.0],
+        r_diag: &[1.0],
+        iters: 4,
+        ..nan_prob
+    };
+    assert!(matches!(
+        solve_ilqr_checked(&overflow_dyn, &[vec![0.0]]),
+        Err(IlqrError::NumericalFailure { .. })
+    ));
+
+    // Ill-conditioned 2D dynamics keep all outputs finite and reject invalid/stalled claims.
+    let ill_2d = IlqrProblem {
+        state_dim: 2,
+        action_dim: 1,
+        f_x: &[1.0, 1e-4, 0.0, 1.0],
+        f_u: &[1.0, 1e-5],
+        f_c: &[0.0, 0.0],
+        x0: &[1.0, 1.0],
+        x_ref: &[0.0, 0.0],
+        q_diag: &[1e3, 1.0],
+        q_f_diag: &[1e3, 1.0],
+        r_diag: &[1e-3],
+        q_lin: &[0.0, 0.0],
+        bounds: &[(-2.0, 2.0)],
+        iters: 20,
+    };
+    let sol_ill = solve_ilqr_checked(&ill_2d, &vec![vec![0.0]; 4]).expect("ill-conditioned 2d");
+    assert!(sol_ill.final_cost.is_finite() && sol_ill.max_projected_step.is_finite());
+    assert!(sol_ill
+        .controls
+        .iter()
+        .all(|u| u.iter().all(|v| v.is_finite() && (-2.0..=2.0).contains(v))));
+
+    // Constrained optimum at control boundary (-2.0) across scales (high vs low cost weights).
+    for q_scale in [1e-2_f64, 1e4_f64] {
+        let scaled = IlqrProblem {
+            x0: &[2.0],
+            f_x: &[1.1],
+            q_diag: &[4.0 * q_scale],
+            q_f_diag: &[12.0 * q_scale],
+            r_diag: &[0.1 * q_scale],
+            iters: 40,
+            ..nan_prob
+        };
+        let sol_sc = solve_ilqr_checked(&scaled, &vec![vec![0.0]; 6]).expect("scaled iLQR");
+        assert!(sol_sc.final_cost.is_finite() && sol_sc.max_projected_step.is_finite());
+        assert!((sol_sc.controls[0][0] - (-2.0)).abs() < 1e-9);
+    }
+
     // Sufficient budget genuinely converges within projected-step tolerance.
     let valid = IlqrProblem {
         x0: &[2.0],
@@ -310,7 +405,7 @@ fn ilqr_handles_nan_singular_inputs_and_randomized_se3_orthonormality() {
     );
     assert_eq!(sol.termination_reason, IlqrTerminationReason::Converged);
     assert!(sol.max_projected_step <= 1e-6);
-    assert!(sol.controls[0][0] < -1.0);
+    assert!((sol.controls[0][0] - (-2.0)).abs() < 1e-9);
 
     // Repeated identical rank-deficient updates keep predictions finite & actions bounded.
     for _ in 0..8 {
