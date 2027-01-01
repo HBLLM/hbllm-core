@@ -1709,6 +1709,7 @@ reports/wave8/benchmarks.json,f2c4ac19f8afe146810bae5810d68483a998be52,report,ev
 reports/wave8/release-stabilization-report.md,f7e48bc6c54648003590fb867ead41c14aa95f65,docs,docs,true,wave 8 stabilization report,git_ls_files_inventory,INVENTORIED,,,
 reports/wave9/integration-safety-report.md,b1b27760e80573668e34cdc1094c803abb5826c2,docs,docs,true,wave 9 integration and safety report,git_ls_files_inventory,INVENTORIED,,,
 reports/wave9/python-ssrf-migration-plan.md,1d28b6177d6bf319790b6a4a77518aae94bc6e73,docs,docs,true,python outbound http ssrf migration plan,git_ls_files_inventory,INVENTORIED,,,
+reports/wave9/p0-deep-audit-wave9-3.md,e0284102ada7bf07f2cdd427b778fc5a8941a273,docs,docs,true,wave 9.3 pure-rust p0 deep audit report,git_ls_files_inventory,INVENTORIED,,,
 reports/wave9/wave9-2-correctness-and-release-gate-report.md,def8602a9e1312af24960db211b0325b5da0d217,docs,docs,true,wave 9.2 strict gate diagnosis and correctness audit report,git_ls_files_inventory,INVENTORIED,,,
 rust/assets/language_profiles/de.json,b6f2cb7066e60db96148639ca18b01e2208bdede,docs,docs,false,bundled pure-rust asset,git_ls_files_inventory,INVENTORIED,,,
 rust/assets/language_profiles/en.json,bb9bd5c224ba586b615533ab1f69ea286ea5eaa9,docs,docs,false,bundled pure-rust asset,git_ls_files_inventory,INVENTORIED,,,
@@ -1795,7 +1796,7 @@ rust/hcir_cognition/src/language_core.rs,f52ecd41006499784f7ad39017ceb309e65a1c3
 rust/hcir_cognition/src/learning.rs,98c3cec766da819a1b7d6a8a88bb4ad60b1993a8,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/src/lib.rs,1555ad242481bec45ebb6445e8b1e82512604eb5,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/src/mind_graph.rs,eb4f6bf72423eb70305158e5e77663e1b3bfd4d0,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Zero-tenant_id homoiconic graph codecs & hydrators
-rust/hcir_cognition/src/modalities.rs,395be1ad1b82648b01bf782441f4a99ce0252355,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 4 M4/R3 tracked addition
+rust/hcir_cognition/src/modalities.rs,23992ebb3ace0efbe8c43ce1b3be5b3104909f49,code,rust_core,true,rust_native_module,git_ls_files_inventory,INVENTORIED,,,Wave 4 M4/R3 tracked addition
 rust/hcir_cognition/src/multimodal_cycle.rs,2d571571fe99d0564ae9550853c5852fe04a508d,rust_source,rust,true,native Rust implementation/test,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/src/planning.rs,3f066dd9f51075cbfef7fb92977478957c5ac3b5,rust_source,runtime_core,true,Rust core crate source,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_cognition/src/planning_alus.rs,3ad3515bac8e2f893252a2ad00e92a552c5ec1b4,code,core,true,core implementation,git_ls_files_inventory,INVENTORIED,,,
@@ -1954,7 +1955,7 @@ rust/hcir_node/tests/m5_production_runtime_and_security.rs,f1fc561db22aab1d1b30a
 rust/hcir_node/tests/multimodal_ingress_and_auth.rs,0f3406ea3b52b8867940573c8ec8e44808320a49,rust,rust_migration,true,phases1_9_addition,git_ls_tree_inventory,INVENTORIED,,,added in Phases 1-9 (ce410c17..e169c95e)
 rust/hcir_node/tests/multimodal_replay_noop.rs,14c4e3ff772e15ac3e6bcd285c9f29051dc174fc,test,rust_test,true,P0/P1 hardening regression suite @ dce075bc,cargo_test_and_clippy_no_default_features,REVIEWED,,multimodal_replay_noop,"P0.1 true no-op replay, FIFO window, concurrent race"
 rust/hcir_node/tests/network_providers_and_sandbox_parity.rs,212d49ff2b4e4f2c005e2b15b948994103c5de65,test,qa,true,automated test suite,git_ls_files_inventory,INVENTORIED,,,
-rust/hcir_node/tests/node_authority_and_durability_regressions.rs,f92a8e8310c8561070d9cddfe12264d9de62c49e,rust_test,rust,true,native Rust implementation/test,git_ls_files_inventory,INVENTORIED,,,
+rust/hcir_node/tests/node_authority_and_durability_regressions.rs,9a4d5ef8f4d5e10f5e5256af9ab9a7baed140f58,rust_test,rust,true,native Rust implementation/test,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_node/tests/node_concurrency_and_compat.rs,6f770a97cb7a86c7a38e3f62a0a9a5a3666d7aed,test,qa,true,automated Rust test/fixture,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_node/tests/node_crash_recovery_failpoints.rs,1c3d7c77e31d82d67aa191a5ab3d0a64e7402c1d,test,qa,true,automated Rust test/fixture,git_ls_files_inventory,INVENTORIED,,,
 rust/hcir_node/tests/node_security_audit_acceptance.rs,bac4e4fdc8c509a4fc0991e41ee0a16edf89efcf,rust_test,rust,true,native Rust implementation/test,git_ls_files_inventory,INVENTORIED,,,

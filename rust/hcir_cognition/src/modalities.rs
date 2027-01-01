@@ -176,6 +176,36 @@ pub struct AudioPipeline {
     emitted_utterances: Vec<SelfOutputRecord>,
 }
 
+fn normalize_echo_text(s: &str) -> String {
+    // Preserve Unicode letters, digits, and combining marks (essential for Sinhala/Tamil vowel signs)
+    // while stripping punctuation/symbols and collapsing whitespace for case-insensitive echo matching.
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for ch in s.chars() {
+        let is_punct = ch.is_ascii_punctuation()
+            || matches!(
+                ch,
+                '\u{0964}' | '\u{0965}' | '\u{2013}' | '\u{2014}' | '\u{2018}'
+                    ..='\u{201D}' | '\u{2026}' | '\u{00AB}' | '\u{00BB}'
+            );
+        if ch.is_whitespace() || is_punct {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
 impl AudioPipeline {
     pub fn new(model_available: bool) -> Self {
         Self {
@@ -241,10 +271,13 @@ impl AudioPipeline {
         if !self.model_available {
             return Err(AudioError::ModelUnavailable);
         }
-        let is_self_echo = self
-            .emitted_utterances
-            .iter()
-            .any(|u| u.text == text && timestamp_ms >= u.start_ms && timestamp_ms <= u.end_ms);
+        let norm_in = normalize_echo_text(text);
+        let is_self_echo = !norm_in.is_empty()
+            && self.emitted_utterances.iter().any(|u| {
+                normalize_echo_text(&u.text) == norm_in
+                    && timestamp_ms >= u.start_ms
+                    && timestamp_ms <= u.end_ms
+            });
         Ok(TranscriptEvent {
             utterance_id: utterance_id.to_string(),
             speaker_id: speaker_id.to_string(),

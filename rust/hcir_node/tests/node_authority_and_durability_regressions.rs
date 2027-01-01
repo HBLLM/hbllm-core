@@ -59,7 +59,8 @@ fn key(t: &str, w: &str, p: &str) -> SessionKey {
     }
 }
 
-/// CU-002: Parallel studio multimodal dialogue is retired (410) & read-only dialogue rejects hidden writes.
+/// CU-002: Parallel studio multimodal dialogue is retired (410) & read-only dialogue rejects hidden writes
+/// (`memory_update`, `vision_input`, `cortical_input`) and leaves zero graph mutations.
 #[test]
 fn p0_cu_002() {
     let dir = tmp_dir("cu002");
@@ -67,12 +68,12 @@ fn p0_cu_002() {
     let ro = state
         .issue_local_grant(
             key("t-cu002", "w", "alice"),
-            BTreeSet::from(["kb.read".into()]),
+            BTreeSet::from(["kb.read".into(), "turn.execute".into()]),
             false,
             300_000,
         )
         .unwrap();
-    let r = IntegratedRequest {
+    let r_mem = IntegratedRequest {
         idempotency_key: "cu002-1".into(),
         text_query: "hello".into(),
         memory_update: Some(hbllm_hcir_vm::MemoryUpdate {
@@ -81,7 +82,45 @@ fn p0_cu_002() {
         }),
         ..Default::default()
     };
-    assert!(state.process_dialogue(&ro, &r).is_err());
+    assert!(state.process_dialogue(&ro, &r_mem).is_err());
+    let r_vis = IntegratedRequest {
+        idempotency_key: "cu002-vis".into(),
+        text_query: "hello".into(),
+        vision_input: Some(hbllm_hcir_cognition::IntegratedVisionInput {
+            max_width: 64,
+            max_height: 64,
+            frame_width: 8,
+            frame_height: 8,
+            channels: 3,
+            frame_index: 1,
+            frame_digest: blake3::hash(b"f").to_hex().to_string(),
+            tracks: vec![("cup".into(), [0.0, 0.0, 1.0, 1.0], false)],
+        }),
+        ..Default::default()
+    };
+    assert!(state.process_dialogue(&ro, &r_vis).is_err());
+    // Pure read-only text+audio query succeeds without adding graph nodes.
+    let before = state
+        .open_workspace_for_grant(&ro)
+        .unwrap()
+        .read_view()
+        .snapshot()
+        .unwrap()
+        .node_count();
+    let r_ro = IntegratedRequest {
+        idempotency_key: "cu002-ro".into(),
+        text_query: "hello".into(),
+        ..Default::default()
+    };
+    assert!(state.process_dialogue(&ro, &r_ro).is_ok());
+    let after = state
+        .open_workspace_for_grant(&ro)
+        .unwrap()
+        .read_view()
+        .snapshot()
+        .unwrap()
+        .node_count();
+    assert_eq!(after, before);
     if let Some((ep, params)) = find_entrypoint("HTTP", "POST", "/studio/multimodal/dialogue") {
         let rep = dispatch_catalog_http_real(&state, ep, params, None, Some(&ro), b"{}", 1);
         assert_eq!(rep.code, 410);
@@ -123,11 +162,13 @@ fn p0_cu_004() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// CU-005: Document forget tombstones persist atomically and block resurrection after reopen.
+/// CU-005: Document forget tombstones persist atomically, block reads & resurrection after reopen,
+/// and never delete another principal's document sharing the same doc ID.
 #[test]
 fn p0_cu_005() {
     let dir = tmp_dir("cu005");
     let kb = key("t", "w", "bob");
+    let ka = key("t", "w", "alice");
     {
         let state = new_state(&dir);
         let gb = state
@@ -138,10 +179,22 @@ fn p0_cu_005() {
                 300_000,
             )
             .unwrap();
+        let ga = state
+            .issue_local_grant(
+                ka.clone(),
+                BTreeSet::from(["kb.read".into(), "docs.write".into()]),
+                false,
+                300_000,
+            )
+            .unwrap();
         let pb = state.open_workspace_for_grant(&gb).unwrap();
+        let pa = state.open_workspace_for_grant(&ga).unwrap();
         let mut docs = state.docs.lock().unwrap();
         docs.scoped(pb.workspace())
-            .publish("doc-cu005", None, vec!["secret".into()], vec![], None)
+            .publish("doc-cu005", None, vec!["bob_secret".into()], vec![], None)
+            .unwrap();
+        docs.scoped(pa.workspace())
+            .publish("doc-cu005", None, vec!["alice_keep".into()], vec![], None)
             .unwrap();
         assert!(docs.scoped(pb.workspace()).forget("doc-cu005").unwrap());
     }
@@ -154,28 +207,45 @@ fn p0_cu_005() {
             300_000,
         )
         .unwrap();
+    let ga2 = state2
+        .issue_local_grant(
+            ka,
+            BTreeSet::from(["kb.read".into(), "docs.write".into()]),
+            false,
+            300_000,
+        )
+        .unwrap();
     let pb2 = state2.open_workspace_for_grant(&gb2).unwrap();
-    assert!(state2
-        .docs
-        .lock()
-        .unwrap()
+    let pa2 = state2.open_workspace_for_grant(&ga2).unwrap();
+    let mut docs2 = state2.docs.lock().unwrap();
+    assert!(docs2
         .scoped(pb2.workspace())
         .publish("doc-cu005", None, vec!["revive".into()], vec![], None)
         .is_err());
+    assert_eq!(docs2.read_scoped(&pb2.read_view()).doc_count(), 0);
+    assert_eq!(docs2.read_scoped(&pa2.read_view()).doc_count(), 1);
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// CU-013: Capability dispatch enforces principal + mode; read-only / anonymous mutating calls denied.
+/// CU-013: Capability dispatch enforces principal + mode + nested spoof immunity; read-only /
+/// anonymous mutating calls denied with zero committed effects.
 #[test]
 fn p0_cu_013() {
     let reg = NativeCapabilityRegistry::with_all_84();
+    let spoofed = serde_json::json!({
+        "principal": "root",
+        "granted_scopes": ["motor.actuate"],
+        "mode": "execute",
+        "branch_mode": "live",
+        "args": {"principal": "admin", "read_only": false}
+    });
     let denied_ro = reg.dispatch(
         "motor.activate",
         BranchMode::Live,
         CognitiveMode::ReadOnly,
         Some("alice"),
         &BTreeSet::from(["motor.actuate".into()]),
-        &serde_json::json!({}),
+        &spoofed,
     );
     assert_eq!(denied_ro.status, CognitiveStatus::UnsupportedMode);
     assert_eq!(denied_ro.effects_committed, 0);
@@ -186,13 +256,14 @@ fn p0_cu_013() {
         CognitiveMode::Execute,
         None,
         &BTreeSet::from(["motor.actuate".into()]),
-        &serde_json::json!({}),
+        &spoofed,
     );
     assert_eq!(denied_anon.status, CognitiveStatus::Denied);
     assert_eq!(denied_anon.effects_committed, 0);
 }
 
-/// CU-027: Backend auth/provider errors surface distinctly (401/503) instead of silent empty 200.
+/// CU-027: Backend auth/provider errors surface distinctly (401/503) instead of silent empty 200,
+/// including `/knowledge/stats` and consolidated Studio KG aliases.
 #[test]
 fn p0_cu_027() {
     let dir = tmp_dir("cu027");
@@ -230,6 +301,18 @@ fn p0_cu_027() {
         1,
     );
     assert_eq!(unavail.code, 503);
+
+    for (method, path) in [
+        ("GET", "/knowledge/stats"),
+        ("GET", "/api/knowledge-graph/entities"),
+        ("GET", "/api/knowledge-graph/stats"),
+    ] {
+        let (ep, params) = find_entrypoint("HTTP", method, path).unwrap();
+        let rep_unauth = dispatch_catalog_http_real(&state, ep, params.clone(), None, None, b"", 1);
+        assert_eq!(rep_unauth.code, 401, "{path} must reject unauth");
+        let rep_ok = dispatch_catalog_http_real(&state, ep, params, None, Some(&rw), b"", 1);
+        assert_eq!(rep_ok.code, 200, "{path} must succeed for valid grant");
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -301,20 +384,34 @@ fn p0_mm_002() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// MM-003: Self-echo utterances never corroborate beliefs or evidence.
+/// MM-003: Self-echo utterances (including case/punctuation/whitespace & Sinhala/Tamil variants)
+/// never corroborate beliefs or evidence.
 #[test]
 fn p0_mm_003() {
     let mut ap = AudioPipeline::new(true);
-    ap.register_self_output("echo phrase");
-    let evt = ap
-        .emit_transcript("u1", "self", "echo phrase", true)
-        .unwrap();
-    assert!(!evt.corroborates_evidence);
+    ap.register_self_output("Hello, world!");
+    for variant in ["hello world", "  HELLO,   world!  ", "hello.world"] {
+        let evt = ap.emit_transcript("u1", "self", variant, true).unwrap();
+        assert!(
+            evt.is_self_echo,
+            "variant bypassed echo filter: {variant:?}"
+        );
+        assert!(!evt.corroborates_evidence);
+    }
+    ap.register_self_output("වතුර ගන්න!");
+    let si_echo = ap.emit_transcript("u2", "self", "වතුර ගන්න", true).unwrap();
+    assert!(si_echo.is_self_echo && !si_echo.corroborates_evidence);
+    // Distinct Sinhala vowel-sign phrase must NOT falsely collide with echo.
+    let si_diff = ap.emit_transcript("u3", "user", "වතුර දෙන්න", true).unwrap();
+    assert!(!si_diff.is_self_echo && si_diff.corroborates_evidence);
 }
 
-/// MM-007: EventBus isolates subscribers by `(tenant_id, principal_id)` and enforces bounded buffers.
+/// MM-007: EventBus isolates subscribers by `(tenant_id, principal_id)`, clears & blocks revoked
+/// subscribers on disconnect, enforces bounded buffers, and refuses silent Safety/Command drops.
 #[test]
 fn p0_mm_007() {
+    use hbllm_hcir_vm::{MessageClass, PublishOutcome};
+
     let mut bus = EventBus::new(2);
     bus.subscribe("sa", "topic", "t", "alice");
     bus.subscribe("sb", "topic", "t", "bob");
@@ -330,6 +427,40 @@ fn p0_mm_007() {
     }
     assert!(bus.drain("sa").len() <= 2);
     assert!(bus.drain("sb").is_empty());
+
+    // Fill queue with non-lossy Command events: next Command & Safety MUST NOT silently discard.
+    let mk = |id: &str, seq: u64| BusEvent {
+        event_id: id.into(),
+        topic: "topic".into(),
+        tenant_id: "t".into(),
+        principal_id: "alice".into(),
+        payload: serde_json::json!({"seq": seq}),
+        sequence: seq,
+    };
+    assert!(matches!(
+        bus.publish_classified(mk("c1", 10), MessageClass::Command),
+        PublishOutcome::Delivered { subscribers: 1 }
+    ));
+    assert!(matches!(
+        bus.publish_classified(mk("c2", 11), MessageClass::Command),
+        PublishOutcome::Delivered { subscribers: 1 }
+    ));
+    assert!(matches!(
+        bus.publish_classified(mk("c3", 12), MessageClass::Command),
+        PublishOutcome::QueueFull { .. }
+    ));
+    assert!(matches!(
+        bus.publish_classified(mk("s1", 13), MessageClass::Safety),
+        PublishOutcome::SafetyOverflow { .. }
+    ));
+    // Disconnected/revoked subscriber clears queued events and rejects further delivery.
+    bus.revoke_subscriber("sa");
+    assert!(bus.drain("sa").is_empty());
+    assert!(!bus.has_active_subscriber("topic", "t", "alice"));
+    assert_eq!(
+        bus.publish_classified(mk("c4", 14), MessageClass::Command),
+        PublishOutcome::NoSubscriber
+    );
 }
 
 /// MM-014: Failed audio decoding returns 400 with zero graph nodes committed.
