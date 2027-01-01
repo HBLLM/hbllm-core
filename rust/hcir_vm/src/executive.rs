@@ -73,6 +73,15 @@ impl EventBus {
         }
     }
 
+    pub fn has_active_subscriber(&self, topic: &str, tenant_id: &str, principal_id: &str) -> bool {
+        self.subs.values().any(|sub| {
+            sub.active
+                && sub.topic == topic
+                && sub.tenant_id == tenant_id
+                && sub.principal_id == principal_id
+        })
+    }
+
     /// Publish an event strictly to active subscribers matching `(topic, tenant, principal)`.
     /// Duplicate `event_id`s are silently ignored (late-event deduplication).
     pub fn publish(&mut self, ev: BusEvent) -> usize {

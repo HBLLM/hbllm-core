@@ -1,11 +1,14 @@
 //! Pure-Rust Wave 7 continuous & task-and-motion planning ALUs:
-//! - `wrap_angle_rad` & `rotation_matrix_zyx` (`stabilization_ilqr.py`).
-//! - `ContinuousWorkspaceGeometry` & `ContinuousRRTStarPlanner` (`tamp_rrt.py`).
-//! - `LocalAffineDynamics` trace-bounded SPD RLS (`general_mpc.py`).
-//! - `solve_cem_mppi_action` box-bounded continuous rollout optimizer (`general_mpc.py`).
+//! - `wrap_angle_rad`, `rotation_matrix_zyx`, `SE3Pose`, `SE3BodyDynamics`, `solve_ilqr`,
+//!   & `IterativeLQRPlanner` (`stabilization_ilqr.py`).
+//! - `ContinuousWorkspaceGeometry`, `ContinuousRRTStarPlanner`, `SymbolicOperatorSpec`,
+//!   `TampDecision`, & `BilevelTAMPPlanner` (`tamp_rrt.py`).
+//! - `LocalAffineDynamics` trace-bounded SPD RLS, `solve_cem_mppi_action`, `MpcObjective`,
+//!   & multi-action warm-started `GeneralMPCPlanner` (`general_mpc.py`).
 //!
 //! Zero Python, zero PyO3, zero `rand`/`ndarray` deps, zero domain terms, `#![forbid(unsafe_code)]`.
 
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
@@ -590,4 +593,1097 @@ pub fn solve_cem_mppi_action(
         }
     }
     Ok(mean)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Bilevel Task-and-Motion Planner (tamp_rrt.py)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Grounded hybrid task-and-motion operator with preconditions, effects, and optional anchor.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SymbolicOperatorSpec {
+    pub op_id: String,
+    pub action_id: String,
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
+    #[serde(default)]
+    pub preconditions: BTreeMap<String, String>,
+    #[serde(default)]
+    pub effects: BTreeMap<String, String>,
+    #[serde(default)]
+    pub anchor_xy: Option<(f64, f64)>,
+    #[serde(default = "default_anchor_radius")]
+    pub anchor_radius: f64,
+    #[serde(default)]
+    pub requires_anchor: bool,
+}
+
+fn default_anchor_radius() -> f64 {
+    1.0
+}
+
+/// Decision returned by [`BilevelTAMPPlanner::plan_task_and_motion`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum TampDecision {
+    SymbolicAction {
+        action_id: String,
+        params: BTreeMap<String, String>,
+        branch: String,
+    },
+    MotionWaypoints {
+        waypoints: Vec<(f64, f64)>,
+        subgoal_xy: (f64, f64),
+        branch: String,
+    },
+}
+
+/// Cached geometry key quantized to 0.01 units so minor float noise reuses paths safely.
+type GeomCacheKey = (i64, i64, Vec<(i64, i64, i64, i64)>, Vec<(i64, i64, i64)>);
+
+fn quantize(v: f64) -> i64 {
+    (v * 100.0).round() as i64
+}
+
+fn build_cache_key(goal_xy: (f64, f64), geom: &ContinuousWorkspaceGeometry) -> GeomCacheKey {
+    (
+        quantize(goal_xy.0),
+        quantize(goal_xy.1),
+        geom.boxes
+            .iter()
+            .map(|&(a, b, c, d)| (quantize(a), quantize(b), quantize(c), quantize(d)))
+            .collect(),
+        geom.spheres
+            .iter()
+            .map(|&(a, b, c)| (quantize(a), quantize(b), quantize(c)))
+            .collect(),
+    )
+}
+
+/// Couples bounded symbolic precondition search (depth <= 6) with cached RRT*
+/// geometric feasibility verification (`tamp_rrt.py`).
+#[derive(Clone, Debug)]
+pub struct BilevelTAMPPlanner {
+    pub rrt: ContinuousRRTStarPlanner,
+    cached_key: Option<GeomCacheKey>,
+    cached_path: Option<Vec<(f64, f64)>>,
+}
+
+impl BilevelTAMPPlanner {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            rrt: ContinuousRRTStarPlanner::new(seed),
+            cached_key: None,
+            cached_path: None,
+        }
+    }
+
+    pub fn plan_cached(
+        &mut self,
+        start_xy: (f64, f64),
+        goal_xy: (f64, f64),
+        geom: &ContinuousWorkspaceGeometry,
+        goal_tol: f64,
+    ) -> Option<Vec<(f64, f64)>> {
+        let key = build_cache_key(goal_xy, geom);
+        if self.cached_key.as_ref() == Some(&key) {
+            if let Some(path) = self.cached_path.as_ref() {
+                if path.len() >= 2 {
+                    let best_idx = (1..path.len())
+                        .rev()
+                        .find(|&idx| geom.segment_free(start_xy, path[idx], Some(0.15)));
+                    if let Some(idx) = best_idx {
+                        let mut spliced = vec![start_xy];
+                        spliced.extend_from_slice(&path[idx..]);
+                        return Some(spliced);
+                    }
+                }
+            }
+        }
+        let cfg = RrtStarConfig {
+            max_iters: 520,
+            step_size: 1.8,
+            rewire_radius: 3.8,
+            goal_tol: goal_tol.max(0.05),
+            goal_bias: 0.22,
+        };
+        let path = self.rrt.plan(start_xy, goal_xy, geom, &cfg)?;
+        self.cached_key = Some(key);
+        self.cached_path = Some(path.clone());
+        Some(path)
+    }
+
+    fn goal_satisfied(
+        facts: &BTreeMap<String, String>,
+        goal_facts: &BTreeMap<String, String>,
+    ) -> bool {
+        goal_facts
+            .iter()
+            .all(|(k, v)| facts.get(k).is_some_and(|fv| fv == v))
+    }
+
+    /// Compute the next hybrid TAMP decision: symbolic action execution if anchored & ready,
+    /// RRT* motion waypoints to the first operator anchor, or pure geometric navigation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_task_and_motion(
+        &mut self,
+        facts: &BTreeMap<String, String>,
+        goal_facts: &BTreeMap<String, String>,
+        goal_xy: Option<(f64, f64)>,
+        operators: &[SymbolicOperatorSpec],
+        available_actions: &BTreeSet<String>,
+        start_xy: (f64, f64),
+        geom: &ContinuousWorkspaceGeometry,
+    ) -> Option<TampDecision> {
+        let ops: Vec<&SymbolicOperatorSpec> = operators
+            .iter()
+            .filter(|op| available_actions.contains(&op.action_id))
+            .collect();
+        let has_unmet_symbolic = !goal_facts.is_empty() && !Self::goal_satisfied(facts, goal_facts);
+
+        // Case A: symbolic operators present and symbolic goals unmet.
+        if !ops.is_empty() && has_unmet_symbolic {
+            let mut key_set: BTreeSet<String> = goal_facts.keys().cloned().collect();
+            for op in &ops {
+                key_set.extend(op.preconditions.keys().cloned());
+                key_set.extend(op.effects.keys().cloned());
+            }
+            let key_list: Vec<String> = key_set.into_iter().collect();
+            let state_key = |f: &BTreeMap<String, String>| -> Vec<Option<String>> {
+                key_list.iter().map(|k| f.get(k).cloned()).collect()
+            };
+
+            let start_k = state_key(facts);
+            let mut queue: VecDeque<(BTreeMap<String, String>, Vec<usize>)> = VecDeque::new();
+            let mut visited: BTreeSet<Vec<Option<String>>> = BTreeSet::new();
+            visited.insert(start_k);
+            queue.push_back((facts.clone(), Vec::new()));
+
+            let mut chosen: Option<Vec<usize>> = None;
+            while let Some((cur_f, seq)) = queue.pop_front() {
+                if Self::goal_satisfied(&cur_f, goal_facts) && !seq.is_empty() {
+                    chosen = Some(seq);
+                    break;
+                }
+                if seq.len() >= 6 {
+                    continue;
+                }
+                for (op_idx, op) in ops.iter().enumerate() {
+                    if op.requires_anchor && op.anchor_xy.is_none() {
+                        continue;
+                    }
+                    if !op
+                        .preconditions
+                        .iter()
+                        .all(|(k, v)| cur_f.get(k).is_some_and(|fv| fv == v))
+                    {
+                        continue;
+                    }
+                    let mut nxt_f = cur_f.clone();
+                    for (k, v) in &op.effects {
+                        nxt_f.insert(k.clone(), v.clone());
+                    }
+                    let nk = state_key(&nxt_f);
+                    if visited.contains(&nk) {
+                        continue;
+                    }
+                    // Verify continuous reachability via RRT* on the first anchored step.
+                    if seq.is_empty() {
+                        if let Some(anc) = op.anchor_xy {
+                            if (anc.0 - start_xy.0).hypot(anc.1 - start_xy.1) > op.anchor_radius
+                                && self.plan_cached(start_xy, anc, geom, 1.0).is_none()
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                    visited.insert(nk);
+                    let mut next_seq = seq.clone();
+                    next_seq.push(op_idx);
+                    queue.push_back((nxt_f, next_seq));
+                }
+            }
+
+            if let Some(seq) = chosen {
+                let first_op = ops[seq[0]];
+                let within_anchor = first_op.anchor_xy.is_none_or(|anc| {
+                    (anc.0 - start_xy.0).hypot(anc.1 - start_xy.1) <= first_op.anchor_radius
+                });
+                if within_anchor {
+                    return Some(TampDecision::SymbolicAction {
+                        action_id: first_op.action_id.clone(),
+                        params: first_op.params.clone(),
+                        branch: "tamp_symbolic_action".to_string(),
+                    });
+                }
+                if let Some(anc) = first_op.anchor_xy {
+                    let tol = (0.7 * first_op.anchor_radius).max(0.5);
+                    if let Some(wp_path) = self.plan_cached(start_xy, anc, geom, tol) {
+                        let subgoal_xy = wp_path[1.min(wp_path.len() - 1)];
+                        return Some(TampDecision::MotionWaypoints {
+                            waypoints: wp_path,
+                            subgoal_xy,
+                            branch: "tamp_bilevel_rrt_mpc".to_string(),
+                        });
+                    }
+                }
+            }
+            return None;
+        }
+
+        // Case B: pure geometric goal with continuous obstacles.
+        if let Some(gxy) = goal_xy {
+            if (!geom.spheres.is_empty() || !geom.boxes.is_empty())
+                && (gxy.0 - start_xy.0).hypot(gxy.1 - start_xy.1) > 0.35
+            {
+                if let Some(wp_path) = self.plan_cached(start_xy, gxy, geom, 1.0) {
+                    if wp_path.len() >= 2 {
+                        let subgoal_xy = wp_path[1];
+                        return Some(TampDecision::MotionWaypoints {
+                            waypoints: wp_path,
+                            subgoal_xy,
+                            branch: "tamp_bilevel_rrt_mpc".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Multi-Action Warm-Started CEM/MPPI Planner (general_mpc.py)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Domain-blind continuous MPC objective over `R^n`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MpcObjective {
+    pub target_indices: Vec<usize>,
+    pub target_values: Vec<f64>,
+    pub target_weights: Vec<f64>,
+    pub linear_weights: Option<Vec<f64>>,
+    pub obstacle_cells: Vec<(usize, usize)>,
+    pub bounds_hw: (usize, usize),
+    pub xy_cols: Option<(usize, usize)>,
+    /// `(x, y, vx, vy, radius)` moving threats.
+    pub dynamic_threats: Vec<(f64, f64, f64, f64, f64)>,
+    pub speed_col: Option<usize>,
+    pub max_speed: Option<f64>,
+}
+
+/// Configuration for [`GeneralMPCPlanner::synthesize_action`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MpcConfig {
+    pub horizon: usize,
+    pub num_samples: usize,
+    pub num_elites: usize,
+    pub cem_iters: usize,
+}
+
+impl Default for MpcConfig {
+    fn default() -> Self {
+        Self {
+            horizon: 12,
+            num_samples: 128,
+            num_elites: 20,
+            cem_iters: 2,
+        }
+    }
+}
+
+/// Multi-action warm-started hybrid CEM/MPPI continuous controller over learned
+/// [`LocalAffineDynamics`] models (`general_mpc.py`).
+#[derive(Clone, Debug)]
+pub struct GeneralMPCPlanner {
+    pub models: BTreeMap<String, LocalAffineDynamics>,
+    warm_means: BTreeMap<String, Vec<Vec<f64>>>,
+    rng: SplitMix64,
+}
+
+impl GeneralMPCPlanner {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            models: BTreeMap::new(),
+            warm_means: BTreeMap::new(),
+            rng: SplitMix64(seed),
+        }
+    }
+
+    pub fn reset_episode(&mut self, retain_knowledge: bool) {
+        self.warm_means.clear();
+        if !retain_knowledge {
+            self.models.clear();
+        }
+    }
+
+    pub fn warm_mean(&self, action_id: &str) -> Option<&[Vec<f64>]> {
+        self.warm_means.get(action_id).map(Vec::as_slice)
+    }
+
+    pub fn assimilate(
+        &mut self,
+        action_id: &str,
+        bounds: &[(f64, f64)],
+        x_prev: &[f64],
+        u_vec: &[f64],
+        x_curr: &[f64],
+    ) -> Result<(), &'static str> {
+        if x_prev.len() != x_curr.len() || x_prev.is_empty() {
+            return Err("state dimension mismatch");
+        }
+        let n = x_prev.len();
+        if !self
+            .models
+            .get(action_id)
+            .is_some_and(|m| m.state_dim == n && m.action_dim == bounds.len())
+        {
+            let model = LocalAffineDynamics::new(n, bounds.to_vec())?;
+            self.models.insert(action_id.to_string(), model);
+        }
+        let dx: Vec<f64> = x_curr
+            .iter()
+            .zip(x_prev.iter())
+            .map(|(c, p)| c - p)
+            .collect();
+        self.models
+            .get_mut(action_id)
+            .expect("inserted above")
+            .update(x_prev, u_vec, &dx)
+    }
+
+    /// Plan the next continuous control vector for `action_id` using orthogonal excitation
+    /// until affine rank fills, followed by warm-started correlated-noise MPPI/CEM.
+    pub fn synthesize_action(
+        &mut self,
+        action_id: &str,
+        bounds: &[(f64, f64)],
+        x0: &[f64],
+        obj: &MpcObjective,
+        cfg: &MpcConfig,
+    ) -> Result<Vec<f64>, &'static str> {
+        let n = x0.len();
+        let m = bounds.len();
+        if n == 0 || m == 0 {
+            return Err("empty state or bounds");
+        }
+        if !self
+            .models
+            .get(action_id)
+            .is_some_and(|md| md.state_dim == n && md.action_dim == m)
+        {
+            self.models.insert(
+                action_id.to_string(),
+                LocalAffineDynamics::new(n, bounds.to_vec())?,
+            );
+        }
+        let model = self.models[action_id].clone();
+        let mids: Vec<f64> = bounds.iter().map(|&(lo, hi)| 0.5 * (lo + hi)).collect();
+        let half_spans: Vec<f64> = bounds.iter().map(|&(lo, hi)| 0.5 * (hi - lo)).collect();
+
+        // Orthogonal excitation probing until initial affine rank fills.
+        if (model.samples as usize) < (m + 2).max(4) {
+            let mut u = mids.clone();
+            let axis = (model.samples as usize) % m;
+            let sign = if ((model.samples as usize) / m).is_multiple_of(2) {
+                1.0
+            } else {
+                -1.0
+            };
+            let (lo, hi) = bounds[axis];
+            u[axis] = (mids[axis] + sign * 0.45 * half_spans[axis]).clamp(lo, hi);
+            return Ok(u);
+        }
+
+        if obj.target_indices.is_empty() && obj.linear_weights.is_none() {
+            return Err("objective requires target or linear_weights");
+        }
+
+        let h_steps = cfg.horizon.max(4);
+        let k_samples = cfg.num_samples.max(16);
+        let k_elites = cfg.num_elites.clamp(4, k_samples / 2);
+        let n_broad = (k_samples / 4).max(4);
+        let n_local = k_samples - n_broad;
+
+        let mut mean_seq: Vec<Vec<f64>> = match self.warm_means.get(action_id) {
+            Some(prev) if prev.len() == h_steps && prev[0].len() == m => {
+                let mut shifted = prev[1..].to_vec();
+                shifted.push(prev[h_steps - 1].clone());
+                shifted
+            }
+            _ => vec![mids.clone(); h_steps],
+        };
+        let mut sigma_seq: Vec<Vec<f64>> = (0..h_steps)
+            .map(|_| half_spans.iter().map(|&hs| 0.55 * hs).collect())
+            .collect();
+
+        let (h_cells, w_cells) = obj.bounds_hw;
+        let obs_set: BTreeSet<(usize, usize)> = obj.obstacle_cells.iter().copied().collect();
+        let mut best_u0 = mean_seq[0].clone();
+        let mut best_cost = f64::INFINITY;
+
+        for it in 0..cfg.cem_iters.max(1) {
+            let mut seqs: Vec<Vec<Vec<f64>>> = Vec::with_capacity(k_samples);
+            for s in 0..k_samples {
+                if it == 0 && s == 0 {
+                    seqs.push(mean_seq.clone());
+                    continue;
+                }
+                let is_local = s < n_local;
+                let mut seq = Vec::with_capacity(h_steps);
+                let mut prev_eps = vec![0.0; m];
+                for t in 0..h_steps {
+                    let mut u_t = Vec::with_capacity(m);
+                    for j in 0..m {
+                        let raw_e = self.rng.next_normal();
+                        let e = if t == 0 {
+                            raw_e
+                        } else if is_local {
+                            0.55 * raw_e + 0.45 * prev_eps[j]
+                        } else {
+                            0.65 * raw_e + 0.35 * prev_eps[j]
+                        };
+                        prev_eps[j] = e;
+                        let cand = if is_local {
+                            mean_seq[t][j] + sigma_seq[t][j] * e
+                        } else {
+                            mids[j] + 0.85 * half_spans[j] * e
+                        };
+                        let (lo, hi) = bounds[j];
+                        u_t.push(cand.clamp(lo, hi));
+                    }
+                    seq.push(u_t);
+                }
+                seqs.push(seq);
+            }
+
+            let mut costs = vec![0.0_f64; k_samples];
+            for (s, seq) in seqs.iter().enumerate() {
+                let mut x_cur = x0.to_vec();
+                let mut cost: f64 = seq[0]
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &u)| {
+                        let d = (u - model.last_u[j]) / half_spans[j].max(1e-4);
+                        0.015 * d * d
+                    })
+                    .sum();
+                for t in 1..h_steps {
+                    for (j, &hs) in half_spans.iter().enumerate() {
+                        let du = (seq[t][j] - seq[t - 1][j]) / hs.max(1e-4);
+                        cost += 0.01 * du * du;
+                    }
+                }
+                let mut discount = 1.0_f64;
+                for (t, u_t) in seq.iter().enumerate() {
+                    x_cur = model.predict_next(&x_cur, u_t);
+                    let u_norm2: f64 = u_t
+                        .iter()
+                        .zip(half_spans.iter())
+                        .map(|(&u, &hs)| (u / hs.max(1e-4)).powi(2))
+                        .sum();
+                    let w_mult = if t == h_steps - 1 { 2.5 } else { discount };
+                    cost += 0.015 * u_norm2;
+                    for (k_i, &idx) in obj.target_indices.iter().enumerate() {
+                        if idx < n {
+                            let tv = obj.target_values.get(k_i).copied().unwrap_or(0.0);
+                            let tw = obj.target_weights.get(k_i).copied().unwrap_or(1.0);
+                            let d = x_cur[idx] - tv;
+                            cost += w_mult * tw * d * d;
+                        }
+                    }
+                    if let Some(ref lw) = obj.linear_weights {
+                        let lin: f64 = x_cur.iter().zip(lw.iter()).map(|(a, b)| a * b).sum();
+                        cost -= w_mult * lin;
+                    }
+                    if let Some((xc, yc)) = obj.xy_cols {
+                        if xc < n && yc < n {
+                            let px = x_cur[xc];
+                            let py = x_cur[yc];
+                            if !obs_set.is_empty() && h_cells > 0 && w_cells > 0 {
+                                let rr = ((h_cells as f64 - 0.5) - py)
+                                    .round()
+                                    .clamp(0.0, (h_cells - 1) as f64)
+                                    as usize;
+                                let cc =
+                                    (px - 0.5).round().clamp(0.0, (w_cells - 1) as f64) as usize;
+                                let out = px < 0.25
+                                    || px > w_cells as f64 - 0.25
+                                    || py < 0.25
+                                    || py > h_cells as f64 - 0.25;
+                                if out || obs_set.contains(&(rr, cc)) {
+                                    cost += 400.0;
+                                }
+                            }
+                            if obj.dynamic_threats.iter().any(|&(tx, ty, vx, vy, rad)| {
+                                let tf = (t + 1) as f64;
+                                (px - (tx + vx * tf)).hypot(py - (ty + vy * tf)) <= rad
+                            }) {
+                                cost += 350.0;
+                            }
+                        }
+                    }
+                    if let (Some(sc), Some(ms)) = (obj.speed_col, obj.max_speed) {
+                        if sc < n {
+                            let over = (x_cur[sc].abs() - ms.max(0.0)).max(0.0);
+                            cost += 24.0 * (over * over + 0.5 * over);
+                        }
+                    }
+                    discount *= 0.96;
+                }
+                costs[s] = cost;
+            }
+
+            let mut order: Vec<usize> = (0..k_samples).collect();
+            order.sort_by(|&a, &b| costs[a].total_cmp(&costs[b]));
+            if costs[order[0]] < best_cost {
+                best_cost = costs[order[0]];
+                best_u0 = seqs[order[0]][0].clone();
+            }
+            let elite_ids = &order[..k_elites];
+            let c_min = costs[elite_ids[0]];
+            let c_mean = elite_ids.iter().map(|&i| costs[i]).sum::<f64>() / (k_elites as f64);
+            let spread = (elite_ids
+                .iter()
+                .map(|&i| (costs[i] - c_mean).powi(2))
+                .sum::<f64>()
+                / (k_elites as f64))
+                .sqrt()
+                .max(1e-4);
+            let temp = (0.5 * spread).max(0.05);
+            let mut weights: Vec<f64> = elite_ids
+                .iter()
+                .map(|&i| (-((costs[i] - c_min) / temp).clamp(0.0, 30.0)).exp())
+                .collect();
+            let w_sum: f64 = weights.iter().sum::<f64>().max(1e-12);
+            for w in &mut weights {
+                *w /= w_sum;
+            }
+
+            for t in 0..h_steps {
+                for j in 0..m {
+                    let w_mean: f64 = elite_ids
+                        .iter()
+                        .zip(weights.iter())
+                        .map(|(&idx, &w)| w * seqs[idx][t][j])
+                        .sum();
+                    let w_var: f64 = elite_ids
+                        .iter()
+                        .zip(weights.iter())
+                        .map(|(&idx, &w)| w * (seqs[idx][t][j] - w_mean).powi(2))
+                        .sum();
+                    let (lo, hi) = bounds[j];
+                    mean_seq[t][j] = (0.78 * w_mean + 0.22 * mean_seq[t][j]).clamp(lo, hi);
+                    sigma_seq[t][j] = (0.05 * half_spans[j]).max(w_var.sqrt());
+                }
+            }
+        }
+
+        self.warm_means
+            .insert(action_id.to_string(), mean_seq.clone());
+        Ok((0..m)
+            .map(|j| {
+                let (lo, hi) = bounds[j];
+                (0.5 * mean_seq[0][j] + 0.5 * best_u0[j]).clamp(lo, hi)
+            })
+            .collect())
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Full Riccati iLQR & 3D SE(3) Body-Frame Dynamics (stabilization_ilqr.py)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// 3D rigid-body pose `(x, y, z, roll, pitch, yaw, vx, vy, vz)`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SE3Pose {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub roll: f64,
+    pub pitch: f64,
+    pub yaw: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+}
+
+fn rotate_xy(x: f64, y: f64, yaw: f64) -> (f64, f64) {
+    let (sy, cy) = yaw.sin_cos();
+    (x * cy + y * sy, -x * sy + y * cy)
+}
+
+/// Yaw-invariant 9-state local affine dynamics for 3D SE(3) rigid bodies.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SE3BodyDynamics {
+    pub dynamics: LocalAffineDynamics,
+}
+
+impl SE3BodyDynamics {
+    pub fn new(bounds: Vec<(f64, f64)>) -> Result<Self, &'static str> {
+        Ok(Self {
+            dynamics: LocalAffineDynamics::new(9, bounds)?,
+        })
+    }
+
+    pub fn to_local_state(pose: &SE3Pose, goal_xyz: (f64, f64, f64), goal_yaw: f64) -> [f64; 9] {
+        let (ex_b, ey_b) = rotate_xy(pose.x - goal_xyz.0, pose.y - goal_xyz.1, pose.yaw);
+        let (vx_b, vy_b) = rotate_xy(pose.vx, pose.vy, pose.yaw);
+        let yaw_err = wrap_angle_rad(pose.yaw - goal_yaw);
+        [
+            ex_b,
+            ey_b,
+            pose.z - goal_xyz.2,
+            vx_b,
+            vy_b,
+            pose.vz,
+            pose.roll,
+            pose.pitch,
+            yaw_err,
+        ]
+    }
+
+    pub fn update_from_poses(
+        &mut self,
+        prev: &SE3Pose,
+        curr: &SE3Pose,
+        u_vec: &[f64],
+    ) -> Result<(), &'static str> {
+        let mid_y = wrap_angle_rad(prev.yaw + 0.5 * wrap_angle_rad(curr.yaw - prev.yaw));
+        let (dp_x, dp_y) = rotate_xy(curr.x - prev.x, curr.y - prev.y, mid_y);
+        let (pvx_b, pvy_b) = rotate_xy(prev.vx, prev.vy, prev.yaw);
+        let (cvx_b, cvy_b) = rotate_xy(curr.vx, curr.vy, curr.yaw);
+        let x_prev = [
+            0.0, 0.0, 0.0, pvx_b, pvy_b, prev.vz, prev.roll, prev.pitch, 0.0,
+        ];
+        let dx = [
+            dp_x,
+            dp_y,
+            curr.z - prev.z,
+            cvx_b - pvx_b,
+            cvy_b - pvy_b,
+            curr.vz - prev.vz,
+            wrap_angle_rad(curr.roll - prev.roll),
+            wrap_angle_rad(curr.pitch - prev.pitch),
+            wrap_angle_rad(curr.yaw - prev.yaw),
+        ];
+        self.dynamics.update(&x_prev, u_vec, &dx)
+    }
+}
+
+/// Dense row-major matrix helper (small dimensions, zero external BLAS dep).
+fn mat_vec(rows: usize, cols: usize, a: &[f64], x: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0; rows];
+    for (r, out_r) in out.iter_mut().enumerate() {
+        let row = &a[r * cols..(r + 1) * cols];
+        *out_r = row.iter().zip(x.iter()).map(|(v, xi)| v * xi).sum();
+    }
+    out
+}
+
+fn mat_mul(r: usize, k: usize, c: usize, a: &[f64], b: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0; r * c];
+    for i in 0..r {
+        for p in 0..k {
+            let a_ip = a[i * k + p];
+            let b_row = &b[p * c..(p + 1) * c];
+            let o_row = &mut out[i * c..(i + 1) * c];
+            for (o, &bv) in o_row.iter_mut().zip(b_row.iter()) {
+                *o += a_ip * bv;
+            }
+        }
+    }
+    out
+}
+
+fn mat_transpose(rows: usize, cols: usize, a: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0; rows * cols];
+    for i in 0..rows {
+        for j in 0..cols {
+            out[j * rows + i] = a[i * cols + j];
+        }
+    }
+    out
+}
+
+/// Gauss-Jordan matrix inversion with partial pivoting for small `m x m` regularized `Q_uu`.
+fn invert_matrix(n: usize, a: &[f64]) -> Option<Vec<f64>> {
+    let mut aug = vec![0.0; n * 2 * n];
+    for i in 0..n {
+        for j in 0..n {
+            aug[i * 2 * n + j] = a[i * n + j];
+        }
+        aug[i * 2 * n + n + i] = 1.0;
+    }
+    for col in 0..n {
+        let mut pivot_row = col;
+        let mut best = aug[col * 2 * n + col].abs();
+        for row in (col + 1)..n {
+            let val = aug[row * 2 * n + col].abs();
+            if val > best {
+                best = val;
+                pivot_row = row;
+            }
+        }
+        if best <= 1e-12 || !best.is_finite() {
+            return None;
+        }
+        if pivot_row != col {
+            for j in 0..(2 * n) {
+                aug.swap(col * 2 * n + j, pivot_row * 2 * n + j);
+            }
+        }
+        let piv = aug[col * 2 * n + col];
+        for j in 0..(2 * n) {
+            aug[col * 2 * n + j] /= piv;
+        }
+        for row in 0..n {
+            if row == col {
+                continue;
+            }
+            let factor = aug[row * 2 * n + col];
+            for j in 0..(2 * n) {
+                let sub = factor * aug[col * 2 * n + j];
+                aug[row * 2 * n + j] -= sub;
+            }
+        }
+    }
+    let mut inv = vec![0.0; n * n];
+    for i in 0..n {
+        for j in 0..n {
+            inv[i * n + j] = aug[i * 2 * n + n + j];
+        }
+    }
+    Some(inv)
+}
+
+/// Finite-horizon box-constrained Riccati iLQR solver around affine transition `(F_x, F_u, f_c)`.
+pub struct IlqrProblem<'a> {
+    pub state_dim: usize,
+    pub action_dim: usize,
+    pub f_x: &'a [f64],
+    pub f_u: &'a [f64],
+    pub f_c: &'a [f64],
+    pub x0: &'a [f64],
+    pub x_ref: &'a [f64],
+    pub q_diag: &'a [f64],
+    pub q_f_diag: &'a [f64],
+    pub r_diag: &'a [f64],
+    pub q_lin: &'a [f64],
+    pub bounds: &'a [(f64, f64)],
+    pub iters: usize,
+}
+
+/// Run the full Riccati backward pass with Levenberg-Marquardt regularization & line search.
+pub fn solve_ilqr(prob: &IlqrProblem<'_>, u_init: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let n = prob.state_dim;
+    let m = prob.action_dim;
+    let h_steps = u_init.len();
+    if h_steps == 0 || n == 0 || m == 0 {
+        return Vec::new();
+    }
+    let mut q_mat = vec![0.0; n * n];
+    let mut q_f_mat = vec![0.0; n * n];
+    let mut r_mat = vec![0.0; m * m];
+    for i in 0..n {
+        q_mat[i * n + i] = prob.q_diag[i];
+        q_f_mat[i * n + i] = prob.q_f_diag[i];
+    }
+    for j in 0..m {
+        r_mat[j * m + j] = prob.r_diag[j];
+    }
+    let f_x_t = mat_transpose(n, n, prob.f_x);
+    let f_u_t = mat_transpose(n, m, prob.f_u);
+
+    let clamp_u = |u: &[f64]| -> Vec<f64> {
+        u.iter()
+            .zip(prob.bounds.iter())
+            .map(|(&v, &(lo, hi))| v.clamp(lo, hi))
+            .collect()
+    };
+    let rollout = |u_s: &[Vec<f64>]| -> (Vec<Vec<f64>>, f64) {
+        let mut xs = Vec::with_capacity(h_steps + 1);
+        xs.push(prob.x0.to_vec());
+        let mut cost = 0.0_f64;
+        for (t, u_t) in u_s.iter().enumerate() {
+            let x_t = &xs[t];
+            for (i, &xt_i) in x_t.iter().enumerate().take(n) {
+                let d = xt_i - prob.x_ref[i];
+                cost += 0.5 * prob.q_diag[i] * d * d + prob.q_lin[i] * xt_i;
+            }
+            for (j, &uj) in u_t.iter().enumerate() {
+                cost += 0.5 * prob.r_diag[j] * uj * uj;
+            }
+            let ax = mat_vec(n, n, prob.f_x, x_t);
+            let bu = mat_vec(n, m, prob.f_u, u_t);
+            let nxt: Vec<f64> = (0..n).map(|i| ax[i] + bu[i] + prob.f_c[i]).collect();
+            xs.push(nxt);
+        }
+        let xf = &xs[h_steps];
+        for (i, &xf_i) in xf.iter().enumerate().take(n) {
+            let d = xf_i - prob.x_ref[i];
+            cost += 0.5 * prob.q_f_diag[i] * d * d + prob.q_lin[i] * xf_i;
+        }
+        (xs, cost)
+    };
+
+    let mut u_seq: Vec<Vec<f64>> = u_init.iter().map(|u| clamp_u(u)).collect();
+    let (mut x_seq, mut total_cost) = rollout(&u_seq);
+    let mut mu = 1e-2_f64;
+
+    for _ in 0..prob.iters.max(1) {
+        let mut v_x: Vec<f64> = (0..n)
+            .map(|i| prob.q_f_diag[i] * (x_seq[h_steps][i] - prob.x_ref[i]) + prob.q_lin[i])
+            .collect();
+        let mut v_xx = q_f_mat.clone();
+        let mut ks = vec![vec![0.0; m]; h_steps];
+        let mut big_ks = vec![vec![0.0; m * n]; h_steps];
+        let mut ok_backward = true;
+
+        for t in (0..h_steps).rev() {
+            let l_x: Vec<f64> = (0..n)
+                .map(|i| prob.q_diag[i] * (x_seq[t][i] - prob.x_ref[i]) + prob.q_lin[i])
+                .collect();
+            let l_u: Vec<f64> = (0..m).map(|j| prob.r_diag[j] * u_seq[t][j]).collect();
+            let fxt_vx = mat_vec(n, n, &f_x_t, &v_x);
+            let fut_vx = mat_vec(m, n, &f_u_t, &v_x);
+            let q_x: Vec<f64> = l_x.iter().zip(fxt_vx.iter()).map(|(a, b)| a + b).collect();
+            let q_u: Vec<f64> = l_u.iter().zip(fut_vx.iter()).map(|(a, b)| a + b).collect();
+
+            let vxx_fx = mat_mul(n, n, n, &v_xx, prob.f_x);
+            let vxx_fu = mat_mul(n, n, m, &v_xx, prob.f_u);
+            let fxt_vxx_fx = mat_mul(n, n, n, &f_x_t, &vxx_fx);
+            let fut_vxx_fu = mat_mul(m, n, m, &f_u_t, &vxx_fu);
+            let q_xx: Vec<f64> = q_mat
+                .iter()
+                .zip(fxt_vxx_fx.iter())
+                .map(|(a, b)| a + b)
+                .collect();
+            let mut q_uu: Vec<f64> = r_mat
+                .iter()
+                .zip(fut_vxx_fu.iter())
+                .map(|(a, b)| a + b)
+                .collect();
+            for j in 0..m {
+                q_uu[j * m + j] += mu;
+            }
+            let q_ux = mat_mul(m, n, n, &f_u_t, &vxx_fx);
+            let Some(q_uu_inv) = invert_matrix(m, &q_uu) else {
+                ok_backward = false;
+                break;
+            };
+            let neg_qu: Vec<f64> = q_u.iter().map(|v| -v).collect();
+            let k_t = mat_vec(m, m, &q_uu_inv, &neg_qu);
+            let mut big_k_t = mat_mul(m, m, n, &q_uu_inv, &q_ux);
+            for v in &mut big_k_t {
+                *v = -*v;
+            }
+
+            let kt_t = mat_transpose(m, n, &big_k_t);
+            let quu_k = mat_vec(m, m, &q_uu, &k_t);
+            let ktt_quu_k = mat_vec(n, m, &kt_t, &quu_k);
+            let ktt_qu = mat_vec(n, m, &kt_t, &q_u);
+            let qux_t = mat_transpose(m, n, &q_ux);
+            let quxt_k = mat_vec(n, m, &qux_t, &k_t);
+            v_x = (0..n)
+                .map(|i| q_x[i] + ktt_quu_k[i] + ktt_qu[i] + quxt_k[i])
+                .collect();
+
+            let quu_bigk = mat_mul(m, m, n, &q_uu, &big_k_t);
+            let ktt_quu_bigk = mat_mul(n, m, n, &kt_t, &quu_bigk);
+            let ktt_qux = mat_mul(n, m, n, &kt_t, &q_ux);
+            let quxt_bigk = mat_mul(n, m, n, &qux_t, &big_k_t);
+            let mut raw_vxx = vec![0.0; n * n];
+            for i in 0..(n * n) {
+                raw_vxx[i] = q_xx[i] + ktt_quu_bigk[i] + ktt_qux[i] + quxt_bigk[i];
+            }
+            for i in 0..n {
+                for j in i..n {
+                    let sym = 0.5 * (raw_vxx[i * n + j] + raw_vxx[j * n + i]);
+                    v_xx[i * n + j] = sym;
+                    v_xx[j * n + i] = sym;
+                }
+            }
+            ks[t] = k_t;
+            big_ks[t] = big_k_t;
+        }
+
+        if !ok_backward {
+            mu = (mu * 10.0).min(1e4);
+            continue;
+        }
+
+        let mut accepted = false;
+        for alpha in [1.0, 0.5, 0.25, 0.1] {
+            let mut u_cand = Vec::with_capacity(h_steps);
+            let mut x_cur = prob.x0.to_vec();
+            for t in 0..h_steps {
+                let dx: Vec<f64> = x_cur
+                    .iter()
+                    .zip(x_seq[t].iter())
+                    .map(|(a, b)| a - b)
+                    .collect();
+                let fb = mat_vec(m, n, &big_ks[t], &dx);
+                let mut u_next = Vec::with_capacity(m);
+                for j in 0..m {
+                    let (lo, hi) = prob.bounds[j];
+                    u_next.push((u_seq[t][j] + alpha * ks[t][j] + fb[j]).clamp(lo, hi));
+                }
+                let ax = mat_vec(n, n, prob.f_x, &x_cur);
+                let bu = mat_vec(n, m, prob.f_u, &u_next);
+                x_cur = (0..n).map(|i| ax[i] + bu[i] + prob.f_c[i]).collect();
+                u_cand.push(u_next);
+            }
+            let (x_cand, c_cand) = rollout(&u_cand);
+            if c_cand < total_cost - 1e-9 {
+                u_seq = u_cand;
+                x_seq = x_cand;
+                total_cost = c_cand;
+                mu = (mu * 0.5).max(1e-4);
+                accepted = true;
+                break;
+            }
+        }
+        if !accepted {
+            mu = (mu * 4.0).min(1e4);
+            if mu >= 1e3 {
+                break;
+            }
+        }
+    }
+    u_seq
+}
+
+/// Feedback Riccati iLQR controller for unstable balancing & 3D SE(3) rigid-body worlds.
+#[derive(Clone, Debug, Default)]
+pub struct IterativeLQRPlanner {
+    pub models: BTreeMap<String, LocalAffineDynamics>,
+    pub se3_models: BTreeMap<String, SE3BodyDynamics>,
+    warm_u: BTreeMap<String, Vec<Vec<f64>>>,
+}
+
+impl IterativeLQRPlanner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset_episode(&mut self, retain_knowledge: bool) {
+        self.warm_u.clear();
+        if !retain_knowledge {
+            self.models.clear();
+            self.se3_models.clear();
+        }
+    }
+
+    /// Assimilate one `R^n` transition step into the action's local affine model.
+    pub fn assimilate_vector(
+        &mut self,
+        action_id: &str,
+        bounds: &[(f64, f64)],
+        x_prev: &[f64],
+        u_vec: &[f64],
+        x_curr: &[f64],
+    ) -> Result<(), &'static str> {
+        let n = x_prev.len();
+        if n == 0 || x_curr.len() != n {
+            return Err("state dimension mismatch");
+        }
+        if !self
+            .models
+            .get(action_id)
+            .is_some_and(|md| md.state_dim == n && md.action_dim == bounds.len())
+        {
+            self.models.insert(
+                action_id.to_string(),
+                LocalAffineDynamics::new(n, bounds.to_vec())?,
+            );
+        }
+        let dx: Vec<f64> = x_curr
+            .iter()
+            .zip(x_prev.iter())
+            .map(|(c, p)| c - p)
+            .collect();
+        self.models
+            .get_mut(action_id)
+            .expect("inserted above")
+            .update(x_prev, u_vec, &dx)
+    }
+
+    /// Synthesize the next stabilizing feedback action via Riccati iLQR around the learned affine model.
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_vector(
+        &mut self,
+        action_id: &str,
+        bounds: &[(f64, f64)],
+        x0: &[f64],
+        x_ref: &[f64],
+        q_diag: &[f64],
+        horizon: usize,
+        iters: usize,
+    ) -> Result<Vec<f64>, &'static str> {
+        let n = x0.len();
+        let m = bounds.len();
+        if n == 0 || m == 0 || x_ref.len() != n || q_diag.len() != n {
+            return Err("iLQR dimension mismatch");
+        }
+        let dyn_model = self
+            .models
+            .get(action_id)
+            .ok_or("missing dynamics model for action_id")?;
+        if dyn_model.state_dim != n || dyn_model.action_dim != m {
+            return Err("iLQR model dimension mismatch");
+        }
+        let dim = n + m + 1;
+        let mut f_x = vec![0.0; n * n];
+        let mut f_u = vec![0.0; n * m];
+        let mut f_c = vec![0.0; n];
+        for i in 0..n {
+            f_x[i * n + i] = 1.0;
+            for j in 0..n {
+                f_x[i * n + j] += dyn_model.weights[i * dim + j];
+            }
+            for j in 0..m {
+                f_u[i * m + j] = dyn_model.weights[i * dim + n + j];
+            }
+            f_c[i] = dyn_model.weights[i * dim + n + m];
+        }
+        let q_f_diag: Vec<f64> = q_diag.iter().map(|&q| q * 3.0).collect();
+        let r_diag: Vec<f64> = bounds
+            .iter()
+            .map(|&(lo, hi)| {
+                let hs = (0.5 * (hi - lo)).max(1e-3);
+                0.02 / (hs * hs)
+            })
+            .collect();
+        let q_lin = vec![0.0; n];
+        let h_steps = horizon.max(6);
+        let mids: Vec<f64> = bounds.iter().map(|&(lo, hi)| 0.5 * (lo + hi)).collect();
+        let u_init = match self.warm_u.get(action_id) {
+            Some(prev) if prev.len() == h_steps && prev[0].len() == m => {
+                let mut shifted = prev[1..].to_vec();
+                shifted.push(prev[h_steps - 1].clone());
+                shifted
+            }
+            _ => vec![mids; h_steps],
+        };
+        let prob = IlqrProblem {
+            state_dim: n,
+            action_dim: m,
+            f_x: &f_x,
+            f_u: &f_u,
+            f_c: &f_c,
+            x0,
+            x_ref,
+            q_diag,
+            q_f_diag: &q_f_diag,
+            r_diag: &r_diag,
+            q_lin: &q_lin,
+            bounds,
+            iters: iters.max(1),
+        };
+        let u_opt = solve_ilqr(&prob, &u_init);
+        let first = u_opt[0].clone();
+        self.warm_u.insert(action_id.to_string(), u_opt);
+        Ok(first)
+    }
 }

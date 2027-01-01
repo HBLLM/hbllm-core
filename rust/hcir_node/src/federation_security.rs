@@ -1,19 +1,40 @@
 //! Pure-Rust Wave 7 federation envelope security, firewall, rate limiting, and mailbox:
-//! - `ReplayLedger` & `EnvelopeMacCipher` (`hbllm/network/federation/cipher.py`).
+//! - `ReplayLedger`, `EnvelopeAlgorithm`, `EnvelopeSignatureVerifier`, & `EnvelopeMacCipher`
+//!   (`hbllm/network/federation/cipher.py`).
 //!   NOTE: Uses symmetric keyed **BLAKE3 MAC** with constant-time compare (`auth::ct_eq`)
-//!   because adding asymmetric Ed25519 requires an ADR-approved `ed25519-dalek` dependency.
-//!   Never masquerades symmetric MAC as asymmetric Ed25519.
+//!   because adding asymmetric Ed25519 requires an ADR-approved `ed25519-dalek` dependency
+//!   (not present in `Cargo.lock` or local Cargo cache). `EnvelopeSignatureVerifier` provides
+//!   the exact drop-in port boundary without hand-rolling elliptic-curve cryptography.
 //! - `FederatedFirewall` (`hbllm/network/federation/firewall.py`).
 //! - `TenantRateLimiter` (`hbllm/network/rate_limiter.py`).
-//! - `FederatedMailbox` (`hbllm/network/federation/mailbox.py`).
+//! - `BusAdmissionStatus`, `BusAdmissionResult`, `FederationBusPort`, `EventBusAdmissionAdapter`,
+//!   & `FederatedMailbox` (`hbllm/network/federation/mailbox.py`).
 //!
 //! Zero Python, zero PyO3, zero ambient I/O, zero new Cargo deps, `#![forbid(unsafe_code)]`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use hbllm_hcir_vm::{BusEvent, EventBus};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::ct_eq;
+
+/// Cryptographic envelope authentication algorithm tag.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvelopeAlgorithm {
+    /// Available natively with zero external dependencies (shared per-peer key).
+    Blake3KeyedMac,
+    /// Reserved pluggable boundary for an ADR-approved Ed25519 crate.
+    Ed25519External,
+}
+
+/// Pluggable envelope signature verifier boundary so asymmetric Ed25519 can be plugged
+/// in cleanly once an ADR-approved crate is added to `Cargo.toml`.
+pub trait EnvelopeSignatureVerifier: Send + Sync {
+    fn algorithm(&self) -> EnvelopeAlgorithm;
+    fn verify(&self, sender: &str, canonical_bytes: &[u8], signature_hex: &str) -> bool;
+}
 
 /// Replay admission status lifecycle matching `SQLiteReplayLedger`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -405,13 +426,12 @@ impl FederatedMailbox {
                     .any(|p| topic.starts_with(p.as_str())))
     }
 
-    /// Authenticate, authorize, filter, rate-limit, replay-guard, and enqueue an envelope.
-    pub fn receive_envelope(
+    fn validate_and_claim(
         &mut self,
         env: &SignedFederationEnvelope,
         now_sec: f64,
         extra_forbidden_substrings: &[&str],
-    ) -> Result<String, &'static str> {
+    ) -> Result<(String, serde_json::Map<String, serde_json::Value>), &'static str> {
         let Some(peer) = self.peers.get(&env.sender) else {
             return Err("unregistered_or_revoked_peer");
         };
@@ -453,6 +473,18 @@ impl FederatedMailbox {
         {
             return Err("replay_or_saturated");
         }
+        Ok((env_id, sanitized))
+    }
+
+    /// Authenticate, authorize, filter, rate-limit, replay-guard, and enqueue an envelope.
+    pub fn receive_envelope(
+        &mut self,
+        env: &SignedFederationEnvelope,
+        now_sec: f64,
+        extra_forbidden_substrings: &[&str],
+    ) -> Result<String, &'static str> {
+        let (env_id, sanitized) =
+            self.validate_and_claim(env, now_sec, extra_forbidden_substrings)?;
         if self.inbox.len() >= self.max_inbox_len {
             self.cipher.replay_ledger.release_claimed(&env_id);
             return Err("inbox_full");
@@ -469,5 +501,114 @@ impl FederatedMailbox {
         &mut self,
     ) -> Vec<(String, String, serde_json::Map<String, serde_json::Value>)> {
         self.inbox.drain(..).collect()
+    }
+
+    /// Authenticate, authorize, filter, rate-limit, replay-guard, and dispatch directly
+    /// onto a [`FederationBusPort`], honoring `BusAdmissionStatus` replay semantics:
+    /// - `Accepted` -> mark replay entry `Accepted`.
+    /// - `DefinitelyRejected` -> release claimed replay entry so safe retries proceed.
+    /// - `Unknown` -> preserve replay claim as `Unknown` (prevents duplicate side effects).
+    pub fn receive_and_dispatch(
+        &mut self,
+        env: &SignedFederationEnvelope,
+        principal_id: &str,
+        now_sec: f64,
+        extra_forbidden_substrings: &[&str],
+        bus: &mut dyn FederationBusPort,
+    ) -> Result<(String, BusAdmissionResult), &'static str> {
+        let (env_id, sanitized) =
+            self.validate_and_claim(env, now_sec, extra_forbidden_substrings)?;
+        let ev = BusEvent {
+            event_id: env_id.clone(),
+            topic: env.topic.clone(),
+            tenant_id: if env.tenant_id.is_empty() {
+                "default".to_string()
+            } else {
+                env.tenant_id.clone()
+            },
+            principal_id: principal_id.to_string(),
+            payload: serde_json::json!({
+                "sender": env.sender,
+                "envelope_id": env_id,
+                "data": sanitized,
+                "timestamp_sec": env.timestamp_sec,
+            }),
+            sequence: now_sec.max(0.0) as u64,
+        };
+        let admission = bus.admit_federated(ev);
+        match admission.status {
+            BusAdmissionStatus::Accepted => {
+                self.cipher
+                    .replay_ledger
+                    .mark_status(&env_id, ReplayStatus::Accepted);
+            }
+            BusAdmissionStatus::DefinitelyRejected => {
+                self.cipher.replay_ledger.release_claimed(&env_id);
+            }
+            BusAdmissionStatus::Unknown => {
+                self.cipher
+                    .replay_ledger
+                    .mark_status(&env_id, ReplayStatus::Unknown);
+            }
+        }
+        Ok((env_id, admission))
+    }
+}
+
+/// Typed local-bus admission outcome matching Python `BusAdmissionStatus`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BusAdmissionStatus {
+    Accepted,
+    DefinitelyRejected,
+    Unknown,
+}
+
+/// Structured admission result returned by [`FederationBusPort::admit_federated`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BusAdmissionResult {
+    pub status: BusAdmissionStatus,
+    pub reason: String,
+    pub delivered: usize,
+}
+
+/// Port forwarding verified federated envelopes onto the canonical internal event bus.
+pub trait FederationBusPort {
+    fn admit_federated(&mut self, event: BusEvent) -> BusAdmissionResult;
+}
+
+/// Adapter routing verified federated events onto [`hbllm_hcir_vm::EventBus`].
+pub struct EventBusAdmissionAdapter<'a> {
+    pub bus: &'a mut EventBus,
+    pub require_subscriber: bool,
+}
+
+impl FederationBusPort for EventBusAdmissionAdapter<'_> {
+    fn admit_federated(&mut self, event: BusEvent) -> BusAdmissionResult {
+        if self.require_subscriber
+            && !self
+                .bus
+                .has_active_subscriber(&event.topic, &event.tenant_id, &event.principal_id)
+        {
+            return BusAdmissionResult {
+                status: BusAdmissionStatus::DefinitelyRejected,
+                reason: "no active matching subscriber on EventBus".to_string(),
+                delivered: 0,
+            };
+        }
+        let delivered = self.bus.publish(event);
+        if delivered > 0 || !self.require_subscriber {
+            BusAdmissionResult {
+                status: BusAdmissionStatus::Accepted,
+                reason: String::new(),
+                delivered,
+            }
+        } else {
+            BusAdmissionResult {
+                status: BusAdmissionStatus::DefinitelyRejected,
+                reason: "duplicate event_id already seen on EventBus".to_string(),
+                delivered: 0,
+            }
+        }
     }
 }

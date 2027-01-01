@@ -3,8 +3,10 @@
 
 use std::collections::BTreeSet;
 
+use hbllm_hcir_vm::EventBus;
 use hbllm_node::federation_security::{
-    EnvelopeMacCipher, FederatedFirewall, FederatedMailbox, ReplayStatus, SignedFederationEnvelope,
+    BusAdmissionResult, BusAdmissionStatus, EnvelopeMacCipher, EventBusAdmissionAdapter,
+    FederatedFirewall, FederatedMailbox, FederationBusPort, ReplayStatus, SignedFederationEnvelope,
     TenantRateLimiter,
 };
 
@@ -177,4 +179,98 @@ fn w7_rate_limiter_lru_and_audio_exemption() {
     // LRU eviction cap == 2.
     assert!(rl.allow("t2", "task", 60.0));
     assert!(rl.allow("t3", "task", 60.0));
+}
+
+struct UnknownOutcomeBus;
+impl FederationBusPort for UnknownOutcomeBus {
+    fn admit_federated(&mut self, _event: hbllm_hcir_vm::BusEvent) -> BusAdmissionResult {
+        BusAdmissionResult {
+            status: BusAdmissionStatus::Unknown,
+            reason: "simulated transport disconnect".into(),
+            delivered: 0,
+        }
+    }
+}
+
+#[test]
+fn w7_mailbox_event_bus_dispatch_and_replay_status_semantics() {
+    let key = [0x33u8; 32];
+    let limiter = TenantRateLimiter::new(120.0, 1.0, 8, vec![]);
+    let mut mb = FederatedMailbox::new("node-local", 300.0, 8, limiter, 4);
+    mb.register_peer(
+        "peer-b",
+        key,
+        None,
+        Some(BTreeSet::from(["t1".to_string()])),
+    );
+
+    let mut bus = EventBus::new(8);
+    // 1. No subscriber + require_subscriber=true -> DefinitelyRejected releases replay claim.
+    let env1 = EnvelopeMacCipher::sign(
+        &key,
+        mk_env(
+            "peer-b",
+            "d1",
+            "federation.cmd",
+            "t1",
+            200.0,
+            serde_json::json!({"task_description": "ping"}),
+        ),
+    );
+    {
+        let mut adapter = EventBusAdmissionAdapter {
+            bus: &mut bus,
+            require_subscriber: true,
+        };
+        let (id1, adm1) = mb
+            .receive_and_dispatch(&env1, "p1", 201.0, &[], &mut adapter)
+            .unwrap();
+        assert_eq!(adm1.status, BusAdmissionStatus::DefinitelyRejected);
+        assert_eq!(mb.cipher.replay_ledger.status(&id1), None);
+    }
+
+    // 2. Retry succeeds once subscriber is registered -> Accepted & delivered onto EventBus.
+    bus.subscribe("sub1", "federation.cmd", "t1", "p1");
+    {
+        let mut adapter = EventBusAdmissionAdapter {
+            bus: &mut bus,
+            require_subscriber: true,
+        };
+        let (id2, adm2) = mb
+            .receive_and_dispatch(&env1, "p1", 202.0, &[], &mut adapter)
+            .unwrap();
+        assert_eq!(adm2.status, BusAdmissionStatus::Accepted);
+        assert_eq!(adm2.delivered, 1);
+        assert_eq!(
+            mb.cipher.replay_ledger.status(&id2),
+            Some(ReplayStatus::Accepted)
+        );
+    }
+    assert_eq!(bus.drain("sub1").len(), 1);
+
+    // 3. Unknown admission preserves replay claim (blocks blind duplicate retry).
+    let env2 = EnvelopeMacCipher::sign(
+        &key,
+        mk_env(
+            "peer-b",
+            "d2",
+            "federation.cmd",
+            "t1",
+            202.0,
+            serde_json::json!({"task_description": "ping2"}),
+        ),
+    );
+    let mut unk = UnknownOutcomeBus;
+    let (id3, adm3) = mb
+        .receive_and_dispatch(&env2, "p1", 203.0, &[], &mut unk)
+        .unwrap();
+    assert_eq!(adm3.status, BusAdmissionStatus::Unknown);
+    assert_eq!(
+        mb.cipher.replay_ledger.status(&id3),
+        Some(ReplayStatus::Unknown)
+    );
+    assert_eq!(
+        mb.receive_and_dispatch(&env2, "p1", 204.0, &[], &mut unk),
+        Err("replay_or_saturated")
+    );
 }

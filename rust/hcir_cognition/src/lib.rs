@@ -155,8 +155,10 @@ pub use planning_w5::{
     CausalUnlockRule, OutcomeBucket, PlanEvaluationContract, StochasticTransitionModel,
 };
 pub use planning_w7::{
-    rotation_matrix_zyx, solve_cem_mppi_action, wrap_angle_rad, ContinuousRRTStarPlanner,
-    ContinuousWorkspaceGeometry, LocalAffineDynamics, RrtStarConfig,
+    rotation_matrix_zyx, solve_cem_mppi_action, solve_ilqr, wrap_angle_rad, BilevelTAMPPlanner,
+    ContinuousRRTStarPlanner, ContinuousWorkspaceGeometry, GeneralMPCPlanner, IlqrProblem,
+    IterativeLQRPlanner, LocalAffineDynamics, MpcConfig, MpcObjective, RrtStarConfig,
+    SE3BodyDynamics, SE3Pose, SymbolicOperatorSpec, TampDecision,
 };
 pub use reasoning_ops::{
     analyze_disagreement, forward_chain_deduction, rank_abductive_candidates, AbductiveCandidate,
