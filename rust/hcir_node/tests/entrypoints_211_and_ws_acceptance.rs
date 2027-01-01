@@ -123,10 +123,15 @@ fn read_server_text_frame(reader: &mut BufReader<TcpStream>) -> String {
 
 #[test]
 fn registry_matches_all_211_matrix_rows_audit_counts_and_sql_63_tables() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let ep_raw =
-        std::fs::read_to_string(root.join("reports/migration-progress/entrypoint_matrix.tsv"))
-            .unwrap();
+    let live_ep = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../reports/migration-progress/entrypoint_matrix.tsv");
+    let ep_path = if live_ep.exists() {
+        live_ep
+    } else {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../assets/reference/entrypoint_matrix.tsv")
+    };
+    let ep_raw = std::fs::read_to_string(ep_path).unwrap();
     let matrix_ids: BTreeSet<String> = ep_raw
         .lines()
         .skip(1)
@@ -162,9 +167,15 @@ fn registry_matches_all_211_matrix_rows_audit_counts_and_sql_63_tables() {
     );
 
     // SQL candidates: all 85 rows / 63 unique tables explicitly classified; unknown returns None.
-    let sql_raw =
-        std::fs::read_to_string(root.join("reports/migration-progress/sql-candidates.tsv"))
-            .unwrap();
+    let live_sql = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../reports/migration-progress/sql-candidates.tsv");
+    let sql_path = if live_sql.exists() {
+        live_sql
+    } else {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../assets/reference/sql-candidates.tsv")
+    };
+    let sql_raw = std::fs::read_to_string(sql_path).unwrap();
     let sql_tables: BTreeSet<String> = sql_raw
         .lines()
         .skip(1)

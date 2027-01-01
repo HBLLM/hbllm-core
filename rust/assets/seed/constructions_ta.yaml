@@ -1,0 +1,257 @@
+language: ta
+lexical_rules:
+  articles: ["அந்த ", "இந்த "]
+  directions: ["இடது", "வலது", "மேல்", "கீழ்"]
+  question_starters: ["என்ன", "எங்கே", "ஏன்", "எப்படி", "யார்", "எப்போது"]
+  target_slot_names: ["target", "target_entity", "entity", "object"]
+  spatial_relations:
+    இடதுபுறம்: LEFT_OF
+    வலதுபுறம்: RIGHT_OF
+    மேலே: ABOVE
+    கீழே: BELOW
+    உள்ளே: INSIDE
+    அருகில்: NEAR
+    பக்கத்தில்: NEAR
+  hedges:
+    மிகவும்: very
+    மிக: extremely
+    ஓரளவு: somewhat
+    சற்று: slightly
+  gradable_adjectives:
+    பெரிய: {dimension: size, polarity: high}
+    சிறிய: {dimension: size, polarity: low}
+    அருகில்: {dimension: distance, polarity: low}
+    தூரம்: {dimension: distance, polarity: high}
+  degree_realization:
+    somewhat: ஓரளவு
+    slightly: சற்று
+    very: மிகவும்
+    extremely: மிக
+  causal_connectives:
+    - [" தேவை ", "requires"]
+    - [" ஏற்படுத்துகிறது ", "causes"]
+    - [" திறக்கிறது ", "unlocks"]
+  if_then: ["என்றால் ", " பின்னர் ", "implies"]
+  perceptual_color_defaults: {}
+  role_hints: {}
+  definitional_patterns: []
+
+constructions:
+  - id: cxn_ta_act
+    construction_name: ta_imperative_act
+    language: ta
+    intent_type: act
+    syntactic_template: "{target} {action}"
+    trigger_tokens: ["தள்ளு", "நகர்த்து", "எடு", "திற", "மூடு", "அழுத்து", "செல்", "தொடு"]
+    slot_constraints:
+      target: entity
+    semantic_mapping:
+      default_action: act
+      description_template: "Act(ta): {action} on {target_ref}"
+    compiled_hcir_template:
+      - opcode: ASSERT
+        cost_estimate: 5
+        params:
+          node_data:
+            id: "{act_id}"
+            node_type: action_intent
+            action: "{action}"
+            target_ref: "{target_ref}"
+            priority: "{priority}"
+      - opcode: EXECUTE
+        cost_estimate: 50
+        params:
+          capability: "motor.{action}"
+          target_entity_id: "{target_ref}"
+          target_ref: "{target_ref}"
+          params:
+            action: "{action}"
+            target: "{target_ref}"
+
+  - id: cxn_ta_learn
+    construction_name: ta_learn
+    language: ta
+    intent_type: learn
+    syntactic_template: "{subject} {trigger}"
+    trigger_tokens: ["நினைவில் கொள்", "கற்றுக்கொள்", "குறித்துக்கொள்"]
+    semantic_mapping:
+      default_action: learn_fact
+      description_template: "Learn(ta): {subject}"
+    compiled_hcir_template:
+      - opcode: QUERY
+        cost_estimate: 10
+        params:
+          text_contains: "{subject}"
+      - opcode: ASSERT
+        cost_estimate: 5
+        params:
+          node_data:
+            id: "{belief_id}"
+            node_type: belief
+            claim: "{subject}"
+            belief_type: learned
+      - opcode: EXECUTE
+        cost_estimate: 50
+        params:
+          capability: world.synthesize_skills
+          params:
+            subject: "{subject}"
+
+  - id: cxn_ta_fuzzy_hedge
+    construction_name: ta_fuzzy_hedge_eval
+    language: ta
+    intent_type: query
+    syntactic_template: "{subject} ஓரளவு {hedge}"
+    trigger_tokens: ["அளவு", "படி", "தெளிவற்ற"]
+    semantic_mapping:
+      default_action: evaluate_fuzzy_hedge
+      description_template: "Fuzzy Hedge Query(ta): {subject}"
+    compiled_hcir_template:
+      - opcode: EXECUTE
+        cost_estimate: 5
+        params:
+          capability: math.fuzzy.hedge
+          params:
+            degree: "{priority}"
+            hedge: "{hedge}"
+          bind: "$r0"
+      - opcode: BRANCH
+        cost_estimate: 2
+        params:
+          condition: if_degree_gte
+          register: "$r0"
+          threshold: 0.5
+          target_label: fuzzy_high
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          yield: ["$r0"]
+      - opcode: RETURN
+        cost_estimate: 1
+        label: fuzzy_high
+        params:
+          yield: ["$r0"]
+
+  - id: cxn_ta_query
+    construction_name: ta_query
+    language: ta
+    intent_type: query
+    syntactic_template: "{subject}"
+    trigger_tokens: []
+    semantic_mapping:
+      default_action: evaluate_prompt
+      description_template: "Query(ta): {subject}"
+    compiled_hcir_template:
+      - opcode: QUERY
+        cost_estimate: 10
+        params:
+          text_contains: "{subject?}"
+          node_type: "{slot.node_type?}"
+
+  - id: cxn_ta_converse_open
+    construction_name: ta_converse_open_channel
+    language: ta
+    intent_type: converse
+    syntactic_template: ""
+    trigger_tokens: ["வணக்கம்", "ஹலோ", "காலை வணக்கம்", "மாலை வணக்கம்"]
+    semantic_mapping:
+      pragmatic_act: open_channel
+      priority: high
+      response_templates:
+        - "வணக்கம் {speaker?}! எப்படி இருக்கிறீர்கள்?"
+        - "வணக்கம்! இன்று உங்களுடன் பேசுவதில் மகிழ்ச்சி."
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+
+  - id: cxn_ta_converse_checkin
+    construction_name: ta_converse_check_in
+    language: ta
+    intent_type: converse
+    syntactic_template: ""
+    trigger_tokens: ["எப்படி இருக்கிறீர்கள்", "எப்படி இருக்கீங்க"]
+    semantic_mapping:
+      pragmatic_act: check_in
+      priority: high
+      response_templates:
+        - "நான் நலமாக இருக்கிறேன்! நீங்கள் எப்படி இருக்கிறீர்கள்?"
+        - "எல்லாம் நன்றாக உள்ளது. இன்று எதைப் பற்றி பேசலாம்?"
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+
+  - id: cxn_ta_converse_intro
+    construction_name: ta_converse_introduce_self
+    language: ta
+    intent_type: converse
+    syntactic_template: "என் பெயர் {speaker_name}"
+    trigger_tokens: ["என் பெயர்"]
+    semantic_mapping:
+      pragmatic_act: introduce_self
+      priority: high
+      persist_slots: ["speaker_name"]
+      response_templates:
+        - "உங்களைச் சந்தித்ததில் மகிழ்ச்சி, {speaker_name}!"
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+
+  - id: cxn_ta_converse_gratitude
+    construction_name: ta_converse_gratitude
+    language: ta
+    intent_type: converse
+    syntactic_template: ""
+    trigger_tokens: ["நன்றி", "மிக்க நன்றி"]
+    semantic_mapping:
+      pragmatic_act: gratitude
+      priority: high
+      response_templates:
+        - "மகிழ்ச்சி! எப்போது வேண்டுமானாலும் கேளுங்கள்."
+        - "நல்வரவு!"
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+
+  - id: cxn_ta_converse_close
+    construction_name: ta_converse_close_channel
+    language: ta
+    intent_type: converse
+    syntactic_template: ""
+    trigger_tokens: ["போய் வருகிறேன்", "பிறகு சந்திப்போம்", "இனிய இரவு"]
+    semantic_mapping:
+      pragmatic_act: close_channel
+      priority: high
+      response_templates:
+        - "போய் வாருங்கள்! பிறகு சந்திப்போம்."
+        - "நலமுடன் இருங்கள்!"
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+
+  - id: cxn_ta_converse_curiosity
+    construction_name: ta_converse_curiosity_probe
+    language: ta
+    intent_type: converse
+    syntactic_template: "{utterance}"
+    trigger_tokens: []
+    semantic_mapping:
+      pragmatic_act: curiosity_probe
+      is_fallback: true
+      response_templates:
+        - '"{utterance}" பற்றி இன்னும் கொஞ்சம் விளக்க முடியுமா?'
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+

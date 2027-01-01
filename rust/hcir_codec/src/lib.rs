@@ -8,6 +8,7 @@ pub mod ast;
 pub mod bytecode;
 pub mod hcir_ir;
 pub mod package;
+pub mod profile_doc;
 pub mod seed;
 pub mod text;
 pub mod uscr;
@@ -32,6 +33,11 @@ pub use package::{
     is_safe_package_name, is_safe_relative_subpath, is_safe_version, CapabilityDeclaration,
     DryRunReport, HBPkgBundle, HBPkgManifest, ImportConflict, PackageStore, PermissionScope,
     QuarantineLimits, SemVer, UndoManifest,
+};
+pub use profile_doc::{
+    assert_core_priors_domain_purity, validate_core_priors_pure, ClosedClassLexicon,
+    LanguageProfileDoc, MorphologyConfig, RealizationTemplates, TypologyConfig,
+    ALLOWED_TEMPLATE_PLACEHOLDERS, MAX_PROFILE_JSON_BYTES,
 };
 pub use seed::{validate_seed_bundle, SeedSummary};
 pub use text::{

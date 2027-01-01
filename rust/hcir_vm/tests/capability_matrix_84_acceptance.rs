@@ -31,9 +31,15 @@ fn all_84_capabilities_match_matrix_and_enforce_modes_and_zero_effects_on_deny()
     assert_eq!(reg.len(), 84);
     assert_eq!(ALL_84_CAPABILITY_NAMES.len(), 84);
 
-    // Cross-check exact names against reports/migration-progress/capability_contract_matrix.tsv
-    let matrix_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    // Cross-check exact names against live matrix if present, else self-contained rust/assets/reference/.
+    let live_matrix = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../reports/migration-progress/capability_contract_matrix.tsv");
+    let matrix_path = if live_matrix.exists() {
+        live_matrix
+    } else {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../assets/reference/capability_contract_matrix.tsv")
+    };
     let raw = std::fs::read_to_string(matrix_path).expect("read capability_contract_matrix.tsv");
     let matrix_names: BTreeSet<String> = raw
         .lines()

@@ -1,0 +1,258 @@
+language: si
+lexical_rules:
+  articles: ["ඒ ", "මේ ", "අර ", "එක "]
+  directions: ["වම", "දකුණ", "ඉහළ", "පහළ"]
+  question_starters: ["මොකක්ද", "කොහෙද", "ඇයි", "කොහොමද", "කවුද", "කවදාද"]
+  target_slot_names: ["target", "target_entity", "entity", "object"]
+  spatial_relations:
+    වමේ: LEFT_OF
+    දකුණේ: RIGHT_OF
+    උඩ: ABOVE
+    යට: BELOW
+    ඇතුළේ: INSIDE
+    ළඟ: NEAR
+    අසල: NEAR
+  hedges:
+    ඉතා: very
+    අතිශයින්: extremely
+    තරමක්: somewhat
+    ටිකක්: slightly
+  gradable_adjectives:
+    ලොකු: {dimension: size, polarity: high}
+    විශාල: {dimension: size, polarity: high}
+    කුඩා: {dimension: size, polarity: low}
+    ළඟ: {dimension: distance, polarity: low}
+    දුර: {dimension: distance, polarity: high}
+  degree_realization:
+    somewhat: තරමක්
+    slightly: ටිකක්
+    very: ඉතා
+    extremely: අතිශයින්
+  causal_connectives:
+    - [" අවශ්‍යයි ", "requires"]
+    - [" ඇති කරයි ", "causes"]
+    - [" විවෘත කරයි ", "unlocks"]
+  if_then: ["නම් ", " එවිට ", "implies"]
+  perceptual_color_defaults: {}
+  role_hints: {}
+  definitional_patterns: []
+
+constructions:
+  - id: cxn_si_act
+    construction_name: si_imperative_act
+    language: si
+    intent_type: act
+    syntactic_template: "{target} {action}"
+    trigger_tokens: ["තල්ලු කරන්න", "ගෙන යන්න", "ගන්න", "අරින්න", "වහන්න", "ඔබන්න", "යන්න", "අල්ලන්න"]
+    slot_constraints:
+      target: entity
+    semantic_mapping:
+      default_action: act
+      description_template: "Act(si): {action} on {target_ref}"
+    compiled_hcir_template:
+      - opcode: ASSERT
+        cost_estimate: 5
+        params:
+          node_data:
+            id: "{act_id}"
+            node_type: action_intent
+            action: "{action}"
+            target_ref: "{target_ref}"
+            priority: "{priority}"
+      - opcode: EXECUTE
+        cost_estimate: 50
+        params:
+          capability: "motor.{action}"
+          target_entity_id: "{target_ref}"
+          target_ref: "{target_ref}"
+          params:
+            action: "{action}"
+            target: "{target_ref}"
+
+  - id: cxn_si_learn
+    construction_name: si_learn
+    language: si
+    intent_type: learn
+    syntactic_template: "{subject} {trigger}"
+    trigger_tokens: ["මතක තබා ගන්න", "ඉගෙන ගන්න", "සටහන් කරන්න"]
+    semantic_mapping:
+      default_action: learn_fact
+      description_template: "Learn(si): {subject}"
+    compiled_hcir_template:
+      - opcode: QUERY
+        cost_estimate: 10
+        params:
+          text_contains: "{subject}"
+      - opcode: ASSERT
+        cost_estimate: 5
+        params:
+          node_data:
+            id: "{belief_id}"
+            node_type: belief
+            claim: "{subject}"
+            belief_type: learned
+      - opcode: EXECUTE
+        cost_estimate: 50
+        params:
+          capability: world.synthesize_skills
+          params:
+            subject: "{subject}"
+
+  - id: cxn_si_fuzzy_hedge
+    construction_name: si_fuzzy_hedge_eval
+    language: si
+    intent_type: query
+    syntactic_template: "{subject} තරමක් {hedge}"
+    trigger_tokens: ["තරම", "අංශකය", "නොපැහැදිලි"]
+    semantic_mapping:
+      default_action: evaluate_fuzzy_hedge
+      description_template: "Fuzzy Hedge Query(si): {subject}"
+    compiled_hcir_template:
+      - opcode: EXECUTE
+        cost_estimate: 5
+        params:
+          capability: math.fuzzy.hedge
+          params:
+            degree: "{priority}"
+            hedge: "{hedge}"
+          bind: "$r0"
+      - opcode: BRANCH
+        cost_estimate: 2
+        params:
+          condition: if_degree_gte
+          register: "$r0"
+          threshold: 0.5
+          target_label: fuzzy_high
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          yield: ["$r0"]
+      - opcode: RETURN
+        cost_estimate: 1
+        label: fuzzy_high
+        params:
+          yield: ["$r0"]
+
+  - id: cxn_si_query
+    construction_name: si_query
+    language: si
+    intent_type: query
+    syntactic_template: "{subject}"
+    trigger_tokens: []
+    semantic_mapping:
+      default_action: evaluate_prompt
+      description_template: "Query(si): {subject}"
+    compiled_hcir_template:
+      - opcode: QUERY
+        cost_estimate: 10
+        params:
+          text_contains: "{subject?}"
+          node_type: "{slot.node_type?}"
+
+  - id: cxn_si_converse_open
+    construction_name: si_converse_open_channel
+    language: si
+    intent_type: converse
+    syntactic_template: ""
+    trigger_tokens: ["ආයුබෝවන්", "හෙලෝ", "සුභ උදෑසනක්", "සුභ සන්ධ්‍යාවක්"]
+    semantic_mapping:
+      pragmatic_act: open_channel
+      priority: high
+      response_templates:
+        - "ආයුබෝවන් {speaker?}! ඔබට කොහොමද?"
+        - "ආයුබෝවන්! අද ඔබ සමඟ කතා කිරීම සතුටක්."
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+
+  - id: cxn_si_converse_checkin
+    construction_name: si_converse_check_in
+    language: si
+    intent_type: converse
+    syntactic_template: ""
+    trigger_tokens: ["කොහොමද", "සැප සනීප කොහොමද"]
+    semantic_mapping:
+      pragmatic_act: check_in
+      priority: high
+      response_templates:
+        - "මම හොඳින් ඉන්නවා! ඔබට කොහොමද?"
+        - "සියල්ල හොඳින් සිදුවෙනවා. අද අපි මොනවා ගැන කතා කරමුද?"
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+
+  - id: cxn_si_converse_intro
+    construction_name: si_converse_introduce_self
+    language: si
+    intent_type: converse
+    syntactic_template: "මගේ නම {speaker_name}"
+    trigger_tokens: ["මගේ නම"]
+    semantic_mapping:
+      pragmatic_act: introduce_self
+      priority: high
+      persist_slots: ["speaker_name"]
+      response_templates:
+        - "හමුවීම සතුටක්, {speaker_name}! ඔබට කොහොමද?"
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+
+  - id: cxn_si_converse_gratitude
+    construction_name: si_converse_gratitude
+    language: si
+    intent_type: converse
+    syntactic_template: ""
+    trigger_tokens: ["ස්තූතියි", "බොහොම ස්තූතියි"]
+    semantic_mapping:
+      pragmatic_act: gratitude
+      priority: high
+      response_templates:
+        - "සතුටින් උදව් කළා!"
+        - "ඕනෑම වෙලාවක අසන්න!"
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+
+  - id: cxn_si_converse_close
+    construction_name: si_converse_close_channel
+    language: si
+    intent_type: converse
+    syntactic_template: ""
+    trigger_tokens: ["ගිහින් එන්නම්", "සුභ රාත්‍රියක්", "පසුව හමුවෙමු"]
+    semantic_mapping:
+      pragmatic_act: close_channel
+      priority: high
+      response_templates:
+        - "සුභ ගමන්! පසුව හමුවෙමු."
+        - "පරිස්සමින් ඉන්න!"
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+
+  - id: cxn_si_converse_curiosity
+    construction_name: si_converse_curiosity_probe
+    language: si
+    intent_type: converse
+    syntactic_template: "{utterance}"
+    trigger_tokens: []
+    semantic_mapping:
+      pragmatic_act: curiosity_probe
+      is_fallback: true
+      response_templates:
+        - 'මට "{utterance}" ගැන තව ටිකක් පැහැදිලි කරන්න පුළුවන්ද?'
+    compiled_hcir_template:
+      - opcode: RETURN
+        cost_estimate: 1
+        params:
+          value: "{response}"
+

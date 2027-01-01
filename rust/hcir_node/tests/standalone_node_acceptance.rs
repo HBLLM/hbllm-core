@@ -19,9 +19,8 @@ fn r27_16_17_18_standalone_node_replay_recovery_and_no_fabricated_inputs() {
     assert_eq!(hj["python_required"], false);
     assert_eq!(hj["llm_dependency"], "none");
 
-    // 2. Validate real core_priors.hcir seed bundle.
-    let seed =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../hbllm/hcir/seed/core_priors.hcir");
+    // 2. Validate real core_priors.hcir seed bundle from self-contained rust/assets/.
+    let seed = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../assets/seed/core_priors.hcir");
     let sv = Command::new(bin)
         .args(["validate-seed", seed.to_str().unwrap()])
         .output()

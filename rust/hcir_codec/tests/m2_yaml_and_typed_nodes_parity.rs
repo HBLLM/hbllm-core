@@ -62,21 +62,21 @@ fn m2_yaml_and_typed_nodes_match_python_oracle_byte_for_byte() {
     let ok_obj = parse_yaml_to_hcir("id: sp_1\nutterance: \"hi\"\n").unwrap();
     assert!(validate_allowed_keys(&ok_obj, &["id", "utterance"], "case").is_ok());
 
-    // Parse real repository benchmark suites (`language_heldout.yaml` & `language_multilingual_heldout.yaml`).
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for rel in [
-        "benchmarks/suites/language_heldout.yaml",
-        "benchmarks/suites/language_multilingual_heldout.yaml",
+    // Parse self-contained benchmark suites under `rust/assets/suites/`.
+    let suites_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/suites");
+    for file in [
+        "language_heldout.yaml",
+        "language_multilingual_heldout.yaml",
     ] {
-        let path = repo_root.join(rel);
-        let src = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {rel}: {e}"));
-        let parsed = parse_yaml_to_hcir(&src).unwrap_or_else(|e| panic!("parse {rel}: {e}"));
+        let path = suites_dir.join(file);
+        let src = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {file}: {e}"));
+        let parsed = parse_yaml_to_hcir(&src).unwrap_or_else(|e| panic!("parse {file}: {e}"));
         let HcirValue::Map(m) = parsed else {
-            panic!("{rel} must parse to a mapping");
+            panic!("{file} must parse to a mapping");
         };
         let Some(HcirValue::List(cases)) = m.get("cases") else {
-            panic!("{rel} must contain cases list");
+            panic!("{file} must contain cases list");
         };
-        assert!(!cases.is_empty(), "{rel} cases empty");
+        assert!(!cases.is_empty(), "{file} cases empty");
     }
 }

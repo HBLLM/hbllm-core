@@ -687,8 +687,13 @@ fn p0_agki_r25() {
 /// CU-R01: Current migration closure tables and summary remain internally consistent.
 #[test]
 fn p0_cu_r01() {
-    let summary_path =
+    let live_summary =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../reports/migration-current/summary.json");
+    let summary_path = if live_summary.exists() {
+        live_summary
+    } else {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/reference/summary.json")
+    };
     let raw = fs::read_to_string(&summary_path).expect("summary.json must exist");
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(v["discovery_51680_total"], 51_680);

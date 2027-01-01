@@ -371,7 +371,7 @@ fn seed_pack05_ontology_and_chains(
 
 #[test]
 fn m4_pack05_unseeded_baseline_abstains_honestly() {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let suites_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/suites");
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -419,10 +419,10 @@ fn m4_pack05_unseeded_baseline_abstains_honestly() {
     let mut native_script_total = 0usize;
 
     for rel in [
-        "benchmarks/suites/language_heldout.yaml",
-        "benchmarks/suites/language_multilingual_heldout.yaml",
+        "language_heldout.yaml",
+        "language_multilingual_heldout.yaml",
     ] {
-        let yaml_src = fs::read_to_string(repo_root.join(rel)).unwrap();
+        let yaml_src = fs::read_to_string(suites_dir.join(rel)).unwrap();
         let HcirValue::Map(doc) = parse_yaml_to_hcir(&yaml_src).unwrap() else {
             panic!("{rel} must be a YAML mapping");
         };
@@ -493,7 +493,7 @@ fn m4_pack05_unseeded_baseline_abstains_honestly() {
 
 #[test]
 fn m4_pack05_seeded_ontology_and_constructions_full_32_case_parity() {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let suites_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/suites");
     let (ep, _) = find_entrypoint("HTTP", "POST", "/v1/chat/completions").expect("chat endpoint");
     let full_scopes = [
         "kb.read",
@@ -506,10 +506,10 @@ fn m4_pack05_seeded_ontology_and_constructions_full_32_case_parity() {
 
     let mut all_cases: Vec<BTreeMap<String, HcirValue>> = Vec::new();
     for rel in [
-        "benchmarks/suites/language_heldout.yaml",
-        "benchmarks/suites/language_multilingual_heldout.yaml",
+        "language_heldout.yaml",
+        "language_multilingual_heldout.yaml",
     ] {
-        let yaml_src = fs::read_to_string(repo_root.join(rel)).unwrap();
+        let yaml_src = fs::read_to_string(suites_dir.join(rel)).unwrap();
         let HcirValue::Map(doc) = parse_yaml_to_hcir(&yaml_src).unwrap() else {
             panic!("{rel} must be a YAML mapping");
         };

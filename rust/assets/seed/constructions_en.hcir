@@ -1,0 +1,833 @@
+(hcir
+  :version 1
+  :type seed-bundle
+  (seed-bundle
+    :kind constructions
+    :language "en"
+    (lexical-rules
+      ("affix_negation_prefixes" (list "un" "in" "im" "il" "ir" "dis" "mis" "non" "a"))
+      ("antonym_pairs"
+        (list
+          (list "locked" "unlocked")
+          (list "open" "closed")
+          (list "open" "shut")
+          (list "on" "off")
+          (list "true" "false")
+          (list "yes" "no")
+          (list "present" "absent")
+          (list "empty" "full")
+          (list "empty" "occupied")
+          (list "active" "inactive")
+          (list "enabled" "disabled")
+          (list "connected" "disconnected")
+          (list "online" "offline")
+          (list "armed" "disarmed")
+          (list "attended" "unattended")
+          (list "plugged" "unplugged")
+          (list "stable" "unstable")
+          (list "safe" "unsafe")
+          (list "safe" "dangerous")
+          (list "safe" "hazardous")
+          (list "clean" "dirty")
+          (list "clean" "contaminated")
+          (list "clear" "blocked")
+          (list "clear" "occluded")
+          (list "clear" "unclear")
+          (list "visible" "invisible")
+          (list "detected" "undetected")
+          (list "known" "unknown")
+          (list "authorized" "unauthorized")
+          (list "allowed" "disallowed")
+          (list "allowed" "prohibited")
+          (list "permitted" "forbidden")
+          (list "granted" "denied")
+          (list "valid" "invalid")
+          (list "correct" "incorrect")
+          (list "correct" "wrong")
+          (list "success" "failure")
+          (list "success" "fail")
+          (list "pass" "fail")
+          (list "passed" "failed")
+          (list "healthy" "unhealthy")
+          (list "alive" "dead")
+          (list "normal" "abnormal")
+          (list "normal" "anomalous")
+          (list "regular" "irregular")
+          (list "consistent" "inconsistent")
+          (list "aligned" "misaligned")
+          (list "symmetric" "asymmetric")
+          (list "possible" "impossible")
+          (list "legal" "illegal")
+          (list "high" "low")
+          (list "hot" "cold")
+          (list "warm" "cool")
+          (list "increase" "decrease")
+          (list "increasing" "decreasing")
+          (list "increased" "decreased")
+          (list "rise" "fall")
+          (list "rising" "falling")
+          (list "rise" "drop")
+          (list "rising" "dropping")
+          (list "maximum" "minimum")
+          (list "max" "min")
+          (list "positive" "negative")
+          (list "above" "below")
+          (list "up" "down")
+          (list "inside" "outside")
+          (list "in" "out")
+          (list "front" "back")
+          (list "front" "rear")
+          (list "left" "right")
+          (list "start" "stop")
+          (list "started" "stopped")
+          (list "begin" "end")
+          (list "accept" "reject")
+          (list "accepted" "rejected")
+          (list "light" "dark")
+          (list "bright" "dim")))
+      ("article_strip_regex" "^(?:a|an|the)\\s+")
+      ("articles" (list "the " "a " "an " "this " "that " "all "))
+      ("aux_verb_strip_regex" "\\b(?:is|are|was|were|do|does|did)\\b")
+      ("causal_connectives"
+        (list
+          (list " need " "requires")
+          (list " needs " "requires")
+          (list " require " "requires")
+          (list " requires " "requires")
+          (list " unlock " "unlocks")
+          (list " unlocks " "unlocks")
+          (list " clear " "clears")
+          (list " clears " "clears")
+          (list " cause " "causes")
+          (list " causes " "causes")
+          (list " enable " "enables")
+          (list " enables " "enables")))
+      ("clause_starters_extra" (list "there"))
+      ("comprehension_stopwords"
+        (list "a"
+          "an"
+          "are"
+          "as"
+          "at"
+          "be"
+          "been"
+          "being"
+          "by"
+          "did"
+          "do"
+          "for"
+          "from"
+          "had"
+          "has"
+          "have"
+          "he"
+          "i"
+          "if"
+          "in"
+          "is"
+          "it"
+          "its"
+          "me"
+          "my"
+          "no"
+          "not"
+          "of"
+          "on"
+          "or"
+          "our"
+          "she"
+          "so"
+          "that"
+          "the"
+          "their"
+          "them"
+          "they"
+          "this"
+          "to"
+          "was"
+          "we"
+          "were"
+          "with"
+          "you"
+          "your"))
+      ("constraint_words"
+        (list "although"
+          "always"
+          "but"
+          "despite"
+          "except"
+          "exclusively"
+          "however"
+          "instead"
+          "never"
+          "only"
+          "rather"
+          "specifically"
+          "unless"
+          "without"))
+      ("context_disambiguation_rules"
+        (list
+          (map
+            ("capability" "agents.list")
+            ("regex" "\\b(?:agents?|peers?)\\b")
+            ("verbs" (list "list" "show")))
+          (map
+            ("capability" "agents.status")
+            ("regex" "\\b(?:agents?|peers?)\\b")
+            ("verbs" (list "status")))
+          (map
+            ("capability" "agents.remove")
+            ("regex" "\\b(?:agents?|peers?)\\b")
+            ("verbs" (list "remove" "drop" "delete")))
+          (map
+            ("capability" "math.eval")
+            ("regex" "(?:\\d|[+\\-*/=()^]|\\b(?:sqrt|sin|cos|tan|log|exp|pi)\\b)")
+            ("strip_verb_prefix" true)
+            ("verbs" (list "evaluate")))
+          (map
+            ("capability" "web.search")
+            ("substrings" (list "web" "internet" "online"))
+            ("verbs" (list "search")))
+          (map
+            ("capability" "web.fetch")
+            ("substrings" (list "http://" "https://"))
+            ("verbs" (list "fetch" "browse" "get")))))
+      ("contradiction_stop_words"
+        (list "a"
+          "an"
+          "are"
+          "at"
+          "be"
+          "been"
+          "being"
+          "by"
+          "for"
+          "had"
+          "has"
+          "have"
+          "in"
+          "is"
+          "of"
+          "on"
+          "shall"
+          "that"
+          "the"
+          "this"
+          "to"
+          "was"
+          "were"
+          "will"))
+      ("definitional_patterns"
+        (list "^(?:to\\s+)([a-z][a-z0-9_-]{2,24})\\s+(?:a\\s+|an\\s+|the\\s+)?([a-z][a-z0-9_\\s-]{1,28}?)\\s+(?:means\\s+to|is\\s+to)\\s+(.+)$"
+          "^([a-z][a-z0-9_-]{2,24})ing\\s+(?:a\\s+|an\\s+|the\\s+)?([a-z][a-z0-9_\\s-]{1,28}?)\\s+means\\s+(?:to\\s+)?(.+)$"))
+      ("degree_realization"
+        (map
+          ("extremely" "extremely")
+          ("slightly" "slightly")
+          ("somewhat" "somewhat")
+          ("very" "very")))
+      ("directions" (list "left" "right" "up" "down" "north" "south" "east" "west"))
+      ("explain_how_marker" " how ")
+      ("explain_how_prefix" "explain how ")
+      ("explain_how_strip_regex"
+        "^(?:explain\\s+how|how\\s+does|how\\s+do|how\\s+did|how\\s+is|how\\s+are|how\\s+to|how)\\s+")
+      ("explain_verbs" (list "explain" "tell" "describe"))
+      ("explain_why_marker" " why ")
+      ("explain_why_prefix" "explain why ")
+      ("explain_why_strip_regex"
+        "^(?:explain\\s+why|why\\s+does|why\\s+do|why\\s+did|why\\s+is|why\\s+are|why)\\s+")
+      ("gradable_adjectives"
+        (map
+          ("big" (map ("dimension" "size") ("polarity" "high")))
+          ("close" (map ("dimension" "distance") ("polarity" "low")))
+          ("far" (map ("dimension" "distance") ("polarity" "high")))
+          ("huge"
+            (map ("default_hedge" "very") ("dimension" "size") ("polarity" "high")))
+          ("large" (map ("dimension" "size") ("polarity" "high")))
+          ("small" (map ("dimension" "size") ("polarity" "low")))
+          ("tiny"
+            (map ("default_hedge" "very") ("dimension" "size") ("polarity" "low")))))
+      ("hedges"
+        (map
+          ("extremely" "extremely")
+          ("quite" "intensify")
+          ("slightly" "slightly")
+          ("somewhat" "somewhat")
+          ("very" "very")))
+      ("if_then" (list "if " " then " "implies"))
+      ("modal_negation_pairs"
+        (list
+          (list "is " "is not ")
+          (list "is " "isn't ")
+          (list "was " "was not ")
+          (list "was " "wasn't ")
+          (list "are " "are not ")
+          (list "are " "aren't ")
+          (list "were " "were not ")
+          (list "were " "weren't ")
+          (list "can " "cannot ")
+          (list "can " "can't ")
+          (list "could " "could not ")
+          (list "could " "couldn't ")
+          (list "will " "will not ")
+          (list "will " "won't ")
+          (list "would " "would not ")
+          (list "would " "wouldn't ")
+          (list "should " "should not ")
+          (list "should " "shouldn't ")
+          (list "has " "has no ")
+          (list "has " "has not ")
+          (list "has " "hasn't ")
+          (list "have " "have no ")
+          (list "have " "have not ")
+          (list "have " "haven't ")
+          (list "does " "does not ")
+          (list "does " "doesn't ")
+          (list "do " "do not ")
+          (list "do " "don't ")
+          (list "did " "did not ")
+          (list "did " "didn't ")
+          (list "must " "must not ")
+          (list "must " "mustn't ")))
+      ("perceptual_color_defaults"
+        (map
+          ("black" 0)
+          ("blue" 1)
+          ("brown" 9)
+          ("cyan" 8)
+          ("gray" 5)
+          ("green" 3)
+          ("grey" 5)
+          ("magenta" 6)
+          ("orange" 7)
+          ("red" 2)
+          ("yellow" 4)))
+      ("question_starters"
+        (list "what"
+          "where"
+          "when"
+          "why"
+          "how"
+          "who"
+          "which"
+          "is"
+          "are"
+          "was"
+          "were"
+          "do"
+          "does"
+          "did"
+          "can"
+          "could"
+          "would"
+          "will"
+          "should"))
+      ("question_words"
+        (list "can"
+          "could"
+          "does"
+          "how"
+          "is"
+          "should"
+          "what"
+          "when"
+          "where"
+          "which"
+          "who"
+          "why"
+          "would"))
+      ("role_hints"
+        (map
+          ("barrier" (list "door" "barrier"))
+          ("goal" (list "goal"))
+          ("tool" (list "key"))))
+      ("sequential_connector_regex"
+        "\\s*,?\\s*\\b(?:and\\s+then|after\\s+that|then)\\b\\s*,?\\s*")
+      ("shift_words"
+        (list "additionally"
+          "after"
+          "also"
+          "and"
+          "finally"
+          "meanwhile"
+          "moreover"
+          "next"
+          "plus"
+          "then"))
+      ("spatial_relations"
+        (map
+          ("above" "ABOVE")
+          ("adjacent to" "ADJACENT")
+          ("below" "BELOW")
+          ("beside" "NEAR")
+          ("close to" "NEAR")
+          ("contains" "CONTAINS")
+          ("inside" "INSIDE")
+          ("left of" "LEFT_OF")
+          ("near" "NEAR")
+          ("right of" "RIGHT_OF")))
+      ("target_slot_names"
+        (list "target" "target_entity" "entity" "object" "noun" "item"))
+      ("technical_terms"
+        (list "ansible"
+          "api"
+          "async"
+          "auth"
+          "backend"
+          "bug"
+          "cache"
+          "cicd"
+          "cluster"
+          "compiler"
+          "config"
+          "container"
+          "cpu"
+          "database"
+          "debugger"
+          "deploy"
+          "django"
+          "docker"
+          "endpoint"
+          "error"
+          "firebase"
+          "flutter"
+          "frontend"
+          "gpu"
+          "grafana"
+          "graphql"
+          "grpc"
+          "https"
+          "jwt"
+          "kubernetes"
+          "laravel"
+          "memory"
+          "microservice"
+          "middleware"
+          "migration"
+          "nginx"
+          "oauth"
+          "pipeline"
+          "production"
+          "prometheus"
+          "queue"
+          "react"
+          "redis"
+          "rest"
+          "runtime"
+          "schema"
+          "server"
+          "sql"
+          "ssl"
+          "terraform"
+          "thread"
+          "token"
+          "webhook"
+          "websocket"))
+      ("trailing_action_strip_regex"
+        "\\s+(?:works?|occurs?|happens?|operates?|functions?)\\s*$")
+      ("verb_capability_map"
+        (map
+          ("analyze" "code.python_ast")
+          ("assign" "agents.delegate")
+          ("browse" "web.fetch")
+          ("calculate" "math.eval")
+          ("cat" "fs.read")
+          ("check" "code.python_ast")
+          ("compose" "discourse.compose")
+          ("compute" "math.eval")
+          ("define" "knowledge.explain")
+          ("delegate" "agents.delegate")
+          ("deregister" "agents.remove")
+          ("derive" "math.discover")
+          ("describe" "knowledge.explain")
+          ("detail" "knowledge.explain")
+          ("dir" "fs.list")
+          ("discover" "math.discover")
+          ("dispatch" "agents.delegate")
+          ("display" "fs.read")
+          ("draft" "discourse.compose")
+          ("evaluate" "world.evaluate_prediction_error")
+          ("expand" "planning.expand")
+          ("explain" "knowledge.explain")
+          ("fetch" "web.fetch")
+          ("find" "fs.search")
+          ("forget" "memory.forget")
+          ("google" "web.search")
+          ("grep" "fs.search")
+          ("how" "knowledge.explain_how")
+          ("index" "knowledge.ingest")
+          ("ingest" "knowledge.ingest")
+          ("inspect" "code.python_ast")
+          ("lint" "code.python_ast")
+          ("list" "fs.list")
+          ("locate" "fs.search")
+          ("ls" "fs.list")
+          ("memorize" "memory.store")
+          ("open" "fs.read")
+          ("parse" "code.python_ast")
+          ("plan" "planning.generate_candidates")
+          ("predict" "world.predict_outcome")
+          ("print" "fs.read")
+          ("prove" "math.discover")
+          ("read" "fs.read")
+          ("recall" "memory.recall")
+          ("register" "agents.register")
+          ("remember" "memory.store")
+          ("retrieve" "memory.recall")
+          ("save" "memory.store")
+          ("search" "fs.search")
+          ("show" "fs.read")
+          ("simplify" "math.eval")
+          ("simulate" "world.predict_outcome")
+          ("solve" "math.eval")
+          ("status" "git.status")
+          ("store" "memory.store")
+          ("summarize" "knowledge.explain")
+          ("tell" "knowledge.explain")
+          ("unregister" "agents.remove")
+          ("validate" "planning.validate")
+          ("verify" "code.python_ast")
+          ("view" "fs.read")
+          ("websearch" "web.search")
+          ("why" "knowledge.explain_why")
+          ("write" "discourse.compose"))))
+    (constructions
+      (construction "en_imperative_act"
+        :id "cxn_en_act"
+        :language "en"
+        :intent-type "act"
+        :template "{action} {target} {direction?}"
+        (triggers "push"
+          "move"
+          "grab"
+          "pick up"
+          "pull"
+          "open"
+          "close"
+          "press"
+          "navigate to"
+          "go to"
+          "reach"
+          "touch")
+        (slot-constraints
+          ("target" "entity"))
+        (semantic-mapping
+          ("default_action" "act")
+          ("description_template" "Act: {action} on {target_ref}"))
+        (compiled-template
+          (assert
+            :node (map
+              ("action" "{action}")
+              ("id" "{act_id}")
+              ("node_type" "action_intent")
+              ("priority" "{priority}")
+              ("target_ref" "{target_ref}"))
+            :cost 5)
+          (execute "motor.{action}"
+            :params (("action" "{action}") ("target" "{target_ref}"))
+            :cost 50
+            :extra (("target_entity_id" "{target_ref}") ("target_ref" "{target_ref}")))))
+      (construction "en_investigate"
+        :id "cxn_en_investigate"
+        :language "en"
+        :intent-type "investigate"
+        :template "{trigger} {subject}"
+        (triggers "find why" "investigate" "analyze" "why did" "diagnose")
+        (semantic-mapping
+          ("default_action" "find_cause")
+          ("description_template" "Investigate: {subject}"))
+        (compiled-template
+          (assert
+            :node (map
+              ("description" "Investigate: {subject} ({action})")
+              ("id" "{goal_id}")
+              ("node_type" "goal")
+              ("priority" "{priority}"))
+            :cost 5)
+          (query :node-type "observation" :text-contains "{subject}" :cost 10)
+          (query :node-type "procedure" :text-contains "{action_or_subject}" :cost 10)
+          (execute world.predict_outcome
+            :params (("action" "{action}") ("goal_id" "{goal_id}") ("subject" "{subject}"))
+            :cost 100)))
+      (construction "en_plan"
+        :id "cxn_en_plan"
+        :language "en"
+        :intent-type "plan"
+        :template "{trigger} {subject}"
+        (triggers "plan" "how to" "design" "steps for")
+        (semantic-mapping
+          ("default_action" "plan_steps")
+          ("description_template" "Plan: {subject}"))
+        (compiled-template
+          (assert
+            :node (map
+              ("description" "Plan: {subject}")
+              ("id" "{goal_id}")
+              ("node_type" "goal")
+              ("priority" "{priority}"))
+            :cost 5)
+          (query :node-type "constraint" :cost 10)
+          (execute world.predict_outcome
+            :params (("action_intent" "{action}"))
+            :cost 150)))
+      (construction "en_create"
+        :id "cxn_en_create"
+        :language "en"
+        :intent-type "create"
+        :template "{trigger} {subject}"
+        (triggers "create" "build" "generate" "write" "make")
+        (semantic-mapping
+          ("default_action" "create_item")
+          ("description_template" "Create: {subject}"))
+        (compiled-template
+          (assert
+            :node (map
+              ("description" "Create: {subject}")
+              ("id" "{goal_id}")
+              ("node_type" "goal")
+              ("priority" "{priority}"))
+            :cost 5)
+          (execute world.synthesize_skills
+            :params (("action" "{action}") ("subject" "{subject}"))
+            :cost 200)))
+      (construction "en_modify"
+        :id "cxn_en_modify"
+        :language "en"
+        :intent-type "modify"
+        :template "{trigger} {subject}"
+        (triggers "modify" "change" "update" "fix")
+        (semantic-mapping
+          ("default_action" "modify_item")
+          ("description_template" "Modify: {subject}"))
+        (compiled-template
+          (query :text-contains "{subject}" :cost 10)
+          (execute world.synthesize_skills
+            :params (("action" "{action}") ("subject" "{subject}"))
+            :cost 100)))
+      (construction "en_delete"
+        :id "cxn_en_delete"
+        :language "en"
+        :intent-type "delete"
+        :template "{trigger} {subject}"
+        (triggers "remove" "delete" "clean up")
+        (semantic-mapping
+          ("default_action" "delete_item")
+          ("description_template" "Delete: {subject}"))
+        (compiled-template
+          (query :text-contains "{subject}" :cost 10)
+          (retract :node-id "{subject}" :cost 5)))
+      (construction "en_simulate"
+        :id "cxn_en_simulate"
+        :language "en"
+        :intent-type "simulate"
+        :template "{trigger} {subject}"
+        (triggers "simulate" "what if" "imagine" "try")
+        (semantic-mapping
+          ("default_action" "simulate_scenario")
+          ("description_template" "Simulate: {subject}"))
+        (compiled-template
+          (fork :branch "{branch}" :cost 20)
+          (execute world.predict_outcome
+            :params (("branch" "{branch}") ("scenario" "{subject}"))
+            :cost 200)
+          (merge :branch "{branch}" :cost 20)))
+      (construction "en_learn"
+        :id "cxn_en_learn"
+        :language "en"
+        :intent-type "learn"
+        :template "{trigger} {subject}"
+        (triggers "remember" "learn" "note")
+        (semantic-mapping
+          ("default_action" "learn_fact")
+          ("description_template" "Learn: {subject}"))
+        (compiled-template
+          (query :text-contains "{subject}" :cost 10)
+          (assert
+            :node (map
+              ("belief_type" "learned")
+              ("claim" "{subject}")
+              ("id" "{belief_id}")
+              ("node_type" "belief"))
+            :cost 5)
+          (execute world.synthesize_skills :params (("subject" "{subject}")) :cost 50)))
+      (construction "en_monitor"
+        :id "cxn_en_monitor"
+        :language "en"
+        :intent-type "monitor"
+        :template "{trigger} {subject}"
+        (triggers "watch" "alert me" "track" "monitor")
+        (semantic-mapping
+          ("default_action" "monitor_state")
+          ("description_template" "Monitor: {subject}"))
+        (compiled-template
+          (assert
+            :node (map
+              ("description" "Monitor: {subject}")
+              ("id" "{goal_id}")
+              ("node_type" "goal")
+              ("priority" "{priority}"))
+            :cost 5)
+          (wait :condition "{subject}" :timeout-ms 60000 :cost 5)))
+      (construction "en_fuzzy_hedge_eval"
+        :id "cxn_en_fuzzy_hedge"
+        :language "en"
+        :intent-type "query"
+        :template "fuzzy degree {hedge} {subject}"
+        (triggers "fuzzy degree" "membership degree" "degree of")
+        (semantic-mapping
+          ("default_action" "evaluate_fuzzy_hedge")
+          ("description_template" "Fuzzy Hedge Query: {subject}"))
+        (compiled-template
+          (execute math.fuzzy.hedge
+            :params (("degree" "{priority}") ("hedge" "{hedge}"))
+            :bind $r0
+            :cost 5)
+          (branch :when (degree-gte? $r0 0.5) :goto "fuzzy_high" :cost 2)
+          (return $r0 :cost 1)
+          (label fuzzy_high (return $r0 :cost 1))))
+      (construction "en_query"
+        :id "cxn_en_query"
+        :language "en"
+        :intent-type "query"
+        :template "{subject}"
+        (semantic-mapping
+          ("default_action" "evaluate_prompt")
+          ("description_template" "Query: {subject}"))
+        (compiled-template
+          (query :node-type "{slot.node_type?}" :text-contains "{subject?}" :cost 10)))
+      (construction "en_converse_open_channel"
+        :id "cxn_en_converse_open"
+        :language "en"
+        :intent-type "converse"
+        :template ""
+        (triggers "hello" "hi" "hey" "good morning" "good afternoon" "good evening")
+        (semantic-mapping
+          ("pragmatic_act" "open_channel")
+          ("priority" "high")
+          ("response_templates"
+            (list "Hello {speaker?}! How is your day going?"
+              "Hi {speaker?}, nice to talk with you. What is on your mind?"
+              "Hey there! Good to hear from you.")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "en_converse_check_in"
+        :id "cxn_en_converse_checkin"
+        :language "en"
+        :intent-type "converse"
+        :template ""
+        (triggers "how are you"
+          "how are you doing"
+          "how is it going"
+          "whats up"
+          "what is up")
+        (semantic-mapping
+          ("pragmatic_act" "check_in")
+          ("priority" "high")
+          ("response_templates"
+            (list "Doing well and ready to chat! How are things on your side?"
+              "Everything is running smoothly. How are you feeling today?"
+              "Pretty good! Anything interesting you want to explore or talk about?")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "en_converse_introduce_self"
+        :id "cxn_en_converse_intro"
+        :language "en"
+        :intent-type "converse"
+        :template "my name is {speaker_name}"
+        (triggers "my name is")
+        (semantic-mapping
+          ("persist_slots" (list "speaker_name"))
+          ("pragmatic_act" "introduce_self")
+          ("priority" "high")
+          ("response_templates"
+            (list "Nice to meet you, {speaker_name}! How is your day going?"
+              "Glad to meet you, {speaker_name}. What would you like to chat about?")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "en_converse_call_me"
+        :id "cxn_en_converse_callme"
+        :language "en"
+        :intent-type "converse"
+        :template "call me {speaker_name}"
+        (triggers "call me")
+        (semantic-mapping
+          ("persist_slots" (list "speaker_name"))
+          ("pragmatic_act" "introduce_self")
+          ("priority" "high")
+          ("response_templates"
+            (list "Got it, I will call you {speaker_name}. Good to talk with you!"
+              "Nice to meet you, {speaker_name}.")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "en_converse_share_experience"
+        :id "cxn_en_converse_feeling"
+        :language "en"
+        :intent-type "converse"
+        :template "i am feeling {speaker_mood}"
+        (triggers "i am feeling")
+        (semantic-mapping
+          ("persist_slots" (list "speaker_mood"))
+          ("pragmatic_act" "share_experience")
+          ("priority" "high")
+          ("response_templates"
+            (list "Thanks for sharing that you are feeling {speaker_mood}. Want to talk more about it?"
+              "I hear that you feel {speaker_mood}. What has been on your mind?")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "en_converse_gratitude"
+        :id "cxn_en_converse_gratitude"
+        :language "en"
+        :intent-type "converse"
+        :template ""
+        (triggers "thanks" "thank you" "appreciate it")
+        (semantic-mapping
+          ("pragmatic_act" "gratitude")
+          ("priority" "high")
+          ("response_templates"
+            (list "You are very welcome!"
+              "Happy to help anytime, {speaker?}."
+              "Anytime! Let me know if there is anything else.")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "en_converse_acknowledge"
+        :id "cxn_en_converse_ack"
+        :language "en"
+        :intent-type "converse"
+        :template ""
+        (triggers "okay" "ok" "got it" "sounds good" "nice" "cool")
+        (semantic-mapping
+          ("pragmatic_act" "acknowledge")
+          ("priority" "high")
+          ("response_templates"
+            (list "Sounds good! What should we look at next?"
+              "Got it — feel free to keep going whenever you are ready.")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "en_converse_close_channel"
+        :id "cxn_en_converse_close"
+        :language "en"
+        :intent-type "converse"
+        :template ""
+        (triggers "bye" "goodbye" "see you" "see you later" "good night")
+        (semantic-mapping
+          ("pragmatic_act" "close_channel")
+          ("priority" "high")
+          ("response_templates"
+            (list "Goodbye {speaker?}! Talk soon."
+              "See you later! Take care."
+              "Bye for now!")))
+        (compiled-template
+          (return :value "{response}" :cost 1)))
+      (construction "en_converse_curiosity_probe"
+        :id "cxn_en_converse_curiosity"
+        :language "en"
+        :intent-type "converse"
+        :template "{utterance}"
+        (semantic-mapping
+          ("is_fallback" true)
+          ("pragmatic_act" "curiosity_probe")
+          ("response_templates"
+            (list "I am still learning about that — could you share a little more about what you mean by \"{utterance}\"?"
+              "That sounds new to me! Tell me a bit more about \"{utterance}\" so I can understand better.")))
+        (compiled-template
+          (return :value "{response}" :cost 1))))))

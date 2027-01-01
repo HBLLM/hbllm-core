@@ -1,0 +1,184 @@
+version: "1.0.0"
+authority: "docs/architecture/priors.md"
+description: >-
+  Layer-1 language-agnostic articulatory-acoustic manner priors (en/si/ta and any
+  spoken human language). Zero vocabulary lists or pretrained neural weights: defines
+  universal cochlear-articulatory prototypes for bottom-up speech symbol discovery.
+
+concepts:
+  - id: phon_silence
+    label: silence_pause
+    domain: phonetic_priors
+    definition: Low-energy inter-word or inter-syllabic silence pause.
+    confidence: 0.99
+    properties:
+      articulatory_class: silence
+      articulatory_prototype:
+        low_ratio: 0.40
+        mid_ratio: 0.35
+        high_ratio: 0.25
+        zcr: 0.05
+        flatness: 0.55
+        flux: 0.02
+        rel_rms: 0.02
+
+  - id: phon_vowel_open
+    label: vowel_open
+    domain: phonetic_priors
+    definition: Voiced open vocal-tract vowel with strong low-mid formant energy and low flatness.
+    confidence: 0.98
+    properties:
+      articulatory_class: vowel_open
+      script_examples:
+        en: "a"
+        si: "අ / ආ"
+        ta: "அ / ஆ"
+      articulatory_prototype:
+        low_ratio: 0.62
+        mid_ratio: 0.32
+        high_ratio: 0.06
+        zcr: 0.06
+        flatness: 0.05
+        flux: 0.08
+        rel_rms: 0.80
+
+  - id: phon_vowel_front
+    label: vowel_front
+    domain: phonetic_priors
+    definition: Voiced front vowel with elevated F2 mid-band resonance.
+    confidence: 0.97
+    properties:
+      articulatory_class: vowel_front
+      script_examples:
+        en: "i / e"
+        si: "ඉ / එ"
+        ta: "இ / எ"
+      articulatory_prototype:
+        low_ratio: 0.38
+        mid_ratio: 0.50
+        high_ratio: 0.12
+        zcr: 0.10
+        flatness: 0.07
+        flux: 0.09
+        rel_rms: 0.72
+
+  - id: phon_vowel_back
+    label: vowel_back
+    domain: phonetic_priors
+    definition: Voiced rounded back vowel dominated by low-frequency F1/F2 formants.
+    confidence: 0.97
+    properties:
+      articulatory_class: vowel_back
+      script_examples:
+        en: "o / u"
+        si: "ඔ / උ"
+        ta: "ஒ / உ"
+      articulatory_prototype:
+        low_ratio: 0.80
+        mid_ratio: 0.16
+        high_ratio: 0.04
+        zcr: 0.04
+        flatness: 0.04
+        flux: 0.07
+        rel_rms: 0.68
+
+  - id: phon_nasal
+    label: nasal_murmur
+    domain: phonetic_priors
+    definition: Voiced nasal murmur with dominant low-frequency pole and damped upper harmonics.
+    confidence: 0.96
+    properties:
+      articulatory_class: nasal
+      script_examples:
+        en: "m / n / ng"
+        si: "ම / න / ං"
+        ta: "ம / ந / ன / ண"
+      articulatory_prototype:
+        low_ratio: 0.86
+        mid_ratio: 0.11
+        high_ratio: 0.03
+        zcr: 0.03
+        flatness: 0.05
+        flux: 0.05
+        rel_rms: 0.42
+
+  - id: phon_fricative_sibilant
+    label: fricative_sibilant
+    domain: phonetic_priors
+    definition: Unvoiced high-frequency turbulent sibilant with elevated ZCR and high-band ratio.
+    confidence: 0.98
+    properties:
+      articulatory_class: fricative_sibilant
+      script_examples:
+        en: "s / sh / ch / z"
+        si: "ස / ශ / ෂ"
+        ta: "ச / ஸ / ஷ"
+      articulatory_prototype:
+        low_ratio: 0.06
+        mid_ratio: 0.22
+        high_ratio: 0.72
+        zcr: 0.38
+        flatness: 0.48
+        flux: 0.18
+        rel_rms: 0.30
+
+  - id: phon_fricative_soft
+    label: fricative_soft
+    domain: phonetic_priors
+    definition: Diffuse broadband unvoiced fricative or aspirate spread across mid-high bands.
+    confidence: 0.95
+    properties:
+      articulatory_class: fricative_soft
+      script_examples:
+        en: "f / v / th / h"
+        si: "හ / ෆ"
+        ta: "ஹ / ஃ"
+      articulatory_prototype:
+        low_ratio: 0.16
+        mid_ratio: 0.44
+        high_ratio: 0.40
+        zcr: 0.26
+        flatness: 0.52
+        flux: 0.15
+        rel_rms: 0.22
+
+  - id: phon_plosive_burst
+    label: plosive_burst
+    domain: phonetic_priors
+    definition: Rapid transient release burst following oral closure with high spectral flux.
+    confidence: 0.96
+    properties:
+      articulatory_class: plosive_burst
+      script_examples:
+        en: "p / b / t / d / k / g"
+        si: "ක / ට / ත / ප"
+        ta: "க / ட / த / ப"
+      articulatory_prototype:
+        low_ratio: 0.22
+        mid_ratio: 0.42
+        high_ratio: 0.36
+        zcr: 0.22
+        flatness: 0.35
+        flux: 0.42
+        rel_rms: 0.36
+
+  - id: phon_liquid_glide
+    label: liquid_glide
+    domain: phonetic_priors
+    definition: Smoothly transitioning voiced approximant / lateral glide bridging consonant and vowel.
+    confidence: 0.95
+    properties:
+      articulatory_class: liquid_glide
+      script_examples:
+        en: "l / r / w / y"
+        si: "ල / ර / ව / ය"
+        ta: "ல / ர / வ / ய"
+      articulatory_prototype:
+        low_ratio: 0.56
+        mid_ratio: 0.34
+        high_ratio: 0.10
+        zcr: 0.08
+        flatness: 0.10
+        flux: 0.20
+        rel_rms: 0.52
+

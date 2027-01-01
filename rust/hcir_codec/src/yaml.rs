@@ -453,6 +453,80 @@ impl<'a> BlockParser<'a> {
         }
     }
 
+    fn parse_sequence_item(
+        &mut self,
+        rest: &str,
+        item_indent: usize,
+        ln: usize,
+        depth: usize,
+    ) -> Result<HcirValue, ParseError> {
+        if depth > self.limits.max_depth {
+            return Err(ParseError::new(
+                format!("YAML depth exceeds max_depth={}", self.limits.max_depth),
+                ln,
+                item_indent + 1,
+            ));
+        }
+        if rest.is_empty() {
+            if self.pos < self.lines.len() && self.lines[self.pos].1 > item_indent {
+                let child_ind = self.lines[self.pos].1;
+                self.parse_block(child_ind, depth)
+            } else {
+                Ok(HcirValue::Nil)
+            }
+        } else if rest == "-" || rest.starts_with("- ") {
+            // Nested compact block sequence (`- - a\n    - b`).
+            self.bump(ln)?;
+            let inner_rest = if rest == "-" {
+                ""
+            } else {
+                rest[2..].trim_start()
+            };
+            let inner_indent = item_indent + (rest.len() - inner_rest.len());
+            let mut inner =
+                vec![self.parse_sequence_item(inner_rest, inner_indent, ln, depth + 1)?];
+            if self.pos < self.lines.len() && self.lines[self.pos].1 == item_indent {
+                if let HcirValue::List(more) = self.parse_sequence(item_indent, depth)? {
+                    inner.extend(more);
+                }
+            }
+            Ok(HcirValue::List(inner))
+        } else if let Some((k_raw, v_raw)) = split_mapping_kv(rest) {
+            // Inline mapping entry starting on the sequence dash line (`- id: sp_1`).
+            let mut map = BTreeMap::new();
+            let key = parse_key_string(k_raw, ln)?;
+            let val = self.parse_kv_value(v_raw, item_indent, ln, depth)?;
+            map.insert(key, val);
+            while self.pos < self.lines.len() && self.lines[self.pos].1 == item_indent {
+                let (mln, _, mtxt) = self.lines[self.pos];
+                if mtxt == "-" || mtxt.starts_with("- ") {
+                    break;
+                }
+                let Some((mk_raw, mv_raw)) = split_mapping_kv(mtxt) else {
+                    return Err(ParseError::new(
+                        format!("expected mapping entry in sequence item: {mtxt:?}"),
+                        mln,
+                        item_indent + 1,
+                    ));
+                };
+                self.pos += 1;
+                let mk = parse_key_string(mk_raw, mln)?;
+                if map.contains_key(&mk) {
+                    return Err(ParseError::new(
+                        format!("duplicate YAML mapping key: {mk:?}"),
+                        mln,
+                        item_indent + 1,
+                    ));
+                }
+                let mv = self.parse_kv_value(mv_raw, item_indent, mln, depth)?;
+                map.insert(mk, mv);
+            }
+            Ok(HcirValue::Map(map))
+        } else {
+            self.parse_scalar_or_flow(rest, ln, depth)
+        }
+    }
+
     fn parse_sequence(&mut self, indent: usize, depth: usize) -> Result<HcirValue, ParseError> {
         let mut items = Vec::new();
         while self.pos < self.lines.len() {
@@ -477,48 +551,8 @@ impl<'a> BlockParser<'a> {
             } else {
                 txt[2..].trim_start()
             };
-            if rest.is_empty() {
-                if self.pos < self.lines.len() && self.lines[self.pos].1 > indent {
-                    let child_ind = self.lines[self.pos].1;
-                    items.push(self.parse_block(child_ind, depth + 1)?);
-                } else {
-                    items.push(HcirValue::Nil);
-                }
-            } else if let Some((k_raw, v_raw)) = split_mapping_kv(rest) {
-                // Inline mapping entry starting on the sequence dash line (`- id: sp_1`).
-                let item_indent = indent + (txt.len() - txt[2..].trim_start().len());
-                let mut map = BTreeMap::new();
-                let key = parse_key_string(k_raw, ln)?;
-                let val = self.parse_kv_value(v_raw, item_indent, ln, depth + 1)?;
-                map.insert(key, val);
-                while self.pos < self.lines.len() && self.lines[self.pos].1 == item_indent {
-                    let (mln, _, mtxt) = self.lines[self.pos];
-                    if mtxt == "-" || mtxt.starts_with("- ") {
-                        break;
-                    }
-                    let Some((mk_raw, mv_raw)) = split_mapping_kv(mtxt) else {
-                        return Err(ParseError::new(
-                            format!("expected mapping entry in sequence item: {mtxt:?}"),
-                            mln,
-                            item_indent + 1,
-                        ));
-                    };
-                    self.pos += 1;
-                    let mk = parse_key_string(mk_raw, mln)?;
-                    if map.contains_key(&mk) {
-                        return Err(ParseError::new(
-                            format!("duplicate YAML mapping key: {mk:?}"),
-                            mln,
-                            item_indent + 1,
-                        ));
-                    }
-                    let mv = self.parse_kv_value(mv_raw, item_indent, mln, depth + 1)?;
-                    map.insert(mk, mv);
-                }
-                items.push(HcirValue::Map(map));
-            } else {
-                items.push(self.parse_scalar_or_flow(rest, ln, depth + 1)?);
-            }
+            let item_indent = indent + (txt.len() - rest.len());
+            items.push(self.parse_sequence_item(rest, item_indent, ln, depth + 1)?);
         }
         Ok(HcirValue::List(items))
     }
