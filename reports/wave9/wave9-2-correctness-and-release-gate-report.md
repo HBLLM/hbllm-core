@@ -67,7 +67,7 @@ Files: `rust/hcir_cognition/src/hand_eye.rs`, `rust/hcir_cognition/src/lib.rs`, 
 
 - **Rust production code (`rust/`):** **Zero** live outbound HTTP/TLS client exists (`server.rs` is an inbound HTTP server with shutdown self-wakeup; `main.rs` is local `health-probe` CLI). No new speculative live client was added.
 - **Reusable Rust boundary added (`rust/hcir_node/src/network_core.rs`):** Added `AuthorizedConnectTarget::{socket_addr, tls_server_name, host_header}`, `PinnedOutboundTransport` trait (requiring `&AuthorizedConnectTarget` — never a raw URL — and documenting zero secondary DNS lookups, SNI/Host preservation, streaming response-size ceilings, and redirect return), and `execute_pinned_request` loop enforcing hop-by-hop re-authorization, downgrade blocking, loop detection, hop limit, and payload size. Tested with injected mock transport and mock DNS resolver in `federation_and_ssrf_security.rs` (`VERIFIED` as policy/interface boundary; live TLS/HTTP transport integration remains `IMPLEMENTED_NOT_VERIFIED` / pending).
-- **Legacy Python outbound HTTP clients found in `hbllm/` (`PARTIAL` — not routed through Rust `OutboundHttpPolicy`):**
+- **Legacy Python outbound HTTP clients found in `hbllm/` (`PARTIAL` — not routed through Rust `OutboundHttpPolicy`):** See [python-ssrf-migration-plan.md](python-ssrf-migration-plan.md) for the full risk-ranked inventory and phased migration plan:
   - `hbllm/actions/browser_node.py` (`requests.post`, `requests.get`)
   - `hbllm/perception/audio_in_node.py` (`httpx.AsyncClient`)
   - `hbllm/perception/providers/moonshine_speech_provider.py` (`httpx.AsyncClient`)
