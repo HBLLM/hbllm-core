@@ -55,16 +55,22 @@ fn all_five_declarative_language_profiles_load_validate_and_expose_typology() {
 #[test]
 fn template_placeholder_validation_and_safe_rendering() {
     assert!(ALLOWED_TEMPLATE_PLACEHOLDERS.contains(&"theme"));
-    let mut bad = RealizationTemplates::default();
-    bad.location_known = "{theme} is {forbidden_exec}.".into();
+    let bad = RealizationTemplates {
+        location_known: "{theme} is {forbidden_exec}.".into(),
+        ..Default::default()
+    };
     assert!(bad.validate().is_err(), "unknown placeholder must fail");
 
-    let mut unclosed = RealizationTemplates::default();
-    unclosed.definition_template = "{subject is {definition}".into();
+    let unclosed = RealizationTemplates {
+        definition_template: "{subject is {definition}".into(),
+        ..Default::default()
+    };
     assert!(unclosed.validate().is_err(), "unclosed brace must fail");
 
-    let mut stray_close = RealizationTemplates::default();
-    stray_close.command_receipt = "Done}".into();
+    let stray_close = RealizationTemplates {
+        command_receipt: "Done}".into(),
+        ..Default::default()
+    };
     assert!(
         stray_close.validate().is_err(),
         "unmatched close brace must fail"
@@ -87,8 +93,10 @@ fn template_placeholder_validation_and_safe_rendering() {
     assert!(en.templates.render("nonexistent_tpl", &[]).is_err());
 
     // Escaped literal braces must validate cleanly and emit single braces.
-    let mut escaped = RealizationTemplates::default();
-    escaped.command_receipt = "{{ok}}".into();
+    let escaped = RealizationTemplates {
+        command_receipt: "{{ok}}".into(),
+        ..Default::default()
+    };
     assert!(escaped.validate().is_ok());
     assert_eq!(escaped.render("command_receipt", &[]).unwrap(), "{ok}");
 }

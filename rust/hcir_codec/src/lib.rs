@@ -10,6 +10,7 @@ pub mod hcir_ir;
 pub mod package;
 pub mod profile_doc;
 pub mod seed;
+pub mod skill_md;
 pub mod text;
 pub mod uscr;
 pub mod value;
@@ -40,6 +41,7 @@ pub use profile_doc::{
     ALLOWED_TEMPLATE_PLACEHOLDERS, MAX_PROFILE_JSON_BYTES,
 };
 pub use seed::{validate_seed_bundle, SeedSummary};
+pub use skill_md::{ParsedSkill, SkillParser};
 pub use text::{
     detect_unicode_script_name, is_allowed_direct_transition, is_combining_mark,
     lower_to_meaning_ir, lower_with_lexicon, normalize_language_tag,

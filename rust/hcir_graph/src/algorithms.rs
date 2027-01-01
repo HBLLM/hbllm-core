@@ -814,6 +814,1179 @@ pub fn compute_transitive_closure_pairs(
     closure.into_iter().collect()
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// Pure-Rust General Graph Algorithms (parity with hbllm/hcir/algorithms/*.py)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Shortest unweighted directed path via BFS up to `max_depth` hops.
+pub fn bfs_shortest_path(
+    edges: &[(String, String)],
+    start: &str,
+    end: &str,
+    max_depth: usize,
+) -> Vec<String> {
+    if start == end {
+        return vec![start.to_string()];
+    }
+    let mut adj: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (u, v) in edges {
+        adj.entry(u.as_str()).or_default().insert(v.as_str());
+    }
+    let mut queue: VecDeque<(&str, Vec<String>, usize)> = VecDeque::new();
+    let mut visited: HashSet<&str> = HashSet::new();
+    queue.push_back((start, vec![start.to_string()], 0));
+    visited.insert(start);
+
+    while let Some((curr, path, depth)) = queue.pop_front() {
+        if depth >= max_depth {
+            continue;
+        }
+        if let Some(nbrs) = adj.get(curr) {
+            for &nbr in nbrs {
+                if nbr == end {
+                    let mut out = path;
+                    out.push(nbr.to_string());
+                    return out;
+                }
+                if visited.insert(nbr) {
+                    let mut next_path = path.clone();
+                    next_path.push(nbr.to_string());
+                    queue.push_back((nbr, next_path, depth + 1));
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Single-source shortest paths result `(distances, predecessors)`.
+pub type DijkstraResult = (BTreeMap<String, f64>, BTreeMap<String, String>);
+
+/// Condensed SCC metagraph `(scc_id -> members, directed_edges)`.
+pub type SccCondensation = (BTreeMap<usize, BTreeSet<String>>, Vec<(usize, usize)>);
+
+/// Single-source shortest paths via Dijkstra's algorithm.
+/// Rejects negative or non-finite edge weights cleanly.
+pub fn dijkstra_shortest_paths(
+    weighted_edges: &[(String, String, f64)],
+    start: &str,
+    end: Option<&str>,
+) -> Result<DijkstraResult, String> {
+    let mut adj: BTreeMap<&str, Vec<(&str, f64)>> = BTreeMap::new();
+    for (u, v, w) in weighted_edges {
+        if !w.is_finite() || *w < 0.0 {
+            return Err(format!("invalid edge weight {w} for ({u}, {v})"));
+        }
+        adj.entry(u.as_str()).or_default().push((v.as_str(), *w));
+    }
+
+    let mut dist: BTreeMap<String, f64> = BTreeMap::new();
+    let mut prev: BTreeMap<String, String> = BTreeMap::new();
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut heap = BinaryHeap::new();
+    dist.insert(start.to_string(), 0.0);
+    heap.push(WeightedNode {
+        dist: 0.0,
+        id: start,
+    });
+
+    while let Some(cur) = heap.pop() {
+        if !visited.insert(cur.id) {
+            continue;
+        }
+        if end == Some(cur.id) {
+            break;
+        }
+        if let Some(nbrs) = adj.get(cur.id) {
+            for &(nxt, w) in nbrs {
+                if visited.contains(nxt) {
+                    continue;
+                }
+                let nd = cur.dist + w;
+                let improve = dist.get(nxt).is_none_or(|&old| nd < old);
+                if improve {
+                    dist.insert(nxt.to_string(), nd);
+                    prev.insert(nxt.to_string(), cur.id.to_string());
+                    heap.push(WeightedNode { dist: nd, id: nxt });
+                }
+            }
+        }
+    }
+    Ok((dist, prev))
+}
+
+/// All-pairs shortest path distances and reconstructed paths via repeated Dijkstra.
+#[allow(clippy::type_complexity)]
+pub fn all_pairs_shortest_paths(
+    nodes: &[String],
+    weighted_edges: &[(String, String, f64)],
+) -> Result<
+    (
+        BTreeMap<(String, String), f64>,
+        BTreeMap<(String, String), Vec<String>>,
+    ),
+    String,
+> {
+    let mut node_set: BTreeSet<String> = nodes.iter().cloned().collect();
+    for (u, v, _) in weighted_edges {
+        node_set.insert(u.clone());
+        node_set.insert(v.clone());
+    }
+    let ordered: Vec<String> = node_set.into_iter().collect();
+    let mut distances = BTreeMap::new();
+    let mut paths = BTreeMap::new();
+
+    for u in &ordered {
+        let (dist_u, prev_u) = dijkstra_shortest_paths(weighted_edges, u, None)?;
+        for v in &ordered {
+            if u == v {
+                distances.insert((u.clone(), v.clone()), 0.0);
+                paths.insert((u.clone(), v.clone()), vec![u.clone()]);
+            } else if let Some(&d) = dist_u.get(v) {
+                distances.insert((u.clone(), v.clone()), d);
+                let mut p = Vec::new();
+                let mut seen = HashSet::new();
+                let mut curr = Some(v.as_str());
+                while let Some(c) = curr {
+                    if c == u.as_str() {
+                        p.push(u.clone());
+                        break;
+                    }
+                    if !seen.insert(c) {
+                        break;
+                    }
+                    p.push(c.to_string());
+                    curr = prev_u.get(c).map(String::as_str);
+                }
+                if p.last().map(String::as_str) == Some(u.as_str()) {
+                    p.reverse();
+                    paths.insert((u.clone(), v.clone()), p);
+                } else {
+                    paths.insert((u.clone(), v.clone()), Vec::new());
+                }
+            } else {
+                distances.insert((u.clone(), v.clone()), f64::INFINITY);
+                paths.insert((u.clone(), v.clone()), Vec::new());
+            }
+        }
+    }
+    Ok((distances, paths))
+}
+
+/// Radius and diameter based on node eccentricities over finite reachable pairs.
+pub fn graph_radius_and_diameter(
+    nodes: &[String],
+    weighted_edges: &[(String, String, f64)],
+) -> Result<(f64, f64), String> {
+    let (apsp, _) = all_pairs_shortest_paths(nodes, weighted_edges)?;
+    let mut node_set = BTreeSet::new();
+    for (u, v) in apsp.keys() {
+        node_set.insert(u.as_str());
+        node_set.insert(v.as_str());
+    }
+    if node_set.len() <= 1 {
+        return Ok((0.0, 0.0));
+    }
+    let mut eccentricities = Vec::new();
+    for u in node_set {
+        let mut max_d = 0.0_f64;
+        let mut any = false;
+        for ((src, tgt), &d) in &apsp {
+            if src == u && tgt != u && d.is_finite() {
+                any = true;
+                if d > max_d {
+                    max_d = d;
+                }
+            }
+        }
+        if any {
+            eccentricities.push(max_d);
+        }
+    }
+    if eccentricities.is_empty() {
+        return Ok((0.0, 0.0));
+    }
+    let radius = eccentricities.iter().copied().fold(f64::INFINITY, f64::min);
+    let diameter = eccentricities
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    Ok((radius, diameter))
+}
+
+/// Kahn's topological sort with deterministic sorted ordering.
+pub fn topological_sort_kahn(nodes: &[String], edges: &[(String, String)]) -> Vec<String> {
+    let all_ids: BTreeSet<&str> = nodes.iter().map(String::as_str).collect();
+    if all_ids.is_empty() {
+        return Vec::new();
+    }
+    let mut in_deg: BTreeMap<&str, usize> = all_ids.iter().map(|&id| (id, 0)).collect();
+    let mut adj: BTreeMap<&str, Vec<&str>> = all_ids.iter().map(|&id| (id, Vec::new())).collect();
+    for (u, v) in edges {
+        if all_ids.contains(u.as_str()) && all_ids.contains(v.as_str()) {
+            adj.get_mut(u.as_str()).unwrap().push(v.as_str());
+            *in_deg.get_mut(v.as_str()).unwrap() += 1;
+        }
+    }
+    for nbrs in adj.values_mut() {
+        nbrs.sort_unstable();
+    }
+    let mut queue: VecDeque<&str> = all_ids
+        .iter()
+        .copied()
+        .filter(|&id| in_deg[id] == 0)
+        .collect();
+    let mut order = Vec::with_capacity(all_ids.len());
+    while let Some(curr) = queue.pop_front() {
+        order.push(curr.to_string());
+        for &nxt in &adj[curr] {
+            let d = in_deg.get_mut(nxt).unwrap();
+            *d -= 1;
+            if *d == 0 {
+                queue.push_back(nxt);
+            }
+        }
+    }
+    order
+}
+
+/// Weakly connected components of a general graph (deterministic sorted output).
+pub fn connected_components_graph(
+    nodes: &[String],
+    edges: &[(String, String)],
+) -> Vec<Vec<String>> {
+    let mut all_ids: BTreeSet<&str> = nodes.iter().map(String::as_str).collect();
+    let mut adj: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (u, v) in edges {
+        all_ids.insert(u.as_str());
+        all_ids.insert(v.as_str());
+        adj.entry(u.as_str()).or_default().insert(v.as_str());
+        adj.entry(v.as_str()).or_default().insert(u.as_str());
+    }
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut comps = Vec::new();
+    for &start in &all_ids {
+        if !visited.insert(start) {
+            continue;
+        }
+        let mut comp = vec![start.to_string()];
+        let mut q = VecDeque::from([start]);
+        while let Some(curr) = q.pop_front() {
+            if let Some(nbrs) = adj.get(curr) {
+                for &n in nbrs {
+                    if visited.insert(n) {
+                        comp.push(n.to_string());
+                        q.push_back(n);
+                    }
+                }
+            }
+        }
+        comp.sort();
+        comps.push(comp);
+    }
+    comps
+}
+
+/// Iterative Tarjan algorithm for articulation points (cut vertices) and bridges (cut edges)
+/// on the undirected projection of `(nodes, edges)`.
+pub fn articulation_points_and_bridges(
+    nodes: &[String],
+    edges: &[(String, String)],
+) -> (BTreeSet<String>, Vec<(String, String)>) {
+    let mut all_ids: BTreeSet<String> = nodes.iter().cloned().collect();
+    for (u, v) in edges {
+        all_ids.insert(u.clone());
+        all_ids.insert(v.clone());
+    }
+    let ordered: Vec<String> = all_ids.into_iter().collect();
+    let n = ordered.len();
+    let idx_of: HashMap<&str, usize> = ordered
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.as_str(), i))
+        .collect();
+    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    for (u, v) in edges {
+        if u == v {
+            continue;
+        }
+        let ui = idx_of[u.as_str()];
+        let vi = idx_of[v.as_str()];
+        adj[ui].insert(vi);
+        adj[vi].insert(ui);
+    }
+    let adj_vec: Vec<Vec<usize>> = adj.into_iter().map(|s| s.into_iter().collect()).collect();
+
+    let mut tin = vec![0usize; n];
+    let mut low = vec![0usize; n];
+    let mut visited = vec![false; n];
+    let mut timer = 0usize;
+    let mut art_points: BTreeSet<String> = BTreeSet::new();
+    let mut bridges: Vec<(String, String)> = Vec::new();
+
+    for root in 0..n {
+        if visited[root] {
+            continue;
+        }
+        visited[root] = true;
+        timer += 1;
+        tin[root] = timer;
+        low[root] = timer;
+        let mut stack: Vec<(usize, Option<usize>, usize, usize)> = vec![(root, None, 0, 0)];
+
+        while let Some((u, parent, ni, children)) = stack.last_mut() {
+            let u = *u;
+            let parent = *parent;
+            if *ni < adj_vec[u].len() {
+                let v = adj_vec[u][*ni];
+                *ni += 1;
+                if Some(v) == parent {
+                    continue;
+                }
+                if visited[v] {
+                    low[u] = low[u].min(tin[v]);
+                } else {
+                    *children += 1;
+                    visited[v] = true;
+                    timer += 1;
+                    tin[v] = timer;
+                    low[v] = timer;
+                    stack.push((v, Some(u), 0, 0));
+                }
+            } else {
+                let child_count = *children;
+                stack.pop();
+                if let Some(p) = parent {
+                    low[p] = low[p].min(low[u]);
+                    if low[u] >= tin[p] && stack.last().is_some_and(|f| f.1.is_some()) {
+                        art_points.insert(ordered[p].clone());
+                    }
+                    if low[u] > tin[p] {
+                        bridges.push((ordered[p].clone(), ordered[u].clone()));
+                    }
+                } else if child_count > 1 {
+                    art_points.insert(ordered[u].clone());
+                }
+            }
+        }
+    }
+    bridges.sort();
+    (art_points, bridges)
+}
+
+/// True iff the graph is connected with `>= 2` nodes and has zero articulation points and bridges.
+pub fn is_biconnected(nodes: &[String], edges: &[(String, String)]) -> bool {
+    let comps = connected_components_graph(nodes, edges);
+    if comps.len() != 1 || comps[0].len() < 2 {
+        return false;
+    }
+    let (art, bridges) = articulation_points_and_bridges(nodes, edges);
+    art.is_empty() && bridges.is_empty()
+}
+
+/// Iterative Tarjan Strongly Connected Components (sorted deterministically).
+pub fn strongly_connected_components(
+    nodes: &[String],
+    edges: &[(String, String)],
+) -> Vec<BTreeSet<String>> {
+    let mut all_ids: BTreeSet<String> = nodes.iter().cloned().collect();
+    for (u, v) in edges {
+        all_ids.insert(u.clone());
+        all_ids.insert(v.clone());
+    }
+    let ordered: Vec<String> = all_ids.into_iter().collect();
+    let n = ordered.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let idx_of: HashMap<&str, usize> = ordered
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.as_str(), i))
+        .collect();
+    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    for (u, v) in edges {
+        if u != v {
+            adj[idx_of[u.as_str()]].insert(idx_of[v.as_str()]);
+        }
+    }
+    let adj_vec: Vec<Vec<usize>> = adj.into_iter().map(|s| s.into_iter().collect()).collect();
+
+    let mut next_index = 0usize;
+    let mut indices: Vec<Option<usize>> = vec![None; n];
+    let mut lowlink = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut t_stack = Vec::new();
+    let mut sccs: Vec<BTreeSet<String>> = Vec::new();
+
+    for start in 0..n {
+        if indices[start].is_some() {
+            continue;
+        }
+        indices[start] = Some(next_index);
+        lowlink[start] = next_index;
+        next_index += 1;
+        t_stack.push(start);
+        on_stack[start] = true;
+        let mut call_stack = vec![(start, 0usize)];
+        while let Some((v, ni)) = call_stack.last_mut() {
+            let v = *v;
+            if *ni < adj_vec[v].len() {
+                let w = adj_vec[v][*ni];
+                *ni += 1;
+                if indices[w].is_none() {
+                    indices[w] = Some(next_index);
+                    lowlink[w] = next_index;
+                    next_index += 1;
+                    t_stack.push(w);
+                    on_stack[w] = true;
+                    call_stack.push((w, 0));
+                } else if on_stack[w] {
+                    lowlink[v] = lowlink[v].min(indices[w].unwrap());
+                }
+            } else {
+                call_stack.pop();
+                if let Some(&(p, _)) = call_stack.last() {
+                    lowlink[p] = lowlink[p].min(lowlink[v]);
+                }
+                if lowlink[v] == indices[v].unwrap() {
+                    let mut comp = BTreeSet::new();
+                    while let Some(w) = t_stack.pop() {
+                        on_stack[w] = false;
+                        comp.insert(ordered[w].clone());
+                        if w == v {
+                            break;
+                        }
+                    }
+                    sccs.push(comp);
+                }
+            }
+        }
+    }
+    sccs.sort_by(|a, b| a.iter().next().cmp(&b.iter().next()));
+    sccs
+}
+
+/// Condense SCCs into an acyclic metagraph `(scc_map, metagraph_edges)`.
+pub fn condense_scc_metagraph(nodes: &[String], edges: &[(String, String)]) -> SccCondensation {
+    let sccs = strongly_connected_components(nodes, edges);
+    let mut node_to_scc: HashMap<&str, usize> = HashMap::new();
+    let mut scc_map = BTreeMap::new();
+    for (id, comp) in sccs.into_iter().enumerate() {
+        scc_map.insert(id, comp);
+    }
+    for (&id, comp) in &scc_map {
+        for n in comp {
+            node_to_scc.insert(n.as_str(), id);
+        }
+    }
+    let mut meta_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for (u, v) in edges {
+        if let (Some(&su), Some(&sv)) = (node_to_scc.get(u.as_str()), node_to_scc.get(v.as_str())) {
+            if su != sv {
+                meta_edges.insert((su, sv));
+            }
+        }
+    }
+    (scc_map, meta_edges.into_iter().collect())
+}
+
+/// Maximum flow from `source` to `sink` using Edmonds-Karp (BFS augmenting paths).
+#[allow(clippy::type_complexity)]
+pub fn edmonds_karp_max_flow(
+    weighted_edges: &[(String, String, f64)],
+    source: &str,
+    sink: &str,
+) -> Result<(f64, BTreeMap<(String, String), f64>), String> {
+    if source == sink {
+        return Ok((0.0, BTreeMap::new()));
+    }
+    let mut cap: BTreeMap<(String, String), f64> = BTreeMap::new();
+    let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (u, v, c) in weighted_edges {
+        if !c.is_finite() || *c < 0.0 {
+            return Err(format!("invalid capacity {c} for ({u}, {v})"));
+        }
+        *cap.entry((u.clone(), v.clone())).or_insert(0.0) += *c;
+        cap.entry((v.clone(), u.clone())).or_insert(0.0);
+        adj.entry(u.clone()).or_default().insert(v.clone());
+        adj.entry(v.clone()).or_default().insert(u.clone());
+    }
+    let mut flow: BTreeMap<(String, String), f64> = cap.keys().map(|k| (k.clone(), 0.0)).collect();
+    let mut max_flow = 0.0_f64;
+
+    loop {
+        let mut parent: HashMap<String, Option<String>> = HashMap::new();
+        parent.insert(source.to_string(), None);
+        let mut q = VecDeque::from([source.to_string()]);
+        while let Some(u) = q.pop_front() {
+            if parent.contains_key(sink) {
+                break;
+            }
+            if let Some(nbrs) = adj.get(&u) {
+                for v in nbrs {
+                    let residual = cap.get(&(u.clone(), v.clone())).copied().unwrap_or(0.0)
+                        - flow.get(&(u.clone(), v.clone())).copied().unwrap_or(0.0);
+                    if residual > 1e-9 && !parent.contains_key(v) {
+                        parent.insert(v.clone(), Some(u.clone()));
+                        q.push_back(v.clone());
+                    }
+                }
+            }
+        }
+        if !parent.contains_key(sink) {
+            break;
+        }
+        let mut path_flow = f64::INFINITY;
+        let mut curr = sink.to_string();
+        while curr != source {
+            let prev = parent[&curr].clone().unwrap();
+            let res = cap[&(prev.clone(), curr.clone())] - flow[&(prev.clone(), curr.clone())];
+            path_flow = path_flow.min(res);
+            curr = prev;
+        }
+        curr = sink.to_string();
+        while curr != source {
+            let prev = parent[&curr].clone().unwrap();
+            *flow.entry((prev.clone(), curr.clone())).or_insert(0.0) += path_flow;
+            *flow.entry((curr.clone(), prev.clone())).or_insert(0.0) -= path_flow;
+            curr = prev;
+        }
+        max_flow += path_flow;
+    }
+    Ok((max_flow, flow))
+}
+
+/// Minimum s-t cut partitioning nodes into `(S, T, cut_value)`.
+pub fn min_st_cut(
+    weighted_edges: &[(String, String, f64)],
+    source: &str,
+    sink: &str,
+) -> Result<(BTreeSet<String>, BTreeSet<String>, f64), String> {
+    let (max_f, flow) = edmonds_karp_max_flow(weighted_edges, source, sink)?;
+    let mut cap: BTreeMap<(String, String), f64> = BTreeMap::new();
+    let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut all_nodes: BTreeSet<String> = BTreeSet::new();
+    for (u, v, c) in weighted_edges {
+        all_nodes.insert(u.clone());
+        all_nodes.insert(v.clone());
+        *cap.entry((u.clone(), v.clone())).or_insert(0.0) += *c;
+        cap.entry((v.clone(), u.clone())).or_insert(0.0);
+        adj.entry(u.clone()).or_default().insert(v.clone());
+        adj.entry(v.clone()).or_default().insert(u.clone());
+    }
+    let mut s_set = BTreeSet::from([source.to_string()]);
+    let mut q = VecDeque::from([source.to_string()]);
+    while let Some(u) = q.pop_front() {
+        if let Some(nbrs) = adj.get(&u) {
+            for v in nbrs {
+                let residual = cap.get(&(u.clone(), v.clone())).copied().unwrap_or(0.0)
+                    - flow.get(&(u.clone(), v.clone())).copied().unwrap_or(0.0);
+                if residual > 1e-9 && s_set.insert(v.clone()) {
+                    q.push_back(v.clone());
+                }
+            }
+        }
+    }
+    let t_set: BTreeSet<String> = all_nodes.difference(&s_set).cloned().collect();
+    Ok((s_set, t_set, max_f))
+}
+
+/// Combined max-flow and minimum s-t cut edge set.
+#[allow(clippy::type_complexity)]
+pub fn max_flow_min_cut(
+    weighted_edges: &[(String, String, f64)],
+    source: &str,
+    sink: &str,
+) -> Result<
+    (
+        f64,
+        Vec<(String, String)>,
+        BTreeSet<String>,
+        BTreeSet<String>,
+    ),
+    String,
+> {
+    let (s_cut, t_cut, max_f) = min_st_cut(weighted_edges, source, sink)?;
+    let mut cut_edges = Vec::new();
+    for (u, v, _) in weighted_edges {
+        if s_cut.contains(u) && t_cut.contains(v) {
+            cut_edges.push((u.clone(), v.clone()));
+        }
+    }
+    Ok((max_f, cut_edges, s_cut, t_cut))
+}
+
+/// Fundamental cycle basis on the undirected projection via BFS spanning forest.
+pub fn fundamental_cycle_basis(nodes: &[String], edges: &[(String, String)]) -> Vec<Vec<String>> {
+    let mut all_ids: BTreeSet<String> = nodes.iter().cloned().collect();
+    let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (u, v) in edges {
+        all_ids.insert(u.clone());
+        all_ids.insert(v.clone());
+        if u != v {
+            adj.entry(u.clone()).or_default().insert(v.clone());
+            adj.entry(v.clone()).or_default().insert(u.clone());
+        }
+    }
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut parent: HashMap<String, Option<String>> = HashMap::new();
+    let mut cycles = Vec::new();
+
+    for root in &all_ids {
+        if !visited.insert(root.clone()) {
+            continue;
+        }
+        parent.insert(root.clone(), None);
+        let mut q = VecDeque::from([root.clone()]);
+        let mut seen_non_tree: BTreeSet<(String, String)> = BTreeSet::new();
+        while let Some(u) = q.pop_front() {
+            if let Some(nbrs) = adj.get(&u) {
+                for v in nbrs {
+                    if parent.get(&u).and_then(|p| p.as_deref()) == Some(v.as_str()) {
+                        continue;
+                    }
+                    if visited.contains(v) {
+                        let key = if u <= *v {
+                            (u.clone(), v.clone())
+                        } else {
+                            (v.clone(), u.clone())
+                        };
+                        if !seen_non_tree.insert(key) {
+                            continue;
+                        }
+                        // Reconstruct fundamental cycle via LCA of u and v in the BFS tree.
+                        let mut anc_u = Vec::new();
+                        let mut cu = Some(u.clone());
+                        while let Some(x) = cu {
+                            let p = parent.get(&x).cloned().flatten();
+                            anc_u.push(x);
+                            cu = p;
+                        }
+                        let mut anc_v = Vec::new();
+                        let mut cv = Some(v.clone());
+                        while let Some(x) = cv {
+                            let p = parent.get(&x).cloned().flatten();
+                            anc_v.push(x);
+                            cv = p;
+                        }
+                        let mut pos_u = anc_u.len();
+                        let mut pos_v = anc_v.len();
+                        while pos_u > 0 && pos_v > 0 && anc_u[pos_u - 1] == anc_v[pos_v - 1] {
+                            pos_u -= 1;
+                            pos_v -= 1;
+                        }
+                        // Include the LCA itself if both paths diverge from it.
+                        let mut cycle: Vec<String> = anc_u[..=pos_u].to_vec();
+                        for node in anc_v[..pos_v].iter().rev() {
+                            cycle.push(node.clone());
+                        }
+                        if cycle.len() >= 3 {
+                            cycles.push(cycle);
+                        }
+                    } else {
+                        visited.insert(v.clone());
+                        parent.insert(v.clone(), Some(u.clone()));
+                        q.push_back(v.clone());
+                    }
+                }
+            }
+        }
+    }
+    cycles
+}
+
+/// Approximate minimal Feedback Arc Set (Eades heuristic) returning `(feedback_edges, topo_order)`.
+pub fn feedback_arc_set(
+    nodes: &[String],
+    edges: &[(String, String)],
+) -> (Vec<(String, String)>, Vec<String>) {
+    let mut all_ids: BTreeSet<String> = nodes.iter().cloned().collect();
+    for (u, v) in edges {
+        all_ids.insert(u.clone());
+        all_ids.insert(v.clone());
+    }
+    if all_ids.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut adj_out: BTreeMap<String, BTreeSet<String>> = all_ids
+        .iter()
+        .map(|id| (id.clone(), BTreeSet::new()))
+        .collect();
+    let mut adj_in: BTreeMap<String, BTreeSet<String>> = all_ids
+        .iter()
+        .map(|id| (id.clone(), BTreeSet::new()))
+        .collect();
+    let mut directed = Vec::new();
+    for (u, v) in edges {
+        if u != v && all_ids.contains(u) && all_ids.contains(v) {
+            adj_out.get_mut(u).unwrap().insert(v.clone());
+            adj_in.get_mut(v).unwrap().insert(u.clone());
+            directed.push((u.clone(), v.clone()));
+        }
+    }
+    let mut in_deg: BTreeMap<String, isize> = adj_in
+        .iter()
+        .map(|(k, v)| (k.clone(), v.len() as isize))
+        .collect();
+    let mut out_deg: BTreeMap<String, isize> = adj_out
+        .iter()
+        .map(|(k, v)| (k.clone(), v.len() as isize))
+        .collect();
+    let mut remaining = all_ids;
+    let mut s1: Vec<String> = Vec::new();
+    let mut s2: Vec<String> = Vec::new();
+
+    while !remaining.is_empty() {
+        let sinks: Vec<String> = remaining
+            .iter()
+            .filter(|u| out_deg[*u] == 0)
+            .cloned()
+            .collect();
+        if !sinks.is_empty() {
+            for u in sinks {
+                if remaining.remove(&u) {
+                    s2.insert(0, u.clone());
+                    for p in &adj_in[&u] {
+                        if remaining.contains(p) {
+                            *out_deg.get_mut(p).unwrap() -= 1;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let sources: Vec<String> = remaining
+            .iter()
+            .filter(|u| in_deg[*u] == 0)
+            .cloned()
+            .collect();
+        if !sources.is_empty() {
+            for u in sources {
+                if remaining.remove(&u) {
+                    s1.push(u.clone());
+                    for s in &adj_out[&u] {
+                        if remaining.contains(s) {
+                            *in_deg.get_mut(s).unwrap() -= 1;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let best = remaining
+            .iter()
+            .max_by(|a, b| {
+                let ka = out_deg[*a] - in_deg[*a];
+                let kb = out_deg[*b] - in_deg[*b];
+                ka.cmp(&kb).then_with(|| b.cmp(a))
+            })
+            .cloned()
+            .unwrap();
+        remaining.remove(&best);
+        s1.push(best.clone());
+        for s in &adj_out[&best] {
+            if remaining.contains(s) {
+                *in_deg.get_mut(s).unwrap() -= 1;
+            }
+        }
+        for p in &adj_in[&best] {
+            if remaining.contains(p) {
+                *out_deg.get_mut(p).unwrap() -= 1;
+            }
+        }
+    }
+
+    s1.extend(s2);
+    let rank: HashMap<&str, usize> = s1
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut fb = Vec::new();
+    for (u, v) in directed {
+        if rank[u.as_str()] > rank[v.as_str()] && seen.insert((u.clone(), v.clone())) {
+            fb.push((u, v));
+        }
+    }
+    (fb, s1)
+}
+
+/// Approximate minimal Feedback Vertex Set breaking all directed cycles (including self-loops).
+pub fn feedback_vertex_set(nodes: &[String], edges: &[(String, String)]) -> BTreeSet<String> {
+    let mut all_ids: BTreeSet<String> = nodes.iter().cloned().collect();
+    let mut directed: BTreeSet<(String, String)> = BTreeSet::new();
+    for (u, v) in edges {
+        all_ids.insert(u.clone());
+        all_ids.insert(v.clone());
+        directed.insert((u.clone(), v.clone()));
+    }
+    if all_ids.is_empty() || directed.is_empty() {
+        return BTreeSet::new();
+    }
+    let is_acyclic = |rem: &BTreeSet<String>| -> bool {
+        let mut in_deg: HashMap<&str, usize> = rem.iter().map(|v| (v.as_str(), 0)).collect();
+        let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (u, v) in &directed {
+            if rem.contains(u) && rem.contains(v) {
+                if u == v {
+                    return false;
+                }
+                adj.entry(u.as_str()).or_default().push(v.as_str());
+                *in_deg.get_mut(v.as_str()).unwrap() += 1;
+            }
+        }
+        let mut q: VecDeque<&str> = in_deg
+            .iter()
+            .filter_map(|(&v, &d)| if d == 0 { Some(v) } else { None })
+            .collect();
+        let mut peeled = 0usize;
+        while let Some(cur) = q.pop_front() {
+            peeled += 1;
+            if let Some(nbrs) = adj.get(cur) {
+                for &nxt in nbrs {
+                    let d = in_deg.get_mut(nxt).unwrap();
+                    *d -= 1;
+                    if *d == 0 {
+                        q.push_back(nxt);
+                    }
+                }
+            }
+        }
+        peeled == rem.len()
+    };
+
+    if is_acyclic(&all_ids) {
+        return BTreeSet::new();
+    }
+    let mut fvs = BTreeSet::new();
+    for (u, v) in &directed {
+        if u == v {
+            fvs.insert(u.clone());
+        }
+    }
+    let mut curr: BTreeSet<String> = all_ids.difference(&fvs).cloned().collect();
+    while !is_acyclic(&curr) {
+        let mut sub_in: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut sub_out: BTreeMap<&str, usize> = BTreeMap::new();
+        for (u, v) in &directed {
+            if u != v && curr.contains(u) && curr.contains(v) {
+                *sub_out.entry(u.as_str()).or_insert(0) += 1;
+                *sub_in.entry(v.as_str()).or_insert(0) += 1;
+            }
+        }
+        let best = curr
+            .iter()
+            .filter(|u| {
+                sub_in.get(u.as_str()).copied().unwrap_or(0) > 0
+                    && sub_out.get(u.as_str()).copied().unwrap_or(0) > 0
+            })
+            .max_by(|a, b| {
+                let ia = sub_in[a.as_str()];
+                let oa = sub_out[a.as_str()];
+                let ib = sub_in[b.as_str()];
+                let ob = sub_out[b.as_str()];
+                (ia * oa)
+                    .cmp(&(ib * ob))
+                    .then_with(|| (ia + oa).cmp(&(ib + ob)))
+                    .then_with(|| b.cmp(a))
+            })
+            .cloned();
+        let Some(pick) = best else {
+            break;
+        };
+        curr.remove(&pick);
+        fvs.insert(pick);
+    }
+    let snapshot: Vec<String> = fvs.iter().cloned().collect();
+    for node in snapshot {
+        let mut cand: BTreeSet<String> = all_ids.difference(&fvs).cloned().collect();
+        cand.insert(node.clone());
+        if is_acyclic(&cand) {
+            fvs.remove(&node);
+        }
+    }
+    fvs
+}
+
+/// Greedy approximate Minimum Dominating Set on the undirected projection.
+pub fn minimum_dominating_set(nodes: &[String], edges: &[(String, String)]) -> BTreeSet<String> {
+    let mut all_ids: BTreeSet<String> = nodes.iter().cloned().collect();
+    for (u, v) in edges {
+        all_ids.insert(u.clone());
+        all_ids.insert(v.clone());
+    }
+    if all_ids.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut nbrs: BTreeMap<String, BTreeSet<String>> = all_ids
+        .iter()
+        .map(|id| (id.clone(), BTreeSet::from([id.clone()])))
+        .collect();
+    for (u, v) in edges {
+        nbrs.get_mut(u).unwrap().insert(v.clone());
+        nbrs.get_mut(v).unwrap().insert(u.clone());
+    }
+    let mut uncovered = all_ids.clone();
+    let mut dom = BTreeSet::new();
+    while !uncovered.is_empty() {
+        let best = all_ids
+            .iter()
+            .max_by(|a, b| {
+                let ca = nbrs[*a].intersection(&uncovered).count();
+                let cb = nbrs[*b].intersection(&uncovered).count();
+                ca.cmp(&cb).then_with(|| b.cmp(a))
+            })
+            .cloned()
+            .unwrap();
+        dom.insert(best.clone());
+        for covered in &nbrs[&best] {
+            uncovered.remove(covered);
+        }
+    }
+    dom
+}
+
+/// Minimum-degree greedy Maximum Independent Set on the undirected projection.
+pub fn maximum_independent_set(nodes: &[String], edges: &[(String, String)]) -> BTreeSet<String> {
+    let mut all_ids: BTreeSet<String> = nodes.iter().cloned().collect();
+    for (u, v) in edges {
+        all_ids.insert(u.clone());
+        all_ids.insert(v.clone());
+    }
+    let mut adj: BTreeMap<String, BTreeSet<String>> = all_ids
+        .iter()
+        .map(|id| (id.clone(), BTreeSet::new()))
+        .collect();
+    for (u, v) in edges {
+        if u != v {
+            adj.get_mut(u).unwrap().insert(v.clone());
+            adj.get_mut(v).unwrap().insert(u.clone());
+        }
+    }
+    let mut candidates = all_ids;
+    let mut mis = BTreeSet::new();
+    while !candidates.is_empty() {
+        let best = candidates
+            .iter()
+            .min_by(|a, b| {
+                let da = adj[*a].intersection(&candidates).count();
+                let db = adj[*b].intersection(&candidates).count();
+                da.cmp(&db).then_with(|| a.cmp(b))
+            })
+            .cloned()
+            .unwrap();
+        mis.insert(best.clone());
+        candidates.remove(&best);
+        for n in &adj[&best] {
+            candidates.remove(n);
+        }
+    }
+    mis
+}
+
+/// Approximate Minimum Vertex Cover taking the smaller of greedy cover and Gallai duality.
+pub fn minimum_vertex_cover(nodes: &[String], edges: &[(String, String)]) -> BTreeSet<String> {
+    let mut all_ids: BTreeSet<String> = nodes.iter().cloned().collect();
+    let mut undir: BTreeSet<(String, String)> = BTreeSet::new();
+    for (u, v) in edges {
+        all_ids.insert(u.clone());
+        all_ids.insert(v.clone());
+        if u != v {
+            if u <= v {
+                undir.insert((u.clone(), v.clone()));
+            } else {
+                undir.insert((v.clone(), u.clone()));
+            }
+        }
+    }
+    if undir.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut incident: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (u, v) in &undir {
+        incident
+            .entry(u.clone())
+            .or_default()
+            .push((u.clone(), v.clone()));
+        incident
+            .entry(v.clone())
+            .or_default()
+            .push((u.clone(), v.clone()));
+    }
+    let prune = |cover: &mut BTreeSet<String>| {
+        let snap: Vec<String> = cover.iter().cloned().collect();
+        for node in snap {
+            let redundant = incident
+                .get(&node)
+                .map(|es| {
+                    es.iter().all(|(u, v)| {
+                        let other = if u == &node { v } else { u };
+                        cover.contains(other)
+                    })
+                })
+                .unwrap_or(true);
+            if redundant {
+                cover.remove(&node);
+            }
+        }
+    };
+
+    let mut uncovered = undir.clone();
+    let mut cover1 = BTreeSet::new();
+    while !uncovered.is_empty() {
+        let best = all_ids
+            .iter()
+            .max_by(|a, b| {
+                let ca = incident
+                    .get(*a)
+                    .map(|es| es.iter().filter(|e| uncovered.contains(*e)).count())
+                    .unwrap_or(0);
+                let cb = incident
+                    .get(*b)
+                    .map(|es| es.iter().filter(|e| uncovered.contains(*e)).count())
+                    .unwrap_or(0);
+                ca.cmp(&cb).then_with(|| b.cmp(a))
+            })
+            .cloned()
+            .unwrap();
+        cover1.insert(best.clone());
+        if let Some(es) = incident.get(&best) {
+            for e in es {
+                uncovered.remove(e);
+            }
+        }
+    }
+    prune(&mut cover1);
+
+    let active: Vec<String> = incident.keys().cloned().collect();
+    let active_edges: Vec<(String, String)> = undir.iter().cloned().collect();
+    let mis = maximum_independent_set(&active, &active_edges);
+    let mut cover2: BTreeSet<String> = active.into_iter().filter(|v| !mis.contains(v)).collect();
+    prune(&mut cover2);
+
+    if cover1.len() <= cover2.len() {
+        cover1
+    } else {
+        cover2
+    }
+}
+
+/// Proper greedy edge coloring of undirected edges (canonical `(min, max)` keys).
+pub fn greedy_edge_coloring(
+    nodes: &[String],
+    edges: &[(String, String)],
+) -> BTreeMap<(String, String), usize> {
+    let mut all_ids: BTreeSet<String> = nodes.iter().cloned().collect();
+    let mut undir: BTreeSet<(String, String)> = BTreeSet::new();
+    for (u, v) in edges {
+        all_ids.insert(u.clone());
+        all_ids.insert(v.clone());
+        if u != v {
+            if u <= v {
+                undir.insert((u.clone(), v.clone()));
+            } else {
+                undir.insert((v.clone(), u.clone()));
+            }
+        }
+    }
+    let mut deg: BTreeMap<String, usize> = BTreeMap::new();
+    for (u, v) in &undir {
+        *deg.entry(u.clone()).or_insert(0) += 1;
+        *deg.entry(v.clone()).or_insert(0) += 1;
+    }
+    let mut sorted_edges: Vec<(String, String)> = undir.into_iter().collect();
+    sorted_edges.sort_by(|a, b| {
+        let da = deg.get(&a.0).copied().unwrap_or(0) + deg.get(&a.1).copied().unwrap_or(0);
+        let db = deg.get(&b.0).copied().unwrap_or(0) + deg.get(&b.1).copied().unwrap_or(0);
+        db.cmp(&da).then_with(|| a.cmp(b))
+    });
+    let mut used: BTreeMap<String, BTreeSet<usize>> = all_ids
+        .into_iter()
+        .map(|id| (id, BTreeSet::new()))
+        .collect();
+    let mut out = BTreeMap::new();
+    for (u, v) in sorted_edges {
+        let mut c = 0usize;
+        while used[&u].contains(&c) || used[&v].contains(&c) {
+            c += 1;
+        }
+        used.get_mut(&u).unwrap().insert(c);
+        used.get_mut(&v).unwrap().insert(c);
+        out.insert((u, v), c);
+    }
+    out
+}
+
+/// Hierholzer's Eulerian directed path or circuit traversing every edge exactly once.
+pub fn find_eulerian_path_or_circuit(
+    nodes: &[String],
+    edges: &[(String, String)],
+) -> (bool, Vec<(String, String)>) {
+    if nodes.is_empty() && edges.is_empty() {
+        return (true, Vec::new());
+    }
+    if edges.is_empty() {
+        return (true, Vec::new());
+    }
+    let mut in_deg: BTreeMap<&str, isize> = BTreeMap::new();
+    let mut out_deg: BTreeMap<&str, isize> = BTreeMap::new();
+    let mut active: BTreeSet<&str> = BTreeSet::new();
+    for (u, v) in edges {
+        active.insert(u.as_str());
+        active.insert(v.as_str());
+        *out_deg.entry(u.as_str()).or_insert(0) += 1;
+        *in_deg.entry(v.as_str()).or_insert(0) += 1;
+    }
+    let mut starts = Vec::new();
+    let mut ends = Vec::new();
+    for &v in &active {
+        let diff = out_deg.get(v).copied().unwrap_or(0) - in_deg.get(v).copied().unwrap_or(0);
+        if diff == 1 {
+            starts.push(v);
+        } else if diff == -1 {
+            ends.push(v);
+        } else if diff != 0 {
+            return (false, Vec::new());
+        }
+    }
+    let start_node = if starts.is_empty() && ends.is_empty() {
+        *active.iter().next().unwrap()
+    } else if starts.len() == 1 && ends.len() == 1 {
+        starts[0]
+    } else {
+        return (false, Vec::new());
+    };
+
+    let mut sorted = edges.to_vec();
+    sorted.sort_by(|a, b| b.cmp(a));
+    let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (u, v) in &sorted {
+        adj.entry(u.as_str()).or_default().push(v.as_str());
+    }
+    let mut curr_path = vec![start_node];
+    let mut circuit = Vec::new();
+    while let Some(&curr) = curr_path.last() {
+        if let Some(nbrs) = adj.get_mut(curr) {
+            if let Some(nxt) = nbrs.pop() {
+                curr_path.push(nxt);
+                continue;
+            }
+        }
+        circuit.push(curr_path.pop().unwrap());
+    }
+    circuit.reverse();
+    let path_edges: Vec<(String, String)> = circuit
+        .windows(2)
+        .map(|w| (w[0].to_string(), w[1].to_string()))
+        .collect();
+    if path_edges.len() != edges.len() {
+        return (false, Vec::new());
+    }
+    (true, path_edges)
+}
+
 #[cfg(test)]
 mod geodesic_tests {
     use super::fast_geodesic_astar;

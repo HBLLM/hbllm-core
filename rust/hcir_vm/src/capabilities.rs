@@ -783,8 +783,7 @@ fn math_fuzzy_hedge(args: &serde_json::Value) -> AluRes {
         "identity" => g,
         "very" => g * g,
         "extremely" => g * g * g,
-        "somewhat" | "more_or_less" => g.sqrt(),
-        "slightly" => g.powf(1.5),
+        "somewhat" | "more_or_less" | "slightly" => g.sqrt(),
         "not" => 1.0 - g,
         other => return Err(inv(format!("unsupported hedge {other:?}"))),
     };

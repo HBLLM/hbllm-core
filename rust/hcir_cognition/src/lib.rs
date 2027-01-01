@@ -34,7 +34,14 @@ pub use experiments::{
     run_exp3_quantity_and_reasoning, run_exp4_action_learning, run_exp5_continual_learning,
     run_exp6_research, ExperimentResult, Section7Report, TrialRecord,
 };
-pub use fuzzy::{apply_hedge, fuzzy_and, fuzzy_or, validate_grade, Hedge, TNorm};
+pub use fuzzy::{
+    aggregate_bipolar_evidence, apply_hedge, clamp01, evaluate_membership_kernel,
+    evaluate_membership_kernel_batch, fuzzy_and, fuzzy_or, normalize_by_reference_scale,
+    validate_grade, AdaptiveMembershipModel, BipolarEvidenceState, BipolarObservation,
+    BipolarPolarity, FuzzyAssertion, FuzzyExpr, FuzzyLogicProfile, Hedge, MembershipKernelFamily,
+    NegationMode, ReferenceScaleKind, RelationCompositionPolicy, RelationCompositionResult,
+    RelationCompositionRule, TNorm,
+};
 pub use general_learner::{
     anti_unify_lcs, char_ngrams, dice_similarity, is_permitted_experience_source,
     match_variable_pattern, normalize_unicode_word, split_unicode_clauses, tokenize_unicode_words,

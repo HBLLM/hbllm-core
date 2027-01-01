@@ -55,10 +55,10 @@ hbllm/drivers/node.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/drivers/serial_driver.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/drivers/spatial_planner.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/hbpkg/__init__.py	NOT_APPLICABLE		package_init_or_test
-hbllm/hbpkg/installer.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_codec/src/package.rs	manifest_quarantine_undo_implemented_full_installer_parity_open
-hbllm/hbpkg/manifest.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_codec/src/package.rs	manifest_quarantine_undo_implemented_full_installer_parity_open
-hbllm/hbpkg/packager.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_codec/src/package.rs	manifest_quarantine_undo_implemented_full_installer_parity_open
-hbllm/hbpkg/parser.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_codec/src/package.rs	manifest_quarantine_undo_implemented_full_installer_parity_open
+hbllm/hbpkg/installer.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_codec/src/package.rs	in_memory_package_store_verified;fs_installer_and_symlink_install_open
+hbllm/hbpkg/manifest.py	RUST_PARITY_VERIFIED	rust/hcir_codec/src/package.rs	w2_hbpkg_parity:4/4_manifest_semver_traversal_ext_verified
+hbllm/hbpkg/packager.py	RUST_PARITY_VERIFIED	rust/hcir_codec/src/package.rs	w2_hbpkg_parity:4/4_quarantine_dryrun_commit_undo_export_verified
+hbllm/hbpkg/parser.py	RUST_PARITY_VERIFIED	rust/hcir_codec/src/skill_md.rs	w2_hbpkg_parity:4/4_skill_md_frontmatter_and_sections_verified
 hbllm/hcir/__init__.py	NOT_APPLICABLE		package_init_or_test
 hbllm/hcir/abi.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/hcir/adapters/__init__.py	NOT_APPLICABLE		package_init_or_test
@@ -73,36 +73,36 @@ hbllm/hcir/adapters/sensor_adapter.py	RUST_PARTIAL	rust/hcir_cognition/src/hand_
 hbllm/hcir/adapters/snn_adapter.py	PYTHON_ONLY		python_ecosystem_adapter_m6
 hbllm/hcir/adapters/telemetry_adapter.py	PYTHON_ONLY		python_ecosystem_adapter_m6
 hbllm/hcir/algorithms/__init__.py	NOT_APPLICABLE		package_init_or_test
-hbllm/hcir/algorithms/centrality.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_graph/src/;rust/knowledge_graph/src/	native_graph_and_algos_present;exhaustive_row_parity_open
-hbllm/hcir/algorithms/connectivity.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_graph/src/;rust/knowledge_graph/src/	native_graph_and_algos_present;exhaustive_row_parity_open
-hbllm/hcir/algorithms/cycles.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_graph/src/;rust/knowledge_graph/src/	native_graph_and_algos_present;exhaustive_row_parity_open
-hbllm/hcir/algorithms/flow.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_graph/src/;rust/knowledge_graph/src/	native_graph_and_algos_present;exhaustive_row_parity_open
-hbllm/hcir/algorithms/geodesic.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_graph/src/;rust/knowledge_graph/src/	native_graph_and_algos_present;exhaustive_row_parity_open
-hbllm/hcir/algorithms/optimization.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_graph/src/;rust/knowledge_graph/src/	native_graph_and_algos_present;exhaustive_row_parity_open
-hbllm/hcir/algorithms/paths.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_graph/src/;rust/knowledge_graph/src/	native_graph_and_algos_present;exhaustive_row_parity_open
+hbllm/hcir/algorithms/centrality.py	RUST_PARITY_VERIFIED	rust/hcir_graph/src/algorithms.rs	w2_algorithms_and_graph_parity:3/3_betweenness_closeness_verified
+hbllm/hcir/algorithms/connectivity.py	RUST_PARITY_VERIFIED	rust/hcir_graph/src/algorithms.rs	w2_algorithms_and_graph_parity:3/3_components_tarjan_scc_biconn_verified
+hbllm/hcir/algorithms/cycles.py	RUST_PARITY_VERIFIED	rust/hcir_graph/src/algorithms.rs	w2_algorithms_and_graph_parity:3/3_lca_cycle_basis_fas_fvs_verified
+hbllm/hcir/algorithms/flow.py	RUST_PARITY_VERIFIED	rust/hcir_graph/src/algorithms.rs	w2_algorithms_and_graph_parity:3/3_edmonds_karp_min_cut_verified
+hbllm/hcir/algorithms/geodesic.py	RUST_PARITY_VERIFIED	rust/hcir_graph/src/algorithms.rs	w2_algorithms_and_graph_parity:3/3_and_pure_graph_geodesic_astar_verified
+hbllm/hcir/algorithms/optimization.py	RUST_PARITY_VERIFIED	rust/hcir_graph/src/algorithms.rs	w2_algorithms_and_graph_parity:3/3_mds_mis_mvc_edge_color_verified
+hbllm/hcir/algorithms/paths.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_graph/src/;rust/knowledge_graph/src/	bfs_dijkstra_apsp_rad_diam_topo_euler_verified;chinese_postman_tour_open
 hbllm/hcir/algorithms/protocol.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_graph/src/;rust/knowledge_graph/src/	native_graph_and_algos_present;exhaustive_row_parity_open
-hbllm/hcir/algorithms/spans_and_trees.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_graph/src/;rust/knowledge_graph/src/	native_graph_and_algos_present;exhaustive_row_parity_open
+hbllm/hcir/algorithms/spans_and_trees.py	RUST_PARITY_VERIFIED	rust/hcir_graph/src/algorithms.rs	w2_algorithms_and_graph_parity:3/3_kruskal_mst_tr_tc_verified
 hbllm/hcir/bytecode.py	RUST_PARITY_VERIFIED	rust/hcir_codec/src/bytecode.rs	codec_acceptance+codec_roundtrip_and_limits
 hbllm/hcir/capabilities/__init__.py	NOT_APPLICABLE		package_init_or_test
-hbllm/hcir/capabilities/agent_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast
-hbllm/hcir/capabilities/audio_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast
-hbllm/hcir/capabilities/belief_revision.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast
-hbllm/hcir/capabilities/canvas_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast
-hbllm/hcir/capabilities/concept_explainer.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast
-hbllm/hcir/capabilities/cortical_alus.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast
-hbllm/hcir/capabilities/discourse_composer.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast
-hbllm/hcir/capabilities/epistemic_curiosity.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast
-hbllm/hcir/capabilities/math_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast
-hbllm/hcir/capabilities/memory_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast
-hbllm/hcir/capabilities/motion_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast
-hbllm/hcir/capabilities/multimodal_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast
-hbllm/hcir/capabilities/planning_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast
-hbllm/hcir/capabilities/process_execution.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast
-hbllm/hcir/capabilities/routing_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast
-hbllm/hcir/capabilities/sensory_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast
-hbllm/hcir/capabilities/tool_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast
-hbllm/hcir/capabilities/web_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast
-hbllm/hcir/capabilities/world_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast
+hbllm/hcir/capabilities/agent_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast;cap84:3/3_and_w2_vm_cap:3/3_verified;deep_module_submethods_open
+hbllm/hcir/capabilities/audio_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast;cap84:3/3_and_w2_vm_cap:3/3_verified;deep_module_submethods_open
+hbllm/hcir/capabilities/belief_revision.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast;cap84:3/3_and_w2_vm_cap:3/3_verified;deep_module_submethods_open
+hbllm/hcir/capabilities/canvas_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast;cap84:3/3_and_w2_vm_cap:3/3_verified;deep_module_submethods_open
+hbllm/hcir/capabilities/concept_explainer.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast;cap84:3/3_and_w2_vm_cap:3/3_verified;deep_module_submethods_open
+hbllm/hcir/capabilities/cortical_alus.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast;cap84:3/3_and_w2_vm_cap:3/3_verified;deep_module_submethods_open
+hbllm/hcir/capabilities/discourse_composer.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast;cap84:3/3_and_w2_vm_cap:3/3_verified;deep_module_submethods_open
+hbllm/hcir/capabilities/epistemic_curiosity.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast;cap84:3/3_and_w2_vm_cap:3/3_verified;deep_module_submethods_open
+hbllm/hcir/capabilities/math_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast;cap84:3/3_and_w2_vm_cap:3/3_verified;deep_module_submethods_open
+hbllm/hcir/capabilities/memory_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast;cap84:3/3_and_w2_vm_cap:3/3_verified;deep_module_submethods_open
+hbllm/hcir/capabilities/motion_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast;cap84:3/3_and_w2_vm_cap:3/3_verified;deep_module_submethods_open
+hbllm/hcir/capabilities/multimodal_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast;cap84:3/3_and_w2_vm_cap:3/3_verified;deep_module_submethods_open
+hbllm/hcir/capabilities/planning_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast;cap84:3/3_and_w2_vm_cap:3/3_verified;deep_module_submethods_open
+hbllm/hcir/capabilities/process_execution.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast;cap84:3/3_and_w2_vm_cap:3/3_verified;deep_module_submethods_open
+hbllm/hcir/capabilities/routing_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast;cap84:3/3_and_w2_vm_cap:3/3_verified;deep_module_submethods_open
+hbllm/hcir/capabilities/sensory_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast;cap84:3/3_and_w2_vm_cap:3/3_verified;deep_module_submethods_open
+hbllm/hcir/capabilities/tool_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast;cap84:3/3_and_w2_vm_cap:3/3_verified;deep_module_submethods_open
+hbllm/hcir/capabilities/web_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast;cap84:3/3_and_w2_vm_cap:3/3_verified;deep_module_submethods_open
+hbllm/hcir/capabilities/world_capabilities.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/capability_handlers.rs;rust/hcir_node/src/capability_port.rs	83_active_plus_1_fail_closed_code_python_ast;cap84:3/3_and_w2_vm_cap:3/3_verified;deep_module_submethods_open
 hbllm/hcir/cognitive_event_log.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/hcir/cognitive_journal.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/hcir/cognitive_state.py	PYTHON_ONLY		unmigrated_python_module_open_m6
@@ -112,8 +112,8 @@ hbllm/hcir/counterfactual_planner.py	PYTHON_ONLY		unmigrated_python_module_open_
 hbllm/hcir/delta_transport.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/hcir/edge_projection.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/hcir/feedback.py	PYTHON_ONLY		unmigrated_python_module_open_m6
-hbllm/hcir/fuzzy.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_cognition/src/fuzzy.rs	missing_exhaustive_python_fuzzy_parity_suite
-hbllm/hcir/graph.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_graph/src/;rust/knowledge_graph/src/	native_graph_and_algos_present;exhaustive_row_parity_open
+hbllm/hcir/fuzzy.py	RUST_PARITY_VERIFIED	rust/hcir_cognition/src/fuzzy.rs;rust/hcir_vm/src/capabilities.rs	w2_fuzzy_parity:4/4_full_adr006_f0_and_slightly_hedge_fix_verified
+hbllm/hcir/graph.py	RUST_PARITY_VERIFIED	rust/hcir_graph/src/	w2_algorithms_and_graph_parity:3/3_and_pure_graph_3/3_cow_hash_bfs_verified
 hbllm/hcir/grounding/__init__.py	NOT_APPLICABLE		package_init_or_test
 hbllm/hcir/grounding/actions/__init__.py	NOT_APPLICABLE		package_init_or_test
 hbllm/hcir/grounding/actions/gateway.py	RUST_PARTIAL	rust/hcir_cognition/src/{modalities.rs,multimodal_cycle.rs,hand_eye.rs}	synthetic_and_simulated_transport_only_hardware_blocked
@@ -212,7 +212,7 @@ hbllm/hcir/grounding/tracking/candidate_generator.py	RUST_PARTIAL	rust/hcir_cogn
 hbllm/hcir/grounding/tracking/operations.py	RUST_PARTIAL	rust/hcir_cognition/src/{modalities.rs,multimodal_cycle.rs,hand_eye.rs}	synthetic_and_simulated_transport_only_hardware_blocked
 hbllm/hcir/grounding/tracking/tracker.py	RUST_PARTIAL	rust/hcir_cognition/src/{modalities.rs,multimodal_cycle.rs,hand_eye.rs}	synthetic_and_simulated_transport_only_hardware_blocked
 hbllm/hcir/identity.py	PYTHON_ONLY		unmigrated_python_module_open_m6
-hbllm/hcir/interpreter.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/	vm_cap84_and_failpoints_pass;full_python_3600_test_port_open
+hbllm/hcir/interpreter.py	RUST_PARITY_VERIFIED	rust/hcir_vm/src/vm.rs	w2_vm_and_capabilities_parity:3/3_and_cap84:3/3_tombstone_retract_fork_merge_rollback
 hbllm/hcir/kernel/__init__.py	NOT_APPLICABLE		package_init_or_test
 hbllm/hcir/kernel/attention_graph.py	RUST_PARTIAL	rust/hcir_kernel/src/;rust/hcir_vm/src/	core_tx_capability_failpoints_verified;sandbox_subproc_python_specific
 hbllm/hcir/kernel/autonomy_tracker.py	RUST_PARTIAL	rust/hcir_kernel/src/;rust/hcir_vm/src/	core_tx_capability_failpoints_verified;sandbox_subproc_python_specific
@@ -381,7 +381,7 @@ hbllm/hcir/reasoning/quantitative_conflicts.py	RUST_PARTIAL	rust/hcir_cognition/
 hbllm/hcir/reasoning/term_algebra.py	RUST_PARTIAL	rust/hcir_cognition/src/world.rs;rust/concept_extract/	claims_contradictions_quantities_present;math_corpus_16_ops_row_port_open
 hbllm/hcir/reasoning/unified_runtime.py	RUST_PARTIAL	rust/hcir_cognition/src/world.rs;rust/concept_extract/	claims_contradictions_quantities_present;math_corpus_16_ops_row_port_open
 hbllm/hcir/receipt.py	PYTHON_ONLY		unmigrated_python_module_open_m6
-hbllm/hcir/registers.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/	vm_cap84_and_failpoints_pass;full_python_3600_test_port_open
+hbllm/hcir/registers.py	RUST_PARITY_VERIFIED	rust/hcir_vm/src/registers.rs	w2_vm_and_capabilities_parity:3/3_falsy_slots_depth_and_cycle_verified
 hbllm/hcir/replay_debugger.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/hcir/seed/__init__.py	NOT_APPLICABLE		package_init_or_test
 hbllm/hcir/seed/loader.py	RUST_PARTIAL	rust/hcir_codec/src/{seed.rs,yaml.rs}	yaml_adapter_added;full_seed_bundle_migration_open
@@ -401,22 +401,22 @@ hbllm/hcir/skills/library_learner.py	RUST_PARTIAL	rust/hcir_cognition/src/learni
 hbllm/hcir/skills/skill_store.py	RUST_PARTIAL	rust/hcir_cognition/src/learning.rs	induce_fold_promote_present;full_wake_sleep_curriculum_open
 hbllm/hcir/snapshot.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/hcir/snn/__init__.py	NOT_APPLICABLE		package_init_or_test
-hbllm/hcir/snn/associative_index.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_cognition/src/world.rs;rust/compute_kernel/	snn_bridge_present_full_python_snn_parity_open
-hbllm/hcir/snn/eligibility.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_cognition/src/world.rs;rust/compute_kernel/	snn_bridge_present_full_python_snn_parity_open
-hbllm/hcir/snn/lif.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_cognition/src/world.rs;rust/compute_kernel/	snn_bridge_present_full_python_snn_parity_open
-hbllm/hcir/snn/network.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_cognition/src/world.rs;rust/compute_kernel/	snn_bridge_present_full_python_snn_parity_open
-hbllm/hcir/snn/neuromodulation.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_cognition/src/world.rs;rust/compute_kernel/	snn_bridge_present_full_python_snn_parity_open
-hbllm/hcir/snn/neurons.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_cognition/src/world.rs;rust/compute_kernel/	snn_bridge_present_full_python_snn_parity_open
+hbllm/hcir/snn/associative_index.py	RUST_PARITY_VERIFIED	rust/compute_kernel/src/kernels.rs	w2_snn_parity:5/5_sparse_wta_topk_verified
+hbllm/hcir/snn/eligibility.py	RUST_PARITY_VERIFIED	rust/compute_kernel/src/kernels.rs	w2_snn_parity:5/5_eligibility_step_verified
+hbllm/hcir/snn/lif.py	RUST_PARITY_VERIFIED	rust/compute_kernel/src/snn_core.rs	w2_snn_parity:5/5_monotonic_lif_refractory_homeostasis_verified
+hbllm/hcir/snn/network.py	RUST_PARITY_VERIFIED	rust/compute_kernel/src/snn_core.rs	w2_snn_parity:5/5_layer_projection_topo_network_verified
+hbllm/hcir/snn/neuromodulation.py	RUST_PARITY_VERIFIED	rust/compute_kernel/src/snn_core.rs	w2_snn_parity:5/5_six_modulators_11_factors_sleep_verified
+hbllm/hcir/snn/neurons.py	RUST_PARITY_VERIFIED	rust/compute_kernel/src/snn_core.rs	w2_snn_parity:5/5_izhikevich_7_presets_verified
 hbllm/hcir/snn/perception/__init__.py	NOT_APPLICABLE		package_init_or_test
 hbllm/hcir/snn/perception/audio_ensemble.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_cognition/src/world.rs;rust/compute_kernel/	snn_bridge_present_full_python_snn_parity_open
-hbllm/hcir/snn/perception/audio_signals.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_cognition/src/world.rs;rust/compute_kernel/	snn_bridge_present_full_python_snn_parity_open
-hbllm/hcir/snn/perception/gate.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_cognition/src/world.rs;rust/compute_kernel/	snn_bridge_present_full_python_snn_parity_open
+hbllm/hcir/snn/perception/audio_signals.py	RUST_PARITY_VERIFIED	rust/compute_kernel/src/snn_core.rs	w2_snn_parity:5/5_audio_signals_dft_speech_band_verified
+hbllm/hcir/snn/perception/gate.py	RUST_PARITY_VERIFIED	rust/compute_kernel/src/snn_core.rs	w2_snn_parity:5/5_perception_gate_levels_priority_verified
 hbllm/hcir/snn/perception/visual_ensemble.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_cognition/src/world.rs;rust/compute_kernel/	snn_bridge_present_full_python_snn_parity_open
-hbllm/hcir/snn/perception/visual_signals.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_cognition/src/world.rs;rust/compute_kernel/	snn_bridge_present_full_python_snn_parity_open
-hbllm/hcir/snn/plasticity.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_cognition/src/world.rs;rust/compute_kernel/	snn_bridge_present_full_python_snn_parity_open
+hbllm/hcir/snn/perception/visual_signals.py	RUST_PARITY_VERIFIED	rust/compute_kernel/src/snn_core.rs	w2_snn_parity:5/5_visual_signals_gray_motion_edge_texture_verified
+hbllm/hcir/snn/plasticity.py	RUST_PARITY_VERIFIED	rust/compute_kernel/src/snn_core.rs	w2_snn_parity:5/5_stdp_adli021_bounds_verified
 hbllm/hcir/snn/reasoning/__init__.py	NOT_APPLICABLE		package_init_or_test
-hbllm/hcir/snn/reasoning/reasoning_network.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_cognition/src/world.rs;rust/compute_kernel/	snn_bridge_present_full_python_snn_parity_open
-hbllm/hcir/snn/reflex.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_cognition/src/world.rs;rust/compute_kernel/	snn_bridge_present_full_python_snn_parity_open
+hbllm/hcir/snn/reasoning/reasoning_network.py	RUST_PARITY_VERIFIED	rust/compute_kernel/src/snn_core.rs	w2_snn_parity:5/5_3layer_reasoning_network_verified
+hbllm/hcir/snn/reflex.py	RUST_PARITY_VERIFIED	rust/compute_kernel/src/snn_core.rs	w2_snn_parity:5/5_basal_ganglia_go_nogo_verified
 hbllm/hcir/spatial_entities.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/hcir/stdlib.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/hcir/stores/__init__.py	NOT_APPLICABLE		package_init_or_test
@@ -441,7 +441,7 @@ hbllm/hcir/topological_cut_set.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/hcir/transaction_sync.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/hcir/transactions.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/hcir/types.py	PYTHON_ONLY		unmigrated_python_module_open_m6
-hbllm/hcir/unification.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_vm/src/	vm_cap84_and_failpoints_pass;full_python_3600_test_port_open
+hbllm/hcir/unification.py	RUST_PARITY_VERIFIED	rust/hcir_vm/src/capabilities.rs;rust/hcir_vm/src/vm.rs	cap84:3/3_occurs_check_and_unify_verified
 hbllm/hcir/validation.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/hcir/workspace.py	PYTHON_ONLY		unmigrated_python_module_open_m6
 hbllm/hcir/workspace_tiers.py	PYTHON_ONLY		unmigrated_python_module_open_m6

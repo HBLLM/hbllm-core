@@ -7,6 +7,7 @@
 
 pub mod engine;
 pub mod kernels;
+pub mod snn_core;
 
 pub use engine::UniversalEngineCore;
 pub use kernels::{
