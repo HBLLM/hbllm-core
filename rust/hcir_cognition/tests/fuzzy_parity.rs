@@ -10,7 +10,7 @@ use hbllm_hcir_cognition::{
 };
 
 #[test]
-fn w2_residuated_lattice_laws_and_adjunction() {
+fn residuated_lattice_laws_and_adjunction() {
     let profiles = [TNorm::Godel, TNorm::Product, TNorm::Lukasiewicz];
     let vals = [0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0];
     for pid in profiles {
@@ -42,7 +42,7 @@ fn w2_residuated_lattice_laws_and_adjunction() {
 }
 
 #[test]
-fn w2_fuzzy_assertion_forbids_confidence_and_validates_interval() {
+fn fuzzy_assertion_forbids_confidence_and_validates_interval() {
     let with_conf = serde_json::json!({
         "assertion_id": "fa_1",
         "subject_ref": "ent_1",
@@ -71,7 +71,7 @@ fn w2_fuzzy_assertion_forbids_confidence_and_validates_interval() {
 }
 
 #[test]
-fn w2_bipolar_correlation_idempotence_and_paraconsistency() {
+fn bipolar_correlation_idempotence_and_paraconsistency() {
     let single = vec![BipolarObservation {
         evidence_id: "ev_0".to_string(),
         polarity: BipolarPolarity::Support,
@@ -121,7 +121,7 @@ fn w2_bipolar_correlation_idempotence_and_paraconsistency() {
 }
 
 #[test]
-fn w2_kernels_hedges_expr_adaptive_evolution_and_relation_composition() {
+fn kernels_hedges_expr_adaptive_evolution_and_relation_composition() {
     // Hedges: very(0.8) < 0.8 < somewhat(0.8) == slightly(0.8)
     assert!(apply_hedge(0.8, Hedge::Very).unwrap() < 0.8);
     assert!(apply_hedge(0.8, Hedge::Somewhat).unwrap() > 0.8);

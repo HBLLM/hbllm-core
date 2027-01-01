@@ -31,7 +31,7 @@ fn mk_env(
 }
 
 #[test]
-fn w7_federated_mailbox_auth_mac_replay_scopes_firewall_and_qos() {
+fn federated_mailbox_auth_mac_replay_scopes_firewall_and_qos() {
     let key_a = [0x11u8; 32];
     let key_bad = [0x22u8; 32];
     let limiter = TenantRateLimiter::new(60.0, 1.0, 2, vec!["sensory.audio".into()]);
@@ -167,7 +167,7 @@ fn w7_federated_mailbox_auth_mac_replay_scopes_firewall_and_qos() {
 }
 
 #[test]
-fn w7_rate_limiter_lru_and_audio_exemption() {
+fn rate_limiter_lru_and_audio_exemption() {
     // 1 RPM, burst_multiplier=1.0 -> burst_limit = 1.0 token.
     let mut rl = TenantRateLimiter::new(1.0, 1.0, 2, vec!["sensory.audio".into()]);
     assert!(rl.allow("t1", "task", 0.0));
@@ -193,7 +193,7 @@ impl FederationBusPort for UnknownOutcomeBus {
 }
 
 #[test]
-fn w7_mailbox_event_bus_dispatch_and_replay_status_semantics() {
+fn mailbox_event_bus_dispatch_and_replay_status_semantics() {
     let key = [0x33u8; 32];
     let limiter = TenantRateLimiter::new(120.0, 1.0, 8, vec![]);
     let mut mb = FederatedMailbox::new("node-local", 300.0, 8, limiter, 4);

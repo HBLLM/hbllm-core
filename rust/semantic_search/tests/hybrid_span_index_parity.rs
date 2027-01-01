@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use hbllm_semantic_search::NativeHybridSpanIndex;
 
 #[test]
-fn w4_hybrid_span_index_tenant_isolation_query_and_redb_reopen() {
+fn hybrid_span_index_tenant_isolation_query_and_redb_reopen() {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()

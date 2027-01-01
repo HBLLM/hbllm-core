@@ -10,7 +10,7 @@ use hbllm_hcir_cognition::{
 };
 
 #[test]
-fn w3_cortical_faculties_and_pattern_d_remote_admission() {
+fn cortical_faculties_and_pattern_d_remote_admission() {
     // BodySchema learns empirical action deltas & walkable/blocked terrain.
     let mut body = BodySchema::new();
     body.record_avatar_feature("feat_avatar");
@@ -61,7 +61,7 @@ fn w3_cortical_faculties_and_pattern_d_remote_admission() {
 }
 
 #[test]
-fn w3_simple_temporal_network_consistency_and_infeasibility() {
+fn simple_temporal_network_consistency_and_infeasibility() {
     let mut stn = SimpleTemporalNetwork::new();
     stn.add_window("t1", 0.0, 10.0);
     stn.add_window("t2", 0.0, 12.0);
@@ -78,7 +78,7 @@ fn w3_simple_temporal_network_consistency_and_infeasibility() {
 }
 
 #[test]
-fn w3_contract_registry_tenant_isolation_and_all_8_kinds() {
+fn contract_registry_tenant_isolation_and_all_8_kinds() {
     let mut reg = ContractRegistry::new();
     reg.register(OutputContract {
         contract_id: "c_sym".into(),
@@ -127,7 +127,7 @@ fn w3_contract_registry_tenant_isolation_and_all_8_kinds() {
 }
 
 #[test]
-fn w3_spacetime_astar_avoids_moving_hazard_and_prevents_headon_swap() {
+fn spacetime_astar_avoids_moving_hazard_and_prevents_headon_swap() {
     let obstacles = BTreeSet::new();
     let targets = BTreeSet::from([(0, 3)]);
     // Moving hazard patrols row 0 leftward from (0, 2) at vel (0, -1).
@@ -157,7 +157,7 @@ fn w3_spacetime_astar_avoids_moving_hazard_and_prevents_headon_swap() {
 }
 
 #[test]
-fn w3_cortical_pipeline_runs_with_faculties_and_disagreement() {
+fn cortical_pipeline_runs_with_faculties_and_disagreement() {
     use hbllm_hcir_cognition::{
         CorticalFaculties, CorticalInput, CorticalPipeline, ObservationEnvelope, PredictorOutput,
         ReasoningEngine, VisionPipeline, WorldModel,

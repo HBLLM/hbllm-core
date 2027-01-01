@@ -19,7 +19,7 @@ impl ToolHandler for EchoTool {
 }
 
 #[test]
-fn w4_action_risk_classifier_confirmation_gate_and_idempotent_transport() {
+fn action_risk_classifier_confirmation_gate_and_idempotent_transport() {
     let clf = ActionRiskClassifier::new(
         BTreeMap::from([
             ("thermostat.set_temp".to_string(), 2),
@@ -69,7 +69,7 @@ fn w4_action_risk_classifier_confirmation_gate_and_idempotent_transport() {
 }
 
 #[test]
-fn w4_tool_registry_lifecycle_and_availability_gating() {
+fn tool_registry_lifecycle_and_availability_gating() {
     let mut reg = ToolRegistry::new();
     reg.register("echo", "echoes msg", Box::new(EchoTool));
     assert_eq!(reg.describe("echo"), Some("echoes msg"));

@@ -12,7 +12,7 @@ use hbllm_hcir_cognition::{
 };
 
 #[test]
-fn w4_evidence_bundle_bayesian_deduction_abduction_and_disagreement() {
+fn evidence_bundle_bayesian_deduction_abduction_and_disagreement() {
     let mk_item = |id: &str, tenant: &str, hash: &str, toks: usize, score: f64| EvidenceItem {
         span_id: id.to_string(),
         tenant_id: tenant.to_string(),
@@ -132,7 +132,7 @@ fn w4_evidence_bundle_bayesian_deduction_abduction_and_disagreement() {
 }
 
 #[test]
-fn w4_discourse_multilingual_lexicon_and_profile_clause_extraction() {
+fn discourse_multilingual_lexicon_and_profile_clause_extraction() {
     let mut disc = DiscourseStructure::new(0.5);
     disc.observe_turn(&["pump_a"]);
     disc.observe_turn(&["valve_b"]);

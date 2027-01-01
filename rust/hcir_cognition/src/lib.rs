@@ -23,8 +23,8 @@ pub mod modalities;
 pub mod multimodal_cycle;
 pub mod planning;
 pub mod planning_alus;
-pub mod planning_w5;
-pub mod planning_w7;
+pub mod planning_continuous;
+pub mod planning_evaluation;
 pub mod reasoning_ops;
 pub mod video_decoder;
 pub mod video_motion;
@@ -150,15 +150,15 @@ pub use planning_alus::{
     ContractVerificationResult, ContractViolation, DynamicTrack, OccupancyTimeline, OutputContract,
     SimpleTemporalNetwork,
 };
-pub use planning_w5::{
-    build_plan_evaluation, resolve_causal_precondition_boosts, solve_linear_assignment_min_cost,
-    CausalUnlockRule, OutcomeBucket, PlanEvaluationContract, StochasticTransitionModel,
-};
-pub use planning_w7::{
+pub use planning_continuous::{
     rotation_matrix_zyx, solve_cem_mppi_action, solve_ilqr, wrap_angle_rad, BilevelTAMPPlanner,
     ContinuousRRTStarPlanner, ContinuousWorkspaceGeometry, GeneralMPCPlanner, IlqrProblem,
     IterativeLQRPlanner, LocalAffineDynamics, MpcConfig, MpcObjective, RrtStarConfig,
     SE3BodyDynamics, SE3Pose, SymbolicOperatorSpec, TampDecision,
+};
+pub use planning_evaluation::{
+    build_plan_evaluation, resolve_causal_precondition_boosts, solve_linear_assignment_min_cost,
+    CausalUnlockRule, OutcomeBucket, PlanEvaluationContract, StochasticTransitionModel,
 };
 pub use reasoning_ops::{
     analyze_disagreement, forward_chain_deduction, rank_abductive_candidates, AbductiveCandidate,

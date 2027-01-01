@@ -9,7 +9,7 @@ fn s(x: &str) -> String {
 }
 
 #[test]
-fn w4_directed_chinese_postman_balanced_unbalanced_and_disconnected() {
+fn directed_chinese_postman_balanced_unbalanced_and_disconnected() {
     // 1. Balanced Eulerian cycle: tour cost equals sum of edge weights (6.0).
     let tri = vec![
         (s("A"), s("B"), 1.0),

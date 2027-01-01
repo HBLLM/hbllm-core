@@ -9,7 +9,7 @@ use hbllm_node::network_core::{
 };
 
 #[test]
-fn w6_circuit_breaker_transitions_backoff_and_stale_generation_fencing() {
+fn circuit_breaker_transitions_backoff_and_stale_generation_fencing() {
     let mut cb = CircuitBreaker::new("node-a", 2, 10.0, 40.0, 1).unwrap();
     assert_eq!(cb.state(), CircuitState::Closed);
 
@@ -38,7 +38,7 @@ fn w6_circuit_breaker_transitions_backoff_and_stale_generation_fencing() {
 }
 
 #[test]
-fn w6_network_capability_registry_ttl_eviction_and_ranking() {
+fn network_capability_registry_ttl_eviction_and_ranking() {
     let mut reg = NetworkCapabilityRegistry::new(30.0);
     reg.register(
         "remote-fast",
@@ -86,7 +86,7 @@ fn w6_network_capability_registry_ttl_eviction_and_ranking() {
 }
 
 #[test]
-fn w6_provider_provenance_and_fail_closed_http_command_sandboxes() {
+fn provider_provenance_and_fail_closed_http_command_sandboxes() {
     let prov = ProviderProvenance {
         provider: "moonshine".into(),
         model: "moonshine-base".into(),
@@ -137,7 +137,7 @@ fn w6_provider_provenance_and_fail_closed_http_command_sandboxes() {
 }
 
 #[test]
-fn w6_node_server_state_wires_profiles_circuit_breaker_and_outbound_policy() {
+fn node_server_state_wires_profiles_circuit_breaker_and_outbound_policy() {
     use hbllm_node::{AtomicDocumentStore, AuthService, NodeServerState};
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -22,7 +22,7 @@ fn ins(id: &str, opcode: Opcode, params: BTreeMap<String, serde_json::Value>) ->
 }
 
 #[test]
-fn w2_opcodes_registers_falsy_values_and_callstack_cycle() {
+fn opcodes_registers_falsy_values_and_callstack_cycle() {
     // Exactly 12 canonical ISA v2 opcodes.
     assert_eq!(Opcode::ALL.len(), 12);
 
@@ -68,7 +68,7 @@ fn w2_opcodes_registers_falsy_values_and_callstack_cycle() {
 }
 
 #[test]
-fn w2_interpreter_assert_query_retract_fork_merge_and_rollback() {
+fn interpreter_assert_query_retract_fork_merge_and_rollback() {
     let host = Host::new();
     host.set_access("t1", "w1", "alice", true).unwrap();
     let ws = host.open("t1", "w1", "alice").unwrap();
@@ -174,7 +174,7 @@ fn w2_interpreter_assert_query_retract_fork_merge_and_rollback() {
 }
 
 #[test]
-fn w2_fuzzy_hedge_slightly_parity_and_capability_namespaces() {
+fn fuzzy_hedge_slightly_parity_and_capability_namespaces() {
     let reg = Arc::new(NativeCapabilityRegistry::with_all_84());
     let scopes: BTreeSet<String> = [
         "code.read",

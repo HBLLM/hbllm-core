@@ -18,7 +18,7 @@ fn s(x: &str) -> String {
 }
 
 #[test]
-fn w2_paths_flow_cut_mst_connectivity_and_centrality_parity() {
+fn paths_flow_cut_mst_connectivity_and_centrality_parity() {
     let nodes = vec![s("A"), s("B"), s("C"), s("D")];
     let weighted = vec![
         (s("A"), s("B"), 1.0),
@@ -93,7 +93,7 @@ fn w2_paths_flow_cut_mst_connectivity_and_centrality_parity() {
 }
 
 #[test]
-fn w2_connectivity_cycles_optimization_and_eulerian() {
+fn connectivity_cycles_optimization_and_eulerian() {
     // Bridge graph: A-B-C where B is an articulation point, (A,B) and (B,C) are bridges.
     let line_nodes = vec![s("A"), s("B"), s("C")];
     let line_edges = vec![(s("A"), s("B")), (s("B"), s("C"))];
@@ -160,7 +160,7 @@ fn w2_connectivity_cycles_optimization_and_eulerian() {
 }
 
 #[test]
-fn w2_graph_state_crud_cow_fork_and_diff() {
+fn graph_state_crud_cow_fork_and_diff() {
     let mut g = GraphState::new();
     let mk_node = |id: &str, nt: &str| FastNode {
         id: id.to_string(),

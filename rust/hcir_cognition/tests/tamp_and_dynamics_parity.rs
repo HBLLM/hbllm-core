@@ -11,7 +11,7 @@ use hbllm_hcir_cognition::{
 };
 
 #[test]
-fn w7_se3_rotation_matrix_orthonormal_and_rrt_star_avoids_obstacles() {
+fn se3_rotation_matrix_orthonormal_and_rrt_star_avoids_obstacles() {
     let r = rotation_matrix_zyx(0.2, -0.3, 0.7);
     // R^T R == I within floating tolerance.
     for i in 0..3 {
@@ -46,7 +46,7 @@ fn w7_se3_rotation_matrix_orthonormal_and_rrt_star_avoids_obstacles() {
 }
 
 #[test]
-fn w7_local_affine_dynamics_rls_and_cem_mppi_convergence() {
+fn local_affine_dynamics_rls_and_cem_mppi_convergence() {
     // True dynamics: dx = 0.5 * u (state_dim=1, action_dim=1).
     let mut dyn_model = LocalAffineDynamics::new(1, vec![(-2.0, 2.0)]).unwrap();
     for u in [-1.5, -0.5, 0.5, 1.5, 1.0, -1.0] {
@@ -65,7 +65,7 @@ fn w7_local_affine_dynamics_rls_and_cem_mppi_convergence() {
 }
 
 #[test]
-fn w7_bilevel_tamp_symbolic_action_and_rrt_anchor_navigation() {
+fn bilevel_tamp_symbolic_action_and_rrt_anchor_navigation() {
     let geom = ContinuousWorkspaceGeometry {
         bounds_xy: (0.0, 0.0, 20.0, 20.0),
         spheres: vec![(10.0, 10.0, 2.0)],
@@ -146,7 +146,7 @@ fn w7_bilevel_tamp_symbolic_action_and_rrt_anchor_navigation() {
 }
 
 #[test]
-fn w7_general_mpc_multi_action_warmstart_and_riccati_ilqr_se3() {
+fn general_mpc_multi_action_warmstart_and_riccati_ilqr_se3() {
     let bounds = vec![(-2.0, 2.0)];
     let mut mpc = GeneralMPCPlanner::new(5);
 

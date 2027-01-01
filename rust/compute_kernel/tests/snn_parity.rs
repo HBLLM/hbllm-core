@@ -14,7 +14,7 @@ use hbllm_compute::{
 };
 
 #[test]
-fn w2_lif_monotonic_clock_refractory_decay_and_homeostasis() {
+fn lif_monotonic_clock_refractory_decay_and_homeostasis() {
     assert!(LifConfig {
         threshold: 0.0,
         ..LifConfig::default()
@@ -66,7 +66,7 @@ fn w2_lif_monotonic_clock_refractory_decay_and_homeostasis() {
 }
 
 #[test]
-fn w2_izhikevich_presets_fire_and_reset() {
+fn izhikevich_presets_fire_and_reset() {
     let presets = [
         IzhikevichConfig::regular_spiking(),
         IzhikevichConfig::fast_spiking(),
@@ -91,7 +91,7 @@ fn w2_izhikevich_presets_fire_and_reset() {
 }
 
 #[test]
-fn w2_stdp_neuromodulation_and_reflex_arc() {
+fn stdp_neuromodulation_and_reflex_arc() {
     let rule = StdpRule {
         learning_rate: 0.1,
         time_constant: 0.5,
@@ -162,7 +162,7 @@ fn w2_stdp_neuromodulation_and_reflex_arc() {
 }
 
 #[test]
-fn w2_network_projection_errors_and_reasoning_network() {
+fn network_projection_errors_and_reasoning_network() {
     let mut layer = NeuronLayer::new(
         "test",
         3,
@@ -274,7 +274,7 @@ fn w2_network_projection_errors_and_reasoning_network() {
 }
 
 #[test]
-fn w2_perception_gate_audio_visual_signals_and_kernels() {
+fn perception_gate_audio_visual_signals_and_kernels() {
     let none = PerceptionGateDecision::from_spikes(&[], 0);
     assert!(!none.should_process && none.processing_level == PerceptionProcessingLevel::None);
     let hb = PerceptionGateDecision::heartbeat(1);

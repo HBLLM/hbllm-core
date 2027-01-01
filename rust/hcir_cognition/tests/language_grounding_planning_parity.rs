@@ -13,7 +13,7 @@ use hbllm_hcir_cognition::{
 };
 
 #[test]
-fn w5_declarative_tamil_adposition_synonym_and_language_runtime() {
+fn declarative_tamil_adposition_synonym_and_language_runtime() {
     let profiles_dir =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/language_profiles");
     let profiles = LanguageProfileDoc::load_dir(&profiles_dir).unwrap();
@@ -36,7 +36,7 @@ fn w5_declarative_tamil_adposition_synonym_and_language_runtime() {
 }
 
 #[test]
-fn w5_grounding_allen_ring_concepts_and_tracklet_permanence() {
+fn grounding_allen_ring_concepts_and_tracklet_permanence() {
     assert_eq!(
         classify_allen_relation(0.0, 1.0, 2.0, 3.0, 1e-6).unwrap(),
         AllenRelation::Before
@@ -136,7 +136,7 @@ fn w5_grounding_allen_ring_concepts_and_tracklet_permanence() {
 }
 
 #[test]
-fn w5_planning_eval_causal_chain_stochastic_model_and_assignment() {
+fn planning_eval_causal_chain_stochastic_model_and_assignment() {
     let short_safe = build_plan_evaluation(0.95, 0, 0, 1.0, 2, true);
     let long_risky = build_plan_evaluation(0.95, 10, 3, 0.0, 20, false);
     assert!(short_safe.outcome_probability > long_risky.outcome_probability);

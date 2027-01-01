@@ -38,7 +38,7 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn w4_skill_installer_validates_rolls_back_and_blocks_symlinks_and_traversal() {
+fn skill_installer_validates_rolls_back_and_blocks_symlinks_and_traversal() {
     assert!(is_valid_skill_name("deploy-app_1"));
     assert!(!is_valid_skill_name("../escape"));
     assert!(!is_valid_skill_name("a..b"));

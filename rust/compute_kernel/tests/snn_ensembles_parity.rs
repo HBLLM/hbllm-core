@@ -6,7 +6,7 @@ use hbllm_compute::snn_core::{
 };
 
 #[test]
-fn w3_audio_perception_ensemble_gates_silence_speech_and_bursts() {
+fn audio_perception_ensemble_gates_silence_speech_and_bursts() {
     let mut ens = AudioPerceptionEnsemble::new();
     let silence = AudioSignals::default();
     let d0 = ens.step(&silence, 0.05, Some(0));
@@ -43,7 +43,7 @@ fn w3_audio_perception_ensemble_gates_silence_speech_and_bursts() {
 }
 
 #[test]
-fn w3_visual_perception_ensemble_gates_calm_motion_and_scene_shifts() {
+fn visual_perception_ensemble_gates_calm_motion_and_scene_shifts() {
     let mut ens = VisualPerceptionEnsemble::new();
     let calm = VisualSignals::default();
     let d0 = ens.step(&calm, Some(0));
