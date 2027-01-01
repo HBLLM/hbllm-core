@@ -463,7 +463,7 @@ fn p0_mm_007() {
     );
 }
 
-/// MM-014: Failed audio decoding returns 400 with zero graph nodes committed.
+/// MM-014: Failed audio decoding (invalid base64 AND corrupt WAV bytes) returns 400 with zero graph nodes committed.
 #[test]
 fn p0_mm_014() {
     let dir = tmp_dir("mm014");
@@ -480,13 +480,24 @@ fn p0_mm_014() {
     let bad = dispatch_catalog_http_real(
         &state,
         ep_a,
-        p_a,
+        p_a.clone(),
         None,
         Some(&rw),
         br#"{"audio_base64":"!!!"}"#,
         2,
     );
     assert_eq!(bad.code, 400);
+    let corrupt_wav = serde_json::json!({"audio_base64": base64_encode(b"NOT_A_WAV")}).to_string();
+    let bad_wav = dispatch_catalog_http_real(
+        &state,
+        ep_a,
+        p_a,
+        None,
+        Some(&rw),
+        corrupt_wav.as_bytes(),
+        2,
+    );
+    assert_eq!(bad_wav.code, 400);
     let port = state.open_workspace_for_grant(&rw).unwrap();
     assert_eq!(port.read_view().node_count().unwrap(), 0);
     let _ = fs::remove_dir_all(&dir);
@@ -646,17 +657,53 @@ fn p0_mm_036() {
     let j: serde_json::Value = serde_json::from_str(&rep.body).unwrap();
     assert!(j.get("diagnostics").is_some());
     assert!(j.get("text").is_none());
+
+    // Synthesize endpoint rejects u32-overflowing sample_rate and oversized text.
+    let (ep_s, p_s) = find_entrypoint("HTTP", "POST", "/v1/audio/synthesize").unwrap();
+    let bad_sr = serde_json::json!({"text": "hi", "sample_rate": 4_294_967_296u64}).to_string();
+    assert_eq!(
+        dispatch_catalog_http_real(
+            &state,
+            ep_s,
+            p_s.clone(),
+            None,
+            Some(&rw),
+            bad_sr.as_bytes(),
+            1
+        )
+        .code,
+        400
+    );
+    let big_txt = serde_json::json!({"text": "a".repeat(5000)}).to_string();
+    assert_eq!(
+        dispatch_catalog_http_real(&state, ep_s, p_s, None, Some(&rw), big_txt.as_bytes(), 1).code,
+        400
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// MM-037: EventBus enforces strict recipient scoping and unauthenticated audio requests fail 401.
+/// MM-037: EventBus enforces strict recipient scoping and unauthenticated/revoked audio requests fail 401.
 #[test]
 fn p0_mm_037() {
     let dir = tmp_dir("mm037");
     let state = new_state(&dir);
     let (ep, p) = find_entrypoint("HTTP", "POST", "/v1/audio/transcribe").unwrap();
-    let rep = dispatch_catalog_http_real(&state, ep, p, None, None, b"{}", 1);
+    let rep = dispatch_catalog_http_real(&state, ep, p.clone(), None, None, b"{}", 1);
     assert_eq!(rep.code, 401);
+    let k = key("t1", "w", "alice");
+    let g = state
+        .issue_local_grant(
+            k.clone(),
+            BTreeSet::from(["kb.read".into()]),
+            false,
+            300_000,
+        )
+        .unwrap();
+    state.revoke_principal_now(k).unwrap();
+    assert_eq!(
+        dispatch_catalog_http_real(&state, ep, p, None, Some(&g), b"{}", 1).code,
+        401
+    );
     let mut bus = EventBus::new(1);
     bus.subscribe("s1", "audio", "t1", "alice");
     bus.publish(BusEvent {
@@ -700,17 +747,20 @@ fn p0_mm_038() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// AGKI-R21: Durable receipt inbox deduplicates beyond 1,024 entries without silent eviction.
+/// AGKI-R21: Durable receipt inbox deduplicates beyond 1,024 entries without silent eviction
+/// and rejects empty digests / anonymous sources cleanly.
 #[test]
 fn p0_agki_r21() {
     let mut inbox = DurableReceiptInbox::new();
+    assert!(inbox.submit("", 1, "src").is_err());
+    assert!(inbox.submit("anon-1", 1, "").is_err());
     for i in 0..1_030u64 {
         assert_eq!(inbox.submit(&format!("r-{i}"), i, "src"), Ok(true));
     }
     assert_eq!(inbox.submit("r-0", 0, "src"), Ok(false));
 }
 
-/// AGKI-R22: Role-bound negated claims are detected as explicit contradictions.
+/// AGKI-R22: Role-bound negated claims are detected as contradictions without false positives on swapped roles.
 #[test]
 fn p0_agki_r22() {
     let mut re = ReasoningEngine::new();
@@ -724,6 +774,16 @@ fn p0_agki_r22() {
         source_id: "s1".into(),
     });
     re.add_claim(ClaimEntry {
+        claim_id: "swap".into(),
+        subject: "pipe".into(),
+        predicate: "opens".into(),
+        object: "valve".into(),
+        negated: true,
+        epistemic_confidence: 0.9,
+        source_id: "s3".into(),
+    });
+    assert!(re.detect_contradictions().is_empty());
+    re.add_claim(ClaimEntry {
         claim_id: "neg".into(),
         subject: "valve".into(),
         predicate: "opens".into(),
@@ -735,41 +795,55 @@ fn p0_agki_r22() {
     assert_eq!(re.detect_contradictions().len(), 1);
 }
 
-/// AGKI-R23: Retracted claims leave active reasoning while keeping historical provenance.
+/// AGKI-R23: Retracted claims leave active reasoning while keeping historical provenance across restart.
 #[test]
 fn p0_agki_r23() {
     let dir = tmp_dir("agkir23");
-    let state = new_state(&dir);
-    let rw = state
+    let k = key("t", "w", "alice");
+    {
+        let state = new_state(&dir);
+        let rw = state
+            .issue_local_grant(
+                k.clone(),
+                BTreeSet::from(["kb.read".into(), "kb.write".into()]),
+                false,
+                300_000,
+            )
+            .unwrap();
+        let mut port = state.open_workspace_for_grant(&rw).unwrap();
+        port.add_claim(ClaimEntry {
+            claim_id: "r23".into(),
+            subject: "src".into(),
+            predicate: "digest".into(),
+            object: "v1".into(),
+            negated: false,
+            epistemic_confidence: 0.9,
+            source_id: "d1".into(),
+        })
+        .unwrap();
+        port.retract_claim("r23", "source digest changed").unwrap();
+    }
+    let state2 = new_state(&dir);
+    let rw2 = state2
         .issue_local_grant(
-            key("t", "w", "alice"),
+            k,
             BTreeSet::from(["kb.read".into(), "kb.write".into()]),
             false,
             300_000,
         )
         .unwrap();
-    let mut port = state.open_workspace_for_grant(&rw).unwrap();
-    port.add_claim(ClaimEntry {
-        claim_id: "r23".into(),
-        subject: "src".into(),
-        predicate: "digest".into(),
-        object: "v1".into(),
-        negated: false,
-        epistemic_confidence: 0.9,
-        source_id: "d1".into(),
-    })
-    .unwrap();
-    port.retract_claim("r23", "source digest changed").unwrap();
-    assert!(!port
+    let port2 = state2.open_workspace_for_grant(&rw2).unwrap();
+    assert!(!port2
         .reasoning_engine()
         .unwrap()
         .claims()
         .contains_key("r23"));
-    assert_eq!(port.inactive_claims().unwrap().len(), 1);
+    assert_eq!(port2.inactive_claims().unwrap().len(), 1);
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// AGKI-R25: Unverified skill candidate is rejected by `PromotionGovernor`.
+/// AGKI-R25: Unverified or synthetic-only skill candidates are rejected by `PromotionGovernor`,
+/// even when `approved` is true.
 #[test]
 fn p0_agki_r25() {
     let dir = tmp_dir("agkir25");
@@ -796,22 +870,32 @@ fn p0_agki_r25() {
         }],
     };
     let dig = stream.semantic_digest().unwrap();
-    let cand = InducedSkill {
+    let cand_unv = InducedSkill {
         skill_id: "cand-x".into(),
         support_count: 2,
         source_trace_ids: vec!["t1".into()],
         verified: false,
         auto_activated: false,
-        stream,
-        semantic_digest: dig,
+        stream: stream.clone(),
+        semantic_digest: dig.clone(),
     };
-    let meta = CandidatePromotion {
-        candidate_id: "cand-x".into(),
-        synthetic_only: true,
-        base_generation: 0,
-        approved: false,
+    let cand_ver = InducedSkill {
+        verified: true,
+        ..cand_unv.clone()
     };
-    assert!(port.promote_skill(&cand, &meta, BTreeSet::new()).is_err());
+    for (cand, synth, appr) in [
+        (&cand_unv, true, false),
+        (&cand_unv, false, true),
+        (&cand_ver, true, true),
+    ] {
+        let meta = CandidatePromotion {
+            candidate_id: "cand-x".into(),
+            synthetic_only: synth,
+            base_generation: 0,
+            approved: appr,
+        };
+        assert!(port.promote_skill(cand, &meta, BTreeSet::new()).is_err());
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 

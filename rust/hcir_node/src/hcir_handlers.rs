@@ -315,7 +315,8 @@ pub fn dispatch_catalog_http_real_with_content_type(
         );
     }
 
-    // All non-health routes require authenticated claims + centralized permission gate.
+    // All non-health routes require authenticated, live (non-revoked/non-expired) claims
+    // plus the centralized permission gate.
     let Some(grant) = claims else {
         return HttpReply::json(
             401,
@@ -323,6 +324,13 @@ pub fn dispatch_catalog_http_real_with_content_type(
             &serde_json::json!({"error": "unauthorized"}),
         );
     };
+    if let Err(e) = state.verify_grant_live(grant, now_ms) {
+        return HttpReply::json(
+            401,
+            "Unauthorized",
+            &serde_json::json!({"error": format!("{e:?}")}),
+        );
+    }
     let required_perm = route_permission(ep.method, canonical_path);
     if let Err(e) = require_permission(grant, required_perm) {
         return HttpReply::json(403, "Forbidden", &serde_json::json!({"error": e}));
@@ -2397,17 +2405,25 @@ pub fn dispatch_catalog_http_real_with_content_type(
         ),
         ("POST", "/v1/audio/synthesize") => {
             let text = extract_str(&payload, &["text"]).unwrap_or("");
-            if text.trim().is_empty() {
+            if text.trim().is_empty() || text.len() > 4096 {
                 return HttpReply::json(
                     400,
                     "Bad Request",
-                    &serde_json::json!({"error": "text required"}),
+                    &serde_json::json!({"error": "text required (max 4096 bytes)"}),
                 );
             }
-            let sr = payload
+            let sr_raw = payload
                 .get("sample_rate")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(16_000) as u32;
+                .unwrap_or(16_000);
+            if !(8_000..=96_000).contains(&sr_raw) {
+                return HttpReply::json(
+                    400,
+                    "Bad Request",
+                    &serde_json::json!({"error": "sample_rate must be within 8000..=96000"}),
+                );
+            }
+            let sr = sr_raw as u32;
             match NativePerceptionCore.synthesize_text_wav(text, sr, 130.0, 0.06) {
                 Ok(wav) => HttpReply::json(
                     200,
@@ -2444,43 +2460,51 @@ pub fn dispatch_catalog_http_real_with_content_type(
                     });
                     // R08/MM3: NEVER return frame_count pretending to be a transcript,
                     // and NEVER return an unrelated synonym as the spoken form!
-                    if let Ok(port) = open_port(state, grant) {
-                        let rv = port.read_view();
-                        if let Ok(pred) = MultimodalCycleLearner::query_audio_only(
-                            &rv,
-                            "audio-transcribe",
-                            &wav,
-                            &MultimodalLearnerConfig::default(),
-                        ) {
-                            if !pred.abstained {
-                                if let Some(spoken_form) = pred.matched_form {
-                                    return HttpReply::json(
-                                        200,
-                                        "OK",
-                                        &serde_json::json!({
-                                            "recognition_kind": "spoken_form",
-                                            "text": spoken_form,
-                                            "semantic_labels": pred.names,
-                                            "concept_id": pred.concept_id,
-                                            "confidence": pred.confidence,
-                                            "source": "learned_acoustic_dtw",
-                                            "diagnostics": diag,
-                                        }),
-                                    );
-                                }
+                    let port = match open_port(state, grant) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return HttpReply::json(
+                                500,
+                                "Internal Server Error",
+                                &serde_json::json!({"error": e}),
+                            );
+                        }
+                    };
+                    let rv = port.read_view();
+                    if let Ok(pred) = MultimodalCycleLearner::query_audio_only(
+                        &rv,
+                        "audio-transcribe",
+                        &wav,
+                        &MultimodalLearnerConfig::default(),
+                    ) {
+                        if !pred.abstained {
+                            if let Some(spoken_form) = pred.matched_form {
                                 return HttpReply::json(
                                     200,
                                     "OK",
                                     &serde_json::json!({
-                                        "recognition_kind": "environmental_sound",
-                                        "concept_id": pred.concept_id,
+                                        "recognition_kind": "spoken_form",
+                                        "text": spoken_form,
                                         "semantic_labels": pred.names,
+                                        "concept_id": pred.concept_id,
                                         "confidence": pred.confidence,
-                                        "source": "learned_unnamed_audio_prototype",
+                                        "source": "learned_acoustic_dtw",
                                         "diagnostics": diag,
                                     }),
                                 );
                             }
+                            return HttpReply::json(
+                                200,
+                                "OK",
+                                &serde_json::json!({
+                                    "recognition_kind": "environmental_sound",
+                                    "concept_id": pred.concept_id,
+                                    "semantic_labels": pred.names,
+                                    "confidence": pred.confidence,
+                                    "source": "learned_unnamed_audio_prototype",
+                                    "diagnostics": diag,
+                                }),
+                            );
                         }
                     }
                     HttpReply::json(
