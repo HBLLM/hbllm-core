@@ -278,7 +278,7 @@ hbllm/hcir/language/core/meaning_reasoning.py	RUST_PARTIAL	rust/hcir_cognition/s
 hbllm/hcir/language/core/multilingual_lookup.py	RUST_PARTIAL	rust/hcir_cognition/src/{language.rs,general_learner.rs};rust/hcir_node/src/language_pack.rs	pack05_yaml_runner_added;unseeded_dict_lexicon_and_real_corpus_open
 hbllm/hcir/language/core/normalizer.py	RUST_PARTIAL	rust/hcir_cognition/src/{language.rs,general_learner.rs};rust/hcir_node/src/language_pack.rs	pack05_yaml_runner_added;unseeded_dict_lexicon_and_real_corpus_open
 hbllm/hcir/language/core/pragmatic_dialogue.py	RUST_PARTIAL	rust/hcir_cognition/src/{language.rs,general_learner.rs};rust/hcir_node/src/language_pack.rs	pack05_yaml_runner_added;unseeded_dict_lexicon_and_real_corpus_open
-hbllm/hcir/language/core/profile.py	RUST_PARTIAL	rust/hcir_cognition/src/{language.rs,general_learner.rs};rust/hcir_node/src/language_pack.rs	pack05_yaml_runner_added;unseeded_dict_lexicon_and_real_corpus_open
+hbllm/hcir/language/core/profile.py	RUST_PARITY_VERIFIED	rust/hcir_codec/src/profile_doc.rs	w1_profiles_and_seed_parity:5/5_declarative_profiles_templates_verified
 hbllm/hcir/language/core/protocol.py	RUST_PARTIAL	rust/hcir_cognition/src/{language.rs,general_learner.rs};rust/hcir_node/src/language_pack.rs	pack05_yaml_runner_added;unseeded_dict_lexicon_and_real_corpus_open
 hbllm/hcir/language/core/reference.py	RUST_PARTIAL	rust/hcir_cognition/src/{language.rs,general_learner.rs};rust/hcir_node/src/language_pack.rs	pack05_yaml_runner_added;unseeded_dict_lexicon_and_real_corpus_open
 hbllm/hcir/language/core/response_planner.py	RUST_PARTIAL	rust/hcir_cognition/src/{language.rs,general_learner.rs};rust/hcir_node/src/language_pack.rs	pack05_yaml_runner_added;unseeded_dict_lexicon_and_real_corpus_open
@@ -324,7 +324,7 @@ hbllm/hcir/planning/affordance_map.py	RUST_PARTIAL	rust/hcir_cognition/src/plann
 hbllm/hcir/planning/belief_tree.py	RUST_PARTIAL	rust/hcir_cognition/src/planning.rs	40_ep_strips_ssp_verified;specialized_planners_ilqr_rrt_mpc_python_only
 hbllm/hcir/planning/causal_affordance.py	RUST_PARTIAL	rust/hcir_cognition/src/planning.rs	40_ep_strips_ssp_verified;specialized_planners_ilqr_rrt_mpc_python_only
 hbllm/hcir/planning/causal_chaining.py	RUST_PARTIAL	rust/hcir_cognition/src/planning.rs	40_ep_strips_ssp_verified;specialized_planners_ilqr_rrt_mpc_python_only
-hbllm/hcir/planning/contract_registry.py	RUST_PARTIAL	rust/hcir_cognition/src/planning.rs	40_ep_strips_ssp_verified;specialized_planners_ilqr_rrt_mpc_python_only
+hbllm/hcir/planning/contract_registry.py	RUST_PARITY_VERIFIED	rust/hcir_cognition/src/planning_alus.rs	w3_cortical_and_planning_parity:4/4_8_contract_kinds_tenant_isolated_verified
 hbllm/hcir/planning/control_synergies.py	RUST_PARTIAL	rust/hcir_cognition/src/planning.rs	40_ep_strips_ssp_verified;specialized_planners_ilqr_rrt_mpc_python_only
 hbllm/hcir/planning/dynamics_synergies.py	RUST_PARTIAL	rust/hcir_cognition/src/planning.rs	40_ep_strips_ssp_verified;specialized_planners_ilqr_rrt_mpc_python_only
 hbllm/hcir/planning/general_mpc.py	RUST_PARTIAL	rust/hcir_cognition/src/planning.rs	40_ep_strips_ssp_verified;specialized_planners_ilqr_rrt_mpc_python_only
@@ -335,11 +335,11 @@ hbllm/hcir/planning/output_compiler.py	RUST_PARTIAL	rust/hcir_cognition/src/plan
 hbllm/hcir/planning/plan_composer.py	RUST_PARTIAL	rust/hcir_cognition/src/planning.rs	40_ep_strips_ssp_verified;specialized_planners_ilqr_rrt_mpc_python_only
 hbllm/hcir/planning/process_codegen.py	RUST_PARTIAL	rust/hcir_cognition/src/planning.rs	40_ep_strips_ssp_verified;specialized_planners_ilqr_rrt_mpc_python_only
 hbllm/hcir/planning/relational_operators.py	RUST_PARTIAL	rust/hcir_cognition/src/planning.rs	40_ep_strips_ssp_verified;specialized_planners_ilqr_rrt_mpc_python_only
-hbllm/hcir/planning/resource_scheduler.py	RUST_PARTIAL	rust/hcir_cognition/src/planning.rs	40_ep_strips_ssp_verified;specialized_planners_ilqr_rrt_mpc_python_only
-hbllm/hcir/planning/spacetime_alu.py	RUST_PARTIAL	rust/hcir_cognition/src/planning.rs	40_ep_strips_ssp_verified;specialized_planners_ilqr_rrt_mpc_python_only
+hbllm/hcir/planning/resource_scheduler.py	RUST_PARTIAL	rust/hcir_cognition/src/planning_alus.rs	stn_floyd_warshall_verified;milp_lp_solver_open
+hbllm/hcir/planning/spacetime_alu.py	RUST_PARITY_VERIFIED	rust/hcir_cognition/src/planning_alus.rs	w3_cortical_and_planning_parity:4/4_spacetime_astar_bounce_and_swap_guard_verified
 hbllm/hcir/planning/spatiotemporal.py	RUST_PARTIAL	rust/hcir_cognition/src/planning.rs	40_ep_strips_ssp_verified;specialized_planners_ilqr_rrt_mpc_python_only
 hbllm/hcir/planning/stabilization_ilqr.py	RUST_PARTIAL	rust/hcir_cognition/src/planning.rs	40_ep_strips_ssp_verified;specialized_planners_ilqr_rrt_mpc_python_only
-hbllm/hcir/planning/stochastic_alu.py	RUST_PARTIAL	rust/hcir_cognition/src/planning.rs	40_ep_strips_ssp_verified;specialized_planners_ilqr_rrt_mpc_python_only
+hbllm/hcir/planning/stochastic_alu.py	RUST_PARITY_VERIFIED	rust/hcir_cognition/src/planning.rs	m4_planning_40_episode_parity_solve_ssp_grid_verified
 hbllm/hcir/planning/synergies.py	RUST_PARTIAL	rust/hcir_cognition/src/planning.rs	40_ep_strips_ssp_verified;specialized_planners_ilqr_rrt_mpc_python_only
 hbllm/hcir/planning/tamp_rrt.py	RUST_PARTIAL	rust/hcir_cognition/src/planning.rs	40_ep_strips_ssp_verified;specialized_planners_ilqr_rrt_mpc_python_only
 hbllm/hcir/planning/universal.py	RUST_PARTIAL	rust/hcir_cognition/src/planning.rs	40_ep_strips_ssp_verified;specialized_planners_ilqr_rrt_mpc_python_only
@@ -408,10 +408,10 @@ hbllm/hcir/snn/network.py	RUST_PARITY_VERIFIED	rust/compute_kernel/src/snn_core.
 hbllm/hcir/snn/neuromodulation.py	RUST_PARITY_VERIFIED	rust/compute_kernel/src/snn_core.rs	w2_snn_parity:5/5_six_modulators_11_factors_sleep_verified
 hbllm/hcir/snn/neurons.py	RUST_PARITY_VERIFIED	rust/compute_kernel/src/snn_core.rs	w2_snn_parity:5/5_izhikevich_7_presets_verified
 hbllm/hcir/snn/perception/__init__.py	NOT_APPLICABLE		package_init_or_test
-hbllm/hcir/snn/perception/audio_ensemble.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_cognition/src/world.rs;rust/compute_kernel/	snn_bridge_present_full_python_snn_parity_open
+hbllm/hcir/snn/perception/audio_ensemble.py	RUST_PARITY_VERIFIED	rust/compute_kernel/src/snn_core.rs	w3_snn_ensembles_parity:2/2_4ch_audio_ensemble_verified_snn_14of14
 hbllm/hcir/snn/perception/audio_signals.py	RUST_PARITY_VERIFIED	rust/compute_kernel/src/snn_core.rs	w2_snn_parity:5/5_audio_signals_dft_speech_band_verified
 hbllm/hcir/snn/perception/gate.py	RUST_PARITY_VERIFIED	rust/compute_kernel/src/snn_core.rs	w2_snn_parity:5/5_perception_gate_levels_priority_verified
-hbllm/hcir/snn/perception/visual_ensemble.py	RUST_IMPLEMENTED_NOT_VERIFIED	rust/hcir_cognition/src/world.rs;rust/compute_kernel/	snn_bridge_present_full_python_snn_parity_open
+hbllm/hcir/snn/perception/visual_ensemble.py	RUST_PARITY_VERIFIED	rust/compute_kernel/src/snn_core.rs	w3_snn_ensembles_parity:2/2_5ch_visual_ensemble_verified_snn_14of14
 hbllm/hcir/snn/perception/visual_signals.py	RUST_PARITY_VERIFIED	rust/compute_kernel/src/snn_core.rs	w2_snn_parity:5/5_visual_signals_gray_motion_edge_texture_verified
 hbllm/hcir/snn/plasticity.py	RUST_PARITY_VERIFIED	rust/compute_kernel/src/snn_core.rs	w2_snn_parity:5/5_stdp_adli021_bounds_verified
 hbllm/hcir/snn/reasoning/__init__.py	NOT_APPLICABLE		package_init_or_test

@@ -8,6 +8,7 @@ pub use hbllm_hcir_graph;
 pub use hbllm_perception_rs;
 
 pub mod cortical;
+pub mod cortical_faculties;
 pub mod experiments;
 pub mod fuzzy;
 pub mod general_learner;
@@ -19,6 +20,7 @@ pub mod mind_graph;
 pub mod modalities;
 pub mod multimodal_cycle;
 pub mod planning;
+pub mod planning_alus;
 pub mod video_decoder;
 pub mod video_motion;
 pub mod video_pattern;
@@ -28,6 +30,10 @@ pub use cortical::{
     AssimilationOutput, CorticalCycleResult, CorticalInput, CorticalPipeline, DeliberationOutput,
     HabenularIOR, HypothesisType, MotorProposal, PerceptionOutput, ProposedGraphOp,
     SimulationOutput, SubgoalStack, TransitionHypothesis, TransitionKnowledgeBase,
+};
+pub use cortical_faculties::{
+    AccConflictMonitor, BodySchema, BudgetGovernor, HazardTracker, PredictionBudget,
+    RemoteCausalTracker,
 };
 pub use experiments::{
     run_all_section7_experiments, run_exp1_prelinguistic_learning, run_exp2_literacy,
@@ -125,6 +131,11 @@ pub use planning::{
     SspPlanResult, StripsOperator, StripsPlanError, StripsPlanResult, StripsStepSummary,
     SubgoalDecomposer, SubgoalSpec, MAX_STRIPS_DEPTH, MAX_STRIPS_EXPANDED, MAX_STRIPS_FRONTIER,
     MAX_STRIPS_OPS,
+};
+pub use planning_alus::{
+    plan_spacetime_reach, predict_dynamic_tracks, ContractKind, ContractRegistry,
+    ContractVerificationResult, ContractViolation, DynamicTrack, OutputContract,
+    SimpleTemporalNetwork,
 };
 pub use video_decoder::{decode_video_streaming_for_stream, decode_video_streaming_with_mode};
 pub use video_motion::{

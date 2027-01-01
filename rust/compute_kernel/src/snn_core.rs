@@ -1266,6 +1266,10 @@ pub enum PerceptionEventType {
     EntityChange,
     MotionEvent,
     StabilityShift,
+    SpeechOnset,
+    AcousticEvent,
+    AmbientChange,
+    TransientBurst,
     Heartbeat,
 }
 
@@ -1706,5 +1710,233 @@ impl ReasoningNetwork {
 
     pub fn reset(&mut self) {
         self.network.reset();
+    }
+}
+
+/// 4-channel SNN ensemble for audio perception gating (`audio_ensemble.py`).
+#[derive(Clone, Debug)]
+pub struct AudioPerceptionEnsemble {
+    neurons: BTreeMap<String, LifNeuron>,
+    weights: BTreeMap<String, [f64; 5]>,
+    sample_count: usize,
+    current_time: f64,
+}
+
+impl Default for AudioPerceptionEnsemble {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioPerceptionEnsemble {
+    pub fn new() -> Self {
+        let cfgs = [
+            ("speech", 0.5, 1.0, 0.3),
+            ("event", 0.6, 0.4, 0.2),
+            ("change", 0.7, 3.0, 1.0),
+            ("transient", 0.5, 0.2, 0.1),
+        ];
+        let mut neurons = BTreeMap::new();
+        for (name, threshold, half_life, refractory) in cfgs {
+            neurons.insert(
+                name.to_string(),
+                LifNeuron::new(
+                    LifConfig {
+                        threshold,
+                        decay_half_life: half_life,
+                        reset_potential: 0.0,
+                        refractory_period: refractory,
+                        ..LifConfig::default()
+                    },
+                    format!("aud_{name}"),
+                )
+                .unwrap(),
+            );
+        }
+        let weights = BTreeMap::from([
+            ("speech".to_string(), [0.2, 0.1, 0.1, 0.2, 0.8]),
+            ("event".to_string(), [0.5, 0.3, 0.6, 0.2, 0.1]),
+            ("change".to_string(), [0.2, 0.6, 0.7, 0.1, 0.0]),
+            ("transient".to_string(), [0.8, 0.2, 0.8, 0.3, 0.0]),
+        ]);
+        Self {
+            neurons,
+            weights,
+            sample_count: 0,
+            current_time: 0.0,
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        signals: &AudioSignals,
+        dt_s: f64,
+        sample_index: Option<usize>,
+    ) -> PerceptionGateDecision {
+        self.sample_count += 1;
+        self.current_time += dt_s.max(0.0);
+        let idx = sample_index.unwrap_or(self.sample_count);
+        let sig = [
+            signals.energy as f64,
+            signals.spectral_centroid as f64,
+            signals.spectral_flux as f64,
+            signals.zero_crossing_rate as f64,
+            signals.speech_likelihood as f64,
+        ];
+        let mut channels = BTreeMap::new();
+        for (name, neuron) in &mut self.neurons {
+            let w = self.weights.get(name).copied().unwrap_or([0.2; 5]);
+            let cur = w
+                .iter()
+                .zip(sig.iter())
+                .map(|(a, b)| a * b)
+                .sum::<f64>()
+                .max(0.0);
+            if let Ok(spk) = neuron.step(cur, self.current_time) {
+                if spk.fired {
+                    channels.insert(name.clone(), spk.strength);
+                }
+            }
+        }
+        if channels.is_empty() {
+            return PerceptionGateDecision::no_action(idx);
+        }
+        let event_type = if channels.contains_key("speech") {
+            PerceptionEventType::SpeechOnset
+        } else if channels.contains_key("event") {
+            PerceptionEventType::AcousticEvent
+        } else if channels.contains_key("transient") {
+            PerceptionEventType::TransientBurst
+        } else {
+            PerceptionEventType::AmbientChange
+        };
+        let urgency = channels.values().copied().fold(0.0_f64, f64::max);
+        let n = channels.len();
+        let level = if n >= 3 || (channels.contains_key("event") && urgency > 0.8) {
+            PerceptionProcessingLevel::Urgent
+        } else if channels.contains_key("speech")
+            || (channels.contains_key("event") && urgency > 0.5)
+        {
+            PerceptionProcessingLevel::High
+        } else if channels.contains_key("transient") || channels.contains_key("change") {
+            PerceptionProcessingLevel::Standard
+        } else {
+            PerceptionProcessingLevel::Low
+        };
+        let novelty = channels.get("change").copied().unwrap_or(0.0);
+        let sig_avg = channels.values().sum::<f64>() / (n as f64);
+        PerceptionGateDecision {
+            should_process: true,
+            processing_level: level,
+            urgency,
+            event_type,
+            channels_fired: channels,
+            novelty,
+            temporal_significance: sig_avg,
+            frame_index: idx,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        for n in self.neurons.values_mut() {
+            n.reset_state();
+        }
+        self.sample_count = 0;
+        self.current_time = 0.0;
+    }
+}
+
+/// 5-channel SNN ensemble for visual perception gating (`visual_ensemble.py`).
+#[derive(Clone, Debug)]
+pub struct VisualPerceptionEnsemble {
+    neurons: BTreeMap<String, LifNeuron>,
+    weights: BTreeMap<String, [f64; 5]>,
+    frame_count: usize,
+}
+
+impl Default for VisualPerceptionEnsemble {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VisualPerceptionEnsemble {
+    pub fn new() -> Self {
+        let cfgs = [
+            ("scene", 0.8, 5.0, 2.0),
+            ("entity", 0.6, 2.0, 1.0),
+            ("motion", 0.4, 0.5, 0.3),
+            ("novelty", 0.7, 3.0, 1.5),
+            ("stability", 0.9, 10.0, 5.0),
+        ];
+        let mut neurons = BTreeMap::new();
+        for (name, threshold, half_life, refractory) in cfgs {
+            neurons.insert(
+                name.to_string(),
+                LifNeuron::new(
+                    LifConfig {
+                        threshold,
+                        decay_half_life: half_life,
+                        reset_potential: 0.0,
+                        refractory_period: refractory,
+                        ..LifConfig::default()
+                    },
+                    format!("vis_{name}"),
+                )
+                .unwrap(),
+            );
+        }
+        let weights = BTreeMap::from([
+            ("scene".to_string(), [0.3, 0.4, 0.2, 0.3, 0.1]),
+            ("entity".to_string(), [0.2, 0.1, 0.4, 0.2, 0.3]),
+            ("motion".to_string(), [0.8, 0.1, 0.1, 0.0, 0.0]),
+            ("novelty".to_string(), [0.1, 0.2, 0.2, 0.3, 0.3]),
+            ("stability".to_string(), [-0.5, -0.2, -0.1, -0.1, -0.1]),
+        ]);
+        Self {
+            neurons,
+            weights,
+            frame_count: 0,
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        signals: &VisualSignals,
+        frame_index: Option<usize>,
+    ) -> PerceptionGateDecision {
+        self.frame_count += 1;
+        let idx = frame_index.unwrap_or(self.frame_count);
+        let ts = (self.frame_count as f64) * 0.033;
+        let sig = [
+            signals.motion as f64,
+            signals.intensity as f64,
+            signals.edge as f64,
+            signals.color as f64,
+            signals.texture as f64,
+        ];
+        let mut fired: Vec<(&str, SpikeEvent)> = Vec::new();
+        let names: Vec<String> = self.neurons.keys().cloned().collect();
+        for name in &names {
+            let w = self.weights[name];
+            let cur = w.iter().zip(sig.iter()).map(|(a, b)| a * b).sum::<f64>();
+            if let Ok(spk) = self.neurons.get_mut(name).unwrap().step(cur, ts) {
+                if spk.fired {
+                    fired.push((name.as_str(), spk));
+                }
+            }
+        }
+        PerceptionGateDecision::from_spikes(&fired, idx)
+    }
+
+    pub fn state(&self) -> BTreeMap<String, f64> {
+        self.neurons.iter().map(|(k, n)| (k.clone(), n.v)).collect()
+    }
+
+    pub fn reset(&mut self) {
+        for n in self.neurons.values_mut() {
+            n.reset_state();
+        }
+        self.frame_count = 0;
     }
 }
