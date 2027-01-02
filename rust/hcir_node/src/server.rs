@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -867,6 +867,68 @@ pub type DeviceTransportFn = Arc<dyn Fn(&EffectIntent) -> TransportOutcome + Sen
 #[cfg(feature = "failpoints")]
 pub type PreCommitHookFn = Arc<dyn Fn() + Send + Sync>;
 
+/// Per-partition serialization gate for HTTP handlers sharing one `Host` and snapshot files.
+/// Prevents same-process worker threads from racing on `WorkspaceRuntime` handles (`DirtyLocalState`)
+/// while preserving full parallelism across different `(tenant_id, workspace_id, principal_id)` keys.
+struct PartitionLockTable {
+    active: Mutex<BTreeSet<String>>,
+    cv: Condvar,
+}
+
+impl PartitionLockTable {
+    fn new() -> Self {
+        Self {
+            active: Mutex::new(BTreeSet::new()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn lock(self: &Arc<Self>, key: &SessionKey) -> PartitionLockGuard {
+        let encoded = serde_json::to_vec(&(&key.tenant_id, &key.workspace_id, &key.principal_id))
+            .unwrap_or_default();
+        let lock_key = blake3::hash(&encoded).to_hex().to_string();
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.contains(&lock_key) {
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        guard.insert(lock_key.clone());
+        PartitionLockGuard {
+            table: Arc::clone(self),
+            key: lock_key,
+        }
+    }
+}
+
+struct PartitionLockGuard {
+    table: Arc<PartitionLockTable>,
+    key: String,
+}
+
+impl Drop for PartitionLockGuard {
+    fn drop(&mut self) {
+        let mut guard = self.table.active.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.key);
+        self.table.cv.notify_all();
+    }
+}
+
+fn route_uses_partition_lock(path: &str) -> bool {
+    !matches!(
+        path,
+        "/health"
+            | "/v1/health"
+            | "/ready"
+            | "/metrics"
+            | "/v1/native-manifest"
+            | "/v1/models"
+            | "/v1/experiments"
+            | "/v1/plugins"
+            | "/v1/admin/revoke"
+            | "/v1/video/cancel"
+            | "/v1/ws"
+    )
+}
+
 pub struct NodeServerState {
     pub auth: Arc<Mutex<AuthService>>,
     pub docs: Mutex<AtomicDocumentStore>,
@@ -898,6 +960,7 @@ pub struct NodeServerState {
     pub peer_breakers: Mutex<BTreeMap<String, crate::network_core::CircuitBreaker>>,
     pub network_registry: Mutex<crate::network_core::NetworkCapabilityRegistry>,
     pub outbound_http_policy: crate::network_core::OutboundHttpPolicy,
+    partition_locks: Arc<PartitionLockTable>,
     seq_counter: AtomicU64,
 }
 
@@ -973,6 +1036,7 @@ impl NodeServerState {
             peer_breakers: Mutex::new(BTreeMap::new()),
             network_registry: Mutex::new(crate::network_core::NetworkCapabilityRegistry::new(60.0)),
             outbound_http_policy: crate::network_core::OutboundHttpPolicy::default(),
+            partition_locks: Arc::new(PartitionLockTable::new()),
             seq_counter: AtomicU64::new(1),
         })
     }
@@ -2365,6 +2429,18 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
             &serde_json::json!({"error": "websocket upgrade required"}),
         );
     }
+
+    // Serialize same-partition HTTP handlers inside this process so concurrent worker
+    // threads sharing `state.host` never trigger transient `DirtyLocalState` failures
+    // (cross-tenant/principal traffic stays fully parallel; control/cancel/revoke routes
+    // bypass the gate so live revocation and video cancellation remain immediate).
+    let _partition_guard = if route_uses_partition_lock(path) {
+        verify_auth(false)
+            .ok()
+            .map(|c| state.partition_locks.lock(c.key()))
+    } else {
+        None
+    };
 
     match (method, path) {
         ("GET", "/health") => write_json(
