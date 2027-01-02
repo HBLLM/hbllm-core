@@ -77,7 +77,7 @@ pub use hbllm_hcir_kernel::ReceiptFusedSummary;
 pub use integrated::{
     CognitiveCycleContract, IntegratedAudioInput, IntegratedError, IntegratedEvidenceInput,
     IntegratedQuantityCheck, IntegratedReceipt, IntegratedRequest, IntegratedRuntime,
-    IntegratedVisionInput, TrustedVerificationEnv,
+    IntegratedVisionInput, TemporalConstraintSpec, TrustedVerificationEnv,
 };
 pub use language::{
     AnswerPlanner, ConstructionGrammar, ConstructionTemplate, DialogueState, EvidenceRetriever,

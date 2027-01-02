@@ -204,6 +204,10 @@ pub struct IntegratedTurnReceiptPayload {
     pub integrated_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fused: Option<ReceiptFusedSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snn_topk_indices: Option<Vec<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stn_windows: Option<BTreeMap<String, (f64, f64)>>,
 }
 
 impl IntegratedTurnReceiptPayload {
@@ -229,6 +233,15 @@ impl IntegratedTurnReceiptPayload {
         }
         if let Some(ref fused) = self.fused {
             fused.validate()?;
+        }
+        if let Some(ref windows) = self.stn_windows {
+            for (node, &(earliest, latest)) in windows {
+                if !earliest.is_finite() || !latest.is_finite() || earliest > latest + 1e-9 {
+                    return Err(KernelError::InvalidReceipt(format!(
+                        "stn_windows[{node:?}] = ({earliest}, {latest}) is invalid"
+                    )));
+                }
+            }
         }
         Ok(())
     }

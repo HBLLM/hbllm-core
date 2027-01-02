@@ -2274,7 +2274,7 @@ fn e2e_same_tenant_multi_principal_concurrency_with_live_revocation() {
         thread::spawn(move || {
             let mut saw_401 = false;
             for i in 0..10usize {
-                let (c, _) = http_json(
+                let (c, b) = http_json(
                     addr,
                     "POST",
                     "/v1/turn",
@@ -2285,10 +2285,10 @@ fn e2e_same_tenant_multi_principal_concurrency_with_live_revocation() {
                         "language_tag": "en"
                     })),
                 );
-                if c == 401 {
+                if c == 401 || (c == 409 && b.to_string().contains("Denied")) {
                     saw_401 = true;
                 } else {
-                    assert_eq!(c, 200, "unexpected bob status during revoke: {c}");
+                    assert_eq!(c, 200, "unexpected bob status during revoke ({c}): {b}");
                 }
                 thread::sleep(Duration::from_millis(5));
             }

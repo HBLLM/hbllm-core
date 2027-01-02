@@ -14,7 +14,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use hbllm_compute::kernels::snn_step_lif_core;
 use hbllm_hcir_graph::FastNode;
 use hbllm_hcir_kernel::{Host, KernelError, ReadView, ReceiptFusedSummary, WorkspaceRuntime};
 use hbllm_hcir_vm::{
@@ -34,7 +33,10 @@ use crate::modalities::{
     AudioError, AudioPipeline, SensorFusionEngine, SensorSample, VisionPipeline,
 };
 use crate::planning::{validate_and_order_plan, PlanError, PlanStep};
-use crate::world::{QuantitativeReasoner, Quantity, ReasoningEngine, WorldModel};
+use crate::planning_alus::SimpleTemporalNetwork;
+use crate::world::{
+    QuantitativeReasoner, Quantity, ReasoningEngine, SnnCognitiveBridge, WorldModel,
+};
 
 /// Distinct receipt kind tag for `IntegratedRuntime` receipts (`R29-03`).
 pub const INTEGRATED_TURN_RECEIPT_KIND: &str = "integrated_turn";
@@ -135,6 +137,15 @@ pub struct IntegratedEvidenceInput {
     pub corrections: BTreeMap<String, String>,
 }
 
+/// Simple Temporal Network (STN) precedence constraint: `min_lag <= t(dst) - t(src) <= max_lag`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TemporalConstraintSpec {
+    pub src: String,
+    pub dst: String,
+    pub min_lag: f64,
+    pub max_lag: f64,
+}
+
 /// Single multimodal integrated turn request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IntegratedRequest {
@@ -172,6 +183,8 @@ pub struct IntegratedRequest {
     pub evidence_input: Option<IntegratedEvidenceInput>,
     #[serde(default)]
     pub cortical_input: Option<CorticalInput>,
+    #[serde(default)]
+    pub temporal_constraints: Vec<TemporalConstraintSpec>,
 }
 
 impl Default for IntegratedRequest {
@@ -197,6 +210,7 @@ impl Default for IntegratedRequest {
             quantity_check: None,
             evidence_input: None,
             cortical_input: None,
+            temporal_constraints: Vec::new(),
         }
     }
 }
@@ -280,6 +294,13 @@ impl IntegratedRequest {
                     .map_err(|e| IntegratedError::Codec(e.to_string()))?,
             );
         }
+        if !self.temporal_constraints.is_empty() {
+            obj.as_object_mut().expect("json object").insert(
+                "temporal_constraints".into(),
+                serde_json::to_value(&self.temporal_constraints)
+                    .map_err(|e| IntegratedError::Codec(e.to_string()))?,
+            );
+        }
         let bytes = serde_json::to_vec(&obj).map_err(|e| IntegratedError::Codec(e.to_string()))?;
         Ok(blake3::hash(&bytes).to_hex().to_string())
     }
@@ -296,11 +317,16 @@ pub struct IntegratedReceipt {
     pub integrated_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fused: Option<ReceiptFusedSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snn_topk_indices: Option<Vec<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stn_windows: Option<BTreeMap<String, (f64, f64)>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IntegratedError {
     Snn(&'static str),
+    TemporalInfeasible(&'static str),
     Fuzzy(&'static str),
     Vision(&'static str),
     Audio(AudioError),
@@ -328,6 +354,8 @@ impl From<TurnError> for IntegratedError {
 
 struct SubsystemEval {
     snn_spike_count: Option<usize>,
+    snn_topk_indices: Option<Vec<usize>>,
+    stn_windows: Option<BTreeMap<String, (f64, f64)>>,
     fuzzy_combined_grade: Option<f64>,
     plan_order: Vec<String>,
     plan_total_cost: u64,
@@ -353,15 +381,27 @@ fn evaluate_subsystems(
     } else {
         validate_and_order_plan(&req.plan_steps, satisfied_facts, req.plan_budget_limit)?
     };
-    let snn_spike_count = if req.snn_stimulus.is_empty() {
+    let stn_windows = if req.temporal_constraints.is_empty() {
         None
     } else {
-        let width = req.snn_stimulus.len();
-        let mem = vec![0.0f32; width];
-        let refrac = vec![0i32; width];
-        let lif = snn_step_lif_core(1, width, &mem, &refrac, &req.snn_stimulus, 1.0, 0.0, 0.9, 2)
+        let mut stn = SimpleTemporalNetwork::new();
+        for c in &req.temporal_constraints {
+            stn.add_precedence(&c.src, &c.dst, c.min_lag, c.max_lag);
+        }
+        let windows = stn
+            .solve_windows()
+            .ok_or(IntegratedError::TemporalInfeasible(
+                "stn_negative_cycle_or_inconsistent_window",
+            ))?;
+        Some(windows)
+    };
+    let (snn_spike_count, snn_topk_indices) = if req.snn_stimulus.is_empty() {
+        (None, None)
+    } else {
+        let report = SnnCognitiveBridge::new()
+            .step_and_select(&req.snn_stimulus, 0.0, 4)
             .map_err(IntegratedError::Snn)?;
-        Some(lif.spikes.iter().filter(|&&s| s > 0).count())
+        (Some(report.spike_indices.len()), Some(report.topk_indices))
     };
 
     let mut extra_nodes = Vec::new();
@@ -589,6 +629,8 @@ fn evaluate_subsystems(
 
     Ok(SubsystemEval {
         snn_spike_count,
+        snn_topk_indices,
+        stn_windows,
         fuzzy_combined_grade,
         plan_order,
         plan_total_cost,
@@ -614,6 +656,12 @@ fn wrap_integrated_receipt(
             serde_json::to_value(f).map_err(|e| IntegratedError::Codec(e.to_string()))?,
         );
     }
+    if let Some(ref w) = eval.stn_windows {
+        i_val.as_object_mut().expect("json object").insert(
+            "stn_windows".into(),
+            serde_json::to_value(w).map_err(|e| IntegratedError::Codec(e.to_string()))?,
+        );
+    }
     let i_bytes = serde_json::to_vec(&i_val).map_err(|e| IntegratedError::Codec(e.to_string()))?;
     Ok(IntegratedReceipt {
         turn,
@@ -623,6 +671,8 @@ fn wrap_integrated_receipt(
         plan_total_cost: eval.plan_total_cost,
         integrated_digest: blake3::hash(&i_bytes).to_hex().to_string(),
         fused: eval.fused.clone(),
+        snn_topk_indices: eval.snn_topk_indices.clone(),
+        stn_windows: eval.stn_windows.clone(),
     })
 }
 

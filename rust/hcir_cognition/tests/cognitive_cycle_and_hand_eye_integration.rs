@@ -1004,3 +1004,330 @@ fn hand_eye_temporal_safety_clock_rollback_binding_duplicate_restart_and_estop()
         .unresolved_keys()
         .contains("cm:actuator:cup:act:0"));
 }
+
+#[test]
+fn snn_reflex_neuromodulator_and_stn_wired_into_integrated_and_hand_eye() {
+    use hbllm_hcir_cognition::{
+        CrossModalAuthorizationGate, CrossModalLoopCoordinator, CrossModalTransport,
+        IntegratedError, IntegratedRequest, IntegratedRuntime, ModalityKind, OutputCommand,
+        OutputFeedback, SensoryInputEvent, StripsOperator, TemporalAlignmentPolicy,
+        TemporalConstraintSpec, TrustedVerificationEnv,
+    };
+    use hbllm_hcir_kernel::{Host, WorkspaceRuntime};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // ── 1. IntegratedRuntime: SNN k-WTA top-k + STN feasible/infeasible ─────
+    let dir = std::env::temp_dir().join(format!(
+        "hbllm_snn_stn_wire_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let snap = dir.join("ws.snap");
+    let host = Host::new();
+    host.set_access("t1", "w1", "op", true).unwrap();
+    let (mut ws_rt, _) =
+        WorkspaceRuntime::open_or_attach(host, "t1", "w1", "op", &snap, vec![], &BTreeSet::new())
+            .unwrap();
+    let env = TrustedVerificationEnv::default();
+    let rt = IntegratedRuntime::new();
+
+    let mut req_ok = IntegratedRequest {
+        idempotency_key: "snn-stn-ok-1".into(),
+        text_query: "schedule pick and place".into(),
+        snn_stimulus: vec![0.1, 2.4, 1.8, 0.2],
+        temporal_constraints: vec![
+            TemporalConstraintSpec {
+                src: "__origin__".into(),
+                dst: "perceive".into(),
+                min_lag: 0.0,
+                max_lag: 10.0,
+            },
+            TemporalConstraintSpec {
+                src: "perceive".into(),
+                dst: "grasp".into(),
+                min_lag: 5.0,
+                max_lag: 20.0,
+            },
+        ],
+        ..IntegratedRequest::default()
+    };
+    let rec = rt
+        .execute_durable_turn_with_env(
+            &mut ws_rt,
+            &req_ok,
+            &BTreeSet::new(),
+            &env,
+            None,
+            None,
+            None,
+        )
+        .expect("feasible STN + SNN turn must succeed");
+    assert_eq!(rec.snn_spike_count, Some(2));
+    let topk = rec.snn_topk_indices.as_ref().expect("k-WTA topk present");
+    assert!(!topk.is_empty());
+    let win = rec.stn_windows.as_ref().expect("STN windows present");
+    assert!(win.contains_key("perceive") && win.contains_key("grasp"));
+    assert_eq!(win["grasp"], (5.0, 30.0));
+
+    // Changing temporal deadline changes context_digest (no stale replay).
+    let d1 = req_ok.context_digest(&BTreeSet::new()).unwrap();
+    req_ok.temporal_constraints[1].max_lag = 15.0;
+    let d2 = req_ok.context_digest(&BTreeSet::new()).unwrap();
+    assert_ne!(d1, d2);
+
+    // Negative cycle (infeasible STN) fails closed BEFORE committing state.
+    let rev_before = ws_rt.tx_revision().unwrap();
+    let req_bad = IntegratedRequest {
+        idempotency_key: "snn-stn-bad-1".into(),
+        text_query: "impossible schedule".into(),
+        temporal_constraints: vec![
+            TemporalConstraintSpec {
+                src: "a".into(),
+                dst: "b".into(),
+                min_lag: 10.0,
+                max_lag: 20.0,
+            },
+            TemporalConstraintSpec {
+                src: "b".into(),
+                dst: "a".into(),
+                min_lag: 10.0,
+                max_lag: 20.0,
+            },
+        ],
+        ..IntegratedRequest::default()
+    };
+    let err = rt
+        .execute_durable_turn_with_env(
+            &mut ws_rt,
+            &req_bad,
+            &BTreeSet::new(),
+            &env,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(err, IntegratedError::TemporalInfeasible(_)));
+    assert_eq!(ws_rt.tx_revision().unwrap(), rev_before);
+
+    // ── 2. CrossModalLoopCoordinator: STN windows + SNN reflex veto & habit ──
+    struct AllowAll;
+    impl CrossModalAuthorizationGate for AllowAll {
+        fn authorize(&self, _cmd: &OutputCommand) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    struct OutcomeTransport {
+        fail_fast: bool,
+        lose_ack: bool,
+    }
+    impl CrossModalTransport for OutcomeTransport {
+        fn dispatch(&mut self, cmd: &OutputCommand) -> Result<OutputFeedback, String> {
+            if self.lose_ack {
+                return Ok(OutputFeedback {
+                    idempotency_key: cmd.idempotency_key.clone(),
+                    feedback_modality: ModalityKind::Sensor,
+                    executed: false,
+                    error_magnitude: 0.0,
+                    achieved_facts: BTreeSet::new(),
+                    detail: "lost ack".into(),
+                    lost_ack: true,
+                });
+            }
+            let ok = !(cmd.action == "fast_risky" && self.fail_fast);
+            Ok(OutputFeedback {
+                idempotency_key: cmd.idempotency_key.clone(),
+                feedback_modality: ModalityKind::Sensor,
+                executed: ok,
+                error_magnitude: if ok { 0.01 } else { 0.9 },
+                achieved_facts: if ok {
+                    BTreeSet::from(["reached".into()])
+                } else {
+                    BTreeSet::new()
+                },
+                detail: if ok { "ok".into() } else { "jam".into() },
+                lost_ack: false,
+            })
+        }
+        fn is_simulated(&self) -> bool {
+            true
+        }
+    }
+    let obs = |ts: u64| SensoryInputEvent {
+        event_id: format!("ev-{ts}"),
+        modality: ModalityKind::Vision,
+        subject_id: "cup".into(),
+        confidence: 0.95,
+        timestamp_ms: ts,
+        features: BTreeMap::from([("x".into(), 0.1), ("y".into(), 0.2), ("z".into(), 0.3)]),
+        symbols: BTreeSet::new(),
+    };
+    let ops = vec![
+        StripsOperator {
+            id: "fast_risky".into(),
+            capability: "actuator.move".into(),
+            preconditions: BTreeSet::new(),
+            add_effects: BTreeSet::from(["reached".into()]),
+            delete_effects: BTreeSet::new(),
+            cost: 1,
+        },
+        StripsOperator {
+            id: "slow_safe".into(),
+            capability: "actuator.move".into(),
+            preconditions: BTreeSet::new(),
+            add_effects: BTreeSet::from(["reached".into()]),
+            delete_effects: BTreeSet::new(),
+            cost: 2,
+        },
+    ];
+    let goal = BTreeSet::from(["reached".into()]);
+    let init = BTreeSet::new();
+    let gate = AllowAll;
+
+    // 2a. Lost ack must NOT poison neuromodulator or trigger reflex veto.
+    let mut coord_lost = CrossModalLoopCoordinator::new();
+    let init_da = coord_lost.neuromodulator.state.dopamine;
+    let rep_lost = coord_lost.execute_cross_modal_cycle_timed(
+        &[obs(950)],
+        ModalityKind::Actuator,
+        &goal,
+        &ops,
+        &init,
+        "cup",
+        &BTreeMap::new(),
+        0.05,
+        "tok",
+        &TemporalAlignmentPolicy {
+            now_ms: 1000,
+            max_observation_age_ms: 200,
+            min_confidence: 0.5,
+            max_feedback_lag_ms: 300,
+        },
+        1100,
+        &gate,
+        &mut OutcomeTransport {
+            fail_fast: false,
+            lose_ack: true,
+        },
+        1,
+    );
+    assert_eq!(
+        rep_lost.trace.aborted_reason.as_deref(),
+        Some("lost_ack_pending_reconciliation")
+    );
+    assert!(rep_lost.stn_windows.as_ref().unwrap().contains_key("obs:0"));
+    assert_eq!(coord_lost.neuromodulator.state.dopamine, init_da);
+    assert!(rep_lost.trace.reflex_vetoed_actions.is_empty());
+
+    // 2b. Confirmed failure updates neuromodulator + triggers SNN No-Go veto on next replan & cycle.
+    let mut coord = CrossModalLoopCoordinator::new();
+    let da_before = coord.neuromodulator.state.dopamine;
+    let mut tr = OutcomeTransport {
+        fail_fast: true,
+        lose_ack: false,
+    };
+    let rep_fail = coord.execute_cross_modal_cycle_timed(
+        &[obs(950)],
+        ModalityKind::Actuator,
+        &goal,
+        &ops,
+        &init,
+        "cup",
+        &BTreeMap::new(),
+        0.05,
+        "tok",
+        &TemporalAlignmentPolicy {
+            now_ms: 1000,
+            max_observation_age_ms: 200,
+            min_confidence: 0.5,
+            max_feedback_lag_ms: 300,
+        },
+        1100,
+        &gate,
+        &mut tr,
+        2,
+    );
+    assert!(rep_fail.trace.goal_achieved);
+    assert_eq!(
+        rep_fail.trace.reflex_vetoed_actions,
+        vec!["fast_risky".to_string()]
+    );
+    assert_eq!(
+        rep_fail.trace.executed_commands,
+        vec!["fast_risky", "slow_safe"]
+    );
+    assert!(coord.neuromodulator.state.dopamine < da_before);
+    let win_cm = rep_fail
+        .stn_windows
+        .as_ref()
+        .expect("STN windows on hand_eye");
+    assert_eq!(win_cm["dispatch"], (0.0, 0.0));
+    assert_eq!(win_cm["feedback"], (100.0, 100.0));
+    assert_eq!(win_cm["obs:0"], (-50.0, -50.0));
+
+    // 2c. Second cycle immediately vetoes fast_risky and succeeds via slow_safe;
+    // after 2 verified successes, third cycle emits go_habit = Some("slow_safe").
+    let mut coord2 = CrossModalLoopCoordinator::new();
+    coord2.reflex_arc = coord.reflex_arc.clone();
+    let rep_v1 = coord2.execute_cross_modal_cycle_timed(
+        &[obs(1950)],
+        ModalityKind::Actuator,
+        &goal,
+        &ops,
+        &init,
+        "cup",
+        &BTreeMap::new(),
+        0.05,
+        "tok",
+        &TemporalAlignmentPolicy {
+            now_ms: 2000,
+            max_observation_age_ms: 200,
+            min_confidence: 0.5,
+            max_feedback_lag_ms: 300,
+        },
+        2100,
+        &gate,
+        &mut tr,
+        1,
+    );
+    assert!(rep_v1.trace.goal_achieved);
+    assert_eq!(rep_v1.trace.executed_commands, vec!["slow_safe"]);
+    assert_eq!(
+        rep_v1.trace.reflex_vetoed_actions,
+        vec!["fast_risky".to_string()]
+    );
+    let mut coord3 = CrossModalLoopCoordinator::new();
+    coord3.reflex_arc = coord2.reflex_arc.clone();
+    let rep_habit = coord3.execute_cross_modal_cycle_timed(
+        &[obs(2950)],
+        ModalityKind::Actuator,
+        &goal,
+        &ops,
+        &init,
+        "cup",
+        &BTreeMap::new(),
+        0.05,
+        "tok",
+        &TemporalAlignmentPolicy {
+            now_ms: 3000,
+            max_observation_age_ms: 200,
+            min_confidence: 0.5,
+            max_feedback_lag_ms: 300,
+        },
+        3100,
+        &gate,
+        &mut tr,
+        1,
+    );
+    assert!(rep_habit.trace.goal_achieved);
+    assert_eq!(
+        rep_habit.trace.reflex_habit_action.as_deref(),
+        Some("slow_safe")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

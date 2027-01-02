@@ -18,10 +18,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use hbllm_compute::snn_core::{NeuromodulationEngine, SpikingReflexArc};
 use hbllm_hcir_graph::{FastEdge, FastNode, GraphState};
 use serde::{Deserialize, Serialize};
 
 use crate::planning::{solve_strips_plan, StripsOperator};
+use crate::planning_alus::SimpleTemporalNetwork;
 use crate::world::WorldModel;
 
 /// Any sensory input, output emission, or feedback channel participating in closed-loop control.
@@ -120,6 +122,10 @@ pub struct CrossModalCycleTrace {
     pub learned_failure_penalties: BTreeMap<String, u64>,
     pub goal_achieved: bool,
     pub aborted_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reflex_vetoed_actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflex_habit_action: Option<String>,
 }
 
 /// Durable state exported across restarts so unresolved executions and clock monotonicity survive.
@@ -135,17 +141,39 @@ pub struct CrossModalCoordinatorState {
 }
 
 /// Universal closed-loop coordinator applying hand-eye coordination between EVERY input & output.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct CrossModalLoopCoordinator {
     pub graph: GraphState,
     pub world: WorldModel,
     pub estop: EmergencyStop,
     pub failure_penalties: BTreeMap<String, u64>,
+    /// System-1 basal-ganglia Go/No-Go spiking reflex layer fed strictly by verified outcomes.
+    pub reflex_arc: SpikingReflexArc,
+    /// Deterministic neuromodulator state modulating System-1 caution & habit gating.
+    pub neuromodulator: NeuromodulationEngine,
     executed_keys: BTreeSet<String>,
     unresolved_keys: BTreeSet<String>,
     unresolved_actions: BTreeMap<String, String>,
     seen_feedback_keys: BTreeSet<String>,
     last_clock_ms: Option<u64>,
+}
+
+impl Default for CrossModalLoopCoordinator {
+    fn default() -> Self {
+        Self {
+            graph: GraphState::default(),
+            world: WorldModel::default(),
+            estop: EmergencyStop::default(),
+            failure_penalties: BTreeMap::new(),
+            reflex_arc: SpikingReflexArc::new(2, 128),
+            neuromodulator: NeuromodulationEngine::new(30.0, 0.0),
+            executed_keys: BTreeSet::new(),
+            unresolved_keys: BTreeSet::new(),
+            unresolved_actions: BTreeMap::new(),
+            seen_feedback_keys: BTreeSet::new(),
+            last_clock_ms: None,
+        }
+    }
 }
 
 /// Temporal freshness & confidence guard for closed-loop sensorimotor cycles.
@@ -166,6 +194,8 @@ pub struct TemporalCycleReport {
     pub command_sent_ms: Option<u64>,
     pub feedback_received_ms: Option<u64>,
     pub temporal_alignment_ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stn_windows: Option<BTreeMap<String, (f64, f64)>>,
 }
 
 impl CrossModalLoopCoordinator {
@@ -283,12 +313,15 @@ impl CrossModalLoopCoordinator {
                     learned_failure_penalties: penalties.clone(),
                     goal_achieved: false,
                     aborted_reason: Some(reason),
+                    reflex_vetoed_actions: Vec::new(),
+                    reflex_habit_action: None,
                 },
                 stale_observations_rejected: stale,
                 low_confidence_rejected: low_conf,
                 command_sent_ms: sent,
                 feedback_received_ms: recv,
                 temporal_alignment_ok: false,
+                stn_windows: None,
             }
         };
 
@@ -370,6 +403,40 @@ impl CrossModalLoopCoordinator {
                 &fresh_inputs,
             );
         }
+        // Verify observation freshness and feedback lag jointly via SimpleTemporalNetwork (STN)
+        // using relative offsets from `policy.now_ms` so epoch-ms values stay exact.
+        let mut stn = SimpleTemporalNetwork::new();
+        stn.add_window("dispatch", 0.0, 0.0);
+        stn.add_precedence(
+            "dispatch",
+            "feedback",
+            0.0,
+            policy.max_feedback_lag_ms as f64,
+        );
+        let fb_lag = (feedback_received_ms as i128 - policy.now_ms as i128) as f64;
+        stn.add_window("feedback", fb_lag, fb_lag);
+        for (i, ev) in fresh_inputs.iter().enumerate() {
+            let obs_node = format!("obs:{i}");
+            let age = (policy.now_ms - ev.timestamp_ms) as f64;
+            stn.add_window(&obs_node, -age, -age);
+            stn.add_precedence(
+                &obs_node,
+                "dispatch",
+                0.0,
+                policy.max_observation_age_ms as f64,
+            );
+        }
+        let Some(stn_windows) = stn.solve_windows() else {
+            return abort_timed(
+                "stn_temporal_constraint_infeasible".into(),
+                stale_rejected,
+                low_conf_rejected,
+                command_sent_ms,
+                Some(feedback_received_ms),
+                &self.failure_penalties,
+                &fresh_inputs,
+            );
+        };
         let trace = self.execute_cross_modal_cycle(
             &fresh_inputs,
             output_modality,
@@ -391,6 +458,7 @@ impl CrossModalLoopCoordinator {
             command_sent_ms,
             feedback_received_ms: Some(feedback_received_ms),
             temporal_alignment_ok: true,
+            stn_windows: Some(stn_windows),
         }
     }
 
@@ -539,6 +607,8 @@ impl CrossModalLoopCoordinator {
                     "emergency_stop_latched: {}",
                     self.estop.reason().unwrap_or("unknown")
                 )),
+                reflex_vetoed_actions: Vec::new(),
+                reflex_habit_action: None,
             };
         }
         if !seen_subjects.contains(target_id) {
@@ -556,27 +626,66 @@ impl CrossModalLoopCoordinator {
                 learned_failure_penalties: self.failure_penalties.clone(),
                 goal_achieved: false,
                 aborted_reason: Some(format!("target_not_observed: {target_id}")),
+                reflex_vetoed_actions: Vec::new(),
+                reflex_habit_action: None,
             };
         }
 
-        // 4–9. Goal -> Planning -> Authorization -> Output -> Feedback (any modality) -> Learning.
+        // 4–9. Goal -> SNN Reflex Gate -> Planning -> Authorization -> Output -> Feedback -> Learning.
+        let state_sig =
+            blake3::hash(format!("{target_id}|{}", output_modality.as_str()).as_bytes());
         let mut cur_facts = initial_facts.clone();
         let mut executed = Vec::new();
         let mut planned_actions = Vec::new();
         let mut feedback_mods: Vec<ModalityKind> = Vec::new();
+        let mut reflex_vetoed_actions: Vec<String> = Vec::new();
+        let mut reflex_habit_action: Option<String> = None;
         let mut replans = 0usize;
 
         loop {
-            let weighted_ops: Vec<StripsOperator> = operators
-                .iter()
-                .map(|op| {
-                    let mut o = op.clone();
-                    let pen = self.failure_penalties.get(&op.id).copied().unwrap_or(0);
-                    o.cost = o.cost.saturating_add(pen.saturating_mul(10));
-                    o
-                })
-                .collect();
-            let plan = match solve_strips_plan(&cur_facts, goal_facts, &weighted_ops, 2_000) {
+            let avail_names: Vec<&str> = operators.iter().map(|op| op.id.as_str()).collect();
+            let nm = &self.neuromodulator.state;
+            let caution_factor =
+                (1.0 + (nm.norepinephrine - 0.5) * 0.5 + (0.5 - nm.dopamine) * 0.5)
+                    .clamp(0.75, 1.5);
+            let reflex = self.reflex_arc.evaluate(
+                state_sig.as_bytes(),
+                &avail_names,
+                target_id,
+                caution_factor,
+            );
+            for v in &reflex.vetoed_actions {
+                if !reflex_vetoed_actions.contains(v) {
+                    reflex_vetoed_actions.push(v.clone());
+                }
+            }
+            if reflex.habit_action.is_some() {
+                reflex_habit_action = reflex.habit_action.clone();
+            }
+            let build_weighted = |skip_vetoed: bool| -> Vec<StripsOperator> {
+                operators
+                    .iter()
+                    .filter(|op| !skip_vetoed || !reflex.vetoed_actions.contains(&op.id))
+                    .map(|op| {
+                        let mut o = op.clone();
+                        let pen = self.failure_penalties.get(&op.id).copied().unwrap_or(0);
+                        o.cost = o.cost.saturating_add(pen.saturating_mul(10));
+                        o
+                    })
+                    .collect()
+            };
+            // Prefer System-1 reflex-safe alternatives first; fall back to deliberative retry
+            // only if vetoing leaves zero feasible plans (EmergencyStop remains unconditional).
+            let primary_ops = build_weighted(true);
+            let plan_res = match solve_strips_plan(&cur_facts, goal_facts, &primary_ops, 2_000) {
+                Ok(p) if p.simulated_verified => Ok(p),
+                _ if !reflex.vetoed_actions.is_empty() => {
+                    let fallback_ops = build_weighted(false);
+                    solve_strips_plan(&cur_facts, goal_facts, &fallback_ops, 2_000)
+                }
+                other => other,
+            };
+            let plan = match plan_res {
                 Ok(p) if p.simulated_verified => p,
                 Ok(_) => {
                     return CrossModalCycleTrace {
@@ -593,6 +702,8 @@ impl CrossModalLoopCoordinator {
                         learned_failure_penalties: self.failure_penalties.clone(),
                         goal_achieved: false,
                         aborted_reason: Some("plan_unverified".into()),
+                        reflex_vetoed_actions,
+                        reflex_habit_action,
                     };
                 }
                 Err(e) => {
@@ -610,6 +721,8 @@ impl CrossModalLoopCoordinator {
                         learned_failure_penalties: self.failure_penalties.clone(),
                         goal_achieved: false,
                         aborted_reason: Some(format!("planning_error: {e:?}")),
+                        reflex_vetoed_actions,
+                        reflex_habit_action,
                     };
                 }
             };
@@ -636,6 +749,8 @@ impl CrossModalLoopCoordinator {
                             "emergency_stop_latched: {}",
                             self.estop.reason().unwrap_or("unknown")
                         )),
+                        reflex_vetoed_actions,
+                        reflex_habit_action,
                     };
                 }
                 let idem_key = format!(
@@ -668,6 +783,8 @@ impl CrossModalLoopCoordinator {
                         learned_failure_penalties: self.failure_penalties.clone(),
                         goal_achieved: false,
                         aborted_reason: Some(format!("authorization_denied: {e}")),
+                        reflex_vetoed_actions,
+                        reflex_habit_action,
                     };
                 }
                 if self.unresolved_keys.contains(&idem_key) {
@@ -685,6 +802,8 @@ impl CrossModalLoopCoordinator {
                         learned_failure_penalties: self.failure_penalties.clone(),
                         goal_achieved: false,
                         aborted_reason: Some("unresolved_command_pending_reconciliation".into()),
+                        reflex_vetoed_actions,
+                        reflex_habit_action,
                     };
                 }
                 if !self.executed_keys.insert(idem_key.clone()) {
@@ -709,6 +828,8 @@ impl CrossModalLoopCoordinator {
                             learned_failure_penalties: self.failure_penalties.clone(),
                             goal_achieved: false,
                             aborted_reason: Some(format!("transport_error: {e}")),
+                            reflex_vetoed_actions,
+                            reflex_habit_action,
                         };
                     }
                 };
@@ -733,6 +854,8 @@ impl CrossModalLoopCoordinator {
                         learned_failure_penalties: self.failure_penalties.clone(),
                         goal_achieved: false,
                         aborted_reason: Some("lost_ack_pending_reconciliation".into()),
+                        reflex_vetoed_actions,
+                        reflex_habit_action,
                     };
                 }
                 if fb.idempotency_key != cmd.idempotency_key {
@@ -752,6 +875,8 @@ impl CrossModalLoopCoordinator {
                         learned_failure_penalties: self.failure_penalties.clone(),
                         goal_achieved: false,
                         aborted_reason: Some("feedback_command_id_mismatch".into()),
+                        reflex_vetoed_actions,
+                        reflex_habit_action,
                     };
                 }
                 if !self.seen_feedback_keys.insert(fb.idempotency_key.clone()) {
@@ -771,6 +896,8 @@ impl CrossModalLoopCoordinator {
                         learned_failure_penalties: self.failure_penalties.clone(),
                         goal_achieved: false,
                         aborted_reason: Some("duplicate_feedback_rejected".into()),
+                        reflex_vetoed_actions,
+                        reflex_habit_action,
                     };
                 }
                 let ok = fb.executed && fb.error_magnitude.is_finite() && fb.error_magnitude <= tol;
@@ -801,9 +928,23 @@ impl CrossModalLoopCoordinator {
                     ]),
                     created_at: (replans + 1) as f64,
                 });
+                // Update System-1 SNN reflex arc & neuromodulator strictly from verified feedback
+                // (never invoked on lost acks, mismatched command IDs, or duplicate feedback).
+                let now_sec = self.last_clock_ms.unwrap_or(0) as f64 / 1000.0;
+                self.reflex_arc.observe_outcome(
+                    state_sig.as_bytes(),
+                    &step.id,
+                    target_id,
+                    ok,
+                    !ok,
+                    false,
+                );
                 if ok {
+                    self.neuromodulator.signal_reward(0.4, now_sec);
                     cur_facts.extend(fb.achieved_facts);
                 } else {
+                    self.neuromodulator.signal_reward(-0.5, now_sec);
+                    self.neuromodulator.signal_stress(0.7, now_sec);
                     *self.failure_penalties.entry(step.id.clone()).or_insert(0) += 1;
                     needs_replan = true;
                     break;
@@ -825,6 +966,8 @@ impl CrossModalLoopCoordinator {
                     learned_failure_penalties: self.failure_penalties.clone(),
                     goal_achieved: true,
                     aborted_reason: None,
+                    reflex_vetoed_actions,
+                    reflex_habit_action,
                 };
             }
             if !needs_replan || replans >= max_replans {
@@ -842,6 +985,8 @@ impl CrossModalLoopCoordinator {
                     learned_failure_penalties: self.failure_penalties.clone(),
                     goal_achieved: false,
                     aborted_reason: Some("replan_budget_exhausted".into()),
+                    reflex_vetoed_actions,
+                    reflex_habit_action,
                 };
             }
             replans += 1;
@@ -945,6 +1090,10 @@ pub struct HandEyeCycleTrace {
     pub learned_failure_penalties: BTreeMap<String, u64>,
     pub goal_achieved: bool,
     pub aborted_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reflex_vetoed_actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflex_habit_action: Option<String>,
 }
 
 /// Embodied 3D spatial wrapper delegating directly to [`CrossModalLoopCoordinator`].
@@ -1071,6 +1220,8 @@ impl HandEyeCoordinator {
             learned_failure_penalties: trace.learned_failure_penalties,
             goal_achieved: trace.goal_achieved,
             aborted_reason: trace.aborted_reason,
+            reflex_vetoed_actions: trace.reflex_vetoed_actions,
+            reflex_habit_action: trace.reflex_habit_action,
         }
     }
 }
