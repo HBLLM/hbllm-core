@@ -70,9 +70,11 @@ pub use hand_eye::{
     ActionAuthorizationGate, CrossModalAuthorizationGate, CrossModalCoordinatorState,
     CrossModalCycleTrace, CrossModalLoopCoordinator, CrossModalTransport, EmergencyStop,
     HandEyeCommand, HandEyeCoordinator, HandEyeCycleTrace, HandEyeFeedback, HandEyeTransport,
-    ModalityKind, OutputCommand, OutputFeedback, SensoryInputEvent, SpatialRelation,
-    TemporalAlignmentPolicy, TemporalCycleReport, WorkspaceObservation,
+    ModalityKind, OutputCommand, OutputFeedback, SensoryInputEvent,
+    SerializableNeuromodulatorState, SerializableReasoningState, SerializableReflexState,
+    SpatialRelation, TemporalAlignmentPolicy, TemporalCycleReport, WorkspaceObservation,
 };
+pub use hbllm_compute;
 pub use hbllm_hcir_kernel::ReceiptFusedSummary;
 pub use integrated::{
     CognitiveCycleContract, IntegratedAudioInput, IntegratedError, IntegratedEvidenceInput,

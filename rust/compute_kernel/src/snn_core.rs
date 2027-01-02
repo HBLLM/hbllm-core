@@ -577,6 +577,30 @@ impl NeuromodulatorState {
     }
 }
 
+/// Serializable-free snapshot of [`NeuromodulationEngine`] state for durable persistence.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NeuromodulatorSnapshot {
+    pub dopamine: f64,
+    pub serotonin: f64,
+    pub norepinephrine: f64,
+    pub acetylcholine: f64,
+    pub gaba: f64,
+    pub glutamate: f64,
+    pub last_update: f64,
+    pub decay_half_life: f64,
+    pub signal_count: u64,
+}
+
+/// Serializable-free snapshot of [`SpikingReflexArc`] learned Go/No-Go memory.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReflexArcSnapshot {
+    pub habit_threshold: usize,
+    pub max_entries: usize,
+    pub clock: f64,
+    pub nogo: Vec<(Vec<u8>, String, f64)>,
+    pub go: Vec<(Vec<u8>, String, String, usize, f64)>,
+}
+
 /// Deterministic neuromodulation manager (caller passes explicit `now_sec` timestamps).
 #[derive(Clone, Debug)]
 pub struct NeuromodulationEngine {
@@ -720,6 +744,52 @@ impl NeuromodulationEngine {
 
     pub fn exit_sleep_mode(&mut self, now_sec: f64) {
         self.state = NeuromodulatorState::neutral(now_sec);
+    }
+
+    pub fn export_snapshot(&self) -> NeuromodulatorSnapshot {
+        NeuromodulatorSnapshot {
+            dopamine: self.state.dopamine,
+            serotonin: self.state.serotonin,
+            norepinephrine: self.state.norepinephrine,
+            acetylcholine: self.state.acetylcholine,
+            gaba: self.state.gaba,
+            glutamate: self.state.glutamate,
+            last_update: self.state.last_update,
+            decay_half_life: self.decay_half_life,
+            signal_count: self.signal_count,
+        }
+    }
+
+    pub fn from_snapshot(snap: NeuromodulatorSnapshot) -> Self {
+        let clamp01_or_half = |v: f64| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.5
+            }
+        };
+        let half_life = if snap.decay_half_life.is_finite() {
+            snap.decay_half_life.max(1.0)
+        } else {
+            30.0
+        };
+        let last_update = if snap.last_update.is_finite() {
+            snap.last_update
+        } else {
+            0.0
+        };
+        let mut engine = Self::new(half_life, last_update);
+        engine.state = NeuromodulatorState {
+            dopamine: clamp01_or_half(snap.dopamine),
+            serotonin: clamp01_or_half(snap.serotonin),
+            norepinephrine: clamp01_or_half(snap.norepinephrine),
+            acetylcholine: clamp01_or_half(snap.acetylcholine),
+            gaba: clamp01_or_half(snap.gaba),
+            glutamate: clamp01_or_half(snap.glutamate),
+            last_update,
+        };
+        engine.signal_count = snap.signal_count;
+        engine
     }
 }
 
@@ -920,6 +990,73 @@ impl SpikingReflexArc {
                 n.reset_state();
             }
         }
+    }
+
+    pub fn export_snapshot(&self) -> ReflexArcSnapshot {
+        let nogo = self
+            .nogo_neurons
+            .iter()
+            .map(|((sig, act), (w, _))| (sig.clone(), act.clone(), *w))
+            .collect();
+        let go = self
+            .go_synapses
+            .iter()
+            .map(|((sig, goal), syn)| {
+                (
+                    sig.clone(),
+                    goal.clone(),
+                    syn.action_id.clone(),
+                    syn.streak,
+                    syn.weight,
+                )
+            })
+            .collect();
+        ReflexArcSnapshot {
+            habit_threshold: self.habit_threshold,
+            max_entries: self.max_entries,
+            clock: self.clock,
+            nogo,
+            go,
+        }
+    }
+
+    pub fn from_snapshot(snap: ReflexArcSnapshot) -> Self {
+        let mut arc = Self::new(snap.habit_threshold, snap.max_entries);
+        arc.clock = if snap.clock.is_finite() && snap.clock >= 0.0 {
+            snap.clock
+        } else {
+            0.0
+        };
+        for (sig, act, w) in snap.nogo.into_iter().take(arc.max_entries) {
+            if !w.is_finite() {
+                continue;
+            }
+            let neuron = LifNeuron::new(
+                LifConfig {
+                    threshold: 0.85,
+                    decay_half_life: 5.0,
+                    ..LifConfig::default()
+                },
+                format!("nogo_{act}"),
+            )
+            .unwrap();
+            arc.nogo_neurons
+                .insert((sig, act), (w.clamp(0.0, 2.0), neuron));
+        }
+        for (sig, goal, action_id, streak, weight) in snap.go.into_iter().take(arc.max_entries) {
+            if !weight.is_finite() {
+                continue;
+            }
+            arc.go_synapses.insert(
+                (sig, goal),
+                GoSynapse {
+                    action_id,
+                    streak,
+                    weight: weight.clamp(0.0, 1.5),
+                },
+            );
+        }
+        arc
     }
 }
 
@@ -1257,6 +1394,33 @@ impl SpikingNetwork {
     pub fn reset(&mut self) {
         for layer in self.layers.values_mut() {
             layer.reset();
+        }
+    }
+
+    pub fn total_stdp_updates(&self) -> u64 {
+        self.projections.iter().map(|p| p.total_updates).sum()
+    }
+
+    pub fn export_weights(&self) -> Vec<Vec<Vec<f64>>> {
+        self.projections
+            .iter()
+            .map(LayerProjection::get_weight_matrix)
+            .collect()
+    }
+
+    pub fn restore_weights(&mut self, weights: &[Vec<Vec<f64>>]) {
+        for (proj, mat) in self.projections.iter_mut().zip(weights.iter()) {
+            let (w_min, w_max) = proj
+                .stdp_rule
+                .map(|r| (r.w_min, r.w_max))
+                .unwrap_or((0.0, 2.0));
+            for (i, row) in mat.iter().enumerate().take(proj.source_size) {
+                for (j, &w) in row.iter().enumerate().take(proj.target_size) {
+                    if w.is_finite() {
+                        proj.conns[i][j].weight = w.clamp(w_min, w_max);
+                    }
+                }
+            }
         }
     }
 }
@@ -1678,6 +1842,29 @@ impl ReasoningNetwork {
         learn: bool,
         base_timestamp: f64,
     ) -> f64 {
+        self.evaluate_with_reward(
+            chain_probability,
+            chain_length,
+            recency,
+            diversity,
+            learn,
+            1.0,
+            base_timestamp,
+        )
+    }
+
+    /// Evaluate chain features with an explicit reward-modulation signal for STDP plasticity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_with_reward(
+        &mut self,
+        chain_probability: f64,
+        chain_length: f64,
+        recency: f64,
+        diversity: f64,
+        learn: bool,
+        reward_signal: f64,
+        base_timestamp: f64,
+    ) -> f64 {
         self.network.reset();
         let mut inputs = BTreeMap::new();
         inputs.insert(
@@ -1687,10 +1874,12 @@ impl ReasoningNetwork {
         let mut high = 0.0_f64;
         let mut low = 0.0_f64;
         for s in 0..self.settle_steps {
-            if let Ok(res) =
-                self.network
-                    .step(&inputs, base_timestamp + (s as f64) * 0.001, learn, 1.0)
-            {
+            if let Ok(res) = self.network.step(
+                &inputs,
+                base_timestamp + (s as f64) * 0.001,
+                learn,
+                reward_signal,
+            ) {
                 if let Some(conf) = res.get("confidence") {
                     if conf[0].fired {
                         high += conf[0].strength;
@@ -1715,6 +1904,18 @@ impl ReasoningNetwork {
         } else {
             0.5
         }
+    }
+
+    pub fn stdp_updates(&self) -> u64 {
+        self.network.total_stdp_updates()
+    }
+
+    pub fn export_weights(&self) -> Vec<Vec<Vec<f64>>> {
+        self.network.export_weights()
+    }
+
+    pub fn restore_weights(&mut self, weights: &[Vec<Vec<f64>>]) {
+        self.network.restore_weights(weights);
     }
 
     pub fn network(&self) -> &SpikingNetwork {

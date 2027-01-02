@@ -1257,6 +1257,10 @@ fn e2e_live_server_multimodal_and_video_lifecycle_plus_isolation() {
         })),
     );
     assert_eq!(oc, 200, "observe: {ob}");
+    assert!(
+        ob["snn_gate"]["visual"].is_object(),
+        "observe vision must expose snn_gate.visual: {ob}"
+    );
     let cid_a = ob["concept_id"].as_str().unwrap().to_string();
 
     let (oc2, ob2) = http_json(
@@ -1273,11 +1277,16 @@ fn e2e_live_server_multimodal_and_video_lifecycle_plus_isolation() {
             "vision_rgba_base64": b64_encode(&img_b),
             "vision_width": 16,
             "vision_height": 16,
+            "audio_base64": b64_encode(&wav),
             "provenance": "sensor_stream",
             "allowed_use": "learning"
         })),
     );
     assert_eq!(oc2, 200, "observe2: {ob2}");
+    assert!(
+        ob2["snn_gate"]["visual"].is_object() && ob2["snn_gate"]["audio"].is_object(),
+        "observe2 vision+audio must expose both snn_gate channels: {ob2}"
+    );
     let cid_b = ob2["concept_id"].as_str().unwrap().to_string();
 
     let (atc, atb) = http_json(
@@ -1383,6 +1392,37 @@ fn e2e_live_server_multimodal_and_video_lifecycle_plus_isolation() {
         })),
     );
     assert_eq!(vsc, 200, "video submit: {vsb}");
+    assert_eq!(
+        vsb["snn_visual_gate"]["frames_evaluated"], 4,
+        "video submit must run VisualPerceptionEnsemble across all frames: {vsb}"
+    );
+    // Tenant A /v1/studio/snn shows live gated frames; Tenant B remains isolated at 0.
+    let (snn_ac, snn_ab) = http_json(addr, "GET", "/v1/studio/snn", Some(&tok_a), None);
+    assert_eq!(snn_ac, 200);
+    assert!(
+        snn_ab["telemetry"]["media_gate"]["visual_frames_gated"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 6,
+        "expected >= 6 gated visual frames for Tenant A: {snn_ab}"
+    );
+    assert!(
+        snn_ab["telemetry"]["media_gate"]["audio_chunks_gated"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "expected >= 1 gated audio chunk for Tenant A: {snn_ab}"
+    );
+    let (snn_bc, snn_bb) = http_json(addr, "GET", "/v1/studio/snn", Some(&tok_b), None);
+    assert_eq!(snn_bc, 200);
+    assert_eq!(
+        snn_bb["telemetry"]["media_gate"]["visual_frames_gated"], 0,
+        "SNN media gate telemetry must remain tenant-isolated: {snn_bb}"
+    );
+    assert_eq!(
+        snn_bb["telemetry"]["media_gate"]["audio_chunks_gated"], 0,
+        "SNN audio gate telemetry must remain tenant-isolated: {snn_bb}"
+    );
     let (vstat_a, _) = http_json(
         addr,
         "GET",
@@ -2285,7 +2325,10 @@ fn e2e_same_tenant_multi_principal_concurrency_with_live_revocation() {
                         "language_tag": "en"
                     })),
                 );
-                if c == 401 || (c == 409 && b.to_string().contains("Denied")) {
+                let bs = b.to_string();
+                if c == 401
+                    || (c == 409 && (bs.contains("Denied") || bs.contains("OwnershipMismatch")))
+                {
                     saw_401 = true;
                 } else {
                     assert_eq!(c, 200, "unexpected bob status during revoke ({c}): {b}");

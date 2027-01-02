@@ -1329,5 +1329,59 @@ fn snn_reflex_neuromodulator_and_stn_wired_into_integrated_and_hand_eye() {
         Some("slow_safe")
     );
 
+    // 2d. Verify full SNN state persistence (reflex_arc + neuromodulator + STDP ReasoningNetwork)
+    // across JSON export/restore on a fresh coordinator, and verify lost_ack never triggers STDP.
+    assert!(rep_lost.trace.reasoning_confidence.is_some());
+    assert_eq!(rep_lost.trace.reasoning_stdp_updates, Some(0));
+    assert!(
+        rep_fail.trace.reasoning_stdp_updates.unwrap_or(0) > 0,
+        "verified feedback must trigger STDP weight updates"
+    );
+    let saved_full = coord.export_state();
+    assert!(saved_full.reflex_snapshot.is_some());
+    assert!(saved_full.neuromodulator_snapshot.is_some());
+    assert!(saved_full.reasoning_snapshot.is_some());
+    let full_json = serde_json::to_string(&saved_full).expect("serialize full SNN state");
+    let restored_full: hbllm_hcir_cognition::CrossModalCoordinatorState =
+        serde_json::from_str(&full_json).expect("deserialize full SNN state");
+    let mut coord_restored = CrossModalLoopCoordinator::new();
+    coord_restored.restore_state(restored_full);
+    assert_eq!(
+        coord_restored.neuromodulator.state.dopamine,
+        coord.neuromodulator.state.dopamine
+    );
+    assert_eq!(
+        coord_restored.reasoning_net.export_weights(),
+        coord.reasoning_net.export_weights()
+    );
+    let rep_after_restore = coord_restored.execute_cross_modal_cycle_timed(
+        &[obs(3950)],
+        ModalityKind::Actuator,
+        &goal,
+        &ops,
+        &init,
+        "cup",
+        &BTreeMap::new(),
+        0.05,
+        "tok",
+        &TemporalAlignmentPolicy {
+            now_ms: 4000,
+            max_observation_age_ms: 200,
+            min_confidence: 0.5,
+            max_feedback_lag_ms: 300,
+        },
+        4100,
+        &gate,
+        &mut tr,
+        1,
+    );
+    assert!(rep_after_restore.trace.goal_achieved);
+    assert_eq!(
+        rep_after_restore.trace.reflex_vetoed_actions,
+        vec!["fast_risky".to_string()],
+        "restored SpikingReflexArc must still veto fast_risky after restart"
+    );
+    assert_eq!(rep_after_restore.trace.executed_commands, vec!["slow_safe"]);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

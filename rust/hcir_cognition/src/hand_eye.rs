@@ -18,7 +18,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use hbllm_compute::snn_core::{NeuromodulationEngine, SpikingReflexArc};
+use hbllm_compute::snn_core::{
+    NeuromodulationEngine, NeuromodulatorSnapshot, ReasoningNetwork, ReflexArcSnapshot,
+    SpikingReflexArc, StdpRule,
+};
 use hbllm_hcir_graph::{FastEdge, FastNode, GraphState};
 use serde::{Deserialize, Serialize};
 
@@ -126,6 +129,97 @@ pub struct CrossModalCycleTrace {
     pub reflex_vetoed_actions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reflex_habit_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_stdp_updates: Option<u64>,
+}
+
+/// Serializable snapshot of [`SpikingReflexArc`] learned Go/No-Go memory.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SerializableReflexState {
+    pub habit_threshold: usize,
+    pub max_entries: usize,
+    pub clock: f64,
+    pub nogo: Vec<(Vec<u8>, String, f64)>,
+    pub go: Vec<(Vec<u8>, String, String, usize, f64)>,
+}
+
+impl From<ReflexArcSnapshot> for SerializableReflexState {
+    fn from(s: ReflexArcSnapshot) -> Self {
+        Self {
+            habit_threshold: s.habit_threshold,
+            max_entries: s.max_entries,
+            clock: s.clock,
+            nogo: s.nogo,
+            go: s.go,
+        }
+    }
+}
+
+impl From<SerializableReflexState> for ReflexArcSnapshot {
+    fn from(s: SerializableReflexState) -> Self {
+        Self {
+            habit_threshold: s.habit_threshold,
+            max_entries: s.max_entries,
+            clock: s.clock,
+            nogo: s.nogo,
+            go: s.go,
+        }
+    }
+}
+
+/// Serializable snapshot of [`NeuromodulationEngine`] state.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SerializableNeuromodulatorState {
+    pub dopamine: f64,
+    pub serotonin: f64,
+    pub norepinephrine: f64,
+    pub acetylcholine: f64,
+    pub gaba: f64,
+    pub glutamate: f64,
+    pub last_update: f64,
+    pub decay_half_life: f64,
+    pub signal_count: u64,
+}
+
+impl From<NeuromodulatorSnapshot> for SerializableNeuromodulatorState {
+    fn from(s: NeuromodulatorSnapshot) -> Self {
+        Self {
+            dopamine: s.dopamine,
+            serotonin: s.serotonin,
+            norepinephrine: s.norepinephrine,
+            acetylcholine: s.acetylcholine,
+            gaba: s.gaba,
+            glutamate: s.glutamate,
+            last_update: s.last_update,
+            decay_half_life: s.decay_half_life,
+            signal_count: s.signal_count,
+        }
+    }
+}
+
+impl From<SerializableNeuromodulatorState> for NeuromodulatorSnapshot {
+    fn from(s: SerializableNeuromodulatorState) -> Self {
+        Self {
+            dopamine: s.dopamine,
+            serotonin: s.serotonin,
+            norepinephrine: s.norepinephrine,
+            acetylcholine: s.acetylcholine,
+            gaba: s.gaba,
+            glutamate: s.glutamate,
+            last_update: s.last_update,
+            decay_half_life: s.decay_half_life,
+            signal_count: s.signal_count,
+        }
+    }
+}
+
+/// Serializable snapshot of [`ReasoningNetwork`] synaptic weights and STDP counter.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SerializableReasoningState {
+    pub weights: Vec<Vec<Vec<f64>>>,
+    pub stdp_updates: u64,
 }
 
 /// Durable state exported across restarts so unresolved executions and clock monotonicity survive.
@@ -138,6 +232,12 @@ pub struct CrossModalCoordinatorState {
     pub unresolved_actions: BTreeMap<String, String>,
     pub seen_feedback_keys: BTreeSet<String>,
     pub last_clock_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflex_snapshot: Option<SerializableReflexState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neuromodulator_snapshot: Option<SerializableNeuromodulatorState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_snapshot: Option<SerializableReasoningState>,
 }
 
 /// Universal closed-loop coordinator applying hand-eye coordination between EVERY input & output.
@@ -151,6 +251,8 @@ pub struct CrossModalLoopCoordinator {
     pub reflex_arc: SpikingReflexArc,
     /// Deterministic neuromodulator state modulating System-1 caution & habit gating.
     pub neuromodulator: NeuromodulationEngine,
+    /// Reward-modulated STDP 3-layer spiking network evaluating causal chain confidence.
+    pub reasoning_net: ReasoningNetwork,
     executed_keys: BTreeSet<String>,
     unresolved_keys: BTreeSet<String>,
     unresolved_actions: BTreeMap<String, String>,
@@ -167,6 +269,7 @@ impl Default for CrossModalLoopCoordinator {
             failure_penalties: BTreeMap::new(),
             reflex_arc: SpikingReflexArc::new(2, 128),
             neuromodulator: NeuromodulationEngine::new(30.0, 0.0),
+            reasoning_net: ReasoningNetwork::new(3, Some(StdpRule::default())),
             executed_keys: BTreeSet::new(),
             unresolved_keys: BTreeSet::new(),
             unresolved_actions: BTreeMap::new(),
@@ -213,7 +316,8 @@ impl CrossModalLoopCoordinator {
         self.failure_penalties = penalties;
     }
 
-    /// Export full coordinator state (penalties, executed/unresolved keys, feedback dedup, clock).
+    /// Export full coordinator state (penalties, executed/unresolved keys, feedback dedup, clock,
+    /// SNN reflex arc, neuromodulator, and STDP reasoning weights).
     pub fn export_state(&self) -> CrossModalCoordinatorState {
         CrossModalCoordinatorState {
             failure_penalties: self.failure_penalties.clone(),
@@ -222,11 +326,17 @@ impl CrossModalLoopCoordinator {
             unresolved_actions: self.unresolved_actions.clone(),
             seen_feedback_keys: self.seen_feedback_keys.clone(),
             last_clock_ms: self.last_clock_ms,
+            reflex_snapshot: Some(self.reflex_arc.export_snapshot().into()),
+            neuromodulator_snapshot: Some(self.neuromodulator.export_snapshot().into()),
+            reasoning_snapshot: Some(SerializableReasoningState {
+                weights: self.reasoning_net.export_weights(),
+                stdp_updates: self.reasoning_net.stdp_updates(),
+            }),
         }
     }
 
-    /// Restore full coordinator state after restart so unresolved executions cannot be re-dispatched
-    /// and monotonic clock checks remain active.
+    /// Restore full coordinator state after restart so unresolved executions cannot be re-dispatched,
+    /// monotonic clock checks remain active, and learned SNN state persists.
     pub fn restore_state(&mut self, state: CrossModalCoordinatorState) {
         self.failure_penalties = state.failure_penalties;
         self.executed_keys = state.executed_keys;
@@ -234,6 +344,15 @@ impl CrossModalLoopCoordinator {
         self.unresolved_actions = state.unresolved_actions;
         self.seen_feedback_keys = state.seen_feedback_keys;
         self.last_clock_ms = state.last_clock_ms;
+        if let Some(rs) = state.reflex_snapshot {
+            self.reflex_arc = SpikingReflexArc::from_snapshot(rs.into());
+        }
+        if let Some(ns) = state.neuromodulator_snapshot {
+            self.neuromodulator = NeuromodulationEngine::from_snapshot(ns.into());
+        }
+        if let Some(rns) = state.reasoning_snapshot {
+            self.reasoning_net.restore_weights(&rns.weights);
+        }
     }
 
     /// Keys whose execution outcome is uncertain and must not be blindly retried until reconciled.
@@ -315,6 +434,8 @@ impl CrossModalLoopCoordinator {
                     aborted_reason: Some(reason),
                     reflex_vetoed_actions: Vec::new(),
                     reflex_habit_action: None,
+                    reasoning_confidence: None,
+                    reasoning_stdp_updates: None,
                 },
                 stale_observations_rejected: stale,
                 low_confidence_rejected: low_conf,
@@ -609,6 +730,8 @@ impl CrossModalLoopCoordinator {
                 )),
                 reflex_vetoed_actions: Vec::new(),
                 reflex_habit_action: None,
+                reasoning_confidence: None,
+                reasoning_stdp_updates: None,
             };
         }
         if !seen_subjects.contains(target_id) {
@@ -628,12 +751,37 @@ impl CrossModalLoopCoordinator {
                 aborted_reason: Some(format!("target_not_observed: {target_id}")),
                 reflex_vetoed_actions: Vec::new(),
                 reflex_habit_action: None,
+                reasoning_confidence: None,
+                reasoning_stdp_updates: None,
             };
         }
 
-        // 4–9. Goal -> SNN Reflex Gate -> Planning -> Authorization -> Output -> Feedback -> Learning.
+        // 4–9. Goal -> SNN Reasoning/Reflex Gate -> Planning -> Auth -> Output -> Feedback -> Learning.
         let state_sig =
             blake3::hash(format!("{target_id}|{}", output_modality.as_str()).as_bytes());
+        let valid_confs: Vec<f64> = inputs
+            .iter()
+            .filter(|e| e.confidence.is_finite() && e.confidence > 0.0)
+            .map(|e| e.confidence.clamp(0.0, 1.0))
+            .collect();
+        let chain_prob = if valid_confs.is_empty() {
+            0.5
+        } else {
+            valid_confs.iter().sum::<f64>() / valid_confs.len() as f64
+        };
+        let chain_len = (1.0 - (operators.len() as f64 / 16.0).min(0.8)).clamp(0.2, 1.0);
+        let chain_recency = 0.9;
+        let chain_diversity = ((input_mod_vec.len() as f64) / 5.0).clamp(0.2, 1.0);
+        let read_ts = self.last_clock_ms.unwrap_or(0) as f64 / 1000.0;
+        let reasoning_confidence = Some(self.reasoning_net.evaluate_with_reward(
+            chain_prob,
+            chain_len,
+            chain_recency,
+            chain_diversity,
+            false,
+            0.0,
+            read_ts,
+        ));
         let mut cur_facts = initial_facts.clone();
         let mut executed = Vec::new();
         let mut planned_actions = Vec::new();
@@ -704,6 +852,8 @@ impl CrossModalLoopCoordinator {
                         aborted_reason: Some("plan_unverified".into()),
                         reflex_vetoed_actions,
                         reflex_habit_action,
+                        reasoning_confidence,
+                        reasoning_stdp_updates: Some(self.reasoning_net.stdp_updates()),
                     };
                 }
                 Err(e) => {
@@ -723,6 +873,8 @@ impl CrossModalLoopCoordinator {
                         aborted_reason: Some(format!("planning_error: {e:?}")),
                         reflex_vetoed_actions,
                         reflex_habit_action,
+                        reasoning_confidence,
+                        reasoning_stdp_updates: Some(self.reasoning_net.stdp_updates()),
                     };
                 }
             };
@@ -751,6 +903,8 @@ impl CrossModalLoopCoordinator {
                         )),
                         reflex_vetoed_actions,
                         reflex_habit_action,
+                        reasoning_confidence,
+                        reasoning_stdp_updates: Some(self.reasoning_net.stdp_updates()),
                     };
                 }
                 let idem_key = format!(
@@ -785,6 +939,8 @@ impl CrossModalLoopCoordinator {
                         aborted_reason: Some(format!("authorization_denied: {e}")),
                         reflex_vetoed_actions,
                         reflex_habit_action,
+                        reasoning_confidence,
+                        reasoning_stdp_updates: Some(self.reasoning_net.stdp_updates()),
                     };
                 }
                 if self.unresolved_keys.contains(&idem_key) {
@@ -804,6 +960,8 @@ impl CrossModalLoopCoordinator {
                         aborted_reason: Some("unresolved_command_pending_reconciliation".into()),
                         reflex_vetoed_actions,
                         reflex_habit_action,
+                        reasoning_confidence,
+                        reasoning_stdp_updates: Some(self.reasoning_net.stdp_updates()),
                     };
                 }
                 if !self.executed_keys.insert(idem_key.clone()) {
@@ -830,6 +988,8 @@ impl CrossModalLoopCoordinator {
                             aborted_reason: Some(format!("transport_error: {e}")),
                             reflex_vetoed_actions,
                             reflex_habit_action,
+                            reasoning_confidence,
+                            reasoning_stdp_updates: Some(self.reasoning_net.stdp_updates()),
                         };
                     }
                 };
@@ -856,6 +1016,8 @@ impl CrossModalLoopCoordinator {
                         aborted_reason: Some("lost_ack_pending_reconciliation".into()),
                         reflex_vetoed_actions,
                         reflex_habit_action,
+                        reasoning_confidence,
+                        reasoning_stdp_updates: Some(self.reasoning_net.stdp_updates()),
                     };
                 }
                 if fb.idempotency_key != cmd.idempotency_key {
@@ -877,6 +1039,8 @@ impl CrossModalLoopCoordinator {
                         aborted_reason: Some("feedback_command_id_mismatch".into()),
                         reflex_vetoed_actions,
                         reflex_habit_action,
+                        reasoning_confidence,
+                        reasoning_stdp_updates: Some(self.reasoning_net.stdp_updates()),
                     };
                 }
                 if !self.seen_feedback_keys.insert(fb.idempotency_key.clone()) {
@@ -898,6 +1062,8 @@ impl CrossModalLoopCoordinator {
                         aborted_reason: Some("duplicate_feedback_rejected".into()),
                         reflex_vetoed_actions,
                         reflex_habit_action,
+                        reasoning_confidence,
+                        reasoning_stdp_updates: Some(self.reasoning_net.stdp_updates()),
                     };
                 }
                 let ok = fb.executed && fb.error_magnitude.is_finite() && fb.error_magnitude <= tol;
@@ -928,9 +1094,10 @@ impl CrossModalLoopCoordinator {
                     ]),
                     created_at: (replans + 1) as f64,
                 });
-                // Update System-1 SNN reflex arc & neuromodulator strictly from verified feedback
-                // (never invoked on lost acks, mismatched command IDs, or duplicate feedback).
+                // Update System-1 SNN reflex arc, neuromodulator & STDP ReasoningNetwork strictly
+                // from verified feedback (never invoked on lost acks, mismatched IDs, or duplicates).
                 let now_sec = self.last_clock_ms.unwrap_or(0) as f64 / 1000.0;
+                let stdp_ts = now_sec.max(0.01) + (replans as f64) * 0.05;
                 self.reflex_arc.observe_outcome(
                     state_sig.as_bytes(),
                     &step.id,
@@ -938,6 +1105,15 @@ impl CrossModalLoopCoordinator {
                     ok,
                     !ok,
                     false,
+                );
+                let _ = self.reasoning_net.evaluate_with_reward(
+                    chain_prob,
+                    chain_len,
+                    chain_recency,
+                    chain_diversity,
+                    true,
+                    if ok { 1.0 } else { -1.0 },
+                    stdp_ts,
                 );
                 if ok {
                     self.neuromodulator.signal_reward(0.4, now_sec);
@@ -968,6 +1144,8 @@ impl CrossModalLoopCoordinator {
                     aborted_reason: None,
                     reflex_vetoed_actions,
                     reflex_habit_action,
+                    reasoning_confidence,
+                    reasoning_stdp_updates: Some(self.reasoning_net.stdp_updates()),
                 };
             }
             if !needs_replan || replans >= max_replans {
@@ -987,6 +1165,8 @@ impl CrossModalLoopCoordinator {
                     aborted_reason: Some("replan_budget_exhausted".into()),
                     reflex_vetoed_actions,
                     reflex_habit_action,
+                    reasoning_confidence,
+                    reasoning_stdp_updates: Some(self.reasoning_net.stdp_updates()),
                 };
             }
             replans += 1;
@@ -1094,6 +1274,10 @@ pub struct HandEyeCycleTrace {
     pub reflex_vetoed_actions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reflex_habit_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_stdp_updates: Option<u64>,
 }
 
 /// Embodied 3D spatial wrapper delegating directly to [`CrossModalLoopCoordinator`].
@@ -1222,6 +1406,8 @@ impl HandEyeCoordinator {
             aborted_reason: trace.aborted_reason,
             reflex_vetoed_actions: trace.reflex_vetoed_actions,
             reflex_habit_action: trace.reflex_habit_action,
+            reasoning_confidence: trace.reasoning_confidence,
+            reasoning_stdp_updates: trace.reasoning_stdp_updates,
         }
     }
 }
