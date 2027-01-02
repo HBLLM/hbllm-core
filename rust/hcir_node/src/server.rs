@@ -941,15 +941,8 @@ struct PartitionMediaGate {
     visual_ensemble: VisualPerceptionEnsemble,
     audio_ensemble: AudioPerceptionEnsemble,
     prev_audio_spectrum: Option<Vec<f32>>,
-    visual_frames_gated: u64,
-    visual_frames_fired: u64,
-    audio_chunks_gated: u64,
-    audio_chunks_fired: u64,
-    urgent_events: u64,
-    last_visual_event: Option<String>,
-    last_audio_event: Option<String>,
-    last_visual_urgency: f64,
-    last_audio_urgency: f64,
+    hydrated: bool,
+    telemetry: crate::state_persist::SnnMediaGateTelemetry,
 }
 
 impl Default for PartitionMediaGate {
@@ -959,35 +952,36 @@ impl Default for PartitionMediaGate {
             visual_ensemble: VisualPerceptionEnsemble::new(),
             audio_ensemble: AudioPerceptionEnsemble::new(),
             prev_audio_spectrum: None,
-            visual_frames_gated: 0,
-            visual_frames_fired: 0,
-            audio_chunks_gated: 0,
-            audio_chunks_fired: 0,
-            urgent_events: 0,
-            last_visual_event: None,
-            last_audio_event: None,
-            last_visual_urgency: 0.0,
-            last_audio_urgency: 0.0,
+            hydrated: false,
+            telemetry: crate::state_persist::SnnMediaGateTelemetry::default(),
         }
     }
 }
 
 impl PartitionMediaGate {
+    fn hydrate_if_needed(&mut self, saved: &crate::state_persist::SnnMediaGateTelemetry) {
+        if !self.hydrated {
+            self.telemetry = saved.clone();
+            self.hydrated = true;
+        }
+    }
+
     fn gate_vision(&mut self, width: u32, height: u32, rgba: &[u8]) -> PerceptionGateDecision {
         let gray = rgba_to_gray_u8(rgba);
         let sig = self
             .visual_extractor
             .extract_gray(width as usize, height as usize, &gray);
-        let dec = self
-            .visual_ensemble
-            .step(&sig, Some((self.visual_frames_gated + 1) as usize));
-        self.visual_frames_gated += 1;
+        let dec = self.visual_ensemble.step(
+            &sig,
+            Some((self.telemetry.visual_frames_gated + 1) as usize),
+        );
+        self.telemetry.visual_frames_gated += 1;
         if dec.should_process {
-            self.visual_frames_fired += 1;
-            self.last_visual_event = Some(format!("{:?}", dec.event_type));
-            self.last_visual_urgency = dec.urgency;
+            self.telemetry.visual_frames_fired += 1;
+            self.telemetry.last_visual_event = Some(format!("{:?}", dec.event_type));
+            self.telemetry.last_visual_urgency = dec.urgency;
             if matches!(dec.processing_level, PerceptionProcessingLevel::Urgent) {
-                self.urgent_events += 1;
+                self.telemetry.urgent_events += 1;
             }
         }
         dec
@@ -999,33 +993,21 @@ impl PartitionMediaGate {
         if !spec.is_empty() {
             self.prev_audio_spectrum = Some(spec);
         }
-        let dec =
-            self.audio_ensemble
-                .step(&sig, 0.05, Some((self.audio_chunks_gated + 1) as usize));
-        self.audio_chunks_gated += 1;
+        let dec = self.audio_ensemble.step(
+            &sig,
+            0.05,
+            Some((self.telemetry.audio_chunks_gated + 1) as usize),
+        );
+        self.telemetry.audio_chunks_gated += 1;
         if dec.should_process {
-            self.audio_chunks_fired += 1;
-            self.last_audio_event = Some(format!("{:?}", dec.event_type));
-            self.last_audio_urgency = dec.urgency;
+            self.telemetry.audio_chunks_fired += 1;
+            self.telemetry.last_audio_event = Some(format!("{:?}", dec.event_type));
+            self.telemetry.last_audio_urgency = dec.urgency;
             if matches!(dec.processing_level, PerceptionProcessingLevel::Urgent) {
-                self.urgent_events += 1;
+                self.telemetry.urgent_events += 1;
             }
         }
         dec
-    }
-
-    fn telemetry_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "visual_frames_gated": self.visual_frames_gated,
-            "visual_frames_fired": self.visual_frames_fired,
-            "audio_chunks_gated": self.audio_chunks_gated,
-            "audio_chunks_fired": self.audio_chunks_fired,
-            "urgent_events": self.urgent_events,
-            "last_visual_event": self.last_visual_event,
-            "last_audio_event": self.last_audio_event,
-            "last_visual_urgency": self.last_visual_urgency,
-            "last_audio_urgency": self.last_audio_urgency,
-        })
     }
 }
 
@@ -3501,27 +3483,47 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
             let _ = state.sync_auth_and_host();
             match res {
                 Ok(out) => {
+                    let was_replayed = out.replayed;
                     let mut body_val = serde_json::to_value(out).unwrap_or_default();
                     if batch.vision.is_some() || batch.audio.is_some() {
-                        let gate_key = partition_media_key(claims.key());
-                        let mut gates = state
-                            .snn_media_gates
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if gates.len() >= 256 && !gates.contains_key(&gate_key) {
-                            if let Some(first_k) = gates.keys().next().cloned() {
-                                gates.remove(&first_k);
+                        let persisted_prev = port
+                            .read_operational()
+                            .map(|o| o.snn_media_gate)
+                            .unwrap_or_default();
+                        let (mut gate_obj, snap_tel) = {
+                            let gate_key = partition_media_key(claims.key());
+                            let mut gates = state
+                                .snn_media_gates
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if gates.len() >= 256 && !gates.contains_key(&gate_key) {
+                                if let Some(first_k) = gates.keys().next().cloned() {
+                                    gates.remove(&first_k);
+                                }
                             }
-                        }
-                        let mg = gates.entry(gate_key).or_default();
-                        let mut gate_obj = serde_json::Map::new();
-                        if let Some(ref vis) = batch.vision {
-                            let dec = mg.gate_vision(vis.width, vis.height, &vis.rgba);
-                            gate_obj.insert("visual".into(), gate_decision_json(&dec));
-                        }
-                        if let Some(ref aud) = batch.audio {
-                            let dec = mg.gate_audio_wav(&aud.wav_bytes);
-                            gate_obj.insert("audio".into(), gate_decision_json(&dec));
+                            let mg = gates.entry(gate_key).or_default();
+                            mg.hydrate_if_needed(&persisted_prev);
+                            let mut gate_obj = serde_json::Map::new();
+                            if !was_replayed {
+                                if let Some(ref vis) = batch.vision {
+                                    let dec = mg.gate_vision(vis.width, vis.height, &vis.rgba);
+                                    gate_obj.insert("visual".into(), gate_decision_json(&dec));
+                                }
+                                if let Some(ref aud) = batch.audio {
+                                    let dec = mg.gate_audio_wav(&aud.wav_bytes);
+                                    gate_obj.insert("audio".into(), gate_decision_json(&dec));
+                                }
+                            }
+                            (gate_obj, mg.telemetry.clone())
+                        };
+                        // Preserve strict replay no-op: persist only on fresh observations.
+                        if !was_replayed {
+                            let persisted = port
+                                .update_snn_media_gate(OperationPermission::LearningWrite, snap_tel)
+                                .is_ok();
+                            gate_obj.insert("persisted".into(), serde_json::Value::Bool(persisted));
+                        } else {
+                            gate_obj.insert("replayed_noop".into(), serde_json::Value::Bool(true));
                         }
                         if let Some(obj) = body_val.as_object_mut() {
                             obj.insert("snn_gate".into(), serde_json::Value::Object(gate_obj));
@@ -4721,36 +4723,55 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                         hbllm_hcir_cognition::VideoJobState::Pending => "pending",
                     };
                     let snn_visual_gate = {
-                        let gate_key = partition_media_key(claims.key());
-                        let mut gates = state
-                            .snn_media_gates
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if gates.len() >= 256 && !gates.contains_key(&gate_key) {
-                            if let Some(first_k) = gates.keys().next().cloned() {
-                                gates.remove(&first_k);
-                            }
-                        }
-                        let mg = gates.entry(gate_key).or_default();
-                        let mut fired = 0u64;
-                        let mut urgent = 0u64;
-                        let mut last_event: Option<String> = None;
-                        for f in &packet.frames {
-                            let dec = mg.gate_vision(f.width, f.height, &f.rgba);
-                            if dec.should_process {
-                                fired += 1;
-                                last_event = Some(format!("{:?}", dec.event_type));
-                                if matches!(dec.processing_level, PerceptionProcessingLevel::Urgent)
-                                {
-                                    urgent += 1;
+                        let persisted_prev = port
+                            .read_operational()
+                            .map(|o| o.snn_media_gate)
+                            .unwrap_or_default();
+                        let (fired, urgent, last_event, snap_tel) = {
+                            let gate_key = partition_media_key(claims.key());
+                            let mut gates = state
+                                .snn_media_gates
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if gates.len() >= 256 && !gates.contains_key(&gate_key) {
+                                if let Some(first_k) = gates.keys().next().cloned() {
+                                    gates.remove(&first_k);
                                 }
                             }
-                        }
+                            let mg = gates.entry(gate_key).or_default();
+                            mg.hydrate_if_needed(&persisted_prev);
+                            let mut fired = 0u64;
+                            let mut urgent = 0u64;
+                            let mut last_event: Option<String> = None;
+                            if rep.frames_processed > 0 {
+                                for f in &packet.frames {
+                                    let dec = mg.gate_vision(f.width, f.height, &f.rgba);
+                                    if dec.should_process {
+                                        fired += 1;
+                                        last_event = Some(format!("{:?}", dec.event_type));
+                                        if matches!(
+                                            dec.processing_level,
+                                            PerceptionProcessingLevel::Urgent
+                                        ) {
+                                            urgent += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            (fired, urgent, last_event, mg.telemetry.clone())
+                        };
+                        let persisted = if rep.frames_processed > 0 {
+                            port.update_snn_media_gate(OperationPermission::LearningWrite, snap_tel)
+                                .is_ok()
+                        } else {
+                            false
+                        };
                         serde_json::json!({
                             "frames_evaluated": packet.frames.len(),
                             "frames_fired": fired,
                             "urgent_frames": urgent,
                             "last_event": last_event,
+                            "persisted": persisted,
                         })
                     };
                     // P0.5 #2: Bounded job summary (zero raw pattern cached in memory!), evict handle on terminal!
@@ -5453,17 +5474,7 @@ fn handle_connection(mut stream: TcpStream, state: &NodeServerState) -> Result<(
                 }
             };
             let replay_count = port.durable_replay_count().unwrap_or(0);
-            let media_gate = {
-                let gate_key = partition_media_key(claims.key());
-                let gates = state
-                    .snn_media_gates
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                gates
-                    .get(&gate_key)
-                    .map(PartitionMediaGate::telemetry_json)
-                    .unwrap_or_else(|| PartitionMediaGate::default().telemetry_json())
-            };
+            let media_gate = serde_json::to_value(&ops.snn_media_gate).unwrap_or_default();
             let telemetry = serde_json::json!({
                 "durable_turns": replay_count,
                 "total_reward": ops.feedback_gate.total_reward,

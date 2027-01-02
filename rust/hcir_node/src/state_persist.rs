@@ -167,6 +167,24 @@ pub struct WorkspaceOperationalState {
     /// with unsupervised IDF/BM25 stopword discovery and LCS variable template induction.
     #[serde(default)]
     pub experience_memory: hbllm_hcir_cognition::ExperienceMemory,
+    /// Persistent per-partition telemetry from SNN visual/audio perception gate ensembles.
+    #[serde(default)]
+    pub snn_media_gate: SnnMediaGateTelemetry,
+}
+
+/// Persistent per-partition telemetry emitted by `VisualPerceptionEnsemble` and
+/// `AudioPerceptionEnsemble` on live `/v1/multimodal/observe` and `/v1/video/submit` ingress.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SnnMediaGateTelemetry {
+    pub visual_frames_gated: u64,
+    pub visual_frames_fired: u64,
+    pub audio_chunks_gated: u64,
+    pub audio_chunks_fired: u64,
+    pub urgent_events: u64,
+    pub last_visual_event: Option<String>,
+    pub last_audio_event: Option<String>,
+    pub last_visual_urgency: f64,
+    pub last_audio_urgency: f64,
 }
 
 /// Language-blind active action draft tracking required/optional slots across turns.
@@ -537,6 +555,19 @@ impl ScopedWorkspacePort {
                 Ok((Some(encoded), out))
             })
             .map_err(|e| format!("{e:?}"))
+    }
+
+    /// Atomically persist updated per-partition SNN media-gate telemetry inside the
+    /// workspace snapshot with live M1 commit-lock authority verification.
+    pub fn update_snn_media_gate(
+        &mut self,
+        perm: crate::auth::OperationPermission,
+        telemetry: SnnMediaGateTelemetry,
+    ) -> Result<(), String> {
+        self.mutate_operational_checked(perm, |ops| {
+            ops.snn_media_gate = telemetry;
+            Ok(())
+        })
     }
 
     /// Promote a verified executable skill as a typed v2 `skill_node` + `DEPENDS_ON` edges.

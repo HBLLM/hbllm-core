@@ -1537,6 +1537,23 @@ fn e2e_live_server_multimodal_and_video_lifecycle_plus_isolation() {
         ba2.to_string().contains(&cid_a) || ba2.to_string().contains(&cid_b),
         "multimodal concepts must persist across restart: {ba2}"
     );
+    // SNN media gate telemetry MUST survive restart atomically inside WorkspaceOperationalState.
+    let (snn_r_c, snn_r_b) = http_json(srv2.addr, "GET", "/v1/studio/snn", Some(&tok_a), None);
+    assert_eq!(snn_r_c, 200);
+    assert!(
+        snn_r_b["telemetry"]["media_gate"]["visual_frames_gated"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 6,
+        "SNN visual gate telemetry must persist across restart: {snn_r_b}"
+    );
+    assert!(
+        snn_r_b["telemetry"]["media_gate"]["audio_chunks_gated"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "SNN audio gate telemetry must persist across restart: {snn_r_b}"
+    );
     // Video erased tombstone must never leak active frames/patterns after restart.
     let (vstat_after, vbody_after) = http_json(
         srv2.addr,
